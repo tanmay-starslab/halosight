@@ -1,6 +1,9 @@
-/** Lets the menu, palette and header ask for a manual update check without importing the update UI. */
-let handler: (() => void) | null = null;
-let pending = false;
+/** Lets the menu, palette, header and Settings talk to the update UI without importing it. */
+/** quiet: the caller shows the answer itself, so the header popover stays closed. */
+type ManualCheck = (quiet: boolean) => void;
+
+let handler: ManualCheck | null = null;
+let pending: { quiet: boolean } | null = null;
 
 function invokeSafely(fn: () => void): void {
   try {
@@ -10,22 +13,45 @@ function invokeSafely(fn: () => void): void {
   }
 }
 
-export function setManualUpdateCheck(fn: (() => void) | null): void {
+export function setManualUpdateCheck(fn: ManualCheck | null): void {
   if (typeof fn !== 'function') {
     handler = null;
-    pending = false;
+    pending = null;
     return;
   }
   handler = fn;
   if (pending) {
-    pending = false;
-    invokeSafely(fn);
+    const { quiet } = pending;
+    pending = null;
+    invokeSafely(() => fn(quiet));
   }
 }
 
 /** Runs the check now, or as soon as the update UI has loaded. */
-export function requestUpdateCheck(): void {
+export function requestUpdateCheck(quiet = false): void {
   const active = handler;
-  if (active) invokeSafely(active);
-  else pending = true;
+  if (active) invokeSafely(() => active(quiet));
+  else pending = { quiet: quiet && (pending?.quiet ?? true) };
+}
+
+/** What the header pill says, for other surfaces. `version` is set while a newer version is on offer. */
+export interface UpdateStatus {
+  label: string;
+  version: string | null;
+}
+
+let status: UpdateStatus = { label: '', version: null };
+const listeners = new Set<(s: UpdateStatus) => void>();
+
+export function publishUpdateStatus(next: UpdateStatus): void {
+  if (next.label === status.label && next.version === status.version) return;
+  status = next;
+  for (const fn of [...listeners]) invokeSafely(() => fn(next));
+}
+
+/** Calls `fn` now and on every change. Returns the unsubscriber. */
+export function onUpdateStatus(fn: (s: UpdateStatus) => void): () => void {
+  listeners.add(fn);
+  invokeSafely(() => fn(status));
+  return () => void listeners.delete(fn);
 }

@@ -1746,6 +1746,7 @@ dependencies = [
  "getrandom 0.4.4",
  "serde",
  "serde_json",
+ "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

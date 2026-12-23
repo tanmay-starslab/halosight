@@ -218,3 +218,18 @@ updater signatures, and `python/cgs_client` distributions, keeps the release as 
 every platform has built, and emits `SHA256SUMS`, an SPDX SBOM, and SLSA build provenance
 attestations before publishing. The guards live in `scripts/release_checks.py` and
 `scripts/verify_release_readiness.py`.
+
+### Release notes
+
+The workflow writes and publishes the release; nobody edits its text by hand.
+
+1. In the release pull request, rename `[Unreleased]` in `CHANGELOG.md` to the new version and check
+   its `### Highlights` block against the rules in `CONTRIBUTING.md`:
+   `python3 scripts/release_notes.py --version 0.9.5`.
+2. Push the tag. The first job runs the same command and stops before any build if a rule is broken.
+3. After every platform is built and the release checks pass, the last job sets the text and
+   publishes. If a build or a check fails, the release stays a draft.
+
+The release page shows the highlights, the number of changes, the installers and a collapsed list
+with one line per change. `latest.json`, which signed apps read, carries the same text without that
+list. To correct the text of a published release, fix `CHANGELOG.md` on `main` as well.

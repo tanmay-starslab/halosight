@@ -135,24 +135,24 @@ export function createTfEditor({onChange = () => {}} = {}) {
   const uid = "v3tf" + (++N), el = document.createElement("section");
   el.className = "v3c-card v3tf"; el.dataset.group = "tf"; el.id = "v3-tf"; el.hidden = true;
   el.innerHTML = `<h2 id="${uid}-h">Transfer function</h2>
-    <div class="v3c-row"><label for="v3-tf-preset">preset</label><select id="v3-tf-preset" data-testid="v3-tf-preset" data-tip="Starting look: ramp, THOR phases, temperature shells, iso bands or clouds"></select></div>
+    <div class="v3c-row"><label for="v3-tf-preset">Preset</label><select id="v3-tf-preset" data-testid="v3-tf-preset" data-tooltip="Starting look: ramp, THOR phases, temperature shells, iso bands or clouds"></select></div>
     <div class="v3tf-plot"><canvas id="v3-tf-cv" data-testid="v3-tf-canvas" tabindex="0" role="application" aria-roledescription="transfer function editor"
-      aria-labelledby="${uid}-h" aria-describedby="${uid}-help" data-tip="Drag a band to move it, shift-drag for width, double-click adds"></canvas>
+      aria-labelledby="${uid}-h" aria-describedby="${uid}-help" data-tooltip="Drag a band to move it, shift-drag for width, double-click adds"></canvas>
       <div class="v3tf-ax" aria-hidden="true"><span class="lo"></span><span class="u"></span><span class="hi"></span></div></div>
-    <p class="v3d-sr" id="${uid}-help">Histogram of the field (log counts) under the transfer function: height is opacity, fill is colour. Drag a band or a ramp end to move it, shift-drag to change a band's width, double-click to add a band. Keys: left and right move the selected band or ramp, up and down change its opacity, plus and minus its width, page up and page down select another band or the ramp, Insert adds, Delete removes.</p>
+    <p class="v3d-sr" id="${uid}-help">Histogram of the field (log counts) under the transfer function: height is opacity, fill is color. Drag a band or a ramp end to move it, shift-drag to change a band's width, double-click to add a band. Keys: left and right move the selected band or ramp, up and down change its opacity, plus and minus its width, page up and page down select another band or the ramp, Insert adds, Delete removes.</p>
     <p class="v3d-sr" id="v3-tf-live" role="status" aria-live="polite"></p>
-    <div class="v3c-row" id="v3-tf-w-row"><label for="v3-tf-w">width</label><input id="v3-tf-w" data-testid="v3-tf-w" type="range" min="${wPos(W_MIN)}" max="${wPos(W_MAX)}" step="0.001" data-tip="Width of the selected band: Gaussian sigma in dex, log scale"><output for="v3-tf-w" id="v3-tf-w-o"></output></div>
-    <div class="v3c-row"><label for="v3-tf-a">alpha</label><input id="v3-tf-a" data-testid="v3-tf-a" type="range" min="0" max="1" step="0.01" data-tip="Peak opacity of the selected band or ramp"><output for="v3-tf-a" id="v3-tf-a-o"></output></div>
-    <div class="v3tf-bands"><input type="color" id="v3-tf-col" aria-label="band colour" data-tip="Colour of the selected band">
-      <button type="button" class="v3c-btn" id="v3-tf-add" data-testid="v3-tf-add" data-tip="Add a Gaussian opacity band (Insert in the editor)">+ band</button>
-      <button type="button" class="v3c-btn" id="v3-tf-del" data-testid="v3-tf-del" data-tip="Remove the selected band or ramp (Delete in the editor)">remove</button>
-      <button type="button" class="v3c-btn" id="v3-tf-reset" data-testid="v3-tf-reset" data-tip="Back to this field's default transfer function">Reset</button></div>
-    <div class="v3c-sw"><label><input type="checkbox" id="v3-tf-2d" data-testid="v3-tf-2d" data-tip="Opacity also follows the gradient magnitude, picking out cloud edges">2D gradient</label></div>
-    <div class="v3c-row" id="v3-tf-g-row" hidden><span class="lab">gradient</span>
-      <span class="v3tf-g"><input id="v3-tf-g0" type="range" min="0" max="1" step="0.01" aria-label="gradient low" data-tip="Lowest gradient the selected item covers: 0 flat, 1 steepest"><input id="v3-tf-g1" type="range" min="0" max="1" step="0.01" aria-label="gradient high" data-tip="Highest gradient the selected item covers: 0 flat, 1 steepest"></span><output id="v3-tf-g-o"></output></div>
-    <div class="v3c-row"><label for="v3-tf-shade">shade</label><input id="v3-tf-shade" data-testid="v3-tf-shade" type="range" min="0" max="1" step="0.05" data-tip="Surface shading from the gradient, lit by a headlight"><output for="v3-tf-shade" id="v3-tf-shade-o"></output></div>
-    <div class="v3c-row"><label for="v3-tf-emis">brightness</label><select id="v3-tf-emis" data-testid="v3-tf-emis" data-tip="Dense gas glows brighter; colour still shows the chosen field"></select></div>
-    <div class="v3c-row"><label for="v3-tf-gamma" aria-label="gamma"><span class="gam">γ</span></label><input id="v3-tf-gamma" data-testid="v3-tf-gamma" type="range" min="0" max="3" step="0.1" data-tip="Brightness ∝ density^γ: 1 traces mass, 2 traces collisional emission"><output for="v3-tf-gamma" id="v3-tf-gamma-o"></output></div>`;
+    <div class="v3c-row" id="v3-tf-w-row"><label for="v3-tf-w">Width</label><input id="v3-tf-w" data-testid="v3-tf-w" type="range" min="${wPos(W_MIN)}" max="${wPos(W_MAX)}" step="0.001" data-tooltip="Width of the selected band: Gaussian sigma in dex, log scale"><output for="v3-tf-w" id="v3-tf-w-o"></output></div>
+    <div class="v3c-row"><label for="v3-tf-a">Alpha</label><input id="v3-tf-a" data-testid="v3-tf-a" type="range" min="0" max="1" step="0.01" data-tooltip="Peak opacity of the selected band or ramp"><output for="v3-tf-a" id="v3-tf-a-o"></output></div>
+    <div class="v3tf-bands"><input type="color" id="v3-tf-col" aria-label="Band color" data-tooltip="Color of the selected band">
+      <button type="button" class="v3c-btn" id="v3-tf-add" data-testid="v3-tf-add" data-tooltip="Add a Gaussian opacity band (Insert in the editor)">+ Band</button>
+      <button type="button" class="v3c-btn" id="v3-tf-del" data-testid="v3-tf-del" data-tooltip="Remove the selected band or ramp (Delete in the editor)">Remove</button>
+      <button type="button" class="v3c-btn" id="v3-tf-reset" data-testid="v3-tf-reset" data-tooltip="Back to this field's default transfer function">Reset</button></div>
+    <div class="v3c-sw"><label><input type="checkbox" id="v3-tf-2d" data-testid="v3-tf-2d" data-tooltip="Opacity also follows the gradient magnitude, picking out cloud edges">2D gradient</label></div>
+    <div class="v3c-row" id="v3-tf-g-row" hidden><span class="lab">Gradient</span>
+      <span class="v3tf-g"><input id="v3-tf-g0" type="range" min="0" max="1" step="0.01" aria-label="Gradient low" data-tooltip="Lowest gradient the selected item covers: 0 flat, 1 steepest"><input id="v3-tf-g1" type="range" min="0" max="1" step="0.01" aria-label="Gradient high" data-tooltip="Highest gradient the selected item covers: 0 flat, 1 steepest"></span><output id="v3-tf-g-o"></output></div>
+    <div class="v3c-row"><label for="v3-tf-shade">Shade</label><input id="v3-tf-shade" data-testid="v3-tf-shade" type="range" min="0" max="1" step="0.05" data-tooltip="Surface shading from the gradient, lit by a headlight"><output for="v3-tf-shade" id="v3-tf-shade-o"></output></div>
+    <div class="v3c-row"><label for="v3-tf-emis">Glow</label><select id="v3-tf-emis" data-testid="v3-tf-emis" data-tooltip="Dense gas glows brighter; color still shows the chosen field"></select></div>
+    <div class="v3c-row"><label for="v3-tf-gamma" aria-label="gamma"><span class="gam">γ</span></label><input id="v3-tf-gamma" data-testid="v3-tf-gamma" type="range" min="0" max="3" step="0.1" data-tooltip="Brightness ∝ density^γ: 1 traces mass, 2 traces collisional emission"><output for="v3-tf-gamma" id="v3-tf-gamma-o"></output></div>`;
   const q = s => el.querySelector(s), cv = q("#v3-tf-cv"), live = q("#v3-tf-live");
   const presetSel = q("#v3-tf-preset");
   for (const p of PRESETS) { const o = document.createElement("option"); o.value = p; o.textContent = PRESET_LABELS[p] ?? p; presetSel.appendChild(o); }
@@ -186,19 +186,19 @@ export function createTfEditor({onChange = () => {}} = {}) {
     if (c && typeof c === "object") ctx = {...ctx, ...c};
     normSel(); baked = null;
     const e = q("#v3-tf-emis"), list = Array.isArray(ctx.emis) ? ctx.emis.filter(o => o && typeof o === "object" && typeof o.value === "string") : [], k = list.map(o => o.value).join();
-    if (e.dataset.k !== k) { e.textContent = ""; for (const o of [{value: "", label: "none"}, ...list]) { const x = document.createElement("option"); x.value = o.value; x.textContent = String(o.label ?? o.value); e.appendChild(x); } e.dataset.k = k; }
+    if (e.dataset.k !== k) { e.textContent = ""; for (const o of [{value: "", label: "None"}, ...list]) { const x = document.createElement("option"); x.value = o.value; x.textContent = String(o.label ?? o.value); e.appendChild(x); } e.dataset.k = k; }
     syncInputs(); draw();
   }
   function select(i) { const L = items(); if (!L.length) return; sel = L.includes(i) ? i : L[clamp(i, 0, L.length - 1)]; syncInputs(); draw(); say(); }
   const step = d => { const L = items(); if (!L.length) return; select(L[(L.indexOf(sel) + d + L.length) % L.length]); };
   function say() { const B = band(), R = ramp();
-    live.textContent = B ? `band ${sel + 1} of ${st.bands.length}: centre ${B.c.toFixed(2)}, width ${fmtW(B.w)} dex, opacity ${B.a.toFixed(2)}`
+    live.textContent = B ? `band ${sel + 1} of ${st.bands.length}: center ${B.c.toFixed(2)}, width ${fmtW(B.w)} dex, opacity ${B.a.toFixed(2)}`
       : R ? `ramp from ${R.lo.toFixed(2)} to ${R.hi.toFixed(2)}, opacity ${R.a.toFixed(2)}${st.twoD && R.g ? `, gradient ${R.g[0].toFixed(2)} to ${R.g[1].toFixed(2)}` : ""}`
-      : "empty: double-click or + band to add a band"; }
+      : "empty: double-click or + Band to add a band"; }
   const g2 = x => String(+(+x).toFixed(2));
   function syncInputs() { const B = band(), I = item(), has = !!B, R = !B && !!I;
     const p = q("#v3-tf-preset"); p.value = PRESETS.includes(st.preset) ? st.preset : "custom";
-    p.dataset.tip = st.preset === "thor" ? "THOR phases: 2×10⁴ K blue, 10⁵ K orange, 3×10⁵ K red"
+    p.dataset.tooltip = st.preset === "thor" ? "THOR phases: 2×10⁴ K blue, 10⁵ K orange, 3×10⁵ K red"
       : st.preset === "nelson16" ? "Nelson+16 shells: 10^4.5, 10^5, 10^5.5, 10^6 K, blue to red; widened for voxel data"
       : "Starting look: ramp, THOR phases, temperature shells, iso bands or clouds";
     p.setAttribute("aria-description", st.preset === "thor" ? THOR_NOTE : st.preset === "nelson16" ? NELSON16_NOTE : "");
@@ -252,7 +252,7 @@ export function createTfEditor({onChange = () => {}} = {}) {
     if (!baked || baked.length < TF_W * TF_H * 4) return;
     if (st.twoD) {
       /* 2D: the value x gradient histogram (theme ink, alpha from the log counts with a gamma stretch) under the table
-         (its colour at its opacity), both over the card's well (transparent pixels), band boxes on top */
+         (its color at its opacity), both over the card's well (transparent pixels), band boxes on top */
       const h2 = ctx.hist2;
       const hasH2 = !!(h2 && h2.logc && Number.isFinite(h2.vbins) && h2.vbins > 0 && Number.isFinite(h2.gbins) && h2.gbins > 0);
       tmp ||= document.createElement("canvas");
@@ -287,7 +287,7 @@ export function createTfEditor({onChange = () => {}} = {}) {
       c.strokeStyle = ink; c.lineWidth = 1.25; c.beginPath();
       for (let i = 0; i < TF_W; i++) { const x = (i + 0.5) / TF_W * g.w, y = toY(baked[4 * i + 3] / 255, g); if (i) c.lineTo(x, y); else c.moveTo(x, y); } c.stroke(); }
     if (!st.bands.length && !st.ramp) { c.fillStyle = inkA(0.55); c.font = "11px ui-monospace, Menlo, monospace"; c.textAlign = "center"; c.textBaseline = "middle";
-      c.fillText("double-click or + band", g.w / 2, g.h / 2); }
+      c.fillText("Double-click or + Band", g.w / 2, g.h / 2); }
     if (st.ramp) rampH(st.ramp).forEach(([hx, hy], k) => { if (!Number.isFinite(hx) || !Number.isFinite(hy) || hx < -0.02 || hx > 1.02) return; const on = sel < 0, s = on ? 9 : 7.5;
       const x = clamp(clamp(hx, 0, 1) * g.w, s / 2 + 1, g.w - s / 2 - 1), y = clamp(toY(hy, g), s / 2 + 1, g.h - s / 2 - 1);
       c.fillStyle = k ? inkA(0.95) : inkA(0.45); c.fillRect(x - s / 2, y - s / 2, s, s);

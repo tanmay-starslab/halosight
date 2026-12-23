@@ -2682,6 +2682,7 @@ import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
 import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
   isWebGpuAvailable,
+  probeWebGpu,
   WebGpuRaymarchEngine,
   createWebGpuOverlayController,
   extractWebGpuCameraState,
@@ -2707,7 +2708,7 @@ installUnifiedTooltip();
 function enrichMounted3dTooltips() {
   const setTip = (selector, title, body, shortcut, physics) => {
     const el = document.querySelector(selector);
-    if (!el) return;
+    if (!el || el.dataset.tooltip) return;   // the viewer's own one-line tip wins (it also follows the state)
     el.dataset.tipTitle = title;
     el.dataset.tip = body;
     if (shortcut) el.dataset.tipShortcut = shortcut;
@@ -10135,6 +10136,8 @@ window.addEventListener("message", (ev) => {
     }
   } else if (msg.type === "cgs-settings-sync") {
     applyStandaloneTooltipSettings(msg);
+    webgpuAllowed = msg.rendererPreference !== "webgl2" && msg.rendererPreference !== "cpu";
+    scheduleView3dRules();
     const budgetMb = Number(msg.svoBrickBudgetMb);
     if (Number.isFinite(budgetMb) && budgetMb >= 64 && adaptiveLodState.vramBudgetMb !== budgetMb) {
       adaptiveLodState.vramBudgetMb = budgetMb;
@@ -10497,10 +10500,30 @@ window.addEventListener("message", (ev) => {
 /* ===== Optional WebGPU Compute-Shader 3D Raymarcher (Progressive Enhancement) ===== */
 // Declared before the panel init below, which runs synchronously and sets it; a later initializer would reset it.
 var webgpuUsable = false;
+var webgpuFallback = false;
 (function initOptionalWebGpuPanel() {
   const pill = document.getElementById("v3d-gpu-status-pill");
   const toggleRow = document.getElementById("v3d-gpu-toggle-row");
   const histCanvas = document.getElementById("v3d-webgpu-hist");
+
+  // The app prints these facts in Copy Diagnostics; a software adapter is refused here, before any click.
+  let webgpuFacts = null;
+  let overlay = "off";
+  const reportWebGpu = (lost = false) => {
+    // The governor switches the overlay off after a loss; keep saying "lost" until it runs again.
+    if (activeGpuMode === "webgpu") overlay = "on";
+    else if (lost) overlay = "lost";
+    else if (overlay !== "lost") overlay = "off";
+    if (webgpuFacts) postToParent({ type: "cgs:webgpu-state", ...webgpuFacts, overlay });
+  };
+  void probeWebGpu().then((facts) => {
+    webgpuFacts = facts;
+    webgpuFallback = facts.fallback;
+    if (!facts.adapter) webgpuUsable = false;
+    if (pill && webgpuUsable && !webgpuFallback && activeGpuMode !== "webgpu") pill.textContent = "WebGL2 (WebGPU Ready)";
+    reportWebGpu();
+    scheduleView3dRules();
+  });
   if (!pill) return;
 
   const hasWebGpu = isWebGpuAvailable();
@@ -10518,7 +10541,7 @@ var webgpuUsable = false;
     return;
   }
 
-  pill.textContent = "WebGL2 (WebGPU Ready)";
+  pill.textContent = "WebGL2";
   webgpuUsable = true;
   if (toggleRow) {
     toggleRow.hidden = false;
@@ -10723,6 +10746,7 @@ var webgpuUsable = false;
         svoBricksAbort = null;
       }
       syncButtons(mode);
+      reportWebGpu();
     },
     onUnsupported: () => {
       pill.textContent = "WebGL2";
@@ -10734,6 +10758,7 @@ var webgpuUsable = false;
       const reason = info?.reason === "error" ? "WebGPU error; fell back to WebGL2" : "WebGPU device lost; fell back to WebGL2";
       pill.dataset.tooltip = reason;
       postToParent({ type: "cgs:webgpu-device-lost", reason });
+      reportWebGpu(true);
     },
     onRender: (renderMs) => {
       recordTelemetryFrame(renderMs);
@@ -10862,6 +10887,7 @@ var webgpuUsable = false;
 
 /* ===== 3D View control rules: one table (view3d_rules.js) for which controls apply, shared with the host ===== */
 var view3dRulesNow = null;
+var webgpuAllowed = true; // Settings > 3D and GPU > Allow WebGPU Overlay
 var view3dRulesPosted = "";
 var view3dRulesRaf = 0;
 var studioBackdrop = DEFAULT_BACKDROP;
@@ -10951,6 +10977,7 @@ function view3dFacts() {
     compareUnitsMatch: Boolean(unitA) && unitA === gasFields[fieldB]?.units,
     backdrop: studioBackdrop,
     webgpuSupported: webgpuUsable,
+    webgpuFallback,
     webgpuBricks: Boolean(adaptiveLodState.wireframeEnabled) || (adaptiveLodState.bricks?.length || 0) > 0,
     fields,
     legend: activeLegend,
@@ -10963,6 +10990,7 @@ function applyView3dRules() {
   if (cancelled || !viewer) return;
   const facts = view3dFacts();
   const rules = view3dControlRules(facts);
+  if (!webgpuAllowed) rules.webgpu = "Turn on Allow WebGPU Overlay in Settings first";
   const prev = view3dRulesNow;
   view3dRulesNow = rules;
   for (const [key, sels] of Object.entries(VIEW3D_RULE_TARGETS)) {
