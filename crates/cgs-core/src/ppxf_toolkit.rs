@@ -892,6 +892,17 @@ pub fn build_stellar_templates(wavelength_a: &[f64]) -> Vec<Vec<f64>> {
     templates
 }
 
+/// `(wavelengths, templates)` reaching 8% past both ends of the spectrum, for pPXF to shift and broaden: the mock
+/// spectrum was made with these, and a fit with other templates turns their mismatch into velocity dispersion.
+pub fn stellar_templates_for_upstream(prepared: &PreparedPpxfInput) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let (first, last) = (prepared.wavelength_a[0], prepared.wavelength_a[prepared.wavelength_a.len() - 1]);
+    let step = prepared.velscale_kms / C_KMS;
+    let n = (((last / first).ln() + 0.16) / step).ceil() as usize;
+    let wave: Vec<f64> = (0..=n).map(|i| first * (-0.08 + i as f64 * step).exp()).collect();
+    let templates = build_stellar_templates(&wave);
+    (wave, templates)
+}
+
 /// Build the 6 nebular emission-line basis vectors on `wavelength_a` for gas kinematics
 /// `(gas_v_kms, gas_sigma_kms)`. Each group is scaled so unit weight corresponds to peak
 /// amplitude 1.0 on its primary line.

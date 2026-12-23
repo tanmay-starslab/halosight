@@ -690,6 +690,65 @@ pub struct RaySample {
     pub log_z_zsun: f64,
     pub v_los_kms: f64,
     pub log_n_primary_ion_cm3: f64,
+    /// Path length of the cell.
+    pub dl_kpc: f64,
+}
+
+/// `(log n_H, log T, log Z)` of the smooth halo at `r_kpc`, before any cloud is added.
+fn smooth_halo(req: &TridentYtRequest, meta: &SimCodeMeta, polar_factor: f64, r_kpc: f64) -> (f64, f64, f64) {
+    let x = r_kpc / req.r200_kpc;
+    let z_boost = 1.5 * (1.0 + req.redshift).log10();
+    let mass = req.log_m200_msun - 12.0;
+    (
+        (-3.45 + 0.35 * mass + z_boost - 1.35 * (1.0 + (x / 0.18).powi(2)).log10()).max(-6.8 + z_boost),
+        (meta.hot_corona_temp_dex + 0.55 * mass - 0.28 * (1.0 + x).log10()).max(4.0),
+        meta.cgm_metallicity_dex + 0.15 * polar_factor - 0.55 * x.min(2.2),
+    )
+}
+
+/// The gas `run_trident_yt_toolkit` drew, for yt, Trident and SALSA to observe (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &TridentYtRequest, res: &TridentYtResult) -> serde_json::Value {
+    let col = |f: fn(&RaySample) -> f64| res.ray_samples.iter().map(f).collect::<Vec<f64>>();
+    let ions: Vec<serde_json::Value> = res
+        .ion_summaries
+        .iter()
+        .map(|sum| {
+            let line = lookup_ion(&sum.ion);
+            let density = |s: &RaySample| {
+                let dt = (s.log_t_k - line.log_t_peak) / line.sigma_log_t;
+                let z = if line.ion == "H I" { 0.0 } else { s.log_z_zsun };
+                let ion_fraction = line.max_ion_frac * (-0.5 * dt * dt).exp();
+                (10f64.powf(s.log_nh_cm3 + line.solar_abund_dex + z) * ion_fraction).max(1e-30)
+            };
+            serde_json::json!({
+                "ion": line.ion, "element": line.element, "ion_state": line.ion_state, "field": line.yt_field,
+                "line": line.trident_line, "rest_wave_a": line.rest_wave_a, "f_osc": line.f_osc, "gamma": line.gamma_s_inv,
+                "mass_amu": line.atomic_mass_amu, "custom_line": !line.in_trident_default_lines,
+                "n_cm3": res.ray_samples.iter().map(density).collect::<Vec<_>>(), "summary": sum,
+            })
+        })
+        .collect();
+    let polar = ((req.ray_end[2] - req.ray_start[2]) / res.ray_length_code).abs();
+    let radii: Vec<f64> = (0..200).map(|i| 0.5 * (2.0 * req.plot.width_kpc.max(1.0)).powf(i as f64 / 199.0)).collect();
+    let smooth: Vec<(f64, f64, f64)> = radii.iter().map(|&r| smooth_halo(req, &res.sim_meta, polar, r)).collect();
+    let map = &res.preview_map;
+    serde_json::json!({
+        "redshift": res.redshift, "snr": req.snr, "seed": req.salsa.seed, "min_log_n": req.salsa.min_log_n,
+        "lsf_fwhm_kms": res.instrument_spec.lsf_fwhm_kms, "velocity_kms": res.spectrum.velocity_kms,
+        "l_start_kpc": res.ray_samples.first().map_or(0.0, |s| s.l_kpc - 0.5 * s.dl_kpc),
+        "ray": {
+            "dl_kpc": col(|s| s.dl_kpc), "log_nh_cm3": col(|s| s.log_nh_cm3), "log_t_k": col(|s| s.log_t_k),
+            "log_z_zsun": col(|s| s.log_z_zsun), "v_los_kms": col(|s| s.v_los_kms),
+        },
+        "ions": ions,
+        "map": {
+            "nx": map.nx, "width_kpc": req.plot.width_kpc, "plot_type": map.plot_type, "field": map.field,
+            "x_min": map.x_min, "x_max": map.x_max, "y_min": map.y_min, "y_max": map.y_max, "r_kpc": radii,
+            "log_nh_cm3": smooth.iter().map(|s| s.0).collect::<Vec<_>>(),
+            "log_t_k": smooth.iter().map(|s| s.1).collect::<Vec<_>>(),
+            "log_z_zsun": smooth.iter().map(|s| s.2).collect::<Vec<_>>(),
+        },
+    })
 }
 
 /// Per-ion integrated column density and kinematic summary along the sightline.
@@ -1613,20 +1672,13 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let primary_ion_data = lookup_ion(&ions[0]);
 
     let mut ray_samples = Vec::with_capacity(n_samples);
-    let mass_boost = 0.35 * (req.log_m200_msun - 12.0);
-    let z_boost = 1.5 * (1.0 + req.redshift).log10();
     let inv_r200 = 1.0 / req.r200_kpc;
     let b_kpc2 = b_kpc * b_kpc;
-    let log_nh_base = -3.45 + mass_boost + z_boost;
-    let log_nh_floor = -6.8 + z_boost;
-    let log_t_base = meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0);
-    let log_z_base = meta.cgm_metallicity_dex + 0.15 * polar_factor;
     let v_los_base = (0.20 + 0.25 * polar_factor) * v_vir_kms;
     let v_az_amp = 0.08 * v_vir_kms * az_cos;
     let primary_solar_abund_lin = 10f64.powf(primary_ion_data.solar_abund_dex);
     let primary_is_hi = primary_ion_data.ion == "H I";
     let primary_inv_sigma_t = 1.0 / primary_ion_data.sigma_log_t;
-    const INV_018: f64 = 1.0 / 0.18;
     const INV_1_5: f64 = 1.0 / 1.5;
 
     for i in 0..n_samples {
@@ -1638,10 +1690,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let x = r_kpc * inv_r200;
 
         // Smooth beta-profile hot halo baseline transitioning to diffuse IGM beyond ~3 R200
-        let x_018 = x * INV_018;
-        let mut log_nh = (log_nh_base - 1.35 * (1.0 + x_018 * x_018).log10()).max(log_nh_floor);
-        let mut log_t = (log_t_base - 0.28 * (1.0 + x).log10()).max(4.0);
-        let mut log_z = log_z_base - 0.55 * x.min(2.2);
+        let (mut log_nh, mut log_t, mut log_z) = smooth_halo(req, &meta, polar_factor, r_kpc);
         let x_15 = x * INV_1_5;
         let mut v_los =
             v_los_base * (l_kpc * inv_r200).tanh() + v_az_amp * (-0.5 * x_15 * x_15).exp();
@@ -1680,6 +1729,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
             log_z_zsun: log_z.clamp(-2.8, 0.5),
             v_los_kms: v_los,
             log_n_primary_ion_cm3: n_ion.log10(),
+            dl_kpc,
         });
     }
 
@@ -1688,7 +1738,6 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let v_min = -450.0;
     let v_max = 450.0;
     let dv = (v_max - v_min) / ((n_vel - 1) as f64);
-    let inv_dv = 1.0 / dv;
     let velocity_kms: Vec<f64> = (0..n_vel).map(|i| v_min + (i as f64) * dv).collect();
     let c_kms = 299_792.458;
 
@@ -1755,18 +1804,9 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
                 // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
                 let tau_0 = tau0_prefactor * d_col * inv_b_eff;
                 let damp_a = damp_prefactor * inv_b_eff;
-                let half_span = 12.0 * b_eff;
-                let f_lo = (s.v_los_kms - half_span - v_min) * inv_dv;
-                let f_hi = (s.v_los_kms + half_span - v_min) * inv_dv;
-                if f_hi >= 0.0 && f_lo <= (n_vel - 1) as f64 {
-                    let vi_lo = (f_lo.floor() as isize).max(0) as usize;
-                    let vi_hi = (f_hi.ceil() as isize).min((n_vel - 1) as isize) as usize;
-                    for vi in vi_lo..=vi_hi {
-                        let u = (velocity_kms[vi] - s.v_los_kms) * inv_b_eff;
-                        if u.abs() < 12.0 {
-                            tau_grid[vi] += tau_0 * voigt_h(damp_a, u);
-                        }
-                    }
+                // The whole window: cut off at a few b, a damped line loses its wings.
+                for (tau, v) in tau_grid.iter_mut().zip(&velocity_kms) {
+                    *tau += tau_0 * voigt_h(damp_a, (v - s.v_los_kms) * inv_b_eff);
                 }
             }
         }

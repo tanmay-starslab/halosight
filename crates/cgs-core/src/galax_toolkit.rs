@@ -646,6 +646,13 @@ pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
 // Composite Milky Way Potential & Acceleration (f64 and Dual2)
 // ============================================================================
 
+/// The problem `run_galax_toolkit` solved, for the package to solve again (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &GalaxToolkitRequest, res: &GalaxToolkitResult) -> serde_json::Value {
+    let mut v = serde_json::json!(req);
+    v["r_grid_kpc"] = serde_json::json!(res.rotation_curve.iter().map(|p| p.r_kpc).collect::<Vec<_>>());
+    v
+}
+
 /// NFW characteristic mass `M_s = M_vir / g(c_vir)` in `M_sun`,
 /// where `g(c) = ln(1 + c) - c / (1 + c)`.
 #[inline]
@@ -1058,22 +1065,13 @@ fn generate_mock_stream(
     let mut rng = SplitMix64::new(req.stream.seed);
     let mut particles = Vec::with_capacity(req.stream.n_particles);
 
-    // Spray calibration parameters:
-    // Chen et al. (2025) has tighter radial offset, prograde tangential lag, and anisotropic velocity dispersion
-    // vs Fardal et al. (2015) canonical Lagrange-point spray.
-    let (k_r_mean, k_r_std, k_vt_mean, k_vt_std, k_vz_std, k_vr_std) = match req.stream.method {
-        StreamSprayMethod::Chen25 => (1.60, 0.35, 0.42, 0.28, 0.35, 0.25),
-        StreamSprayMethod::Fardal15 => (2.00, 0.50, 0.30, 0.50, 0.50, 0.40),
-    };
-
     let gm_prog = G_GALACTIC * req.stream.progenitor_mass_msun;
-    let inv_n_pairs_88 = 0.88 / (n_pairs.max(1) as f64);
+    let inv_n_pairs = 1.0 / (n_pairs.max(1) as f64);
     let total_steps_f = total_steps as f64;
     let yoshida_coeffs = YoshidaStepCoeffs::from_h(dt_kpc_per_kms);
 
     for pair_idx in 0..n_pairs {
-        // Release linearly along the first 88% of the orbit so even late particles separate cleanly.
-        let frac = (pair_idx as f64) * inv_n_pairs_88;
+        let frac = (pair_idx as f64) * inv_n_pairs;
         let step_idx = ((frac * total_steps_f).round() as usize).min(total_steps - 1);
         let (t_rel, p_pos, p_vel) = progenitor_states[step_idx];
 
@@ -1131,28 +1129,39 @@ fn generate_mock_stream(
         let omega2 = omega * omega;
         let tidal_denom = (omega2 - d2phi_dr2).max(0.25 * omega2).max(1.0e-3);
         let r_tidal = (gm_prog / tidal_denom).cbrt().clamp(0.01, 0.35 * r);
-        let v_tidal = (omega * r_tidal).max((gm_prog / r_tidal.max(1.0e-3)).sqrt());
-
         let remaining_steps = total_steps - step_idx;
 
         for &leading in &[true, false] {
-            // Leading arm escapes from inner Lagrange point (-r_hat), trailing from outer (+r_hat)
+            // Leading arm escapes from inner Lagrange point (-r_hat), trailing from outer (+r_hat).
             let sign = if leading { -1.0 } else { 1.0 };
-            let dr_mag = (k_r_mean + k_r_std * rng.next_normal()).clamp(0.4, 3.5) * r_tidal;
-            let dv_t = (k_vt_mean + k_vt_std * rng.next_normal()) * v_tidal;
-            let dv_r = (k_vr_std * rng.next_normal()) * v_tidal;
-            let dv_z = (k_vz_std * rng.next_normal()) * v_tidal;
-
-            let mut pos = [
-                p_pos[0] + sign * dr_mag * r_hat[0],
-                p_pos[1] + sign * dr_mag * r_hat[1],
-                p_pos[2] + sign * dr_mag * r_hat[2],
-            ];
-            let mut vel = [
-                p_vel[0] + sign * dv_t * t_hat[0] + dv_r * r_hat[0] + dv_z * l_hat[0],
-                p_vel[1] + sign * dv_t * t_hat[1] + dv_r * r_hat[1] + dv_z * l_hat[1],
-                p_vel[2] + sign * dv_t * t_hat[2] + dv_r * r_hat[2] + dv_z * l_hat[2],
-            ];
+            let mut g = || rng.next_normal();
+            // Offsets along (r_hat, t_hat, l_hat); the first two change sign with the arm.
+            let (dx, dv) = match req.stream.method {
+                // Chen et al. (arXiv:2408.01496): distance in tidal radii correlated with the
+                // direction of the escape-speed kick, all angles Gaussian in degrees.
+                StreamSprayMethod::Chen25 => {
+                    let g_r = g();
+                    let dr = (1.6 + 0.35 * g_r).max(0.1) * r_tidal;
+                    let (sin_phi, cos_phi) = (-30.0 + 23.0 * g()).to_radians().sin_cos();
+                    let (sin_theta, cos_theta) = (12.0 * g()).to_radians().sin_cos();
+                    let (sin_alpha, cos_alpha) = (20.0 - 14.0 * g_r + 204.0_f64.sqrt() * g()).to_radians().sin_cos();
+                    let (sin_beta, cos_beta) = (22.0 * g()).to_radians().sin_cos();
+                    let v_esc = (2.0 * gm_prog / dr).sqrt();
+                    (
+                        [dr * cos_theta * cos_phi, dr * cos_theta * sin_phi, dr * sin_theta],
+                        [v_esc * cos_beta * cos_alpha, v_esc * cos_beta * sin_alpha, v_esc * sin_beta],
+                    )
+                }
+                // Fardal et al. (2015, MNRAS 452, 301) with galax's `FardalStreamDF` parameters.
+                StreamSprayMethod::Fardal15 => {
+                    let k_r = 2.0 + 0.5 * g();
+                    let v_t = omega * r_tidal;
+                    ([k_r * r_tidal, 0.0, 0.5 * g() * r_tidal], [0.0, k_r * (0.3 + 0.5 * g()) * v_t, 0.5 * g() * v_t])
+                }
+            };
+            let frame = |c: [f64; 3], i: usize| sign * (c[0] * r_hat[i] + c[1] * t_hat[i]) + c[2] * l_hat[i];
+            let mut pos = [0, 1, 2].map(|i| p_pos[i] + frame(dx, i));
+            let mut vel = [0, 1, 2].map(|i| p_vel[i] + frame(dv, i));
 
             // Integrate stream tracer to t_final honoring the requested symplectic integrator
             if remaining_steps > 0 {

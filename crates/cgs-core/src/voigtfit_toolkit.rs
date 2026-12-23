@@ -647,6 +647,10 @@ pub struct VoigtfitUpstreamIonComparison {
     pub ion: String,
     pub native_v_kms: f64,
     pub upstream_v_kms: f64,
+    #[serde(default)]
+    pub upstream_v_err_kms: f64,
+    #[serde(default)]
+    pub upstream_z: f64,
     pub delta_v_kms: f64,
     pub native_b_total_kms: f64,
     pub upstream_b_total_kms: f64,
@@ -2931,6 +2935,91 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
 }
 
 /// Run the VoigtFit synthesizer + Levenberg-Marquardt fitter.
+/// Residuals, chi^2 and equivalent width of a line from its model curve.
+fn measure_line(l: &mut VoigtfitLineResult) {
+    let n = l.vel_kms.len();
+    l.residuals_sigma = (0..n).map(|i| (l.obs_flux[i] - l.model_flux[i]) / l.err_flux[i]).collect();
+    l.chi2 = l.residuals_sigma.iter().map(|r| r * r).sum();
+    l.reduced_chi2 = l.chi2 / (n.max(1) as f64);
+    l.rms_residual_sigma = l.reduced_chi2.sqrt();
+    // Rest-frame equivalent width W_r [mA] = 1000 * lambda_rest * integral((1 - F) dv / c)
+    l.ew_rest_ma = (0..n)
+        .map(|i| {
+            let dv = if i + 1 < n { l.vel_kms[i + 1] - l.vel_kms[i] } else { l.vel_kms[i] - l.vel_kms[i - 1] };
+            (1.0 - l.model_flux[i]).max(0.0) * (dv.abs() / C_KMS) * l.lambda_rest_a * 1_000.0
+        })
+        .sum();
+}
+
+/// Fit the spectra of `res` with VoigtFit and show its fit: parameters, errors, model curves and statistics.
+/// The built-in fit stays beside it in `upstream_comparison`.
+pub fn show_voigtfit(res: &mut VoigtfitToolkitResult, preferred_python: Option<&str>) -> Result<(), String> {
+    let (comparison, fit) = fit_with_voigtfit(res, preferred_python)?;
+    let par = |name: &str| -> Option<(f64, f64)> {
+        let p = fit["pars"].get(name)?;
+        Some((p["value"].as_f64()?, p["stderr"].as_f64().unwrap_or(0.0)))
+    };
+    for c in &mut res.components {
+        let rows: Vec<&VoigtfitUpstreamIonComparison> = comparison.rows.iter().filter(|r| r.component_index == c.index).collect();
+        if let Some((b, err)) = par(&format!("b_turb_{}", c.index)) {
+            (c.b_turb_kms, c.b_turb_err_kms) = (b, err);
+        }
+        if let Some((t, err)) = par(&format!("logT_{}", c.index)) {
+            (c.log_t_k, c.log_t_err_k) = (t, err);
+        }
+        if let Some(first) = rows.first() {
+            c.v_kms = first.upstream_v_kms;
+            c.v_err_kms = first.upstream_v_err_kms;
+            c.z_comp = first.upstream_z;
+        }
+        for (ion, row) in c.ions.iter_mut().zip(rows) {
+            (ion.log_n, ion.log_n_err, ion.b_total_kms) = (row.upstream_log_n, row.upstream_log_n_err, row.upstream_b_total_kms);
+            ion.b_thermal_kms = thermal_b_kms(c.log_t_k, ion.atomic_mass_amu);
+            ion.b_turb_kms = c.b_turb_kms;
+            ion.thermal_fraction = (ion.b_thermal_kms / ion.b_total_kms).powi(2).clamp(0.0, 1.0);
+        }
+        c.at_bound.clear();
+    }
+    for l in &mut res.lines {
+        let curves = &fit["lines"][l.line_tag.as_str()];
+        let curve = |v: &serde_json::Value| -> Option<Vec<f64>> { serde_json::from_value::<Vec<f64>>(v.clone()).ok().filter(|c| c.len() == l.vel_kms.len()) };
+        let model = curve(&curves["model"]).ok_or_else(|| format!("VoigtFit returned no model curve for {}", l.line_tag))?;
+        let mut own = curves["components"].as_array().into_iter().flatten().map(curve).collect::<Option<Vec<_>>>().unwrap_or_default().into_iter();
+        l.component_fluxes = res
+            .components
+            .iter()
+            .map(|c| if c.ions.iter().any(|i| i.ion == l.ion) { own.next() } else { Some(vec![1.0; model.len()]) })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("VoigtFit returned too few component curves for {}", l.line_tag))?;
+        l.model_flux = model;
+        l.peak_tau = curves["peak_tau"].as_f64().unwrap_or(l.peak_tau);
+        measure_line(l);
+    }
+    let s = &mut res.summary;
+    let n_pixels = fit["n_pixels"].as_u64().unwrap_or(0) as usize;
+    s.converged = fit["success"].as_bool().unwrap_or(false);
+    s.termination = if s.converged { "converged" } else { "not_converged" }.to_string();
+    s.iterations = fit["nfev"].as_u64().unwrap_or(0) as usize;
+    (s.n_pixels_total, s.dof) = (n_pixels, comparison.upstream_dof);
+    s.n_free_params = n_pixels.saturating_sub(s.dof);
+    (s.chi2, s.reduced_chi2) = (comparison.upstream_chi2, comparison.upstream_reduced_chi2);
+    s.rms_residual_sigma = (s.chi2 / n_pixels.max(1) as f64).sqrt();
+    s.aic = s.chi2 + 2.0 * s.n_free_params as f64;
+    s.bic = s.chi2 + s.n_free_params as f64 * (n_pixels.max(1) as f64).ln();
+    s.total_log_n_by_ion = comparison.upstream_total_log_n_by_ion.clone();
+    s.absorber_class = classify_hi_absorber(s.total_log_n_by_ion.get("HI").copied());
+    if let Some((i, pw97)) = select_delta_v90_line(&res.lines) {
+        let l = &res.lines[i];
+        (s.delta_v90_kms, s.delta_v90_line, s.delta_v90_pw97) = (compute_delta_v90(&l.vel_kms, &l.model_flux), l.line_tag.clone(), pw97);
+    }
+    res.latex_table = format_voigtfit_latex_table(res.z_sys, &res.components, &res.summary)
+        .replace("HaloSight Native Rust Engine", &format!("VoigtFit {}", comparison.python_voigtfit_version));
+    res.csv_table = format_voigtfit_csv_table(&res.components);
+    res.engine = format!("upstream_voigtfit ({})", comparison.python_voigtfit_version);
+    res.upstream_comparison = Some(comparison);
+    Ok(())
+}
+
 pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitToolkitResult, String> {
     let line_specs = validate_voigtfit_request(req)?;
 
@@ -3191,32 +3280,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         }
         let peak_tau = tau_total.iter().copied().fold(0.0_f64, f64::max);
 
-        let mut residuals_sigma = Vec::with_capacity(wl.vel_kms.len());
-        let mut line_chi2 = 0.0_f64;
-        for i in 0..wl.vel_kms.len() {
-            let r = (wl.obs_flux[i] - model_flux[i]) / wl.err_flux[i];
-            line_chi2 += r * r;
-            residuals_sigma.push(r);
-        }
-        total_chi2 += line_chi2;
-        total_pixels += wl.vel_kms.len();
-
-        let line_red_chi2 = line_chi2 / (wl.vel_kms.len().max(1) as f64);
-        let rms_sigma = line_red_chi2.sqrt();
-
-        // Rest-frame equivalent width W_r [mA] = 1000 * lambda_rest * integral((1 - F) dv / c)
-        let mut ew_a = 0.0_f64;
-        for i in 0..wl.vel_kms.len() {
-            let dv = if i + 1 < wl.vel_kms.len() {
-                (wl.vel_kms[i + 1] - wl.vel_kms[i]).abs()
-            } else {
-                (wl.vel_kms[i] - wl.vel_kms[i - 1]).abs()
-            };
-            ew_a += (1.0 - model_flux[i]).max(0.0) * (dv / C_KMS) * wl.spec.lambda_rest_a;
-        }
-        let ew_rest_ma = ew_a * 1_000.0;
-
-        line_results.push(VoigtfitLineResult {
+        let mut line = VoigtfitLineResult {
             line_tag: wl.spec.line_tag.clone(),
             ion: wl.spec.ion.clone(),
             label: wl.spec.label.clone(),
@@ -3228,14 +3292,18 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             err_flux: wl.err_flux.clone(),
             model_flux,
             component_fluxes: comp_fluxes,
-            residuals_sigma,
-            chi2: line_chi2,
-            reduced_chi2: line_red_chi2,
-            rms_residual_sigma: rms_sigma,
-            ew_rest_ma,
+            residuals_sigma: Vec::new(),
+            chi2: 0.0,
+            reduced_chi2: 0.0,
+            rms_residual_sigma: 0.0,
+            ew_rest_ma: 0.0,
             peak_tau,
             used_cos_lsf: wl.used_cos_lsf,
-        });
+        };
+        measure_line(&mut line);
+        total_chi2 += line.chi2;
+        total_pixels += wl.vel_kms.len();
+        line_results.push(line);
     }
 
     let dv90_pick = select_delta_v90_line(&line_results);
@@ -3305,18 +3373,17 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
 pub fn run_upstream_voigtfit_comparison(
     res: &VoigtfitToolkitResult,
 ) -> Result<VoigtfitUpstreamComparison, String> {
-    run_upstream_voigtfit_comparison_with_python(res, None)
+    fit_with_voigtfit(res, None).map(|(comparison, _)| comparison)
 }
 
-/// Run upstream Python `VoigtFit` using an optional preferred Python interpreter (e.g. the
-/// managed `cgm` uv virtualenv) before falling back to `CGS_PYTHON`, active virtualenvs,
-/// and `PATH`.
-pub fn run_upstream_voigtfit_comparison_with_python(
+/// Run VoigtFit with an optional preferred interpreter (the managed `cgm` env) before `CGS_PYTHON`, active
+/// virtualenvs and `PATH`. Returns the comparison and the raw fit (parameters, curves, statistics).
+fn fit_with_voigtfit(
     res: &VoigtfitToolkitResult,
     preferred_python: Option<&str>,
-) -> Result<VoigtfitUpstreamComparison, String> {
-    const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
-    const MAX_STDOUT: usize = 512 * 1024;
+) -> Result<(VoigtfitUpstreamComparison, serde_json::Value), String> {
+    const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(180); // cold imports, then a fit of 20 s and more
+    const MAX_STDOUT: usize = 16 * 1024 * 1024;
     const MAX_STDERR: usize = 128 * 1024;
 
     let mut chosen_py: Option<(String, bool, String)> = None;
@@ -3389,7 +3456,28 @@ def _finite(val, default=None):
         return f if math.isfinite(f) else default
     except Exception:
         return default
+from VoigtFit.funcs.voigt import evaluate_optical_depth
+_lines = {}
+for tag, lam0, fosc, gam, velspan, v, f, e in chunks:
+    wl = lam0 * (1.0 + z_sys) * (1.0 + np.asarray(v) / c_kms)
+    region = next(r for r in dataset.regions if r.has_line(tag))
+    ion = dataset.lines[tag].ion
+    show = lambda pars: [round(float(x), 6) for x in np.interp(wl, region.wl, region.evaluate_region(pars, z_sys=z_sys))]
+    names = sorted((k for k in dataset.best_fit if k.startswith('logN') and k.endswith('_' + ion)), key=lambda k: int(k[4:].split('_')[0]))
+    alone = []
+    for keep in names:
+        pars = dataset.best_fit.copy()
+        for k in pars:
+            if k.startswith('logN') and k != keep:
+                pars[k].set(value=0.0, min=-np.inf)
+        alone.append(show(pars))
+    tau = evaluate_optical_depth(region.wl, dataset.best_fit, [dataset.lines[tag]], z_sys=z_sys)
+    _lines[tag] = {"model": show(dataset.best_fit), "components": alone, "peak_tau": _finite(np.max(tau), 0.0)}
 _out = {
+    "lines": _lines,
+    "success": bool(getattr(popt, "success", False)),
+    "nfev": int(getattr(popt, "nfev", 0)),
+    "n_pixels": int(getattr(popt, "ndata", 0)),
     "chi2": _finite(chi2, 0.0),
     "reduced_chi2": _finite(getattr(popt, "redchi", None), None),
     "dof": int(getattr(popt, "nfree", 0)),
@@ -3461,23 +3549,16 @@ print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out, allow_nan=False))
             let b_key = format!("b{ion_idx}_{}", ion.ion);
             let n_key = format!("logN{ion_idx}_{}", ion.ion);
 
-            let up_z = pars
-                .get(&z_key)
-                .and_then(|v| v["value"].as_f64())
-                .unwrap_or(c.z_comp);
+            // A missing parameter is an error: the built-in value must not stand in for VoigtFit's.
+            let get = |key: &str| {
+                pars.get(key)
+                    .and_then(|v| Some((v["value"].as_f64()?, v["stderr"].as_f64().unwrap_or(0.0))))
+                    .ok_or_else(|| format!("upstream VoigtFit returned no '{key}'"))
+            };
+            let (up_z, up_z_err) = get(&z_key)?;
             let up_v = C_KMS * (up_z - res.z_sys) / (1.0 + res.z_sys);
-            let up_b = pars
-                .get(&b_key)
-                .and_then(|v| v["value"].as_f64())
-                .unwrap_or(ion.b_total_kms);
-            let up_n = pars
-                .get(&n_key)
-                .and_then(|v| v["value"].as_f64())
-                .unwrap_or(ion.log_n);
-            let up_n_err = pars
-                .get(&n_key)
-                .and_then(|v| v["stderr"].as_f64())
-                .unwrap_or(0.0);
+            let (up_b, _) = get(&b_key)?;
+            let (up_n, up_n_err) = get(&n_key)?;
 
             let dv = up_v - c.v_kms;
             let db = up_b - ion.b_total_kms;
@@ -3492,6 +3573,8 @@ print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out, allow_nan=False))
                 ion: ion.ion.clone(),
                 native_v_kms: c.v_kms,
                 upstream_v_kms: up_v,
+                upstream_v_err_kms: C_KMS * up_z_err / (1.0 + res.z_sys),
+                upstream_z: up_z,
                 delta_v_kms: dv,
                 native_b_total_kms: ion.b_total_kms,
                 upstream_b_total_kms: up_b,
@@ -3509,7 +3592,7 @@ print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out, allow_nan=False))
         .map(|(ion, lin)| (ion, lin.max(1.0).log10()))
         .collect();
 
-    Ok(VoigtfitUpstreamComparison {
+    let comparison = VoigtfitUpstreamComparison {
         python_voigtfit_version: py_version,
         runtime_ms,
         upstream_chi2,
@@ -3521,7 +3604,8 @@ print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out, allow_nan=False))
         max_abs_delta_b_kms: max_db,
         upstream_total_log_n_by_ion,
         rows,
-    })
+    };
+    Ok((comparison, parsed))
 }
 
 #[cfg(test)]

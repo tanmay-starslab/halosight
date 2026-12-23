@@ -309,6 +309,14 @@ pub struct GalpyToolkitResult {
     pub elapsed_ms: f64,
 }
 
+/// The problem `run_galpy_toolkit` solved, for the package to solve again (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &GalpyToolkitRequest, res: &GalpyToolkitResult) -> serde_json::Value {
+    let mut v = serde_json::json!(req);
+    v["r_grid_kpc"] = serde_json::json!(res.rotation_curve.iter().map(|p| p.r_kpc).collect::<Vec<_>>());
+    v["r_sun_kpc"] = serde_json::json!(8.0);
+    v
+}
+
 /// Return whether `preset_id` is a safe bounded ASCII identifier `[A-Za-z0-9_-]`.
 fn is_valid_preset_id(id: &str) -> bool {
     !id.is_empty()
@@ -1027,7 +1035,8 @@ const GL16_W: [f64; 16] = [
 /// with a precomputed `PreparedPotential`.
 fn estimate_staeckel_delta_prepared(pot: &PreparedPotential, r_cyl: f64, z: f64) -> f64 {
     let r = r_cyl.max(0.5);
-    let z_eval = z.abs().max(0.25 * r).min(20.0);
+    // At the orbit's own height: 0.05 kpc is the floor of the finite differences below.
+    let z_eval = z.abs().clamp(0.05, 20.0);
     let dr = (0.01 * r).max(0.02);
     let dz = (0.01 * z_eval).max(0.02);
     let r_m = (r - dr).max(0.05);
@@ -1336,9 +1345,11 @@ fn estimate_frequencies_prepared(
     let mut r_peak_count = 0usize;
     let mut r_peak_first = 0.0_f64;
     let mut r_peak_last = 0.0_f64;
+    // Spherical radius: the cylindrical one also peaks with the vertical oscillation of an inclined orbit.
+    let r_sph = |i: usize| orbit[i].r_cyl_kpc.hypot(orbit[i].z_kpc);
     for i in 1..orbit.len() - 1 {
-        let r_cur = orbit[i].r_cyl_kpc;
-        if r_cur > orbit[i - 1].r_cyl_kpc && r_cur >= orbit[i + 1].r_cyl_kpc {
+        let r_cur = r_sph(i);
+        if r_cur > r_sph(i - 1) && r_cur >= r_sph(i + 1) {
             let t = orbit[i].t_gyr;
             if r_peak_count == 0 {
                 r_peak_first = t;
@@ -1489,7 +1500,7 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
 
     // 2. Pre-sample leading & trailing release states serially with rng for exact determinism
     for k in 0..n_pairs {
-        let idx = ((k as f64 / n_pairs as f64) * (n_substeps_total as f64 * 0.92)) as usize;
+        let idx = ((k as f64 / n_pairs as f64) * n_substeps_total as f64) as usize;
         let idx = idx.min(n_substeps_total.saturating_sub(1));
         let (t_rel, p, v) = prog_states[idx];
 
@@ -1542,13 +1553,12 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
 
         // Release both leading (-1: inner L1, lower angular momentum) and trailing (+1: outer L2, higher angular momentum)
         for &(sign, arm_label) in &[(-1.0_f64, "leading"), (1.0_f64, "trailing")] {
-            // Fardal, Huang & Weinberg (2015, MNRAS 452, 301, Table 1):
-            // Partial corotation gives Delta v_perp the same sign as Delta r (- at L1, + at L2).
-            let dr_off = sign * r_t * (2.0 + 0.5 * rng.normal()).clamp(0.5, 4.0);
+            // Fardal, Huang & Weinberg (2015, MNRAS 452, 301), with galpy's `fardal15spraydf` parameters:
+            // no radial kick, and Delta v_perp has the sign of Delta r (- at L1, + at L2).
+            let dr_off = sign * r_t * (2.0 + 0.4 * rng.normal());
             let dz_off = r_t * 0.5 * rng.normal();
-            let dv_r = v_scale * 0.4 * rng.normal();
             let dv_t = sign * v_scale * (0.3 + 0.4 * rng.normal());
-            let dv_z = v_scale * 0.4 * rng.normal();
+            let dv_z = v_scale * 0.5 * rng.normal();
 
             let sp = [
                 p[0] + dr_off * r_hat[0] + dz_off * z_hat[0],
@@ -1556,9 +1566,9 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
                 p[2] + dr_off * r_hat[2] + dz_off * z_hat[2],
             ];
             let sv = [
-                v[0] + dv_r * r_hat[0] + dv_t * t_hat[0] + dv_z * z_hat[0],
-                v[1] + dv_r * r_hat[1] + dv_t * t_hat[1] + dv_z * z_hat[1],
-                v[2] + dv_r * r_hat[2] + dv_t * t_hat[2] + dv_z * z_hat[2],
+                v[0] + dv_t * t_hat[0] + dv_z * z_hat[0],
+                v[1] + dv_t * t_hat[1] + dv_z * z_hat[1],
+                v[2] + dv_t * t_hat[2] + dv_z * z_hat[2],
             ];
 
             releases.push(StreamRelease {

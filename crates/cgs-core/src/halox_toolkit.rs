@@ -1666,6 +1666,13 @@ fn sanitize_finite(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
 }
 
+/// The problem `run_halox_toolkit` solved, for the package to solve again (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &HaloxToolkitRequest, res: &HaloxToolkitResult) -> serde_json::Value {
+    let mut v = serde_json::json!(req);
+    v["k_grid_h_mpc"] = serde_json::json!(res.power_spectrum.iter().map(|p| p.k_h_mpc).collect::<Vec<_>>());
+    v
+}
+
 /// Run the Dual-Engine halox native differentiable halo-model solver.
 pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult, String> {
     validate_request(req)?;

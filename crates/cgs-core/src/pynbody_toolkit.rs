@@ -1069,6 +1069,29 @@ if __name__ == "__main__":
     )
 }
 
+/// The galaxy `run_pynbody_toolkit` described, for pynbody to measure (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &PynbodyToolkitRequest, res: &PynbodyToolkitResponse) -> serde_json::Value {
+    let log_m200 = finite_clamp(req.log_m200_msun, 9.5, 15.0, 12.08);
+    let log_mstar = finite_clamp(req.log_mstar_msun, 7.0, (log_m200 - 0.6).min(12.5), 10.74);
+    let gas_fraction = finite_clamp(req.gas_fraction, 0.005, 0.80, 0.14);
+    let disk_scale = finite_clamp(req.disk_scale_kpc, 0.4, 15.0, 3.4);
+    let col = |f: fn(&RadialProfilePoint) -> f64| res.radial_profile.iter().map(f).collect::<Vec<f64>>();
+    serde_json::json!({
+        "log_m200_msun": log_m200, "log_mstar_msun": log_mstar,
+        "concentration": finite_clamp(req.concentration, 2.0, 25.0, 10.5),
+        "bulge_fraction": finite_clamp(req.bulge_fraction, 0.0, 0.95, 0.22),
+        "disk_scale_kpc": disk_scale, "bulge_scale_kpc": finite_clamp(req.bulge_scale_kpc, 0.2, 8.0, 0.9),
+        "m_gas_msun": 10_f64.powf(log_mstar) * gas_fraction / (1.0 - gas_fraction), "r_gas_kpc": disk_scale * 1.5,
+        "sigma_gas_kms": finite_clamp(req.sigma_gas_kms, 5.0, 120.0, 14.0),
+        "spin_lambda": finite_clamp(req.spin_lambda, 0.005, 0.15, 0.042),
+        "align_radius_kpc": res.alignment.align_radius_kpc,
+        "gas_star_misalignment_deg": res.alignment.gas_star_misalignment_deg,
+        "rotation_matrix": res.alignment.rotation_matrix, "redshift": res.redshift, "r200_kpc": res.r200_kpc,
+        "omega_m": OMEGA_M, "omega_l": OMEGA_L, "h": H0_KMS_MPC / 100.0,
+        "r_grid_kpc": col(|p| p.r_kpc), "v_circ_kms": col(|p| p.v_circ_kms),
+    })
+}
+
 /// Evaluate the native Rust pynbody / Tangos Simulation Halo & Disk Profiler.
 pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkitResponse, String> {
     let start = Instant::now();
@@ -1308,8 +1331,26 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let circularity = compute_circularity(bulge_fraction, spin_lambda, sigma_gas_kms, v_max_kms);
 
     // 5. Angular momentum & reduced inertia tensor alignment diagnostics
-    let j_star_kpc_kms = (2.0 * disk_scale_kpc * v_max_kms * (1.0 - 0.72 * bulge_fraction)).max(15.0);
-    let j_gas_kpc_kms = (2.0 * r_gas_kpc * v_max_kms * 0.95).max(20.0);
+    // Mean R v_c inside the alignment radius: the discs rotate, the bulge only adds mass.
+    let specific_j = |rotating: &dyn Fn(f64) -> f64, all: &dyn Fn(f64) -> f64| {
+        let n = 400;
+        let (mut j, mut m) = (0.0, 0.0);
+        for i in 0..n {
+            let r = align_radius_kpc * (i as f64 + 0.5) / n as f64;
+            let k = radii.partition_point(|&x| x < r).clamp(1, radii.len() - 1);
+            let f = ((r - radii[k - 1]) / (radii[k] - radii[k - 1])).clamp(0.0, 1.0);
+            j += rotating(r) * r * r * (v_circ_arr[k - 1] + f * (v_circ_arr[k] - v_circ_arr[k - 1]));
+            m += all(r) * r;
+        }
+        j / m.max(1e-300)
+    };
+    let disk = |r: f64| (1.0 - bulge_fraction) / disk_scale_kpc.powi(2) * (-r / disk_scale_kpc).exp();
+    // Hernquist mass inside a sphere, spread evenly in r dr: only its integral enters.
+    let bulge_in = bulge_fraction * (align_radius_kpc / (align_radius_kpc + bulge_scale_kpc)).powi(2);
+    let stars = |r: f64| disk(r) + 2.0 * bulge_in / align_radius_kpc.powi(2);
+    let gas = |r: f64| (-r / r_gas_kpc).exp();
+    let j_star_kpc_kms = specific_j(&disk, &stars);
+    let j_gas_kpc_kms = specific_j(&gas, &gas);
     let gas_star_misalignment_deg = (3.5 + 24.0 * bulge_fraction + 0.15 * sigma_gas_kms).clamp(1.5, 65.0);
     let axis_ratio_ba = (0.94 - 0.22 * bulge_fraction + 0.15 * (spin_lambda - 0.035)).clamp(0.55, 0.99);
     let axis_ratio_ca = (0.22 + 0.56 * bulge_fraction + 0.0025 * sigma_gas_kms)
