@@ -1048,6 +1048,12 @@ pub fn isolate_managed_python(cmd: &mut tokio::process::Command, group: Option<&
             cmd.env_remove(var);
         }
         cmd.env("PYTHONNOUSERSITE", "1");
+        // Callers clear the environment first: without these two a worker writes caches into a shared env.
+        for var in ["PYTHONDONTWRITEBYTECODE", "NUMBA_CACHE_DIR"] {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
     }
 }
 

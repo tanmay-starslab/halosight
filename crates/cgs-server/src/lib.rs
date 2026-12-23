@@ -5582,7 +5582,8 @@ async fn eazy_sextractor_run_handler(
     let (python_exe, _) = state
         .envs
         .toolkit_python("eazy-sextractor", resolve_python_executable);
-    let mut resp = tokio::task::spawn_blocking(move || {
+    let req_for_worker = req.clone();
+    let resp = tokio::task::spawn_blocking(move || {
         cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit_with_python(
             &req,
             Some(python_exe.as_str()),
@@ -5597,59 +5598,22 @@ async fn eazy_sextractor_run_handler(
     })?;
 
     if prefer_upstream {
-        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
-            &state,
-            "eazy-sextractor",
-            "upstream_eazy_sextractor_worker.py",
-            &[],
-            raw,
-        )
-        .await;
-        if status == axum::http::StatusCode::OK
-            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_sep ({ver})");
-            resp.engine.active_engine = eng_used.clone();
-            resp.engine.fallback_reason = None;
-            if let Some(gb) = val.get("global_background_adu").and_then(|v| v.as_f64()) {
-                resp.sextractor.global_back = gb;
+        // sep extracts from the image on screen, not from one of its own.
+        let input = serde_json::json!({ "request": req_for_worker.sextractor, "result": resp.sextractor });
+        let mut answer = serde_json::json!(resp);
+        match cosmo_igm_upstream::show_package_values(&state, "eazy-sextractor", input, &mut answer).await {
+            Ok(()) => {
+                answer["engine"]["active_engine"] = answer["engine_used"].clone();
+                answer["engine"]["fallback_reason"] = serde_json::Value::Null;
+                return Ok(axum::Json(answer));
             }
-            if let Some(grms) = val.get("global_rms_adu").and_then(|v| v.as_f64()) {
-                resp.sextractor.global_rms = grms;
+            Err(why) if backend_pref == backends_api::BackendExecutionMode::Upstream => {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "error": why })),
+                ));
             }
-            if let Some(n_det) = val.get("n_detected").and_then(|v| v.as_u64()) {
-                resp.sextractor.n_detected = n_det as usize;
-            }
-            if let Ok(mut out_val) = serde_json::to_value(&resp) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    if let Some(sources) = val.get("sources") {
-                        obj.insert("upstream_sep_sources".to_string(), sources.clone());
-                    }
-                    if let Some(n_det) = val.get("n_detected") {
-                        obj.insert("upstream_sep_n_detected".to_string(), n_det.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                }
-                return Ok(axum::Json(out_val));
-            }
-        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for eazy-sextractor is set to 'upstream', but sep/eazy is not installed in the managed 'sed' environment.");
-            return Err((
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({ "error": err_msg })),
-            ));
+            Err(_) => {}
         }
     }
 
@@ -5774,7 +5738,7 @@ async fn bagpipes_run_handler(
         ));
     }
     let req_clone = req.clone();
-    let mut result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req_clone))
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req_clone))
         .await
         .map_err(|e| {
             (
@@ -5784,65 +5748,24 @@ async fn bagpipes_run_handler(
         })?;
 
     if prefer_upstream {
-        let up_req = serde_json::to_value(&req).unwrap_or_else(|_| serde_json::json!({}));
-        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
-            &state,
-            "bagpipes",
-            "upstream_bagpipes_prospector_worker.py",
-            &["--toolkit", "bagpipes"],
-            up_req,
-        )
-        .await;
-        if status == axum::http::StatusCode::OK
-            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_bagpipes ({ver})");
-            if let Some(up_sum) = val.get("summary") {
-                if let Some(m) = up_sum.get("log10_mstar_msun").and_then(|v| v.as_f64()) {
-                    if m.is_finite() {
-                        result.summary.log10_mstar_msun = m;
-                    }
-                }
-                if let Some(sfr) = up_sum.get("sfr_msun_yr").and_then(|v| v.as_f64()) {
-                    if sfr.is_finite() {
-                        result.summary.sfr_100myr_msun_yr = sfr;
-                    }
-                }
-                if let Some(age) = up_sum.get("mass_weighted_age_gyr").and_then(|v| v.as_f64()) {
-                    if age.is_finite() {
-                        result.summary.mass_weighted_age_gyr = age;
-                    }
-                }
+        let mut answer = serde_json::json!(result);
+        let input = cgs_core::bagpipes_toolkit::upstream_input(&result);
+        let shown = match cosmo_igm_upstream::show_package_values(&state, "bagpipes", input, &mut answer).await {
+            Ok(()) => {
+                let version = answer["upstream_version"].as_str().unwrap_or("").to_string();
+                cgs_core::bagpipes_toolkit::refresh_mock_files(&mut answer, &version)
             }
-            if let Ok(mut out_val) = serde_json::to_value(&result) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
-                    if let Some(note) = val.get("provenance_note") {
-                        obj.insert("provenance_note".to_string(), note.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                    obj.insert("upstream_bagpipes".to_string(), val);
-                }
-                return Ok(axum::Json(out_val));
+            Err(why) => Err(why),
+        };
+        match shown {
+            Ok(()) => return Ok(axum::Json(answer)),
+            Err(why) if backend_pref == backends_api::BackendExecutionMode::Upstream => {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "error": why })),
+                ));
             }
-        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for bagpipes is set to 'upstream', but bagpipes is not installed in the managed 'sed' environment.");
-            return Err((
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({ "error": err_msg })),
-            ));
+            Err(_) => {}
         }
     }
 
@@ -7256,7 +7179,10 @@ pub mod ppxf_toolkit_api {
             None => (0.0, 150.0, 0.0, 100.0),
         };
 
+        let (template_wave, templates) = cgs_core::ppxf_toolkit::stellar_templates_for_upstream(prepared);
         let stdin_json = serde_json::json!({
+            "stellar_template_wave": template_wave,
+            "stellar_templates": templates,
             "wavelength_a": prepared.wavelength_a,
             "flux": prepared.data_flux,
             "flux_err": prepared.flux_err,

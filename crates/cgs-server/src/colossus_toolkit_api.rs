@@ -135,6 +135,9 @@ pub async fn colossus_run_handler(
                     if let Some(v) = summary.get("growth_rate_f").and_then(|x| x.as_f64()) {
                         payload.growth_rate_f = v;
                     }
+                    if let Some(v) = summary.get("target_sigma_m").and_then(|x| x.as_f64()) {
+                        payload.target_sigma_m = v;
+                    }
                     if let Some(v) = summary.get("target_nu").and_then(|x| x.as_f64()) {
                         payload.target_nu = v;
                     }

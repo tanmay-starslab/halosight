@@ -48,7 +48,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 /// Package that actually runs for a lab whose `engine_used` does not name it.
 fn default_package(slug: &str) -> &str {
     match slug {
-        "rockstar" => "ytree",
+        "rockstar" => "pynbody",
         "galfit" => "statmorph",
         "eazy-sextractor" => "sep",
         "trident-yt" => "yt+trident",
@@ -197,24 +197,30 @@ pub struct Extra {
 }
 
 /// Second sentence of the provenance line: results an upstream answer still takes from the built-in model.
-fn note(slug: &str, body: &Value) -> Option<&'static str> {
+/// Answers of `show_package_values` list them (field -> name); for the other labs the list is fixed here.
+fn note(slug: &str, body: &Value) -> Option<String> {
+    let Some(listed) = body.get("builtin_quantities").and_then(Value::as_object) else {
+        return fixed_note(slug, body).map(str::to_string);
+    };
+    let mut names: Vec<&str> = listed.values().filter_map(Value::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    (!names.is_empty()).then(|| format!("Built-in: {}", names.join(", ")))
+}
+
+fn fixed_note(slug: &str, body: &Value) -> Option<&'static str> {
     match slug {
         "emcee-dynesty" if str_of(body, "sampler_used") == Some("dynesty") => {
             Some("Built-in: MCMC values, chains and plots")
         }
         "emcee-dynesty" => Some("Built-in: nested sampling, chains and plots"),
-        "eazy-sextractor" => Some("Built-in: photometric redshifts"),
         "pyneb" => Some("Built-in: abundances and diagnostic curves"),
         "rbcodes" if body.get("log_n_from_rbcodes").and_then(Value::as_bool) != Some(true) => {
             Some("Built-in: column density, continuum curve and profiles")
         }
         "rbcodes" => Some("Built-in: continuum curve and profiles"),
-        "bagpipes" => Some("Built-in: posterior, SFH, spectrum and photometry"),
         "camb-class" => Some("Built-in: sound horizon at recombination, growth, equality and neutrino scales"),
-        "galax" => Some("Built-in: orbit, stream, gradients and rotation curve"),
         "galfit" => Some("Built-in: Sersic fit, images and profile"),
-        "galpy-gala" => Some("Built-in: orbit, actions, stream and rotation curve"),
-        "halox" => Some("Built-in: mass function, bias, concentration and power spectrum"),
         "linetools" if body.get("lines_from_linetools").and_then(Value::as_u64)
             < body.get("analyses").and_then(Value::as_array).map(|a| a.len() as u64) =>
         {
@@ -223,18 +229,9 @@ fn note(slug: &str, body: &Value) -> Option<&'static str> {
         "linetools" => Some("Built-in: velocities, profiles, limits and ion totals"),
         "phoebe" => Some("Built-in: Roche geometry, masses and fit chi2"),
         "pyigm" => Some("Built-in: CGM covering fraction"),
-        "pynbody-tangos" => Some("Built-in: profiles, alignment and circularity"),
-        "rockstar" => Some("Built-in: halo catalogue, subhalos and merger history"),
-        "trident-yt" => Some("Built-in: map, ray and spectrum"),
-        "voigtfit" => Some("Built-in: fit and profiles"),
         _ => None,
     }
 }
-
-/// Labs whose window and exports show the built-in model after a plain Run: the package ran, and its own
-/// values travel beside the model's in the answer.
-const SHOWS_BUILTIN: &[&str] =
-    &["bagpipes", "galax", "galpy-gala", "halox", "pynbody-tangos", "rockstar", "trident-yt", "voigtfit"];
 
 /// Build the record. `body` is the handler's JSON object, `run_ms` the measured wall time.
 pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
@@ -286,7 +283,7 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
             "kind": "upstream", "toolkit": slug, "package": pkg, "version": ver,
             "call": if call.is_empty() { format!("upstream_{pkg}") } else { call },
             "run_ms": run_ms_safe, "reason": null, "install_group": Value::Null,
-            "note": note(slug, body), "shows_builtin": SHOWS_BUILTIN.contains(&slug),
+            "note": note(slug, body),
         });
     }
     let group = crate::envs::group_for_toolkit(slug);
@@ -600,13 +597,9 @@ mod tests {
         let e = build("emcee-dynesty", &json!({"engine_used":"upstream_emcee (3.1.6)","sampler_used":"emcee"}), 5, ex(None));
         assert_eq!(e["note"], "Built-in: nested sampling, chains and plots");
         assert!(build("radex", &json!({"engine_used":"upstream_pythonradex"}), 5, ex(None))["note"].is_null());
-        // These windows draw the built-in model: the package's own values travel in the answer only.
-        for slug in SHOWS_BUILTIN {
-            let r = build(slug, &json!({"engine_used":"upstream_x (1)"}), 5, ex(None));
-            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("Built-in: ")), "{slug}: {r}");
-            assert_eq!(r["shows_builtin"], true);
-        }
-        assert_eq!(build("colossus", &json!({"engine_used":"upstream_colossus (1)"}), 5, ex(None))["shows_builtin"], false);
+        let listed = |q: Value| build("halox", &json!({"engine_used":"upstream_halox (1)","builtin_quantities":q}), 5, ex(None))["note"].clone();
+        assert_eq!(listed(json!({"a.c":"concentration","a.r":"sound horizon","b":"concentration"})), "Built-in: concentration, sound horizon");
+        assert!(listed(json!({})).is_null());
         let lt = |n: u64| build("linetools", &json!({"engine_used":"upstream_linetools (0.3.2)","lines_from_linetools":n,"analyses":[1,2]}), 5, ex(None))["note"].as_str().unwrap().contains("some of the lines");
         assert!(lt(1) && !lt(2));
         let rb = |own: bool| build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","log_n_from_rbcodes":own}), 5, ex(None))["note"].as_str().unwrap().contains("column density");
@@ -742,7 +735,7 @@ mod tests {
             ex(None),
         );
         assert_eq!(empty_pkg["kind"], "upstream");
-        assert_eq!(empty_pkg["package"], "ytree");
+        assert_eq!(empty_pkg["package"], "pynbody");
         assert_eq!(empty_pkg["run_ms"], u64::MAX);
     }
 
@@ -869,8 +862,11 @@ mod http_tests {
         if ambient_python_overridden() {
             return;
         }
-        let (st, tmp) = state("up", Some(r#"{"ok":true,"engine_mode":"upstream","upstream_version":"2.1.1"}"#));
+        let (st, tmp) = state("up", Some(r#"{"ok":true,"engine_mode":"upstream","package":"halox","version":"2.1.1","display":{"summary":{"bias_at_1e14":9.5}},"builtin":{"mass_points.c_primary":"concentration"},"conventions":{}}"#));
         let j = run(st.clone(), "halox", json!({})).await;
+        assert_eq!(j["summary"]["bias_at_1e14"], 9.5, "the window's field holds the package's value");
+        assert!(j["summary"]["e_z"].is_number(), "what the package did not send stays");
+        assert_eq!(j["engine_provenance"]["note"], "Built-in: concentration");
         let p = &j["engine_provenance"];
         assert_eq!(p["kind"], "upstream", "{p}");
         assert_eq!((p["package"].as_str(), p["version"].as_str()), (Some("halox"), Some("2.1.1")));

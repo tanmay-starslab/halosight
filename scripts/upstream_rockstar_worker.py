@@ -395,12 +395,12 @@ def _run_pynbody_halo_analysis(
     v_max_meas = float(np.max(v_circ_prof)) if len(v_circ_prof) > 0 else v_vir_kms
     r_max_meas = float(rbins[int(np.argmax(v_circ_prof))]) if len(v_circ_prof) > 0 else 0.2 * r_vir_kpc
 
+    # None, never the requested spin: this number is reported as pynbody's.
     try:
-        spin_pynbody = float(pynbody.analysis.angmom.spin_parameter(dm))
-        if not math.isfinite(spin_pynbody):
-            spin_pynbody = target_spin
+        spin = float(pynbody.analysis.angmom.spin_parameter(dm))
+        spin_pynbody = spin if math.isfinite(spin) else None
     except Exception:
-        spin_pynbody = target_spin
+        spin_pynbody = None
 
     total_mass = float(np.sum(np.asarray(dm["mass"], dtype=float)))
     upload_summary = _analyze_uploaded_rows(uploaded_rows, total_mass)
@@ -408,7 +408,8 @@ def _run_pynbody_halo_analysis(
     summary: dict[str, Any] = {
         "m_tot_msun": total_mass,
         "log_m_tot": math.log10(max(total_mass, 1.0)),
-        "r_vir_kpc": float(r_vir_kpc),
+        # Of the requested mass: a loaded snapshot has its own.
+        "r_vir_kpc": None if loaded_from_file else float(r_vir_kpc),
         "v_max_kms": v_max_meas,
         "r_max_kpc": r_max_meas,
         "spin_parameter_pynbody": spin_pynbody,

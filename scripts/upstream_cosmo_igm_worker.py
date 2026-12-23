@@ -520,6 +520,7 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             "growth_factor_d": d_z,
             "growth_rate_f": f_z,
             "target_nu": target_nu,
+            "target_sigma_m": float(cosmo.sigma(peaks.lagrangianR(m_target), z)),
             "rsp_definition": rsp_def,
             "target_c200c": c200c,
             "target_c200m": c200m_f,

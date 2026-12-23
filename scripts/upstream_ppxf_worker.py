@@ -318,6 +318,12 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Parameter 'stellar_template_meta' must be a list of objects")
 
     raw_templates = payload.get("stellar_templates")
+    template_wave = payload.get("stellar_template_wave")
+    if raw_templates and template_wave:  # on their own grid: bring them to the padded one
+        tw = _parse_float_array(template_wave, "stellar_template_wave")
+        if tw[0] > wave_temp[0] or tw[-1] < wave_temp[-1]:
+            raise ValueError("stellar_templates must reach past the spectrum by the velocity range of the fit")
+        raw_templates = [np.interp(wave_temp, tw, _parse_float_array(t, f"stellar_templates[{i}]")) for i, t in enumerate(raw_templates)]
     if raw_templates is not None:
         if not isinstance(raw_templates, (list, tuple)):
             raise ValueError("Parameter 'stellar_templates' must be a list of 1D arrays")
@@ -358,9 +364,10 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     has_gas_templates = False
 
     if fit_gas:
-        # Instrumental FWHM for emission_lines: 1.5 velocity pixels in Angstroms
+        # The request gives no instrumental resolution, so the fitted gas dispersion includes it, like the stellar one:
+        # a tenth of a pixel instead of an assumed line-spread function.
         def _fwhm_gal(lam_arr: np.ndarray) -> np.ndarray:
-            return np.asarray(lam_arr, dtype=float) * (1.5 * velscale / C_KMS)
+            return np.asarray(lam_arr, dtype=float) * (0.1 * velscale / C_KMS)
 
         lam_range = [float(wave[0]), float(wave[-1])]
         gas_templates, gas_names_arr, line_wave_arr = ppxf_util.emission_lines(

@@ -549,33 +549,23 @@ pub async fn rockstar_toolkit_run_handler(
             obj_mut.insert("uploaded_summary".to_string(), u_sum);
         }
 
-        let mut engine_used = "builtin_rust";
-        if should_try_upstream {
-            let worker_in = json!({
-                "params": serde_json::to_value(&res.params).unwrap_or_else(|_| json!({})),
-                "uploaded_rows": uploaded_rows,
-            });
-            match run_upstream_rockstar_worker(&state, &worker_in).await {
-                Ok(up) if up.get("engine_mode").and_then(Value::as_str) == Some("upstream") => {
-                    engine_used = "upstream";
-                    obj_mut.insert("upstream_result".to_string(), up);
+        obj_mut.insert("engine_used".to_string(), json!("builtin_rust"));
+    }
+    if should_try_upstream {
+        let input = cgs_core::rockstar_toolkit::upstream_input(&res);
+        match crate::cosmo_igm_upstream::show_package_values(&state, "rockstar", input, &mut payload).await {
+            // The host is also the first row of the halo table.
+            Ok(()) => {
+                let host = payload["host_halo"].clone();
+                if let Some(first) = payload["halos"].as_array_mut().and_then(|h| h.first_mut()) {
+                    *first = host;
                 }
-                Ok(up) if mode == BackendExecutionMode::Upstream => {
-                    let err_msg = up
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ROCKSTAR upstream execution failed in managed cgm environment.");
-                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": err_msg })))
-                        .into_response();
-                }
-                Err(err_msg) if mode == BackendExecutionMode::Upstream => {
-                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": err_msg })))
-                        .into_response();
-                }
-                _ => {}
             }
+            Err(why) if mode == BackendExecutionMode::Upstream => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": why }))).into_response();
+            }
+            Err(_) => {}
         }
-        obj_mut.insert("engine_used".to_string(), Value::String(engine_used.to_string()));
     }
 
     (StatusCode::OK, Json(payload)).into_response()

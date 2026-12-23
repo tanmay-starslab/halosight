@@ -610,6 +610,51 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         out
     }
 
+    /// Put `over` on top of `base`: objects key by key, tables of equal length row by row, anything else whole.
+    fn overlay(base: &mut Value, over: Value) {
+        match (base, over) {
+            (Value::Object(b), Value::Object(o)) => {
+                for (k, v) in o {
+                    overlay(b.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (Value::Array(b), Value::Array(o)) if b.len() == o.len() && o.first().is_some_and(Value::is_object) => {
+                b.iter_mut().zip(o).for_each(|(b, o)| overlay(b, o));
+            }
+            (slot, v) => *slot = v,
+        }
+    }
+
+    /// Solve the built-in model's own problem (`input`) with the lab's package and put its values into `answer`,
+    /// the built-in model's answer. What the package does not provide stays, and is named in `builtin_quantities`.
+    /// `Err` leaves `answer` as it was, with the reason.
+    pub async fn show_package_values(
+        state: &AppState,
+        slug: &str,
+        input: Value,
+        answer: &mut Value,
+    ) -> Result<(), String> {
+        let request = json!({ "lab": slug, "input": input });
+        let (status, mut out) = run_managed_python_worker_value(state, slug, "upstream_lab_worker.py", &[], request).await;
+        if status != StatusCode::OK || out["engine_mode"] != "upstream" || !out["display"].is_object() {
+            let why = out["error"].as_str().unwrap_or("the upstream worker gave no answer");
+            return Err(why.to_string());
+        }
+        let version = out["version"].as_str().unwrap_or("installed").to_string();
+        let used = format!("upstream_{} ({version})", out["package"].as_str().unwrap_or(slug));
+        overlay(answer, out["display"].take());
+        if answer.get("engine").is_some_and(Value::is_string) {
+            answer["engine"] = json!(used);
+        }
+        answer["engine_mode"] = json!("upstream");
+        answer["engine_used"] = json!(used);
+        answer["upstream_version"] = json!(version);
+        answer["env_group"] = out["env_group"].take();
+        answer["builtin_quantities"] = out["builtin"].take();
+        answer["conventions"] = out["conventions"].take();
+        Ok(())
+    }
+
     async fn run_managed_python_worker_inner(
         state: &AppState,
         toolkit_id: &str,
@@ -1251,7 +1296,7 @@ pub mod toolkit_guard {
         ("rascas", "rascas", false),
         ("rbcodes", "rbcodes", true),
         ("rebound", "rebound", true),
-        ("rockstar", "ytree", true),
+        ("rockstar", "pynbody", true), // Run measures the halo with pynbody; ytree reads an uploaded tree
         ("skirt", "pts", false),
         ("smart", "smart", false),
         ("swift", "swiftsimio", false),
