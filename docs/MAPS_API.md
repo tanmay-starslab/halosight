@@ -36,13 +36,14 @@ The support of a cell is `hsml_fac` times `max(2 r_cell, hsml)`, with `r_cell` t
 | `temet` | 1.25 | 2.5 cell radii, temet's gas default |
 
 Every map answer, `X-CGS-Map-Settings` and the FITS card `SMOOTHPR` say which one was used: `smoothing_preset` is
-`halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel).
+`halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas; temet's own
+default for stars is a factor of 1.
 
 ## Cell sets
 
 | `cell_set` | Cells | temet method |
 |---|---|---|
-| `all` | every loaded cell: the file, the crop, or the 400 kpc cutout of a hosted object | `sphMap_global`, within the loaded region |
+| `all` | every loaded cell: the file, the crop, or all cells of a hosted object (a 400 kpc cutout for galaxies) | `sphMap_global`, within the loaded region |
 | `fof` | gas of the FoF halo that hosts the subhalo at the view centre | `sphMap`, `histo` |
 | `subhalo` | gas bound to that subhalo | `sphMap_subhalo` |
 
@@ -64,7 +65,8 @@ of all loaded gas whatever the set.
 - `maxip`, `minip`: the largest or smallest value among the cells whose kernel covers the pixel, the true extremum.
 - `maxip_temet`, `minip_temet`: temet's `sphMap_maxIP` and `sphMap_minIP`. The pixel shows the value of the cell with the
   largest (smallest) `kernel x mass x value`. The minimum is therefore often set by the edge of a kernel, not by the
-  coldest cell. Same work limit as the exact kernels.
+  coldest cell. Same work limit as the exact kernels. Where every score of a signed field (a velocity) is negative,
+  temet leaves the maximum empty, because its grid starts at 0; HaloSight shows the largest score.
 - `histo`: each cell goes to the one pixel that holds its centre. Extensive fields sum to a column, others are a weighted mean.
   `histo_maxip` and `histo_minip` take the largest and smallest value. `depth_kpc` keeps the cells whose centre is
   within half the depth, as temet does; the kernel methods also keep cells whose kernel reaches in. Pixels finer

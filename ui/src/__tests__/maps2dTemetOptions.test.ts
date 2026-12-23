@@ -38,6 +38,7 @@ const LIMITS = {
     { id: 'subhalo', label: 'Bound to subhalo', available: false, reason: 'not available for this data' },
   ],
 };
+const STARS = [{ id: 'gas', label: 'Gas', available: true, count: 10, fields: [] }, { id: 'star', label: 'Stars', available: true, count: 5, fields: ['mass'] }];
 const lim = parseMapsLimits(LIMITS);
 const withSets = parseMapsLimits({ ...LIMITS, cell_sets: LIMITS.cell_sets.map((c) => ({ ...c, available: true })) });
 const P = (over: Partial<Maps2DPrefs>): Maps2DPrefs => ({ ...DEFAULT_MAPS2D_PREFS, ...over });
@@ -88,6 +89,13 @@ describe('2D maps temet options: request body', () => {
     assert.deepEqual(parseMapsLimits({ ...LIMITS, cell_sets: 'x' }).cellSets, []);
   });
 
+  it('a star map never carries a gas cell set', () => {
+    const stars = parseMapsLimits({ ...LIMITS, cell_sets: LIMITS.cell_sets.map((c) => ({ ...c, available: true })), particle_types: STARS });
+    const b = applyMapOptions(body(), P({ cellSet: 'subhalo', particle: 'star' }), stars);
+    assert.deepEqual([b.particle, 'cell_set' in b], ['star', false]);
+    assert.equal(applyMapOptions(body(), P({ cellSet: 'subhalo' }), stars).cell_set, 'subhalo');
+  });
+
   it('temet maximum and minimum are sent with the smoothing factor and no kernel', () => {
     const l = parseMapsLimits({ ...LIMITS, methods: [...LIMITS.methods, 'maxip_temet', 'minip_temet'] });
     for (const method of ['maxip_temet', 'minip_temet'] as const) {
@@ -121,7 +129,7 @@ describe('2D maps temet options: request body', () => {
   it('the badge names the smoothing and the cell set only when they are not the defaults', () => {
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'halosight', hsml_fac: 1, cell_set_label: 'All loaded cells' }), []);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'none' }), []);
-    assert.deepEqual(mapOptionTags({ smoothing_preset: 'temet', hsml_fac: 1.25, cell_set_label: 'All gas within 400 kpc' }), ['temet smoothing', 'All gas within 400 kpc']);
+    assert.deepEqual(mapOptionTags({ smoothing_preset: 'temet', hsml_fac: 1.25, cell_set_label: 'All hosted cells' }), ['temet smoothing', 'All hosted cells']);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'custom', hsml_fac: 2 }), ['Smoothing 2']);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'custom', hsml_fac: 'x', cell_set_label: 7 }), []);
   });
@@ -200,11 +208,18 @@ describe('2D maps temet options: mounted workspace', () => {
       assert.equal('cell_set' in (last(calls) ?? {}), false);
       assert.equal(fw.el.querySelector('[data-slot="maps-settings"]')!.querySelectorAll('[title]').length, 0);
     });
-    await mount({ ...LIMITS, cell_sets: LIMITS.cell_sets.map((c) => ({ ...c, available: true })) }, async (fw, calls) => {
+    await mount({ ...LIMITS, particle_types: STARS, cell_sets: LIMITS.cell_sets.map((c) => ({ ...c, available: true })) }, async (fw, calls) => {
       assert.deepEqual(['fof', 'subhalo'].map((v) => opt(fw, v).disabled), [false, false]);
       await choose(fw, 'cell-set-select', 'subhalo');
       assert.equal(last(calls)?.cell_set, 'subhalo');
       assert.equal(sel(fw, 'cell-set-select').getAttribute('data-tooltip'), 'Which cells are mapped');
+      // stars carry no halo membership: the sets switch off and nothing is refused, then come back with gas
+      await choose(fw, 'particle-select', 'star');
+      assert.deepEqual([last(calls)?.particle, 'cell_set' in (last(calls) ?? {})], ['star', false]);
+      assert.deepEqual([opt(fw, 'subhalo').disabled, sel(fw, 'cell-set-select').value], [true, 'all']);
+      assert.equal(sel(fw, 'cell-set-select').getAttribute('data-tooltip'), 'Star maps use every loaded star');
+      await choose(fw, 'particle-select', 'gas');
+      assert.equal(last(calls)?.cell_set, 'subhalo');
     });
   });
 

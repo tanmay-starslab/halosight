@@ -563,7 +563,6 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     // Where the cells come from. A planned job does not download: it asks the host for the size.
     let mut bundle: Option<crate::maps_hosted::Bundle> = None;
     let mut hosted_plan: Option<HostedPlan> = None;
-    // a bricked pack stands in for a bundle that is too large (or that has no single file)
     // before any download
     if let Some(fof) = halo_set {
         if sel.is_some() {
@@ -573,6 +572,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             return Err(cell_set_unavailable(fof, NO_HALO_CELLS_STARS));
         }
     }
+    // a bricked pack stands in for a bundle that is too large (or that has no single file)
     let mut bricked: Option<crate::maps_hosted::bricked::PackRef> = None;
     let mut loaded = match &sel {
         None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
@@ -641,7 +641,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
     let mut cell_range = None;
     let mut cell_set_label =
-        if sel.is_some() && particle == ParticleType::Gas { "All gas within 400 kpc" } else { "All loaded cells" }.to_string();
+        if sel.is_some() && particle == ParticleType::Gas { "All hosted cells" } else { "All loaded cells" }.to_string();
     if let Some(fof) = halo_set {
         let (range, label) =
             halo_cell_range(fof, state.halo_cells_of(&loaded).as_ref()).map_err(|why| cell_set_unavailable(fof, why))?;

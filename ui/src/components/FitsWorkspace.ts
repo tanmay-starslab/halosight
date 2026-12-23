@@ -6031,12 +6031,13 @@ export class FitsWorkspace {
       // Cell set: FoF halo and subhalo only where the loaded data carries halo membership
       const sets = q<HTMLSelectElement>('cell-set-select');
       if (sets) {
-        const have = hasCap(lim, 'cell_sets') ? lim.cellSets : [];
+        const star = this.activeParticle() === 'star';
+        const have = hasCap(lim, 'cell_sets') && !star ? lim.cellSets : [];
         sets.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
           o.disabled = o.value !== 'all' && !have.includes(o.value as MapCellSet);
         });
         sets.value = have.includes(p.cellSet) ? p.cellSet : 'all';
-        gate('cell-set-select', null, have.length > 0 ? 'Which cells are mapped' : 'FoF halo and subhalo sets are not available for this data');
+        gate('cell-set-select', null, have.length > 0 ? 'Which cells are mapped' : star ? 'Star maps use every loaded star' : 'FoF halo and subhalo sets are not available for this data');
       }
       const pf = q<HTMLSelectElement>('particle-field-select');
       if (pf) {

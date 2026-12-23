@@ -305,8 +305,7 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
   };
 }
 
-/** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is the cap the server advertises for those maps. */
-/** Limits for a hosted object: its own pixel cap, and no halo cell sets (hosted cells carry no halo membership). */
+/** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is its pixel cap, and there are no halo cell sets (hosted cells carry no halo membership). */
 export function hostedMapLimits(lim: MapsLimits): MapsLimits {
   const hostedMax = lim?.hostedCells?.maxPix;
   if (typeof hostedMax === 'number' && Number.isFinite(hostedMax) && hostedMax >= MAPS2D_MIN_PIX) {
@@ -640,6 +639,7 @@ function applyParticle(
   const f = choices.find((c) => c.id === p.particleField) ?? choices[0];
   if (!f) return out;
   out.particle = 'star';
+  delete out.cell_set; // only gas cells carry halo membership
   out.field = f.id;
   if (p.projection === 'ortho' && p.method === 'auto' && (mode === 'column' || mode === 'density_weighted' || mode === undefined)) {
     out.method = mode === 'density_weighted' || !f.extensive ? 'weighted' : 'column';

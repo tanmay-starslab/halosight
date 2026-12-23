@@ -77,7 +77,8 @@ impl MapField {
             "xray_sb" | "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
             "xray_hard" | "xray_hard_sb" | "sx_hard" => Some(Self::XrayHardSb),
             "sigma_gas" | "coldens_msunkpc2" | "gas_surface_density" => Some(Self::GasMass { cgs: false }),
-            "sigma_gas_cgs" | "coldens" | "gas_surface_density_cgs" => Some(Self::GasMass { cgs: true }),
+            // not temet's `coldens`: that one is mass over the proton mass [cm^-2]
+            "sigma_gas_cgs" | "gas_surface_density_cgs" => Some(Self::GasMass { cgs: true }),
             _ => VolumeField::from_name(name)
                 .filter(|f| *f != VolumeField::StarsGri)
                 .map(Self::Cell),
@@ -7185,6 +7186,7 @@ mod temet_parity_tests {
         assert_eq!(MapField::from_name("rho").unwrap().default_method(), MapMethod::Weighted);
         assert_eq!(render(&snap, "rho", MapMethod::Histo, None, 1.0).unit, "log10(Msun kpc^-3)");
         assert_eq!(MapField::from_name("coldens_msunkpc2"), Some(MapField::GasMass { cgs: false }));
+        assert_eq!(MapField::from_name("coldens"), None, "temet's `coldens` is a number column [cm^-2], not g cm^-2");
         assert_eq!(MapField::from_name("sigma_gas").unwrap().default_method(), MapMethod::Column);
     }
 }
