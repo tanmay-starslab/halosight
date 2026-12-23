@@ -21,6 +21,7 @@ Find the right guide by what you want to do.
 | Browse the audited catalog and license terms for public 3D ISM simulations (The Well, STARFORGE, CATS, TIGRESS, SILCC) | **[docs/ISM_PUBLIC_SIMULATIONS.md](ISM_PUBLIC_SIMULATIONS.md)** |
 | Real cells for objects too big for one bundle (bricked packs) | **[docs/bricked-cells.md](bricked-cells.md)** |
 | Review SALSA almanac catalog parity and TNG Web API subhalo search fields | **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** |
+| Read why each ion and line model choice was made, and how it compares with yt/Trident | **[docs/IONS_AND_LINES.md](IONS_AND_LINES.md)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |
 | Compare HaloSight spectra with published SALSA spectra, sightline by sightline | **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** |
 | Run the `#[ignore]`d real-data validation suite on ASU Sol | **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** |

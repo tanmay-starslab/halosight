@@ -1,0 +1,299 @@
+# Ions and lines: model choices and their validation
+
+How HaloSight turns a gas cell into the density of an ion, and that density into an absorption
+line, with the reason for each choice and the test or measurement behind each statement. Numbers
+marked "measured" come from `scripts/validate_ions_lines.py` and are saved under
+[`benchmarks/results/`](../benchmarks/results/ions_lines_validation.md);
+`scripts/tests/test_validate_ions_lines.py` fails if this page quotes a number the saved results
+do not hold. Tests are named as `file::test`.
+
+Related: [VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md) (closed-form Voigt and
+curve-of-growth checks), [VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md) (published
+SALSA spectra on the same cells), [API.md](API.md) (the `lines` request field),
+[USEOFDATA.md](../USEOFDATA.md) (data sources and licenses).
+
+## 1. The model in one paragraph
+
+Every ion density is `n_H (n_X / n_H) f_stage`. The stage fraction `f_stage` comes from one
+table of single-zone CLOUDY c23.01 models in ionization equilibrium with the Faucher-Giguère
+(2020) ultraviolet background, attenuated in dense gas by the Rahmati et al. (2013)
+self-shielding fit. The abundance `n_X / n_H` is the cell's own for the seven elements the
+simulation tracks and a solar ratio times the cell's metallicity for the rest. H I is the
+exception: it is the snapshot's own neutral fraction. Lines are synthesized as Voigt profiles
+with atomic data from one cited list, `halosight-v1`. This model, `c23-fg20`, is the default
+everywhere a model is chosen; CLOUDY c17.03 / FG11 (`c17-fg11`, 16 ions) stays selectable.
+
+| Statement | Where it is pinned |
+| :-- | :-- |
+| `c23-fg20` is the default and `c17-fg11` returns the bits it returned before | `crates/cgs-core/tests/line_synthesis.rs::the_default_model_is_c23_fg20_and_c17_fg11_stays_selectable`, `::sixteen_ion_spectra_are_bit_identical_to_the_pinned_fixture` |
+| A line the chosen model cannot provide is refused with the reason, never synthesized under another model | `line_synthesis.rs::a_line_the_model_cannot_provide_is_refused_with_the_reason` |
+
+## 2. Why CLOUDY c23.01 and the FG20 background
+
+**One table for every line.** The c23.01 / FG20 grid stores every ionization stage of ten
+elements (H, He, C, N, O, Ne, Mg, Si, S, Fe: 112 stages, plus H2), so O VI 1031, N III 989 and
+Mg X 609 in one spectrum come from the same CLOUDY runs. The c17.03 / FG11 table holds 16 ions
+and no others exist for it. The 20 stages the two c23 files share are byte-identical
+(`crates/cgs-core/tests/stage_table.rs::rows_the_app_already_ships_are_byte_identical`).
+
+**Newer atomic rates.** c23.01 (Chatzikos et al. 2023) carries six years of atomic-data
+updates over c17.03 (Ferland et al. 2017), which is kept because THOR, temet and the published
+SALSA spectra use it. Where the background does not matter (log nH >= 1, log T >= 5) the two shipped
+tables agree within one storage step for 15 of the 16 ions; O VIII differs by up to 0.42 dex in
+46 cells at log T 5.6 to 5.7 (`scripts/cloudy_c23_fg20_grid.py`, header).
+
+**A background calibrated at low redshift.** FG20 was built to match the measured H I
+photoionization rate at z < 0.5, where Haardt & Madau (2012) falls short of the rate the
+low-redshift Lyman-alpha forest requires (Kollmeier et al. 2014; Shull et al. 2015; Khaire &
+Srianand 2019). This is literature, not measured here. What is measured here: integrating the
+FG20 spectrum the grid uses gives Gamma_HI = 3.52e-14 s^-1 at z = 0 and 2.33e-13 s^-1 at
+z = 0.5 (`fg20_photoion_params` in the grid script), and in optically thin gas the FG20 table
+gives 0.13 dex less H I than Trident's HM2012 table on the same cells (section 7, b = 150 kpc).
+
+**What the choice changes.** Against `c17-fg11`, columns of photoionized gas move most: up to
+about 0.9 dex for C III on the IGM preset ray, at most 0.14 dex on the CGM preset ray
+(pull request #3282, "Old against new numbers"). Pre-computed hosted products made with
+c17.03 / FG11 keep that label until they are regenerated.
+
+## 3. Self-shielding
+
+Above 1 Ryd the background is multiplied by the Rahmati et al. (2013) fit,
+`Gamma / Gamma_UVB = 0.98 (1 + x^1.64)^-2.28 + 0.02 (1 + x)^-0.84` with `x = n_H / n_H,ssh`,
+frequency dependence through the Verner et al. (1996) H I cross-section
+(`rahmati13_atten` in `scripts/cloudy_c23_fg20_grid.py`). It is a fit to radiative-transfer
+simulations, cheap enough for 102,480 models, and the prescription of the temet deck behind
+the c17.03 / FG11 table, so the two tables differ by CLOUDY version and background only.
+
+- The shipped table uses temet's coefficients (`temet-fg09`: the FG09 photoionization rate and
+  gray cross-section for any background). Against coefficients derived from FG20 itself this
+  moves the shielding density by +0.06 dex at z = 0 and by -0.07 to -0.20 dex at z = 0.5 to 3.
+  The FG20-derived mode exists (`--shielding fg20-derived`) and is not the shipped one.
+  `scripts/tests/test_cloudy_c23_fg20_grid.py::test_rahmati13_attenuation_limits`,
+  `::test_fg20_photoion_params_and_shielding_modes`.
+- The fit describes hydrogen. Applying the same attenuation to the whole spectrum above 1 Ryd
+  is an approximation for metals with higher thresholds.
+- H I in spectra does not come from this table by default: it is the snapshot's neutral
+  fraction, which in TNG already includes the simulation's own self-shielding
+  (`crates/cgs-core/tests/hi_ionization_consistency.rs::sightline_hi_uses_snapshot_x_hi_like_maps_and_volumes`).
+  `hi_model=cloudy` takes it from the table
+  (`::hi_model_cloudy_overrides_snapshot_x_hi_and_reports_source`). On the three validation
+  rays the two differ by 0.07, 0.85 and 0.38 dex in log N(H I) (measured, section 7), so the
+  response always names its `hi_source`.
+
+## 4. The grid and its interpolation error
+
+Axes: z = 0, 0.5, 1, 2, 3; log nH from -7 to 4 in steps of 0.2 (56); [Z/Zsun] from -3 to 1 in
+steps of 0.8 (6); log T from 3 to 9 in steps of 0.1 (61). 102,480 models, 453.97 CPU-hours.
+Stored as log10 f in one byte over 12 dex (0.047 dex per step, floor at -12) and interpolated
+linearly in log f along all four axes; queries outside an axis take the edge value.
+
+**At the nodes** the table is the CLOUDY result to half a storage step: 17 direct single-model
+runs, 1,154 values above the floor, worst difference 0.0235 dex, all 93 stages the app did not
+ship before included (`stage_table.rs::the_table_reproduces_direct_single_model_cloudy_runs`;
+for the 16 ions `ionization.rs::test_cloudy23_fg20_matches_direct_cloudy_c2301_runs`). Stage
+fractions sum to one outside the molecular corner
+(`stage_table.rs::stage_fractions_sum_to_one_outside_the_molecular_corner`). CLOUDY's ion
+trimming is switched off (`set trim -20`), and the result equals a `trim -30` run
+(`ionization.rs::test_cloudy23_fg20_shipped_table_is_trim_20_converged`).
+
+**Between the nodes** (measured: `validate_ions_lines.py --cloudy-midpoints`). 24 direct CLOUDY
+c23.01 models with the grid's own deck, each halfway between nodes in log nH, [Z] and log T
+(log nH = -4.9, -3.9, -2.9, -1.9; log T = 4.25, 5.05, 5.55; [Z] = -0.2), compared with the
+interpolated table for every stage above 0.1% of its element:
+
+| Models | Values | Median [dex] | 95% [dex] | Largest [dex] |
+| :-- | --: | --: | --: | --: |
+| 12 at z = 0, a redshift node | 490 | 0.015 | 0.059 | 0.111 |
+| 12 at z = 0.25, halfway between two redshift nodes | 511 | 0.054 | 0.169 | 0.460 |
+
+At a redshift node the interpolation error is below 0.06 dex for 95% of the stages tested, of
+the order of the storage step. **Between redshift nodes it is about three times larger and
+biased low** (mean -0.06 dex): the largest value is O IV at log nH = -2.9, log T = 4.25, where the table
+gives log f = -1.94 and CLOUDY gives -1.48. The cause is the five redshift nodes: the FG20
+rate rises by 0.82 dex from z = 0 to 0.5, and log f of a photoionized stage is not linear in z
+over that range. The earlier statement of this limit, 0.080 dex in log Gamma_HI at z = 1.46,
+describes the background, not the fractions. Spectra at a node redshift (z = 0, 0.5, 1, 2, 3)
+are unaffected; adding nodes is the remedy and is not part of this table.
+
+A second, model-free bound comes from the table alone: predict each interior node from its two
+neighbors along one axis. The neighbors are two intervals apart, so this overstates the error
+inside one interval (by about four on a uniform axis).
+
+| Axis | Nodes | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |
+| :-- | --: | --: | --: | --: | --: |
+| redshift | 5 | 0.000 | 0.518 | 0.776 | 1.694 |
+| log nH | 56 | 0.000 | 0.071 | 0.141 | 0.376 |
+| log Z | 6 | 0.000 | 0.024 | 0.047 | 0.847 |
+| log T | 61 | 0.024 | 0.235 | 0.376 | 1.176 |
+
+Redshift is the coarsest axis by a wide margin; metallicity, with six nodes, is benign because
+stage fractions depend on it weakly.
+
+## 5. Abundances: what is tracked per cell and how the rest is scaled
+
+| Element | Abundance used | Label on the spectrum |
+| :-- | :-- | :-- |
+| H | H I from the snapshot's neutral fraction (section 3) | `hydrogen`, note `density_follows_hi_source` |
+| C, N, O, Ne, Mg, Si, Fe | the cell's own mass fraction (TNG `GFM_Metals`, FIRE-2 and EAGLE element fractions): `n_X / n_H = (X_el / X_H) (m_H / m_X)` | `tracked` |
+| S | GASS10 solar ratio (log S/H = -4.88) times the cell's Z / Zsun | `solar_scaled` |
+| He | in the table, no line in the list, never scaled with Z | refused |
+| Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni, Zn | not in the table | refused with the reason |
+
+Solar ratios are Grevesse et al. (2010, GASS10), the set CLOUDY's `abundances GASS10` uses, so
+the table and the scaling share one solar mixture. A snapshot without element fractions falls
+back to solar scaling for every metal and says so.
+
+- Tracked elements rescale table lines exactly as they rescale the 16 ions:
+  `line_synthesis.rs::tracked_elements_rescale_stage_table_lines_exactly_as_they_rescale_the_16_ions`,
+  `crates/cgs-core/tests/tracked_abundances.rs::rays_and_maps_use_tracked_element_fractions`,
+  `::incomplete_element_arrays_fall_back_to_solar_scaled`.
+- A table line uses the table fraction and names its abundance source:
+  `line_synthesis.rs::stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_from`.
+- Sulfur is never read as silicon:
+  `crates/cgs-core/src/voigt.rs::engine_ion_lookup_is_exact_and_never_confuses_sulfur_with_silicon`.
+- Independent check (measured): `validate_ions_lines.py` recomputes the per-cell density of
+  six table lines (N II, O IV, Ne VII, Mg X tracked; S II, S VI solar-scaled) in Python from
+  the shipped table file and the snapshot's `GFM_Metals`, and its column matches the server's
+  on all 18 line and ray pairs: largest difference 0.0000 dex.
+
+The stage fraction is evaluated at the cell's total metallicity even when the element's own
+abundance is used; the fraction depends on metallicity weakly (table above).
+
+## 6. The line list and its sources
+
+`halosight-v1` (`crates/cgs-core/data/lines_halosight_v1.tsv`, written by
+`scripts/build_line_catalog.py`): 320 lines of 63 ions of 19 elements, 11.13 to 5897.56 A.
+Every wavelength, oscillator strength and damping constant is copied as text from one row of a
+published table, named per line:
+
+| Source | Lines | Used for |
+| :-- | --: | :-- |
+| Morton (2003, ApJS 149, 205), Table 2 | 234 | lines longward of the Lyman limit: the critical compilation of the absorption-line literature, with the total damping constant of the upper level |
+| Verner, Verner & Ferland (1996, ADNDT 64, 1), Table 1 | 75 | the EUV and X-ray lines Morton does not cover, and Ca II |
+| NIST Atomic Spectra Database 5.12 | 11 | H I Lyman 32 to 40, O I 922.008, and Fe XVII 15.015 (NIST's evaluated f = 2.31 preferred to Verner's 2.95) |
+
+**Why one list.** Trident 1.4.2 and temet 0.9.3 share 68 lines and differ on 32 of them (f by
+more than 5% or the damping constant by more than 20%), so neither was adopted; every
+difference from either is written to
+`crates/cgs-core/tests/data/line_catalog/disagreements_v1.tsv` (240 rows) and pinned by
+`crates/cgs-core/tests/line_catalog.rs::disagreements_with_trident_and_temet_are_pinned`. The
+list covers both (`::covers_trident_and_temet`), the NIST rows match the saved queries
+(`::nist_rows_match_the_saved_queries`), and the 16 engine lines are in it
+(`::engine_lines_are_in_the_list`).
+
+**What can be synthesized.** 219 lines under `c23-fg20`, 114 under `c17-fg11`. Of the rest,
+40 absorb from an excited level (level populations are not modeled) and 61 belong to the ten
+elements the table does not hold. A line of one of the 16 engine ions reuses that ion's
+density, so a doublet partner has exactly the column of the engine line
+(`line_synthesis.rs::a_line_of_an_engine_ion_has_the_column_of_that_ion_under_either_model`,
+`::doublet_partners_share_the_column_and_obey_the_curve_of_growth`).
+
+**Per-line caveats** travel with the spectrum as `notes`: 179 lines carry only the transition
+probability of the line or its multiplet, a lower limit to the damping constant
+(`gamma_lower_limit`; it matters only on the damping wings); 33 are unresolved multiplet means
+(`multiplet_mean`).
+
+**One disagreement that matters.** Ne VII 465.221: `halosight-v1` has f = 0.389 (Verner et al.
+1996), Trident's list has 0.056. NIST ASD gives f = 0.383 with accuracy grade A (queried
+2026-12-22). With Trident's value the line is a factor of 8 weaker in equivalent width on the
+validation rays (section 7).
+
+## 7. Validation against yt and Trident on real sightlines
+
+`scripts/validate_ions_lines.py`: 20 lines of 9 elements on 3 rays through a TNG50-1 z = 0
+cutout (subhalo 488530, 2,028,706 cells) at impact parameters 20, 100 and 150 kpc (227, 176 and
+170 cells; log N_H = 21.04, 19.76, 19.62). The cells HaloSight crossed are written as a Trident
+LightRay file with yt's own writer and read back by yt, so both codes integrate the same path
+lengths, densities, temperatures, metallicities and velocities. Trident 1.4.2, yt 4.4.1.
+No LSF, no noise, thermal broadening only, 0.5 km/s pixels over 1200 km/s in both.
+
+The lines: H I 1215, 1025; C II 1334; C III 977; C IV 1548; N II 1083; N V 1238; O I 1302;
+O IV 787; O VI 1031; Ne VII 465; Ne VIII 770; Mg II 2796; Mg X 609; Si II 1260; Si III 1206;
+Si IV 1402; S II 1259; S VI 933; Fe II 1608. Nine elements, not ten: helium is the table's
+tenth and neither list has a helium line.
+
+![Top: HaloSight minus Trident column density. Bottom: equivalent-width difference with the same densities.](../benchmarks/results/ions_lines_validation.png)
+
+*Top: log N from HaloSight (FG20 table) minus Trident (HM2012 table) for lines with log N above
+11; open symbols are H I, where HaloSight uses the snapshot's neutral fraction. Bottom:
+equivalent width from HaloSight minus Trident's SpectrumGenerator fed HaloSight's densities and
+atomic data, for lines above 1 mA; the band is the asserted 2%.*
+
+**Arm A: Trident's own model** (its `hm2012_ss_hr.h5` table, its solar abundances times the
+cell's Z, its line list, its SpectrumGenerator). Differences are physical and are reported, not
+asserted. Over the 53 metal comparisons with log N above 11: median |difference| 0.15 dex,
+largest 0.67 dex, 46 of 53 within 0.3 dex.
+
+- Collisionally ionized high ions agree to hundredths of a dex: Mg X -0.02, -0.02, -0.03;
+  O IV 0.00, -0.01, -0.03; O VI +0.04, +0.01, +0.02 (b = 20, 100, 150 kpc).
+- Offsets that do not depend on the ray follow the abundances. Sulfur is 0.18 to 0.21 dex
+  lower in S VI, of which 0.145 dex is the solar ratio (Trident S/H = 1.84e-5, GASS10
+  1.32e-5). N V is 0.36 to 0.38 dex lower and Ne VII and Ne VIII 0.13 to 0.16 dex higher:
+  HaloSight uses the cell's own N/H and Ne/H, Trident a solar ratio (N/H = 8.51e-5 against
+  GASS10 6.76e-5) times Z.
+- Offsets that depend on the ray follow the ionization model: Si III -0.67, N II -0.58 and
+  C III -0.42 dex on the b = 20 kpc ray through log N_H = 21 gas, O I +0.48 dex at 100 kpc.
+  These are low and intermediate ions in partly shielded gas, where the background (FG20
+  against HM2012) and the shielding recipe differ most.
+- H I, table against table: log N = 20.86, 17.25, 15.71 from the FG20 table and 20.65, 16.90,
+  15.84 from Trident's. The default (snapshot neutral fraction) gives 20.93, 18.10, 16.09.
+- Equivalent widths follow the columns except Ne VII 465 (190 against 23 mA at 20 kpc), which
+  is the oscillator strength of section 6.
+
+**Arm B: the synthesis alone.** Trident's SpectrumGenerator is given HaloSight's own density
+of each ion in every cell and HaloSight's wavelength, f and damping constant, so only the
+profile synthesis differs. This is asserted: the script exits nonzero above 2%. Over the 57
+comparisons above 1 mA, from 2.7 mA (S II 1259) to 4868 mA (damped Ly-alpha): median 0.03%,
+largest 0.45% (Si III 1206 at 150 kpc). All 20 lines enter on all three rays. With 1 km/s
+bins in Trident instead of HaloSight's 0.5 km/s the largest difference was 1.65% (Fe II 1608 at
+20 kpc, a saturated line): bin width, not physics.
+
+**Closure.** The per-cell densities given to arm B sum to the server's column for all 60
+line and ray pairs; for the 18 that use the all-stage table the densities are recomputed
+independently (section 5) and the largest difference is 0.0000 dex.
+
+Reproduce (the `trident` conda environment; Trident's table is not redistributed here):
+
+```bash
+cgs serve --port 8842 --snapshot cutout_slim_R400_sub488530.hdf5 &
+python scripts/validate_ions_lines.py --cloudy-midpoints          # needs CLOUDY c23.01; 24 models
+python scripts/validate_ions_lines.py --url http://127.0.0.1:8842 \
+    --snapshot cutout_slim_R400_sub488530.hdf5 --trident-table ~/.trident/hm2012_ss_hr.h5
+python scripts/validate_ions_lines.py --replot                     # tables and figure from the saved JSON
+```
+
+Results: `benchmarks/results/ions_lines_validation.{json,md,tsv,png,pdf}` and
+`ions_lines_validation_grid_midpoints.json`. The JSON records the engine commit, the sha256 of
+the cutout, of Trident's table and of the stage table, and the yt, Trident and numpy versions.
+
+## 8. Known limits
+
+| Limit | Consequence | Where it is stated to the user |
+| :-- | :-- | :-- |
+| No dust depletion: every atom is in the gas phase | Columns of refractory elements (Mg, Si, Fe; Jenkins 2009) in cool gas are upper limits | note `no_dust_depletion` on Mg, Si and Fe lines |
+| No local sources: a uniform metagalactic background only | Gas near young stars or an AGN is more ionized than modeled | `USEOFDATA.md`, "Ionization Equilibrium" |
+| Equilibrium: steady-state collisional and photoionization | Rapidly cooling or shocked gas is not followed | same |
+| Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
+| Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
+| Molecules | At log nH >= 1.2 and log T <= 4.0 the stages of C, N, O, Si and S sum to less than one (carbon 0.019 at the densest, coolest, most metal-rich node): the rest is in molecules the table does not list | `stage_table.rs` module comment |
+| Ten elements in the table | 61 ground-state lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused | 400 response with the reason |
+| Excited levels not modeled | 40 lines refused | 400 response with the reason |
+| One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
+| Self-shielding fit made for hydrogen, with FG09 coefficients | Section 3 | this page |
+| Emission keeps the c17.03 emissivity table | `SB_<line>` maps are not on the default absorption model | `USEOFDATA.md` |
+
+Not validated here: any snapshot at z > 0 (the script handles z = 0 only), a second simulation
+code, temet's own table (no full-stage c17.03 table is on disk), and Trident's `LightRay`
+traversal of the snapshot itself: yt 4 loads Arepo gas as smoothed particles, not as a Voronoi
+mesh, so a Trident ray would not cross the same cells and the comparison starts from HaloSight's
+cells by design.
+
+## References
+
+Chatzikos et al. 2023, RMxAA 59, 327. Faucher-Giguère 2020, MNRAS 493, 1614. Ferland et al.
+2017, RMxAA 53, 385. Grevesse et al. 2010, Ap&SS 328, 179. Haardt & Madau 2012, ApJ 746, 125.
+Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident). Jenkins 2009, ApJ 700, 1299. Khaire &
+Srianand 2019, MNRAS 484, 4174. Kollmeier et al. 2014, ApJ 789, L32. Kramida et al., NIST ASD
+5.12. Morton 2003, ApJS 149, 205. Rahmati et al. 2013, MNRAS 430, 2427. Shull et al. 2015, ApJ
+811, 3. Verner, Ferland, Korista & Yakovlev 1996, ApJ 465, 487 (cross-sections). Verner, Verner
+& Ferland 1996, ADNDT 64, 1 (lines).

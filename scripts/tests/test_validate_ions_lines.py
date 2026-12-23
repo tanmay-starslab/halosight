@@ -193,3 +193,23 @@ def test_the_document_quotes_the_saved_numbers():
     for g in rep["grid_interpolation"]:
         row = f"| {g['axis']} | {g['nodes']} | {g['median_dex']:.3f} | {g['p95_dex']:.3f} | {g['p99_dex']:.3f} | {g['max_dex']:.3f} |"
         assert row in doc, row
+    for g in rep["grid_midpoints"]["summary"].values():
+        row = f"| {g['values']} | {g['median_dex']:.3f} | {g['p95_dex']:.3f} | {g['max_dex']:.3f} |"
+        assert row in doc, row
+    # Every test the document names exists.
+    import re
+    sources = {
+        "line_synthesis.rs": ROOT / "crates/cgs-core/tests/line_synthesis.rs",
+        "stage_table.rs": ROOT / "crates/cgs-core/tests/stage_table.rs",
+        "line_catalog.rs": ROOT / "crates/cgs-core/tests/line_catalog.rs",
+        "tracked_abundances.rs": ROOT / "crates/cgs-core/tests/tracked_abundances.rs",
+        "hi_ionization_consistency.rs": ROOT / "crates/cgs-core/tests/hi_ionization_consistency.rs",
+        "ionization.rs": ROOT / "crates/cgs-core/src/ionization.rs",
+        "voigt.rs": ROOT / "crates/cgs-core/src/voigt.rs",
+        "test_cloudy_c23_fg20_grid.py": ROOT / "scripts/tests/test_cloudy_c23_fg20_grid.py",
+    }
+    code = "\n".join(p.read_text(encoding="utf-8") for p in sources.values())
+    named = set(re.findall(r"::([a-z][a-z0-9_]{8,})`", doc))
+    assert len(named) >= 20
+    for name in named:
+        assert re.search(rf"\b(fn|def) {name}\(", code), f"docs/IONS_AND_LINES.md names a test that does not exist: {name}"
