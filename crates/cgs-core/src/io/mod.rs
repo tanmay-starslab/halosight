@@ -37,7 +37,7 @@ pub use multifile::{
     find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,
     load_multifile_subvolume_with_bbox, periodic_delta, periodic_displacement, periodic_dist_sq,
     plan_brick_index_culling, plan_brick_index_culling_for_bbox, resolve_snapshot_shards,
-    write_sidecar_index_for_shard_set, BrickCullPlan, ElementAbundancesChunk, FileFormat,
+    write_sidecar_index_for_shard_set, BrickCullPlan, CellRange, ElementAbundancesChunk, FileFormat, HaloCells,
     SnapshotShardSet, StreamingLoadStats, SubvolumeChunkAccumulator, SubvolumeFilter,
     TempBrickRangesFile, DEFAULT_STREAM_CHUNK_CELLS, MAX_INLINE_BRICK_RANGES_BYTES,
 };

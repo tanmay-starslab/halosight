@@ -11,7 +11,17 @@ export const MAPS2D_PIX_PRESETS: readonly number[] = [128, 256, 512, 1024, 2048,
 export const MAPS2D_WIDTH_MIN = 0.01;
 export const MAPS2D_WIDTH_MAX = 20;
 
-export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'voronoi_slice';
+export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'maxip_temet' | 'minip_temet' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
+export type MapCellSet = 'all' | 'fof' | 'subhalo';
+const CELL_SETS: readonly MapCellSet[] = ['all', 'fof', 'subhalo'];
+/** Smoothing presets: the factor on each cell's stored size (temet's gas default is 2.5 cell radii, HaloSight's 2). */
+export const HSML_PRESETS: readonly { id: 'halosight' | 'temet'; fac: number }[] = [
+  { id: 'halosight', fac: 1 },
+  { id: 'temet', fac: 1.25 },
+];
+/** The preset a factor belongs to, or `custom`. */
+export const hsmlPresetOf = (fac: number): 'halosight' | 'temet' | 'custom' =>
+  HSML_PRESETS.find((p) => Math.abs(p.fac - fac) < 1e-9)?.id ?? 'custom';
 export type MapProjectionUi = 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
 export type MapFovUnit = 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';
 export type MapExportFormat = 'png' | 'fits' | 'npy';
@@ -21,7 +31,7 @@ export type AutoRangeMode = 'p1_99' | 'minmax' | 'temet';
 const AUTO_RANGES: readonly AutoRangeMode[] = ['p1_99', 'minmax', 'temet'];
 
 const DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
-const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'histo', 'voronoi_slice'];
+const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'maxip_temet', 'minip_temet', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
 const PROJECTIONS: readonly MapProjectionUi[] = ['ortho', 'equirectangular', 'mollweide', 'azimuthal'];
 const FOV_UNITS: readonly MapFovUnit[] = ['rvir', 'kpc', 'pc', 'arcsec', 'arcmin'];
 const EXPORT_FORMATS: readonly MapExportFormat[] = ['png', 'fits', 'npy'];
@@ -68,6 +78,8 @@ export interface Maps2DPrefs {
   particle: MapParticle;
   /** Field of a star map (`mass`, `age`, `metallicity`, `luminosity`). */
   particleField: string;
+  /** Which cells are mapped; sent only when the server says the loaded data has that set. */
+  cellSet: MapCellSet;
 }
 
 /** Fields of a star map in menu order, with whether a projection of them is a column (extensive). */
@@ -113,6 +125,7 @@ export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   showVectors: false,
   particle: 'gas',
   particleField: 'mass',
+  cellSet: 'all',
 };
 
 /** What `GET /api/maps/limits` says this server accepts; `legacy` when the endpoint is missing. */
@@ -133,6 +146,8 @@ export interface MapsLimits {
   particleTypes: ParticleTypeInfo[];
   /** Real-cell maps of hosted objects; null on servers without them and on the static site. */
   hostedCells: HostedCellsLimits | null;
+  /** Cell sets the loaded data can be cut to (`fof`, `subhalo`); empty when it carries no halo membership. */
+  cellSets: MapCellSet[];
 }
 
 export interface ParticleTypeInfo {
@@ -199,6 +214,7 @@ export const LEGACY_MAP_LIMITS: MapsLimits = {
   asyncThresholdMpix: Infinity,
   particleTypes: [],
   hostedCells: null,
+  cellSets: [],
 };
 
 const strList = (v: unknown, fallback: string[]): string[] =>
@@ -283,18 +299,21 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
     asyncThresholdMpix: asyncThreshold,
     particleTypes: parseParticleTypes(r.particle_types),
     hostedCells: caps.hosted_cells === true ? parseHostedCellsLimits(r.hosted_cells, r.async_jobs) : null,
+    cellSets: Array.isArray(r.cell_sets)
+      ? CELL_SETS.filter((id) => id !== 'all' && (r.cell_sets as unknown[]).some((c) => c && typeof c === 'object' && (c as Record<string, unknown>).id === id && (c as Record<string, unknown>).available === true))
+      : [],
   };
 }
 
-/** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is the cap the server advertises for those maps. */
+/** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is its pixel cap, and there are no halo cell sets (hosted cells carry no halo membership). */
 export function hostedMapLimits(lim: MapsLimits): MapsLimits {
   const hostedMax = lim?.hostedCells?.maxPix;
   if (typeof hostedMax === 'number' && Number.isFinite(hostedMax) && hostedMax >= MAPS2D_MIN_PIX) {
     const maxPix = Math.floor(hostedMax);
     const [minPix] = safePixBounds({ minPix: lim.minPix, maxPix });
-    return { ...lim, minPix, maxPix };
+    return { ...lim, minPix, maxPix, cellSets: [] };
   }
-  return lim;
+  return { ...lim, cellSets: [] };
 }
 
 /** True when this server advertises the capability (never true on a legacy server). */
@@ -431,6 +450,7 @@ export function sanitizeMaps2DPrefs(raw: unknown): Maps2DPrefs {
     showVectors: r.showVectors === true,
     particle: pick(r.particle, PARTICLES, d.particle),
     particleField: pick(r.particleField, STAR_FIELD_IDS, d.particleField),
+    cellSet: pick(r.cellSet, CELL_SETS, d.cellSet),
   };
 }
 
@@ -451,7 +471,21 @@ export function saveMaps2DPrefs(p: Maps2DPrefs): void {
   }
 }
 
-const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'histo', 'voronoi_slice'];
+const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'maxip_temet', 'minip_temet', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
+/** Methods that bin or look up cell centres: no smoothing length at all. */
+const NO_HSML: readonly string[] = ['histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
+
+/** What a server map says it used, for the badge on the map; nothing for the defaults. */
+export function mapOptionTags(resp: { smoothing_preset?: unknown; hsml_fac?: unknown; cell_set_label?: unknown }): string[] {
+  const tags: string[] = [];
+  if (resp?.smoothing_preset === 'temet') tags.push('temet smoothing');
+  else if (resp?.smoothing_preset === 'custom' && typeof resp.hsml_fac === 'number' && Number.isFinite(resp.hsml_fac)) {
+    tags.push(`Smoothing ${resp.hsml_fac}`);
+  }
+  const set = typeof resp?.cell_set_label === 'string' ? resp.cell_set_label.trim() : '';
+  if (set && set !== 'All loaded cells' && set.length <= 48) tags.push(set);
+  return tags;
+}
 
 /** Which controls the chosen method and projection leave in effect. */
 export function optionApplicability(method: string, projection: MapProjectionUi): {
@@ -467,7 +501,7 @@ export function optionApplicability(method: string, projection: MapProjectionUi)
   return {
     weight: method === 'weighted' || (!sky && method === 'slice'),
     kernel: !KERNEL_FREE.includes(method),
-    hsml: method !== 'voronoi_slice' && method !== 'histo',
+    hsml: !NO_HSML.includes(method),
     smooth: !sky,
     fov: !sky,
     depth: method !== 'voronoi_slice',
@@ -525,8 +559,7 @@ export function applyMapOptions(
     typeof p.hsmlFac === 'number' &&
     Number.isFinite(p.hsmlFac) &&
     p.hsmlFac > 0 &&
-    m !== 'voronoi_slice' &&
-    m !== 'histo'
+    !NO_HSML.includes(m)
   ) {
     const hsml = Math.min(100, Math.max(0.01, p.hsmlFac));
     if (hsml !== 1) out.hsml_fac = hsml;
@@ -588,6 +621,9 @@ export function applyMapOptions(
       out.center_shift_kpc = sz !== 0 ? [sx, sy, sz] : [sx, sy];
     }
   }
+  if (hasCap(lim, 'cell_sets') && p.cellSet !== 'all' && Array.isArray(lim.cellSets) && lim.cellSets.includes(p.cellSet)) {
+    out.cell_set = p.cellSet;
+  }
   return applyParticle(out, p, lim, mode);
 }
 
@@ -603,6 +639,7 @@ function applyParticle(
   const f = choices.find((c) => c.id === p.particleField) ?? choices[0];
   if (!f) return out;
   out.particle = 'star';
+  delete out.cell_set; // only gas cells carry halo membership
   out.field = f.id;
   if (p.projection === 'ortho' && p.method === 'auto' && (mode === 'column' || mode === 'density_weighted' || mode === undefined)) {
     out.method = mode === 'density_weighted' || !f.extensive ? 'weighted' : 'column';

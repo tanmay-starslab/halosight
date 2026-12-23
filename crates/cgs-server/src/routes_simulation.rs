@@ -1022,6 +1022,7 @@ fn load_hdf5_via_bridge_generalized(
         reader: None,
         stride_factor: None,
         sampling: None,
+        halo_cells: None,
         extensive_rescaled: false,
         star_stride_factor: None,
         star_sampling: None,
@@ -2161,6 +2162,7 @@ fn open_simulation_blocking_with_roots(
                     reader: None,
                     stride_factor: None,
                     sampling: Some("full".to_string()),
+                    halo_cells: None,
                     extensive_rescaled: false,
                     star_stride_factor: None,
                     star_sampling: None,
@@ -2238,6 +2240,7 @@ fn open_simulation_blocking_with_roots(
                         reader: None,
                         stride_factor,
                         sampling: Some(if strided { "stride" } else { "full" }.to_string()),
+                        halo_cells: None,
                         // A strided voxel is given the strided voxel's volume (`dx_eff` above).
                         extensive_rescaled: strided,
                         star_stride_factor: None,
@@ -2297,7 +2300,9 @@ fn open_simulation_blocking_with_roots(
         );
     }
 
+    let halo_cells = streaming_stats.as_ref().and_then(|s| s.halo_cells.clone());
     let base = state.star_hsml.publish(state, deferred_star_hsml, snap, clean);
+    state.set_halo_cells(halo_cells);
     state.note_load_sampling(&base.source, base.meta.num_cells, streaming_stats.as_ref());
     Ok(SimulationOpenResponse {
         status: base.status,
@@ -2803,6 +2808,7 @@ pub(crate) async fn simulation_recenter_handler(
             .recenter_loaded_snapshot_if_version(expected_version, &frame)
             .ok_or(StatusCode::CONFLICT)?;
         state.star_hsml.rebind_after_recenter(&state, star_ptr);
+        state.keep_halo_cells_after_recenter(expected_version);
         Ok(RecenterResponse { frame, meta })
     })
     .await;

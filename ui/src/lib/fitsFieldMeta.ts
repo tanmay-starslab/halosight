@@ -2,6 +2,8 @@ import type { FieldId } from '../types';
 
 export type Map2DFieldId =
   | 'nH'
+  | 'sigma_gas'
+  | 'sigma_gas_cgs'
   | 'HI'
   | 'OVI'
   | 'MgII'
@@ -24,7 +26,9 @@ export interface Map2DFieldMeta {
 }
 
 export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = Object.freeze([
-  Object.freeze({ id: 'nH', label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'nH', label: 'Hydrogen Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'sigma_gas', label: 'Gas Surface Density', unit: 'log₁₀(M☉ kpc⁻²)', extensive: true }),
+  Object.freeze({ id: 'sigma_gas_cgs', label: 'Gas Surface Density cgs', unit: 'log₁₀(g cm⁻²)', extensive: true }),
   Object.freeze({ id: 'HI', label: 'H I Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
   Object.freeze({ id: 'OVI', label: 'O VI Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
   Object.freeze({ id: 'MgII', label: 'Mg II Column', unit: 'log₁₀(cm⁻²)', extensive: true }),

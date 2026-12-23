@@ -1,0 +1,128 @@
+{
+ "snapshot": "TNG50-4 snapshot 091",
+ "temet": "0.9.3",
+ "fov_kpc": 400.0,
+ "n_pix": 256,
+ "cases": [
+  {
+   "case": "fof of subhalo 504",
+   "halo_id": 2,
+   "label": "FoF halo 2",
+   "cells_catalogue": 187410,
+   "cells_mapped": 187410,
+   "mass_over_file": 1.0000000051765243,
+   "mass_over_catalogue": 0.9999729847959249,
+   "sphMap": {
+    "both": 65536,
+    "only_halosight": 0,
+    "only_temet": 0,
+    "median": -3.927214482057906e-06,
+    "abs_median": 0.0005559980875009529,
+    "abs_p95": 0.0016104480144967237,
+    "abs_p99": 0.0021967171689961434,
+    "abs_max": 0.004930831331491525,
+    "over_1e_4": 59367
+   }
+  },
+  {
+   "case": "subhalo of subhalo 504",
+   "halo_id": 504,
+   "label": "Subhalo 504",
+   "cells_catalogue": 181044,
+   "cells_mapped": 181044,
+   "mass_over_file": 1.0000000141147862,
+   "mass_over_catalogue": 0.9999719797472653,
+   "sphMap": {
+    "both": 65536,
+    "only_halosight": 0,
+    "only_temet": 0,
+    "median": -3.959311195345094e-06,
+    "abs_median": 0.000556001970537956,
+    "abs_p95": 0.0016104556564131567,
+    "abs_p99": 0.0021966816147609433,
+    "abs_max": 0.00493079837459387,
+    "over_1e_4": 59367
+   }
+  },
+  {
+   "case": "fof of subhalo 505",
+   "halo_id": 2,
+   "label": "FoF halo 2",
+   "cells_catalogue": 187410,
+   "cells_mapped": 187410,
+   "mass_over_file": 1.0000000074891413,
+   "mass_over_catalogue": 0.9999729871084791,
+   "sphMap": {
+    "both": 65536,
+    "only_halosight": 0,
+    "only_temet": 0,
+    "median": -8.46795968456604e-05,
+    "abs_median": 0.0013694914944752945,
+    "abs_p95": 0.004561869974314625,
+    "abs_p99": 0.007504832593368472,
+    "abs_max": 0.08780336129679611,
+    "over_1e_4": 62909
+   }
+  },
+  {
+   "case": "subhalo of subhalo 505",
+   "halo_id": 505,
+   "label": "Subhalo 505",
+   "cells_catalogue": 2780,
+   "cells_mapped": 2780,
+   "mass_over_file": 0.9999998914132322,
+   "mass_over_catalogue": 0.999999940143885,
+   "sphMap": {
+    "both": 65536,
+    "only_halosight": 0,
+    "only_temet": 0,
+    "median": -0.00015748701326012693,
+    "abs_median": 0.0018775321335806616,
+    "abs_p95": 0.007160298600601411,
+    "abs_p99": 0.01693739494841468,
+    "abs_max": 0.08792012623467471,
+    "over_1e_4": 63611
+   }
+  },
+  {
+   "case": "fof of subhalo 2585",
+   "halo_id": 104,
+   "label": "FoF halo 104",
+   "cells_catalogue": 5893,
+   "cells_mapped": 5893,
+   "mass_over_file": 0.999999986538992,
+   "mass_over_catalogue": 0.9997850768032186,
+   "sphMap": {
+    "both": 65421,
+    "only_halosight": 22,
+    "only_temet": 0,
+    "median": -6.728928625143737e-05,
+    "abs_median": 0.0014531227206662223,
+    "abs_p95": 0.006142215009126595,
+    "abs_p99": 0.07778813568812896,
+    "abs_max": 6.042228015378303,
+    "over_1e_4": 62913
+   }
+  },
+  {
+   "case": "subhalo of subhalo 2585",
+   "halo_id": 2585,
+   "label": "Subhalo 2585",
+   "cells_catalogue": 3727,
+   "cells_mapped": 3727,
+   "mass_over_file": 1.000000054605682,
+   "mass_over_catalogue": 1.0000000148717805,
+   "sphMap": {
+    "both": 65421,
+    "only_halosight": 22,
+    "only_temet": 0,
+    "median": -1.1358969562280663e-05,
+    "abs_median": 0.0016768608262180962,
+    "abs_p95": 0.006821892158678899,
+    "abs_p99": 0.07778813568812896,
+    "abs_max": 6.042228015378303,
+    "over_1e_4": 63269
+   }
+  }
+ ]
+}
