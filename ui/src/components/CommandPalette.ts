@@ -1973,7 +1973,7 @@ export class CommandPalette {
       'Actions',
       'Open Catalog Scaling Explorer',
       'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
-      'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 905 catalog suites cross-suite',
+      'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 945 catalog suites cross-suite',
       29,
       () => this.extraActions.onOpenScalingExplorer?.(),
     );
@@ -2026,7 +2026,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Open DREAMS Project',
-      'Private Globus suites (CDM, WDM, ETHOS, Atomic DM) & local DREAMS folders',
+      'Globus suites (CDM, WDM, ETHOS, Atomic DM) & local DREAMS folders',
       'dreams project globus suite cdm wdm h-peak k-peak ethos atomic dm mass varied zoom mw dwarf cosmobox ramses arepo hdf5 snap cgs1',
       30,
       () => {
