@@ -375,8 +375,10 @@ pub struct SnapshotMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsys_kms: Option<[f64; 3]>,
     /// Pre-rotation simulation-box disk basis `[xhat, yhat, lhat]` recorded for provenance when
-    /// a loader (such as `hdf5_mmap_bridge.py`) pre-rotated particles into the local disk frame
-    /// (where current particle-space `xhat/yhat/lhat` is `I_3`).
+    /// a loader (such as `hdf5_mmap_bridge.py`) moved the cells into its own local frame: recentred
+    /// on the origin and rotated by this basis (identity when the file axes are kept), where
+    /// current particle-space `xhat/yhat/lhat` is `I_3`. `Some` therefore also means that
+    /// `center_kpc` is a box coordinate, not a point among the cells (`effective_center_kpc`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_to_local_basis: Option<[[f64; 3]; 3]>,
     /// Per-field count of non-finite or out-of-range particle values replaced during load
@@ -944,11 +946,18 @@ impl GasSnapshot {
     }
 
     /// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
-    /// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
-    /// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
-    /// only when it lies inside the cell bounding box (and is not an uncentered `[0,0,0]`
-    /// corner on a periodic `[0, L)^3` box).
+    /// Bridge snapshots (HDF5 and yt readers) center cell coordinates on `[0, 0, 0]`, store the
+    /// original box coordinate in `meta.center_kpc` and record `meta.file_to_local_basis`: for
+    /// those the center is the origin. Without that record, honor `meta.center_kpc` only when it
+    /// lies inside the cell bounding box (and is not an uncentered `[0,0,0]` corner on a periodic
+    /// `[0, L)^3` box).
     pub fn effective_center_kpc(&self) -> [f64; 3] {
+        // A loader that recorded its frame recentred the cells on the origin and left the box
+        // coordinate of that origin in `meta.center_kpc`. That coordinate can fall inside the
+        // cell bounding box (isolated runs, box centres at L/2), so it is never tested here.
+        if self.meta.file_to_local_basis.is_some() {
+            return [0.0; 3];
+        }
         let mut min_c = [f64::INFINITY; 3];
         let mut max_c = [f64::NEG_INFINITY; 3];
         let mut sum_c = [0.0_f64; 3];
@@ -1051,6 +1060,21 @@ impl GasSnapshot {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.x_kpc.is_empty()
+    }
+
+    /// Multiply the extensive per-cell fields (mass, SFR, dust mass) by `factor`, for a load that
+    /// kept one cell in `factor`: totals are then those of the full set. Intensive fields are
+    /// untouched. Returns false (and does nothing) unless `factor` is finite and above 1.
+    pub fn rescale_extensive(&mut self, factor: f64) -> bool {
+        if !(factor.is_finite() && factor > 1.0) {
+            return false;
+        }
+        for field in [&mut self.mass_msun, &mut self.sfr_msun_yr, &mut self.dust_msun] {
+            for v in field.iter_mut() {
+                *v = (f64::from(*v) * factor) as f32;
+            }
+        }
+        true
     }
 
     /// True if all 3 physical magnetic field components (`bx_ug`, `by_ug`, `bz_ug`) are populated.
@@ -3478,26 +3502,51 @@ pub(crate) fn resolve_python_executable() -> String {
         .unwrap_or_else(|| "python3".to_string())
 }
 
-pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    // CGS_SCRIPTS_DIR first: the desktop app and container images set it to the bundled scripts/.
-    let scripts_dir = std::env::var_os("CGS_SCRIPTS_DIR")
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(d).join("hdf5_mmap_bridge.py"));
-    let candidates = [
-        PathBuf::from("scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
-    ];
-    scripts_dir
+/// Where `hdf5_mmap_bridge.py` may live, in order: `CGS_HDF5_BRIDGE` (the script itself),
+/// `CGS_SCRIPTS_DIR` (set by the desktop app and the container images), `scripts/` under the
+/// working directory and its two parents, `scripts/` next to the folder of the running binary
+/// (an unpacked `bin/` + `scripts/` install), and the checkout this binary was built from.
+/// The last two are what let `cgs raycast -s file.hdf5` run from any directory, as the server does.
+fn hdf5_bridge_candidates(
+    env_bridge: Option<std::ffi::OsString>,
+    scripts_dir: Option<std::ffi::OsString>,
+    exe: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    const NAME: &str = "hdf5_mmap_bridge.py";
+    let non_empty = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty()).map(PathBuf::from);
+    let exe_dir = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+    non_empty(env_bridge)
         .into_iter()
-        .chain(candidates)
-        .find(|c| c.exists())
+        .chain(non_empty(scripts_dir).map(|d| d.join(NAME)))
+        .chain(["scripts", "../scripts", "../../scripts"].map(|d| Path::new(d).join(NAME)))
+        .chain(
+            exe_dir
+                .iter()
+                .flat_map(|d| [d.join("../scripts").join(NAME), d.join("scripts").join(NAME)]),
+        )
+        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts").join(NAME)])
+        .collect()
+}
+
+pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
+    hdf5_bridge_candidates(
+        std::env::var_os("CGS_HDF5_BRIDGE"),
+        std::env::var_os("CGS_SCRIPTS_DIR"),
+        std::env::current_exe().ok(),
+    )
+    .into_iter()
+    .find(|c| c.is_file())
+}
+
+/// The bridge script, or an error that names both ways to point at it.
+pub(crate) fn require_hdf5_bridge_script() -> Result<PathBuf, SnapshotError> {
+    find_hdf5_bridge_script().ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(
+            "Could not locate scripts/hdf5_mmap_bridge.py. Set CGS_HDF5_BRIDGE to the script, or \
+             CGS_SCRIPTS_DIR to the scripts folder of a HaloSight checkout or install"
+                .into(),
+        )
+    })
 }
 
 struct ParsedNpyArray {
@@ -3819,6 +3868,97 @@ mod tests {
         assert_eq!(snap.effective_center_kpc(), [0.0, 0.0, 0.0]);
         snap.meta.center_kpc = [5.0, -3.0, 2.0];
         assert_eq!(snap.effective_center_kpc(), [5.0, -3.0, 2.0]);
+    }
+
+    /// Native-load audit D1: the bridge recentres cells on the origin and keeps the box
+    /// coordinate in `meta.center_kpc`. Whenever that coordinate fell inside the recentred
+    /// bounding box (isolated runs, periodic boxes whose centre is L/2) it was returned as the
+    /// view centre, on 8 of 14 public sample datasets.
+    #[test]
+    fn effective_center_is_the_origin_of_a_loader_recentred_frame() {
+        const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Cells spread over [-L/2, L/2) on each axis, as a recentred full box.
+        let spread = |l: f64, periodic: bool| {
+            let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4096)).unwrap();
+            let n = snap.len() as f64;
+            for i in 0..snap.len() {
+                let u = |k: f64| ((((i as f64) * k) % n) / n - 0.5) * l;
+                snap.x_kpc[i] = u(1.0) as f32;
+                snap.y_kpc[i] = u(7.0) as f32;
+                snap.z_kpc[i] = u(13.0) as f32;
+            }
+            snap.meta.box_size_kpc = l;
+            snap.meta.periodic = periodic;
+            snap.meta.periodic_origin_kpc = periodic.then_some([-0.5 * l; 3]);
+            snap
+        };
+        // (box, periodic, box-frame centre): inside and outside the cell bounding box.
+        let enzo_64 = (180_030.9, true, [90_015.45; 3]); // domain centre L/2: was the box corner
+        let eagle_6 = (5_918.4, true, [2_086.0, 876.0, 1_512.0]); // dense centre below 0.55 L
+        let isolated = (1_000.1, false, [500.05; 3]); // Enzo IsolatedGalaxy, non-periodic read
+        let far_box = (400.0, false, [25_000.0, 12_000.0, 31_000.0]); // issue #335, already right
+        let far_periodic = (400.0, true, [25_000.0, 12_000.0, 31_000.0]); // fell to the centroid
+        for (l, periodic, center) in [enzo_64, eagle_6, isolated, far_box, far_periodic] {
+            let mut snap = spread(l, periodic);
+            snap.meta.center_kpc = center;
+            snap.meta.file_to_local_basis = Some(IDENTITY);
+            assert_eq!(
+                snap.effective_center_kpc(),
+                [0.0; 3],
+                "L = {l}, periodic = {periodic}, box centre {center:?}"
+            );
+        }
+        // Without the loader's frame record an in-frame meta centre is still a cell-frame point.
+        let mut plain = spread(1_000.1, false);
+        plain.meta.center_kpc = [5.0, -3.0, 2.0];
+        plain.meta.file_to_local_basis = None;
+        assert_eq!(plain.effective_center_kpc(), [5.0, -3.0, 2.0]);
+    }
+
+    #[test]
+    fn rescale_extensive_scales_mass_sfr_and_dust_only() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        snap.sfr_msun_yr = vec![0.5; snap.len()];
+        snap.dust_msun = vec![2.0; snap.len()];
+        let before = snap.clone();
+        for bad in [1.0, 0.5, f64::NAN, f64::INFINITY] {
+            assert!(!snap.rescale_extensive(bad));
+            assert_eq!(snap.mass_msun, before.mass_msun);
+        }
+        assert!(snap.rescale_extensive(8.0));
+        for i in 0..snap.len() {
+            assert_eq!(snap.mass_msun[i], before.mass_msun[i] * 8.0);
+        }
+        assert_eq!(snap.sfr_msun_yr, vec![4.0; snap.len()]);
+        assert_eq!(snap.dust_msun, vec![16.0; snap.len()]);
+        assert_eq!(snap.nh_cm3, before.nh_cm3);
+        assert_eq!(snap.hsml_kpc, before.hsml_kpc);
+        assert_eq!(snap.temp_k, before.temp_k);
+        assert_eq!(snap.x_hi, before.x_hi);
+    }
+
+    /// `cgs raycast -s file.hdf5` failed outside a checkout: only working-directory paths were
+    /// tried. The binary's own checkout and a `scripts/` folder beside it are tried as well.
+    #[test]
+    fn bridge_lookup_does_not_depend_on_the_working_directory() {
+        let c = hdf5_bridge_candidates(
+            Some("/etc/hs/bridge.py".into()),
+            Some("/opt/hs/scripts".into()),
+            Some(PathBuf::from("/opt/hs/bin/cgs")),
+        );
+        let name = "hdf5_mmap_bridge.py";
+        assert_eq!(c[0], PathBuf::from("/etc/hs/bridge.py"));
+        assert_eq!(c[1], PathBuf::from("/opt/hs/scripts").join(name));
+        assert_eq!(c[2], PathBuf::from("scripts").join(name));
+        assert!(c.contains(&PathBuf::from("/opt/hs/bin/../scripts").join(name)));
+        // Empty variables are skipped, and with no variable at all the checkout still resolves.
+        let bare = hdf5_bridge_candidates(Some("".into()), Some("".into()), None);
+        assert_eq!(bare[0], PathBuf::from("scripts").join(name));
+        let absolute: Vec<_> = bare.iter().filter(|p| p.is_absolute()).collect();
+        assert!(
+            absolute.iter().any(|p| p.is_file()),
+            "no candidate independent of the working directory exists: {absolute:?}"
+        );
     }
 
     #[test]

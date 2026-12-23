@@ -5636,8 +5636,12 @@ pub fn convert_to_gas_snapshot(
             && (v[2] - target[2]).abs() < 1e-6
     };
     let is_unrotated = native_ref.is_none_or(|nat| {
-        nat.meta.file_to_local_basis.is_none()
-            && is_identity_axis(nat.meta.xhat, [1.0, 0.0, 0.0])
+        // An identity basis is a recentred frame in the file axes (yt reader, full HDF5 boxes).
+        nat.meta.file_to_local_basis.is_none_or(|b| {
+            is_identity_axis(b[0], [1.0, 0.0, 0.0])
+                && is_identity_axis(b[1], [0.0, 1.0, 0.0])
+                && is_identity_axis(b[2], [0.0, 0.0, 1.0])
+        }) && is_identity_axis(nat.meta.xhat, [1.0, 0.0, 0.0])
             && is_identity_axis(nat.meta.yhat, [0.0, 1.0, 0.0])
             && is_identity_axis(nat.meta.lhat, [0.0, 0.0, 1.0])
     });
