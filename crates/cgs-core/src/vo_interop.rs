@@ -2342,6 +2342,10 @@ pub struct SessionInstrumentState {
     pub snr: f64,
     #[serde(default = "default_vel_window")]
     pub vel_window_kms: f64,
+    /// Turbulent broadening [km/s]; absent in a bundle saved before it was stored, which leaves the
+    /// fingerprint of that bundle unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_turb_kms: Option<f64>,
     #[serde(default = "default_cloudy_model")]
     pub cloudy_model: String,
     #[serde(default = "default_true")]
@@ -2384,6 +2388,7 @@ impl Default for SessionInstrumentState {
             r_xray: default_rxray(),
             snr: default_snr(),
             vel_window_kms: default_vel_window(),
+            b_turb_kms: None,
             cloudy_model: default_cloudy_model(),
             show_intrinsic: true,
             show_noise: true,
@@ -2727,6 +2732,7 @@ pub fn validate_session_bundle(raw: &Value) -> SessionValidationReport {
                 .and_then(|s| s.get("velWindow"))
                 .and_then(Value::as_f64)
                 .unwrap_or(600.0),
+            b_turb_kms: sc.and_then(|s| s.get("bTurbKms")).and_then(Value::as_f64),
             cloudy_model: obj
                 .get("analysis")
                 .and_then(|a| a.get("cloudyModel"))
@@ -3528,6 +3534,29 @@ mod tests {
         };
         assert_eq!(model_of(serde_json::json!({ "cloudyModel": "c23-fg20" })), "c23-fg20");
         assert_eq!(model_of(serde_json::json!({})), "c17-fg11");
+    }
+
+    /// Both session formats keep a stored turbulence; a bundle without one hashes as it always did.
+    #[test]
+    fn session_keeps_the_turbulence_it_stored() {
+        let state = |instrument: Value| -> SessionStatePayload {
+            serde_json::from_value(serde_json::json!({
+                "scale": "CGM", "object_id": "o", "galaxy_label": "g", "suite": "s", "redshift": 0.0,
+                "active_field": "OVI", "render_mode": "absorption", "theme": "dark",
+                "layout_mode": "split", "active_tab": "spectra", "instrument": instrument
+            }))
+            .unwrap()
+        };
+        let b = serde_json::to_value(export_session_bundle(state(serde_json::json!({ "b_turb_kms": 5.0 })), "t")).unwrap();
+        assert_eq!(b["state"]["instrument"]["b_turb_kms"], 5.0);
+        let back = validate_session_bundle(&b);
+        assert!(back.integrity_verified);
+        assert_eq!(back.normalized_bundle.unwrap().state.instrument.b_turb_kms, Some(5.0));
+        let old = serde_json::to_value(export_session_bundle(state(serde_json::json!({})), "t")).unwrap();
+        assert!(old["state"]["instrument"].get("b_turb_kms").is_none());
+        let flat = serde_json::json!({ "schema": "cgs-session", "schemaVersion": 1, "scale": "CGM", "spectraControls": { "bTurbKms": 5 } });
+        let bundle = validate_session_bundle(&flat).normalized_bundle.expect("normalized bundle");
+        assert_eq!(bundle.state.instrument.b_turb_kms, Some(5.0));
     }
 
     #[test]

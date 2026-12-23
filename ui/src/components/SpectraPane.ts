@@ -241,6 +241,7 @@ import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
   effectiveUvLsf,
+  OFFLINE_TURB_REASON,
   rayLabels,
   scaleHasDisk,
   spectraControlRules,
@@ -3630,7 +3631,7 @@ export class SpectraPane {
       hostedMeta: this.activeHosted,
       detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
       state: st,
-      sourceLabel: spec.line ? lineProvenanceText(spec.line) : this.lastProvenance,
+      sourceLabel: spec.line ? lineProvenanceText(spec.line, spec.bTurbKms) : this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
       onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
@@ -6277,7 +6278,7 @@ export class SpectraPane {
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
           <span style="color:${sigColor};font-weight:600;">${safeFixed(m.nSigma, 1)}σ</span>
         </span>
-        ${spec.line ? `<span class="inspector-line-source" data-slot="line-source">${escapeHtml(lineProvenanceText(spec.line))}</span>` : ''}
+        ${spec.line ? `<span class="inspector-line-source" data-slot="line-source">${escapeHtml(lineProvenanceText(spec.line, spec.bTurbKms))}</span>` : ''}
         ${compsHtml}
         ${fitHtml}
       </div>
@@ -8027,7 +8028,7 @@ export class SpectraPane {
     gateControl(this.rEuvInput, rules.rEUV);
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
-    gateControl(this.bTurbInput, rules.bTurb);
+    gateControl(this.bTurbInput, this.lastSource === 'synthetic' ? OFFLINE_TURB_REASON : rules.bTurb);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8606,7 +8607,7 @@ export class SpectraPane {
         hostedMeta: this.activeHosted,
         detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
         state,
-        sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line) : this.lastProvenance,
+        sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line, refreshed.bTurbKms) : this.lastProvenance,
         provenanceCapsule: this.lastProvenanceCapsule,
         anomalies: this.lastAnomalies,
         onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),

@@ -8775,6 +8775,7 @@ export class IonZoomModal {
       'residual_o_minus_c',
       'residual_norm_sigma',
       'tau_model',
+      'b_turb_kms',
       ...compHeaders,
     ].join(',');
 
@@ -8799,6 +8800,7 @@ export class IonZoomModal {
           diff.toFixed(5),
           rNorm.toFixed(4),
           tau.toFixed(5),
+          spec.bTurbKms ?? '',
           ...compVals,
         ].join(','),
       );
@@ -8866,6 +8868,7 @@ export class IonZoomModal {
         redshift,
         resolving_power: finiteOr(this.activeR, 18000),
         snr: finiteOr(state.spectraControls.snr, 25),
+        b_turb_kms: spec.bTurbKms,
         vel_kms: spec.velocity,
         flux: fluxArr,
         error: errArr,

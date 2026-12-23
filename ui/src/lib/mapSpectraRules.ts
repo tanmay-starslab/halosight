@@ -126,6 +126,7 @@ export const LSF_GAUSSIAN_REASON = 'Settings use a Gaussian LSF';
 export const HOSTED_COS_REASON = 'Tabulated COS LSF applies to live casts only';
 export const NOISE_OFF_REASON = 'Noise layer off';
 export const LIBRARY_TURB_REASON = 'Library spectra have thermal widths only; applies to new rays';
+export const OFFLINE_TURB_REASON = 'The offline preview sets its own line widths';
 export const FRAME_REST_ONLY_REASON = 'Observed frame needs z_obs > 0';
 
 export interface SpectraFacts {

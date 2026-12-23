@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { exportSpectrumFile } from '../../api/client';
 import { buildHostedIonSpectra, lineCastKey, mapRustSpectraPayload, type DecodedTngs } from '../../api/coreClient';
 import { buildReproducibleScriptsForContext } from '../../components/ExportModal';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
@@ -50,6 +51,24 @@ describe('turbulent broadening', () => {
     const base = { scale: 'CGM', galaxyLabel: 'g', suite: 's', bKpc: 50, rVirKpc: 200, redshift: 0, activeTab: 'spectra' };
     assert.match(buildReproducibleScriptsForContext({ ...base, bTurbKms: 5 }, 'http://x').python, /b_turb_kms=5,/);
     assert.match(buildReproducibleScriptsForContext(base, 'http://x').cli, /"b_turb_kms":0/);
+  });
+
+  it('the FITS and ASCII request carries it', async () => {
+    const realFetch = globalThis.fetch;
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response('x');
+    }) as typeof fetch;
+    try {
+      const params = { format: 'fits' as const, object: 'o', ion: 'HI', lambda_rest_a: 1215.67, redshift: 0, resolving_power: 2e4, snr: 20, vel_kms: [0], flux: [1] };
+      await exportSpectrumFile({ ...params, b_turb_kms: 5 });
+      await exportSpectrumFile(params);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(bodies[0].b_turb_kms, 5);
+    assert.ok(!('b_turb_kms' in bodies[1]));
   });
 
   it('a library line narrower than a drawn pixel keeps its equivalent width, and says it is thermal', () => {

@@ -2,6 +2,7 @@ import { unitToKpcFactor } from '../api/coreClient';
 import {
   APP_VERSION,
   CATALOG_OBJECTS,
+  DEFAULT_B_TURB_KMS,
   EMISSION_LINE_MAP,
   ensureFullCatalogLoaded,
 } from '../data/catalog';
@@ -185,6 +186,8 @@ export async function handleImportSessionAction(
   }
 
   const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
+  // A session that stored no turbulence opens with the default, not with what is set now.
+  if (isPlainRecord(session.spectraControls)) safeSpectraControls.bTurbKms ??= DEFAULT_B_TURB_KMS;
   if (Object.keys(safeSpectraControls).length > 0) {
     store.updateSpectraControls(safeSpectraControls);
   }

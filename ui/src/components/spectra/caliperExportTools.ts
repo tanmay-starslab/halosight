@@ -168,7 +168,7 @@ export function buildSpectraLatexTable(
     },
     rows,
   );
-  const sources = list.flatMap((s) => (s.line ? [`% ${s.label}: ${lineProvenanceText(s.line)}`] : []));
+  const sources = list.flatMap((s) => (s.line ? [`% ${s.label}: ${lineProvenanceText(s.line, s.bTurbKms)}`] : []));
   const widths = [...new Set(list.map((s) => s.bTurbKms))].filter((b) => b !== undefined);
   const turb = widths.length > 0 ? [`% Turbulent broadening added to the thermal line widths: ${widths.join(', ')} km/s`] : [];
   return [table, ...turb, ...sources].join('\n');
@@ -285,7 +285,7 @@ export function exportSpectraCsvDownload(
     const bEff = Number.isFinite(m.bEff) ? m.bEff.toFixed(2) : '0.00';
     const vCen = Number.isFinite(m.vCen) ? m.vCen.toFixed(2) : '0.00';
     const wave = Number.isFinite(s.wavelengthA) ? s.wavelengthA.toFixed(3) : '0.000';
-    const source = s.line ? `"${lineProvenanceText(s.line).replace(/"/g, '""')}"` : '';
+    const source = s.line ? `"${lineProvenanceText(s.line, s.bTurbKms).replace(/"/g, '""')}"` : '';
     for (let i = 0; i < s.velocity.length; i++) {
       const v = Number.isFinite(s.velocity[i]) ? s.velocity[i].toFixed(2) : '0.00';
       const fInt = Number.isFinite(s.intrinsic[i]) ? s.intrinsic[i].toFixed(5) : '1.00000';
