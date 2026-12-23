@@ -2,10 +2,11 @@
  * The one update UI: a header pill (states below) with a small popover.
  * Scheduled checks are silent. Signed builds download in the background and offer Restart to update;
  * unsigned builds can only link the installer, and the UI never claims otherwise.
- * Skipped version and last-check time live in localStorage.
+ * After a version change it says "Updated to X" once. Its state lives in localStorage, beside the settings blob.
  */
 import { APP_VERSION } from '../data/catalog';
-import { setManualUpdateCheck } from './updateBus';
+import { renderSafeMarkdown } from './safeMarkdown';
+import { publishUpdateStatus, setManualUpdateCheck } from './updateBus';
 import {
   checkForUpdates,
   desktopUpdateCheckDetailed,
@@ -20,8 +21,14 @@ export const FIRST_CHECK_DELAY_MS = 25_000;
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const SKIPPED_KEY = 'cgs.update.skipped';
 export const LAST_CHECK_KEY = 'cgs.update.lastCheck';
-const NOTES_MAX_CHARS = 1200;
+/** 'off' stops the scheduled checks; anything else, or nothing, leaves them on. */
+export const AUTO_CHECK_KEY = 'cgs.update.auto';
+export const LAST_SEEN_KEY = 'cgs.update.lastSeenVersion';
+/** A heading, six highlights and the count line. */
+const NOTES_MAX_BLOCKS = 8;
 const RELEASES_URL = 'https://github.com/tanmay-starslab/halosight/releases';
+
+export const releaseNotesUrl = (version: string) => `${RELEASES_URL}/tag/v${version.replace(/^v/i, '')}`;
 
 export interface UpdateOffer {
   version: string;
@@ -33,6 +40,24 @@ export interface UpdateOffer {
 }
 
 type KV = Pick<Storage, 'getItem' | 'setItem'>;
+
+export function readUpdateKey(key: string): string | null {
+  try {
+    return defaultStore()?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** null removes the key. */
+export function writeUpdateKey(key: string, value: string | null): void {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // storage refused: the choice lasts for this session only
+  }
+}
 
 function defaultStore(): KV | null {
   try {
@@ -248,47 +273,6 @@ export function createUpdateScheduler(o: SchedulerOptions): { start(): void; sto
   };
 }
 
-/** Release notes as DOM nodes built from text only: headings, bullets, plain lines. */
-export function renderNotes(notes: string, maxLines = Infinity): HTMLElement {
-  const box = document.createElement('div');
-  box.className = 'cgs-update-notes';
-  const text = typeof notes === 'string' ? notes : '';
-  const limit = Number.isNaN(maxLines) ? Infinity : Math.max(0, maxLines);
-  const clean = (s: string) =>
-    s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
-  let rows = 0;
-  let cut = text.length > NOTES_MAX_CHARS;
-  for (const raw of text.slice(0, NOTES_MAX_CHARS).split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (rows >= limit) {
-      cut = true;
-      break;
-    }
-    rows++;
-    const row = document.createElement('div');
-    const head = /^#{1,6}\s+(.*)$/.exec(line);
-    const item = /^[-*+]\s+(.*)$/.exec(line);
-    if (head) {
-      row.className = 'cgs-update-notes-head';
-      row.textContent = clean(head[1]);
-    } else if (item) {
-      row.className = 'cgs-update-notes-item';
-      row.textContent = clean(item[1]);
-    } else {
-      row.textContent = clean(line);
-    }
-    box.append(row);
-  }
-  if (cut) {
-    const more = document.createElement('div');
-    more.className = 'cgs-update-notes-more';
-    more.textContent = '…';
-    box.append(more);
-  }
-  return box;
-}
-
 /** Percent 0..100 while the size is known, else null. */
 export function progressPercent(p: DesktopUpdateProgress): number | null {
   if (!p || typeof p !== 'object') return null;
@@ -309,6 +293,7 @@ export type UpdateView =
   | { s: 'idle' }
   | { s: 'checking' }
   | { s: 'current'; verified: boolean }
+  | { s: 'updated'; version: string; notes?: string }
   | { s: 'available'; offer: UpdateOffer; error?: string }
   | { s: 'downloading'; offer: UpdateOffer; pct: number | null }
   | { s: 'ready'; offer: UpdateOffer; restarting?: boolean; error?: string };
@@ -320,6 +305,8 @@ export interface UpdateDeps {
   isSkipped(version: string): boolean;
   skip(version: string): void;
   currentVersion: string;
+  /** Notes of a release that is already installed; empty when unknown. */
+  notesFor?(version: string): Promise<string>;
 }
 
 export function pillLabel(v: UpdateView): string {
@@ -328,6 +315,8 @@ export function pillLabel(v: UpdateView): string {
       return 'Checking';
     case 'current':
       return v.verified ? 'Up to date' : 'Could not check';
+    case 'updated':
+      return `Updated to ${v.version}`;
     case 'available':
       return 'Update available';
     case 'downloading':
@@ -342,7 +331,10 @@ export function pillLabel(v: UpdateView): string {
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface UpdateController {
-  check(manual: boolean): Promise<void>;
+  /** quiet: a manual check whose answer is shown elsewhere, so no popover opens. */
+  check(manual: boolean, quiet?: boolean): Promise<void>;
+  /** Shows "Updated to X" until it is dismissed. */
+  announceUpdated(): void;
   /** True while a check, download or restart is under way, or a finished download waits. */
   busy(): boolean;
   view(): UpdateView;
@@ -358,7 +350,6 @@ export function createUpdateController(
   const label = pill.querySelector<HTMLElement>('[data-slot="update-label"]') ?? pill;
   let view: UpdateView = { s: 'idle' };
   let pop: HTMLElement | null = null;
-  let manualShown = false;
   let disposed = false;
 
   const set = (v: UpdateView) => {
@@ -370,14 +361,15 @@ export function createUpdateController(
   const offerOf = () => ('offer' in view ? view.offer : null);
 
   function renderPill() {
-    // closePop() drops a manual "up to date" answer, so the pill is visible exactly when there is something to say.
-    pill.hidden = view.s === 'idle';
+    // The answer to a manual check lives in the popover (or in Settings), so without one the pill has nothing to say.
+    pill.hidden = view.s === 'idle' || (!pop && (view.s === 'checking' || view.s === 'current'));
     pill.dataset.state = view.s;
     label.textContent = pillLabel(view);
     pill.setAttribute('aria-expanded', String(Boolean(pop)));
     const o = offerOf();
     pill.setAttribute('data-tooltip', o ? `${pillLabel(view)}, HaloSight ${o.version}` : pillLabel(view) || 'Software update');
     pill.setAttribute('aria-label', pillLabel(view) || 'Software update');
+    publishUpdateStatus({ label: pillLabel(view), version: o?.version ?? null });
   }
 
   function place() {
@@ -404,6 +396,23 @@ export function createUpdateController(
     return b;
   }
 
+  function link(text: string, cls: string, tip: string, href: string) {
+    const a = document.createElement('a');
+    a.className = cls;
+    a.textContent = text;
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.setAttribute('data-tooltip', tip);
+    return a;
+  }
+  const notesLink = (version: string, cls = 'mini-pill-btn') =>
+    link('Release notes', cls, 'Opens the full notes in your browser', releaseNotesUrl(version));
+
+  /** The main action, never Skip. */
+  const focusMain = () => pop?.querySelector<HTMLElement>('.primary-btn')?.focus();
+  const focusIsFree = () => !document.activeElement || document.activeElement === document.body;
+
   function renderPop() {
     if (!pop) return;
     const hadFocus = pop.contains(document.activeElement);
@@ -418,15 +427,20 @@ export function createUpdateController(
           ? view.verified
             ? `HaloSight ${deps.currentVersion} is up to date`
             : 'Could not check for updates'
-          : `HaloSight ${o?.version ?? ''}`;
+          : view.s === 'updated'
+            ? `Updated to HaloSight ${view.version}`
+            : `HaloSight ${o?.version ?? ''}`;
     pop.append(title);
-    if (typeof o?.notes === 'string' && o.notes.trim()) pop.append(renderNotes(o.notes, 5));
+    const notes = view.s === 'updated' ? view.notes : o?.notes;
+    if (notes?.trim()) {
+      pop.append(renderSafeMarkdown(notes, { maxBlocks: NOTES_MAX_BLOCKS, classPrefix: 'cgs-update-notes' }).el);
+    }
 
     const line = document.createElement('div');
     line.className = 'cgs-update-line';
     line.setAttribute('data-slot', 'update-line');
     if (view.s === 'available' && view.error) line.textContent = view.error;
-    else if (view.s === 'available' && view.offer.kind === 'download') line.textContent = 'Automatic install is off for this build';
+    else if (view.s === 'available' && view.offer.kind === 'download') line.textContent = 'This build cannot install updates itself.';
     else if (view.s === 'downloading') line.textContent = pillLabel(view);
     else if (view.s === 'ready' && view.error) line.textContent = view.error;
     else if (view.s === 'ready' && view.restarting) line.textContent = 'Restarting';
@@ -438,6 +452,13 @@ export function createUpdateController(
     const recheck = () => void api.check(true);
     if (view.s === 'available') {
       const { offer } = view;
+      const href = httpsOr(offer.href, RELEASES_URL);
+      row.append(
+        offer.kind === 'install'
+          ? button('Retry', 'primary-btn', 'Download the update again', () => void startDownload(offer))
+          : link(offer.label, 'primary-btn', 'Opens in your browser', href),
+      );
+      if (offer.kind === 'install' || href !== releaseNotesUrl(offer.version)) row.append(notesLink(offer.version));
       row.append(
         button('Skip this version', 'mini-pill-btn', `Do not offer ${offer.version} again`, () => {
           try {
@@ -449,28 +470,22 @@ export function createUpdateController(
           closePop(false);
         }),
       );
-      if (offer.kind === 'install') {
-        row.append(button('Retry', 'primary-btn', 'Download the update again', () => void startDownload(offer)));
-      } else {
-        const a = document.createElement('a');
-        a.className = 'primary-btn';
-        a.textContent = offer.label;
-        a.href = httpsOr(offer.href, RELEASES_URL);
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.setAttribute('data-tooltip', 'Opens the installer download in your browser');
-        row.append(a);
-      }
     } else if (view.s === 'ready') {
-      row.append(button('Later', 'mini-pill-btn', 'Keep working, restart whenever you like', close, Boolean(view.restarting)));
-      const offer = view.offer;
-      row.append(button('Restart to update', 'primary-btn', 'Quit and reopen on the new version', () => void restart(offer), Boolean(view.restarting)));
+      const { offer } = view;
+      const locked = Boolean(view.restarting);
+      row.append(
+        button('Restart to update', 'primary-btn', 'Quit and reopen on the new version', () => void restart(offer), locked),
+        button('Later', 'mini-pill-btn', 'Keep working, restart whenever you like', close, locked),
+        notesLink(offer.version),
+      );
+    } else if (view.s === 'updated') {
+      row.append(notesLink(view.version, 'primary-btn'), button('Close', 'mini-pill-btn', 'Close', close));
     } else if (view.s === 'current') {
       row.append(button('Check again', 'mini-pill-btn', 'Look for updates again', recheck));
       row.append(button('Close', 'primary-btn', 'Close', close));
     }
     pop.append(row);
-    if (hadFocus) pop.querySelector<HTMLElement>('.primary-btn')?.focus();
+    if (hadFocus) focusMain();
     place();
   }
 
@@ -493,6 +508,8 @@ export function createUpdateController(
     pop.className = 'cgs-update-pop';
     pop.setAttribute('role', 'dialog');
     pop.setAttribute('aria-label', 'Software update');
+    // unifiedTooltip shows no tooltip from another control over this popover.
+    pop.setAttribute('data-tip-clear', '');
     host.append(pop);
     // Same rule as the app's other transient surfaces: window-level, registered after the app's own Escape handler.
     window.addEventListener('keydown', onKey);
@@ -500,7 +517,8 @@ export function createUpdateController(
     window.addEventListener('resize', place);
     renderPill();
     renderPop();
-    if (focus) pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
+    if (focus) focusMain();
+    if (view.s === 'updated' && view.notes === undefined) void loadNotes(view.version);
   }
 
   function closePop(restoreFocus: boolean) {
@@ -511,12 +529,21 @@ export function createUpdateController(
     window.removeEventListener('keydown', onKey);
     document.removeEventListener('pointerdown', onPointer, true);
     window.removeEventListener('resize', place);
-    if (manualShown && (view.s === 'current' || view.s === 'checking')) {
-      manualShown = false;
-      if (view.s === 'current') view = { s: 'idle' };
-    }
+    if (view.s === 'current' || view.s === 'updated') view = { s: 'idle' };
     renderPill();
     if (restoreFocus && inside && !pill.hidden) pill.focus();
+  }
+
+  /** Fetched when the popover opens, so nothing is requested unless the user asks. */
+  async function loadNotes(version: string) {
+    set({ s: 'updated', version, notes: '' });
+    let notes = '';
+    try {
+      notes = (await deps.notesFor?.(version)) ?? '';
+    } catch (err) {
+      console.debug('release notes lookup failed', err);
+    }
+    if (notes && view.s === 'updated') set({ s: 'updated', version, notes });
   }
 
   async function startDownload(offer: UpdateOffer) {
@@ -551,17 +578,17 @@ export function createUpdateController(
   const api: UpdateController = {
     busy: () => view.s === 'checking' || view.s === 'downloading' || view.s === 'ready',
     view: () => view,
-    async check(manual) {
+    announceUpdated: () => set({ s: 'updated', version: deps.currentVersion }),
+    async check(manual, quiet = false) {
       if (disposed) return;
-      if (api.busy() && view.s !== 'checking') {
-        if (manual) openPop(true);
+      const show = manual && !quiet;
+      if (api.busy()) {
+        if (show) openPop(view.s !== 'checking');
         return;
       }
-      if (view.s === 'checking') return;
       if (manual) {
-        manualShown = true;
         set({ s: 'checking' });
-        openPop(false);
+        if (show) openPop(false);
       }
       let res: ReleaseCheck;
       try {
@@ -603,10 +630,8 @@ export function createUpdateController(
       if (!res.offer) {
         if (manual) {
           set({ s: 'current', verified: res.verified });
-          if (pop && (!document.activeElement || document.activeElement === document.body)) {
-            pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
-          }
-        } else if (res.verified) {
+          if (focusIsFree()) focusMain();
+        } else if (res.verified && view.s !== 'updated') {
           set({ s: 'idle' });
         }
         return;
@@ -621,20 +646,19 @@ export function createUpdateController(
         }
       }
       if (skipped) {
-        set({ s: 'idle' });
+        if (view.s !== 'updated') set({ s: 'idle' });
         return;
       }
       set({ s: 'available', offer: res.offer });
       if (res.offer.kind === 'install') void startDownload(res.offer);
       // A manual check opened the popover with no focus yet: hand it over unless the user is typing elsewhere.
-      if (manual && pop && (!document.activeElement || document.activeElement === document.body)) {
-        pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
-      }
+      if (manual && focusIsFree()) focusMain();
     },
     dispose() {
       if (disposed) return;
       closePop(false);
       disposed = true;
+      publishUpdateStatus({ label: '', version: null });
       pill.removeEventListener('click', onPillClick);
     },
   };
@@ -652,7 +676,24 @@ export function realDeps(): UpdateDeps {
     isSkipped: (v) => isSkipped(v),
     skip: (v) => setSkipped(v),
     currentVersion: APP_VERSION,
+    notesFor: async (v) => {
+      const res = await checkForUpdates();
+      return res.latest_version === v ? res.notes : '';
+    },
   };
+}
+
+/** Compares the numeric part only; false when either side is not a version. */
+function isNewerVersion(a: string, b: string | null): boolean {
+  const parts = (v: unknown) => normalizeVersion(v)?.replace(/^v/, '').split(/[-+]/)[0].split('.').map(Number);
+  const x = parts(a);
+  const y = parts(b);
+  if (!x || !y) return false;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return d > 0;
+  }
+  return false;
 }
 
 /** Mounts the pill controller. Scheduled checks run in the desktop main window only. Returns a disposer. */
@@ -662,26 +703,33 @@ export function startAutoUpdate(
       ? document.querySelector<HTMLElement>('[data-slot="update-pill"]')
       : null,
   deps: UpdateDeps = realDeps(),
+  firstDelayMs?: number,
 ): () => void {
   if (!pill) return () => {};
-  const ctl = createUpdateController(pill, deps);
-  setManualUpdateCheck(() => void ctl.check(true));
+  const ctl = createUpdateController(pill, {
+    ...deps,
+    check: async () => {
+      const res = await deps.check();
+      if (res?.verified) writeUpdateKey(LAST_CHECK_KEY, String(Date.now()));
+      return res;
+    },
+  });
+  setManualUpdateCheck((quiet) => void ctl.check(true, quiet));
   const scheduled =
     isTauriRuntime() &&
     typeof document !== 'undefined' &&
     document.documentElement?.dataset?.popout !== 'true';
   const sched = createUpdateScheduler({
-    busy: () => ctl.busy(),
-    run: async () => {
-      await ctl.check(false);
-      try {
-        localStorage.setItem(LAST_CHECK_KEY, String(Date.now()));
-      } catch {
-        // ignore
-      }
-    },
+    firstDelayMs,
+    busy: () => ctl.busy() || readUpdateKey(AUTO_CHECK_KEY) === 'off',
+    run: () => ctl.check(false),
   });
-  if (scheduled) sched.start();
+  if (scheduled) {
+    const seen = readUpdateKey(LAST_SEEN_KEY);
+    writeUpdateKey(LAST_SEEN_KEY, deps.currentVersion);
+    if (isNewerVersion(deps.currentVersion, seen)) ctl.announceUpdated();
+    sched.start();
+  }
   let stopped = false;
   return () => {
     if (stopped) return;
