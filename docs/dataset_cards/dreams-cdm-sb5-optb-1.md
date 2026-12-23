@@ -32,9 +32,6 @@ Per galaxy, in `box_NNNN/`:
 
 
 
-`galaxy.json` and the `library/*.json` files inside the spectra bundle contain absolute paths of the computing cluster where the
-products were made. They point to nothing public.
-
 ## Data terms
 
 These are derived products. HaloSight's MIT licence covers its code only; the data keep whatever terms the DREAMS project sets.

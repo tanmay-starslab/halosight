@@ -32,9 +32,6 @@ Per galaxy, in `box_NNNN/`:
 
 Hosted layout for the HaloSight CGM tab, in `dreams_cdm_sb5_box_NNNN/` (7 galaxies so far): `catalog.json`, `components.json`, `galaxy.json` and `s/*.bin` are the members of `spectra_bundle.tar.zst`, byte for byte; `viz/manifest_v2.json` and `viz/gas/L0/*.u8.gz` are the six 256^3 cubes of `volume.cgspack` with the same values, re-ordered and gzip-compressed. One zoom level only, no stellar light cubes and no gas-cell bundle (`gas.cgs1`): those need the original snapshots.
 
-`galaxy.json` and the `library/*.json` files inside the spectra bundle contain absolute paths of the computing cluster where the
-products were made. They point to nothing public.
-
 ## Data terms
 
 These are derived products. HaloSight's MIT licence covers its code only; the data keep whatever terms the DREAMS project sets.
