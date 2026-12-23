@@ -17,7 +17,7 @@ const SATURATED_FLUX: f64 = 0.1;
 /// The same for a line with no weaker line to test it with (tau_a = 1, where unresolved structure
 /// starts to matter).
 const UNTESTED_FLUX: f64 = 0.37;
-/// The weakest line whose equivalent width is this many sigma is the one that tests the fit.
+/// A weaker line counts as detected when its equivalent width is this many sigma.
 const WEAK_DETECTED_SIGMA: f64 = 5.0;
 /// Share of its thin-line equivalent width a weaker line must keep for it to fix the column.
 const LINEAR_SHARE: f64 = 0.7;
@@ -163,7 +163,8 @@ fn core_flux(t: &TransitionSpectrumInput) -> (f64, f64) {
 }
 
 /// Judge the summed column of `components` (`(v [km/s], log N, b [km/s])`), fitted to `line`, from
-/// that line and from the first detected one of `weaker`: lines of the same ion, weakest first.
+/// that line and from `weaker`: lines of the same ion, weakest first. One that contradicts the fit
+/// settles it; else the weakest detected one decides whether the column is fixed.
 pub fn check_column(
     line: &TransitionSpectrumInput,
     components: &[(f64, f64, f64)],
@@ -235,43 +236,38 @@ pub fn check_column(
 
     let own = Sums::over(line, |i| model[i] < 0.99);
     let mut limit = own.n_aod;
-    let mut confirmed = false;
-    // where the fitted line absorbs, on the pixels of another line
-    let sums_of = |w: &TransitionSpectrumInput| {
-        let span = model_on(line, &w.vel_kms);
-        let seen = Sums::over(w, |i| span[i] < 0.99);
-        (seen.ew > WEAK_DETECTED_SIGMA * seen.ew_err, seen, span)
-    };
-    let mut test = None;
+    let (mut tested, mut detected, mut confirmed) = (false, false, false);
     for w in weaker.into_iter().take_while(|_| !damped) {
-        let (detected, seen, span) = sums_of(&w);
-        test = Some((w, detected, seen, span));
-        if detected {
-            break;
-        }
-    }
-    let tested = test.is_some();
-    if let Some((w, detected, seen, span)) = test {
-        let name = w.label.clone().or_else(|| w.line_id.clone()).unwrap_or_else(|| "The weaker line".into());
-        let expect = model_on(&w, &w.vel_kms);
+        // where the fitted line absorbs, on the pixels of this one
+        let (span, expect) = (model_on(line, &w.vel_kms), model_on(&w, &w.vel_kms));
+        let seen = Sums::over(&w, |i| span[i] < 0.99);
         let predicted: f64 =
             usable(&w).into_iter().filter(|&i| span[i] < 0.99).map(|i| 1.0 - expect[i]).sum::<f64>() * pixel_kms(&w);
         // the prediction carries the noise of the fitted line
         let err = seen.ew_err.hypot(own.ew_err * predicted / own.ew.max(own.ew_err));
-        let thin = n_fit * w.f_osc.unwrap_or(f_osc) * w.lambda_rest_a.unwrap_or(lambda) / AOD_CONST;
+        let name = w.label.clone().or_else(|| w.line_id.clone()).unwrap_or_else(|| "A weaker line".into());
+        tested = true;
         if (seen.ew - predicted).abs() > 3.0 * err {
             reasons.push(if seen.ew > predicted {
                 format!("{name} is stronger than this fit predicts: hidden saturation.")
             } else {
                 format!("{name} is weaker than this fit predicts: the fitted column is too high.")
             });
-        } else {
-            confirmed = detected && predicted > LINEAR_SHARE * thin;
+            out.weaker_line = Some(w.line_id.clone().unwrap_or(name));
+            limit = limit.max(if seen.ew > WEAK_DETECTED_SIGMA * seen.ew_err { seen.n_aod } else { 0.0 });
+            confirmed = false;
+            break;
         }
-        if detected {
+        // the weakest line that is detected fixes the column if it is thin; the stronger ones must agree
+        if seen.ew > WEAK_DETECTED_SIGMA * seen.ew_err {
+            if !detected {
+                detected = true;
+                let thin = n_fit * w.f_osc.unwrap_or(f_osc) * w.lambda_rest_a.unwrap_or(lambda) / AOD_CONST;
+                confirmed = predicted > LINEAR_SHARE * thin;
+                out.weaker_line = Some(w.line_id.clone().unwrap_or(name));
+            }
             limit = limit.max(seen.n_aod);
         }
-        out.weaker_line = Some(w.line_id.clone().unwrap_or(name));
     }
     if !confirmed && !damped {
         let (core, core_err) = core_flux(line);
