@@ -250,6 +250,18 @@ fn halo_cell_range(fof: bool, halo: Option<&HaloCells>) -> Result<([usize; 2], S
     Ok((cells.range, format!("{name} {id}{}", if cells.complete { "" } else { ", partly loaded" })))
 }
 
+fn cell_set_unavailable(fof: bool, why: &str) -> Box<Response> {
+    let (id, name) = if fof { ("fof", "FoF halo") } else { ("subhalo", "subhalo") };
+    err_json(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        serde_json::json!({
+            "error": format!("The {name} cell set is {why}"),
+            "code": "cell_set_unavailable",
+            "detail": { "requested": id, "available": ["all"] },
+        }),
+    )
+}
+
 /// Smoothing presets: the factor on each cell's support `max(2 r_cell, hsml)`. temet's gas default
 /// is 2.5 cell radii, which is `hsml_fac` 1.25 here.
 const HSML_PRESETS: [(&str, f64); 2] = [("halosight", 1.0), ("temet", 1.25)];
@@ -551,6 +563,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     let mut bundle: Option<crate::maps_hosted::Bundle> = None;
     let mut hosted_plan: Option<HostedPlan> = None;
     // a bricked pack stands in for a bundle that is too large (or that has no single file)
+    // before any download
+    if let Some(fof) = halo_set {
+        if sel.is_some() {
+            return Err(cell_set_unavailable(fof, NO_HALO_CELLS_HOSTED));
+        }
+        if particle != ParticleType::Gas {
+            return Err(cell_set_unavailable(fof, NO_HALO_CELLS_STARS));
+        }
+    }
     let mut bricked: Option<crate::maps_hosted::bricked::PackRef> = None;
     let mut loaded = match &sel {
         None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
@@ -621,24 +642,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     let mut cell_set_label =
         if sel.is_some() && particle == ParticleType::Gas { "All gas within 400 kpc" } else { "All loaded cells" }.to_string();
     if let Some(fof) = halo_set {
-        let picked = if sel.is_some() {
-            Err(NO_HALO_CELLS_HOSTED)
-        } else if particle != ParticleType::Gas {
-            Err(NO_HALO_CELLS_STARS)
-        } else {
-            halo_cell_range(fof, state.halo_cells_of(&loaded).as_ref())
-        };
-        let (range, label) = picked.map_err(|why| {
-            let set = if fof { "FoF halo" } else { "subhalo" };
-            err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                serde_json::json!({
-                    "error": format!("The {set} cell set is {why}"),
-                    "code": "cell_set_unavailable",
-                    "detail": { "requested": if fof { "fof" } else { "subhalo" }, "available": ["all"] },
-                }),
-            )
-        })?;
+        let (range, label) =
+            halo_cell_range(fof, state.halo_cells_of(&loaded).as_ref()).map_err(|why| cell_set_unavailable(fof, why))?;
         cell_range = Some(range);
         cell_set_label = label;
     }
