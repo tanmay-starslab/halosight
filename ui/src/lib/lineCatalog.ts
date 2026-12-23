@@ -146,6 +146,7 @@ export function findCatalogLine(idOrLabel: string, wavelengthA?: number): Catalo
 const NOTE_TEXT: Record<string, string> = {
   density_follows_hi_source: 'H I density of the ray',
   no_dust_depletion: 'no dust depletion',
+  strongly_depleted: 'real gas columns can be much lower',
   below_grid_T: 'some gas is colder than the ion table',
   gamma_lower_limit: 'damping constant is a lower limit',
   multiplet_mean: 'multiplet mean',

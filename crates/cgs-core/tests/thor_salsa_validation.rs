@@ -1055,3 +1055,23 @@ fn test_scale_sightline_length_defaults() {
         assert_eq!(got, want, "{preset:?} R={r_kpc} box={box_kpc}");
     }
 }
+
+/// Ca II K and H carry one oscillator strength everywhere: Verner et al. (1996), 0.650 and 0.322.
+/// Trapped-ion matrix elements give 0.654 (Meir et al., arXiv 1909.10516, 4.115 e a0) and 0.320
+/// (Hettrich et al. 2015, arXiv 1505.02574, 2.8928 e a0): f = 303.756 D^2 / (g lambda[A]), g = 2.
+#[test]
+fn ca_ii_h_and_k_have_one_cited_oscillator_strength() {
+    for (list_id, fit_id, lt_id, f, d_measured) in [
+        ("CaII_3934", "CaII_3935", "CaII 3934", 0.650, 4.115_f64),
+        ("CaII_3969", "CaII_3970", "CaII 3969", 0.322, 2.8928),
+    ] {
+        let line = cgs_core::line_catalog::find_line(list_id).unwrap();
+        assert_eq!((line.f_osc, line.source), (f, cgs_core::line_catalog::LineSource::Verner1996));
+        assert_eq!(SALSA_LINES.iter().find(|l| l.line_name == list_id).unwrap().f_osc, f);
+        assert_eq!(lookup_line(fit_id).unwrap().f_osc, f);
+        let lt = atomic_line_catalog().into_iter().find(|l| l.id == lt_id).unwrap();
+        assert_eq!((lt.f_osc, lt.source.as_str()), (f, "Verner1996"));
+        let measured = 303.756 * d_measured * d_measured / (2.0 * line.lambda_a);
+        assert!((f / measured - 1.0).abs() < 0.01, "{list_id}: {f} against {measured}");
+    }
+}

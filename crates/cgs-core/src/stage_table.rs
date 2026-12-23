@@ -33,9 +33,12 @@
 //!   for Cl, 13 for Zn) and uses a mean over elements at the same charge
 //!   (`ion_recomb_Badnell.cpp`, source `mean`; for five stages of Fe that mean plus Arnaud &
 //!   Raymond 1992, source `mean+`), so those fractions are less certain.
-//! - Ni II in warm collisional gas is uncertain: at log nH = 1, log T = 4.5, z = 0, solar, log f
-//!   is -0.33 here and -2.48 in Trident's HM2012 table. The cause is not known; it is not the
-//!   mean rate above (switched off at 10^0.2 solar, log f changes by 0.03).
+//! - Ni II is not used for lines. Where hydrogen is partly neutral its balance is set by one
+//!   estimated rate, Ni III + H -> Ni II + H+ (Kingdon & Ferland 1996, with no reverse rate in
+//!   CLOUDY): a factor of 3 in it moves columns by up to 0.56 dex. At log nH = 1, log T = 4.5,
+//!   z = 0, solar, log f is -0.33 here, -0.98 without charge exchange and -0.97 in CHIANTI
+//!   (no charge exchange). Trident's -2.48 is the far side of a 100 pc slab, not a thin cell:
+//!   the same deck 100 pc deep gives -2.50 (`scripts/trace_ni2_ion_balance.py`).
 //! - A fraction at or below 1e-12 is stored as zero, and one u8 step is 0.047 dex.
 //! - The limits of the 16-ion table apply unchanged: linear interpolation between five
 //!   redshift nodes, and gas colder than 1e3 K evaluated at the grid edge

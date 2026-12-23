@@ -1,0 +1,24 @@
+# Solar number ratios log10(n_X / n_H): the present-day photosphere, not meteorites and not protosolar.
+# Written by scripts/build_solar_abundances.py; do not edit by hand.
+# cloudy_n_x_n_h: CLOUDY c23.01 data/abundances/solar_GASS10.abn (sha256 f1125b218a81783a7f2c23eb17d210035f0e4fd82bae1f1c5deca00e66907504)
+# photosphere, meteorites: Asplund et al. 2009, ARA&A 47, 481, Table 1, 12 + log10(n_X / n_H), arXiv 0909.0948
+#   sun.tex (sha256 286f0eea14ff7f88e77eee31c38ac7972c5821da2106ee258513edee9da040ed); indirect: no photospheric line, from other evidence.
+element	log_abundance	cloudy_n_x_n_h	photosphere_dex	photosphere_err	kind	meteorites_dex	meteorites_err	citation
+C	-3.57	2.69E-04	8.43	0.05	photosphere	7.39	0.04	Grevesse et al. 2010, Ap&SS 328, 179
+N	-4.17	6.76E-05	7.83	0.05	photosphere	6.26	0.06	Grevesse et al. 2010, Ap&SS 328, 179
+O	-3.31	4.90E-04	8.69	0.05	photosphere	8.40	0.04	Grevesse et al. 2010, Ap&SS 328, 179
+Ne	-4.07	8.51E-05	7.93	0.10	indirect	-1.12		Grevesse et al. 2010, Ap&SS 328, 179
+Na	-5.76	1.74E-06	6.24	0.04	photosphere	6.27	0.02	Grevesse et al. 2010, Ap&SS 328, 179
+Mg	-4.40	3.98E-05	7.60	0.04	photosphere	7.53	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Al	-5.55	2.82E-06	6.45	0.03	photosphere	6.43	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Si	-4.49	3.24E-05	7.51	0.03	photosphere	7.51	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+P	-6.59	2.57E-07	5.41	0.03	photosphere	5.43	0.04	Grevesse et al. 2010, Ap&SS 328, 179
+S	-4.88	1.32E-05	7.12	0.03	photosphere	7.15	0.02	Grevesse et al. 2010, Ap&SS 328, 179
+Ar	-5.60	2.51E-06	6.40	0.13	indirect	-0.50		Grevesse et al. 2010, Ap&SS 328, 179
+Ca	-5.66	2.19E-06	6.34	0.04	photosphere	6.29	0.02	Grevesse et al. 2010, Ap&SS 328, 179
+Ti	-7.05	8.91E-08	4.95	0.05	photosphere	4.91	0.03	Grevesse et al. 2010, Ap&SS 328, 179
+Cr	-6.36	4.37E-07	5.64	0.04	photosphere	5.64	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Mn	-6.57	2.69E-07	5.43	0.05	photosphere	5.48	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Fe	-4.50	3.16E-05	7.50	0.04	photosphere	7.45	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Ni	-5.78	1.66E-06	6.22	0.04	photosphere	6.20	0.01	Grevesse et al. 2010, Ap&SS 328, 179
+Zn	-7.44	3.63E-08	4.56	0.05	photosphere	4.63	0.04	Grevesse et al. 2010, Ap&SS 328, 179

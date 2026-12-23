@@ -1,0 +1,649 @@
+{
+ "node": {
+  "redshift": 0.0,
+  "log_nh": 1.0,
+  "log_z": 0.0,
+  "log_t": 4.5
+ },
+ "log_fractions": {
+  "c23.01": {
+   "H I": -2.559,
+   "Mg II": -2.199,
+   "Al II": -0.128,
+   "Ca II": -2.595,
+   "Ti II": -1.978,
+   "Cr II": -2.742,
+   "Mn II": -1.876,
+   "Fe II": -2.169,
+   "Ni I": -4.494,
+   "Ni II": -0.344,
+   "Ni III": -0.262,
+   "Ni IV": -3.379,
+   "Zn II": -0.949
+  },
+  "c23.01, no charge exchange": {
+   "H I": -2.562,
+   "Mg II": -2.199,
+   "Al II": -0.128,
+   "Ca II": -2.595,
+   "Ti II": -1.986,
+   "Cr II": -1.256,
+   "Mn II": -1.493,
+   "Fe II": -1.488,
+   "Ni I": -4.911,
+   "Ni II": -0.985,
+   "Ni III": -0.049,
+   "Ni IV": -2.437,
+   "Zn II": -0.949
+  },
+  "c23.01, 1 pc slab": {
+   "H I": -2.917,
+   "Mg II": -2.204,
+   "Al II": -0.129,
+   "Ca II": -2.625,
+   "Ti II": -2.008,
+   "Cr II": -2.895,
+   "Mn II": -1.925,
+   "Fe II": -2.339,
+   "Ni I": -4.831,
+   "Ni II": -0.678,
+   "Ni III": -0.103,
+   "Ni IV": -2.715,
+   "Zn II": -0.953
+  },
+  "c23.01, 10 pc slab": {
+   "H I": -3.806,
+   "Mg II": -2.276,
+   "Al II": -0.145,
+   "Ca II": -2.913,
+   "Ti II": -2.31,
+   "Cr II": -3.098,
+   "Mn II": -2.068,
+   "Fe II": -2.531,
+   "Ni I": -5.768,
+   "Ni II": -1.596,
+   "Ni III": -0.014,
+   "Ni IV": -2.249,
+   "Zn II": -0.978
+  },
+  "c23.01, 100 pc slab": {
+   "H I": -4.689,
+   "Mg II": -2.576,
+   "Al II": -0.25,
+   "Ca II": -3.515,
+   "Ti II": -2.902,
+   "Cr II": -3.378,
+   "Mn II": -2.489,
+   "Fe II": -2.703,
+   "Ni I": -6.773,
+   "Ni II": -2.504,
+   "Ni III": -0.004,
+   "Ni IV": -2.189,
+   "Zn II": -1.136
+  },
+  "CHIANTI ioneq, collisional": {
+   "H I": -2.571,
+   "Mg II": -2.14,
+   "Al II": -0.134,
+   "Ca II": -2.423,
+   "Ti II": -1.128,
+   "Cr II": -0.536,
+   "Mn II": -1.27,
+   "Fe II": -1.353,
+   "Ni I": -4.363,
+   "Ni II": -0.97,
+   "Ni III": -0.072,
+   "Ni IV": -1.345,
+   "Zn II": -0.207
+  },
+  "Mazzotta et al. 1998, collisional": {
+   "Ni I": -4.626,
+   "Ni II": -1.855,
+   "Ni III": -0.035,
+   "Ni IV": -1.198
+  },
+  "Trident hm2012_ss_hr": {
+   "H I": -4.46,
+   "Mg II": -2.593,
+   "Al II": -0.202,
+   "Ca II": -3.364,
+   "Ti II": -2.86,
+   "Cr II": -3.393,
+   "Mn II": -2.288,
+   "Fe II": -2.665,
+   "Ni I": -6.745,
+   "Ni II": -2.481,
+   "Ni III": -0.004,
+   "Ni IV": -2.198,
+   "Zn II": -1.136
+  },
+  "shipped table": {
+   "H I": -2.541,
+   "Mg II": -2.212,
+   "Al II": -0.141,
+   "Ca II": -2.588,
+   "Ti II": -1.976,
+   "Cr II": -2.729,
+   "Mn II": -1.882,
+   "Fe II": -2.165,
+   "Ni I": -4.482,
+   "Ni II": -0.329,
+   "Ni III": -0.282,
+   "Ni IV": -3.388,
+   "Zn II": -0.941
+  }
+ },
+ "rate_factor": 3.0,
+ "max_shift_dex": 0.3,
+ "largest_shift_dex": {
+  "Fe II": 0.061,
+  "Na I": 0.095,
+  "Na IX": 0.0,
+  "Al I": 0.034,
+  "Al II": 0.034,
+  "Al III": 0.046,
+  "P IV": 0.014,
+  "P V": 0.047,
+  "Ar I": 0.019,
+  "Ar II": 0.017,
+  "Ar VII": 0.0,
+  "Ca II": 0.032,
+  "Ca X": 0.0,
+  "Ti II": 0.062,
+  "Ti III": 0.054,
+  "Cr I": 0.111,
+  "Cr II": 0.118,
+  "Cr III": 0.15,
+  "Mn II": 0.061,
+  "Ni II": 0.56,
+  "Zn I": 0.02,
+  "Zn II": 0.019
+ },
+ "rays": {
+  "20.0": {
+   "cells": 206,
+   "cells_total": 227,
+   "logN": {
+    "Fe II": {
+     "table": 16.413,
+     "direct": 16.416,
+     "no_charge_exchange": 16.313,
+     "rates_times_3": 16.416,
+     "rates_over_3": 16.415
+    },
+    "Na I": {
+     "table": 13.113,
+     "direct": 13.098,
+     "no_charge_exchange": 13.132,
+     "rates_times_3": 13.1,
+     "rates_over_3": 13.096
+    },
+    "Na IX": {
+     "table": 12.777,
+     "direct": 12.794,
+     "no_charge_exchange": 12.794,
+     "rates_times_3": 12.794,
+     "rates_over_3": 12.794
+    },
+    "Al I": {
+     "table": 11.802,
+     "direct": 11.801,
+     "no_charge_exchange": 11.888,
+     "rates_times_3": 11.809,
+     "rates_over_3": 11.796
+    },
+    "Al II": {
+     "table": 15.352,
+     "direct": 15.354,
+     "no_charge_exchange": 15.346,
+     "rates_times_3": 15.362,
+     "rates_over_3": 15.35
+    },
+    "Al III": {
+     "table": 13.972,
+     "direct": 13.984,
+     "no_charge_exchange": 14.01,
+     "rates_times_3": 13.938,
+     "rates_over_3": 14.002
+    },
+    "P IV": {
+     "table": 12.547,
+     "direct": 12.578,
+     "no_charge_exchange": 12.689,
+     "rates_times_3": 12.568,
+     "rates_over_3": 12.591
+    },
+    "P V": {
+     "table": 11.398,
+     "direct": 11.404,
+     "no_charge_exchange": 11.742,
+     "rates_times_3": 11.402,
+     "rates_over_3": 11.409
+    },
+    "Ar I": {
+     "table": 15.104,
+     "direct": 15.097,
+     "no_charge_exchange": 15.098,
+     "rates_times_3": 15.097,
+     "rates_over_3": 15.097
+    },
+    "Ar II": {
+     "table": 14.771,
+     "direct": 14.776,
+     "no_charge_exchange": 14.826,
+     "rates_times_3": 14.777,
+     "rates_over_3": 14.776
+    },
+    "Ar VII": {
+     "table": 12.39,
+     "direct": 12.393,
+     "no_charge_exchange": 12.392,
+     "rates_times_3": 12.393,
+     "rates_over_3": 12.393
+    },
+    "Ca II": {
+     "table": 14.831,
+     "direct": 14.84,
+     "no_charge_exchange": 14.834,
+     "rates_times_3": 14.84,
+     "rates_over_3": 14.839
+    },
+    "Ca X": {
+     "table": 12.709,
+     "direct": 12.722,
+     "no_charge_exchange": 12.722,
+     "rates_times_3": 12.722,
+     "rates_over_3": 12.722
+    },
+    "Ti II": {
+     "table": 13.847,
+     "direct": 13.849,
+     "no_charge_exchange": 13.836,
+     "rates_times_3": 13.849,
+     "rates_over_3": 13.848
+    },
+    "Ti III": {
+     "table": 12.971,
+     "direct": 12.958,
+     "no_charge_exchange": 12.929,
+     "rates_times_3": 12.959,
+     "rates_over_3": 12.954
+    },
+    "Cr I": {
+     "table": 11.329,
+     "direct": 11.339,
+     "no_charge_exchange": 11.318,
+     "rates_times_3": 11.339,
+     "rates_over_3": 11.339
+    },
+    "Cr II": {
+     "table": 14.506,
+     "direct": 14.513,
+     "no_charge_exchange": 14.503,
+     "rates_times_3": 14.513,
+     "rates_over_3": 14.513
+    },
+    "Cr III": {
+     "table": 13.819,
+     "direct": 13.813,
+     "no_charge_exchange": 13.794,
+     "rates_times_3": 13.815,
+     "rates_over_3": 13.812
+    },
+    "Mn II": {
+     "table": 14.325,
+     "direct": 14.333,
+     "no_charge_exchange": 14.277,
+     "rates_times_3": 14.334,
+     "rates_over_3": 14.332
+    },
+    "Ni II": {
+     "table": 15.171,
+     "direct": 15.171,
+     "no_charge_exchange": 15.013,
+     "rates_times_3": 15.172,
+     "rates_over_3": 15.169
+    },
+    "Zn I": {
+     "table": 11.563,
+     "direct": 11.562,
+     "no_charge_exchange": 11.534,
+     "rates_times_3": 11.582,
+     "rates_over_3": 11.55
+    },
+    "Zn II": {
+     "table": 13.337,
+     "direct": 13.334,
+     "no_charge_exchange": 13.31,
+     "rates_times_3": 13.353,
+     "rates_over_3": 13.322
+    }
+   }
+  },
+  "100.0": {
+   "cells": 163,
+   "cells_total": 176,
+   "logN": {
+    "Fe II": {
+     "table": 12.998,
+     "direct": 13.015,
+     "no_charge_exchange": 12.511,
+     "rates_times_3": 13.037,
+     "rates_over_3": 12.96
+    },
+    "Na I": {
+     "table": 8.065,
+     "direct": 8.068,
+     "no_charge_exchange": 8.026,
+     "rates_times_3": 8.07,
+     "rates_over_3": 8.064
+    },
+    "Na IX": {
+     "table": 12.377,
+     "direct": 12.399,
+     "no_charge_exchange": 12.398,
+     "rates_times_3": 12.399,
+     "rates_over_3": 12.399
+    },
+    "Al I": {
+     "table": 8.884,
+     "direct": 8.902,
+     "no_charge_exchange": 8.909,
+     "rates_times_3": 8.915,
+     "rates_over_3": 8.894
+    },
+    "Al II": {
+     "table": 12.519,
+     "direct": 12.52,
+     "no_charge_exchange": 12.508,
+     "rates_times_3": 12.527,
+     "rates_over_3": 12.516
+    },
+    "Al III": {
+     "table": 11.925,
+     "direct": 11.948,
+     "no_charge_exchange": 11.929,
+     "rates_times_3": 11.965,
+     "rates_over_3": 11.939
+    },
+    "P IV": {
+     "table": 11.216,
+     "direct": 11.224,
+     "no_charge_exchange": 11.21,
+     "rates_times_3": 11.221,
+     "rates_over_3": 11.225
+    },
+    "P V": {
+     "table": 10.614,
+     "direct": 10.63,
+     "no_charge_exchange": 10.651,
+     "rates_times_3": 10.622,
+     "rates_over_3": 10.638
+    },
+    "Ar I": {
+     "table": 9.503,
+     "direct": 9.491,
+     "no_charge_exchange": 9.546,
+     "rates_times_3": 9.492,
+     "rates_over_3": 9.488
+    },
+    "Ar II": {
+     "table": 11.724,
+     "direct": 11.734,
+     "no_charge_exchange": 11.778,
+     "rates_times_3": 11.738,
+     "rates_over_3": 11.731
+    },
+    "Ar VII": {
+     "table": 11.928,
+     "direct": 11.969,
+     "no_charge_exchange": 11.968,
+     "rates_times_3": 11.969,
+     "rates_over_3": 11.969
+    },
+    "Ca II": {
+     "table": 11.488,
+     "direct": 11.488,
+     "no_charge_exchange": 11.467,
+     "rates_times_3": 11.496,
+     "rates_over_3": 11.479
+    },
+    "Ca X": {
+     "table": 12.35,
+     "direct": 12.359,
+     "no_charge_exchange": 12.359,
+     "rates_times_3": 12.359,
+     "rates_over_3": 12.359
+    },
+    "Ti II": {
+     "table": 10.406,
+     "direct": 10.421,
+     "no_charge_exchange": 10.301,
+     "rates_times_3": 10.451,
+     "rates_over_3": 10.379
+    },
+    "Ti III": {
+     "table": 11.117,
+     "direct": 11.128,
+     "no_charge_exchange": 11.044,
+     "rates_times_3": 11.166,
+     "rates_over_3": 11.094
+    },
+    "Cr I": {
+     "table": 7.101,
+     "direct": 7.098,
+     "no_charge_exchange": 7.017,
+     "rates_times_3": 7.097,
+     "rates_over_3": 7.101
+    },
+    "Cr II": {
+     "table": 10.714,
+     "direct": 10.719,
+     "no_charge_exchange": 10.671,
+     "rates_times_3": 10.717,
+     "rates_over_3": 10.726
+    },
+    "Cr III": {
+     "table": 11.982,
+     "direct": 11.987,
+     "no_charge_exchange": 11.808,
+     "rates_times_3": 12.04,
+     "rates_over_3": 11.942
+    },
+    "Mn II": {
+     "table": 10.793,
+     "direct": 10.789,
+     "no_charge_exchange": 10.606,
+     "rates_times_3": 10.796,
+     "rates_over_3": 10.77
+    },
+    "Ni II": {
+     "table": 12.249,
+     "direct": 12.269,
+     "no_charge_exchange": 11.079,
+     "rates_times_3": 12.38,
+     "rates_over_3": 12.105
+    },
+    "Zn I": {
+     "table": 7.429,
+     "direct": 7.439,
+     "no_charge_exchange": 7.426,
+     "rates_times_3": 7.456,
+     "rates_over_3": 7.433
+    },
+    "Zn II": {
+     "table": 9.775,
+     "direct": 9.782,
+     "no_charge_exchange": 9.769,
+     "rates_times_3": 9.798,
+     "rates_over_3": 9.775
+    }
+   }
+  },
+  "150.0": {
+   "cells": 145,
+   "cells_total": 170,
+   "logN": {
+    "Fe II": {
+     "table": 11.052,
+     "direct": 11.067,
+     "no_charge_exchange": 11.272,
+     "rates_times_3": 11.128,
+     "rates_over_3": 11.106
+    },
+    "Na I": {
+     "table": 5.939,
+     "direct": 5.928,
+     "no_charge_exchange": 5.704,
+     "rates_times_3": 6.004,
+     "rates_over_3": 5.832
+    },
+    "Na IX": {
+     "table": 12.199,
+     "direct": 12.216,
+     "no_charge_exchange": 12.215,
+     "rates_times_3": 12.216,
+     "rates_over_3": 12.216
+    },
+    "Al I": {
+     "table": 8.308,
+     "direct": 8.336,
+     "no_charge_exchange": 8.301,
+     "rates_times_3": 8.37,
+     "rates_over_3": 8.314
+    },
+    "Al II": {
+     "table": 11.944,
+     "direct": 11.952,
+     "no_charge_exchange": 11.908,
+     "rates_times_3": 11.986,
+     "rates_over_3": 11.93
+    },
+    "Al III": {
+     "table": 11.465,
+     "direct": 11.468,
+     "no_charge_exchange": 11.431,
+     "rates_times_3": 11.501,
+     "rates_over_3": 11.45
+    },
+    "P IV": {
+     "table": 11.141,
+     "direct": 11.149,
+     "no_charge_exchange": 11.132,
+     "rates_times_3": 11.149,
+     "rates_over_3": 11.149
+    },
+    "P V": {
+     "table": 10.498,
+     "direct": 10.514,
+     "no_charge_exchange": 10.544,
+     "rates_times_3": 10.468,
+     "rates_over_3": 10.541
+    },
+    "Ar I": {
+     "table": 7.854,
+     "direct": 7.855,
+     "no_charge_exchange": 7.843,
+     "rates_times_3": 7.874,
+     "rates_over_3": 7.841
+    },
+    "Ar II": {
+     "table": 11.053,
+     "direct": 11.07,
+     "no_charge_exchange": 11.06,
+     "rates_times_3": 11.087,
+     "rates_over_3": 11.057
+    },
+    "Ar VII": {
+     "table": 11.416,
+     "direct": 11.418,
+     "no_charge_exchange": 11.417,
+     "rates_times_3": 11.417,
+     "rates_over_3": 11.418
+    },
+    "Ca II": {
+     "table": 10.303,
+     "direct": 10.316,
+     "no_charge_exchange": 10.292,
+     "rates_times_3": 10.348,
+     "rates_over_3": 10.301
+    },
+    "Ca X": {
+     "table": 12.19,
+     "direct": 12.198,
+     "no_charge_exchange": 12.197,
+     "rates_times_3": 12.198,
+     "rates_over_3": 12.198
+    },
+    "Ti II": {
+     "table": 8.889,
+     "direct": 8.898,
+     "no_charge_exchange": 8.858,
+     "rates_times_3": 8.961,
+     "rates_over_3": 8.873
+    },
+    "Ti III": {
+     "table": 10.649,
+     "direct": 10.656,
+     "no_charge_exchange": 10.622,
+     "rates_times_3": 10.71,
+     "rates_over_3": 10.635
+    },
+    "Cr I": {
+     "table": 4.432,
+     "direct": 4.452,
+     "no_charge_exchange": 4.82,
+     "rates_times_3": 4.395,
+     "rates_over_3": 4.563
+    },
+    "Cr II": {
+     "table": 8.916,
+     "direct": 8.932,
+     "no_charge_exchange": 9.311,
+     "rates_times_3": 8.872,
+     "rates_over_3": 9.05
+    },
+    "Cr III": {
+     "table": 11.586,
+     "direct": 11.601,
+     "no_charge_exchange": 11.335,
+     "rates_times_3": 11.751,
+     "rates_over_3": 11.469
+    },
+    "Mn II": {
+     "table": 9.504,
+     "direct": 9.531,
+     "no_charge_exchange": 9.383,
+     "rates_times_3": 9.47,
+     "rates_over_3": 9.501
+    },
+    "Ni II": {
+     "table": 10.714,
+     "direct": 10.74,
+     "no_charge_exchange": 9.768,
+     "rates_times_3": 11.3,
+     "rates_over_3": 10.259
+    },
+    "Zn I": {
+     "table": 5.306,
+     "direct": 5.328,
+     "no_charge_exchange": 5.303,
+     "rates_times_3": 5.339,
+     "rates_over_3": 5.324
+    },
+    "Zn II": {
+     "table": 8.637,
+     "direct": 8.647,
+     "no_charge_exchange": 8.623,
+     "rates_times_3": 8.656,
+     "rates_over_3": 8.643
+    }
+   }
+  }
+ },
+ "sha256": {
+  "chianti.ioneq": "706029c824704ab727c40570a8709bae42bf69745db2fa5cd54d5b8b12bc41db",
+  "mazzotta98.tsv": "72c55fb47d0d03364d69387d5802a3d712429d5653f7c1db9a4fe9c20050f061",
+  "hm2012_ss_hr.h5": "46d86fc9d3c950da4e8f9b0a602d195b3d56991031ed4f98a61959d122735616"
+ }
+}

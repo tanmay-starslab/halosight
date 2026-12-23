@@ -26,7 +26,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
 | `/api/ions` | `GET` | Atomic constants ($\lambda_0$, $f_{\mathrm{osc}}$, $\Gamma$, mass, solar abundance) for all 16 UV/EUV/X-ray ions. |
-| `/api/lines` | `GET` | The cited `halosight-v1` absorption line list (`?list=halosight-v1`, the only list): per line `id`, `ion`, `element`, `stage`, `lambda_a`, `f_osc`, `gamma_s`, `gamma_kind`, `e_lower_cm1`, `multiplet`, `band`, `source`, `source_ref`, `citation`, and `availability` per ionization model (`{"available": true, "via": "engine_ion"\|"stage_table"}` or `{"available": false, "reason": "..."}`). Also `count`, `models`, `default_model` and `max_lines_per_request` (64). |
+| `/api/lines` | `GET` | The cited `halosight-v1` absorption line list (`?list=halosight-v1`, the only list): per line `id`, `ion`, `element`, `stage`, `lambda_a`, `f_osc`, `gamma_s`, `gamma_kind`, `e_lower_cm1`, `multiplet`, `band`, `source`, `source_ref`, `citation`, `notes` (the caveats that hold on every ray) and `availability` per ionization model (`{"available": true, "via": "engine_ion"\|"stage_table"}` or `{"available": false, "reason": "..."}`). Also `count`, `models`, `default_model` and `max_lines_per_request` (64). |
 | `/api/emission-lines` | `GET` | CLOUDY c17.03 metadata and default SB ranges for all 12 emission lines (`Ha_6563` .. `FeXXV_1.85`). |
 | `/api/cloudy/models` | `GET` | Lists available ionization grids (`c23-fg20`: CLOUDY c23.01 / FG20, the default; `c17-fg11`: CLOUDY c17.03 / FG11, same deck and axes, 16 ions only) with provenance metadata. |
 | `/api/cloudy/ion-locus` | `GET` | Exact CLOUDY 2D `(log T, log nH)` ionization fraction slice (`?ion=OVI&z=0.0&model=c17-fg11\|c23-fg20`) returning `model`, `model_label`, `log_nh_axis`, `log_t_axis`, `grid`, `f_max`, `cie_peak_log_t`, and `pie_peak_log_nh`. |
@@ -62,15 +62,15 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | `atomic_source` | Citation of the table the atomic data were copied from (Morton 2003, Verner et al. 1996 or NIST ASD). |
 | `ion_model` | Ionization model the densities come from (`c17-fg11` or `c23-fg20`): always the requested one. |
 | `density_source` | `engine_ion`: the line belongs to one of the 16 ions and uses the ray's own density of that ion, so O VI 1037 has the O VI 1032 column and the Lyman series follows `hi_model`. `stage_table`: `n_H (n_X / n_H) f_stage` from the all-stage CLOUDY c23.01 / FG20 table. |
-| `abundance_source` | `tracked` (the cell's own C, N, O, Ne, Mg, Si or Fe mass fraction), `solar_scaled` (GASS10 ratio times the cell metallicity: sulfur, and every metal when the snapshot tracks no elements) or `hydrogen`. |
-| `notes` | Caveats on this line and ray: `density_follows_hi_source` (hydrogen lines: H I is the snapshot's own neutral fraction unless `hi_model` says otherwise, whatever the ion model; see the response's `hi_source`), `no_dust_depletion` (Mg, Si, Fe: every atom is counted in the gas phase), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
+| `abundance_source` | `tracked` (the cell's own C, N, O, Ne, Mg, Si or Fe mass fraction), `solar_scaled` (GASS10 photospheric ratio times the cell metallicity: S, Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn, and every metal when the snapshot tracks no elements) or `hydrogen`. |
+| `notes` | Caveats on this line and ray: `density_follows_hi_source` (hydrogen lines: H I is the snapshot's own neutral fraction unless `hi_model` says otherwise, whatever the ion model; see the response's `hi_source`), `no_dust_depletion` (Mg, Si, Na, P, Ar, Zn and the next group: every atom is counted in the gas phase), `strongly_depleted` (Al, Ca, Ti, Cr, Mn, Fe: mostly in dust in cool gas, so real columns can be much lower), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
 
 Rules:
 
 - Without `lines` the response is what it was before the field existed: no `line_spectra` key. `spectra` (16 ions) and `column_densities_cm2` are never changed by `lines`.
 - A line the requested model cannot provide is `400` with the reason in `error`; the server never switches model. Stages outside the 16 ions exist only under `c23-fg20`.
 - Lines that absorb from an excited level (`e_lower_cm1 > 0`, 40 of the list) are refused: an ion-fraction table gives no level populations.
-- Lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused: the stage table has their ion fractions, but no solar abundance is on file for them.
+- Ni II lines are refused: the ion fraction rests on one estimated charge-exchange rate ([IONS_AND_LINES.md](IONS_AND_LINES.md), section 5). Lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn assume solar element ratios.
 - An unknown id is `400` and names the ion's real ids; a repeated id, an unknown `line_list` or more than 64 ids is `400`.
 - One velocity panel per line: a blend with a different line is not modeled, and no Voigt fit is run on `line_spectra`.
 - CLI: `cgs raycast --lines OVI_1037,SII_1259 --model c23-fg20` (local snapshot) and `cgs raycast hosted <id> --lines ...`. Python: `CgsClient.lines()` and `cast_ray(lines=[...])`, `raycast_two_point(lines=[...])`, `hosted_raycast(lines=[...])`.

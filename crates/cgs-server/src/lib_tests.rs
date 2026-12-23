@@ -6346,9 +6346,12 @@ with h5py.File(path, "w") as f:
         assert!(s2["availability"]["c17-fg11"]["reason"].as_str().unwrap().contains("c23-fg20"));
         for model in ["c17-fg11", "c23-fg20"] {
             assert_eq!(entry("CII_1335")["availability"][model]["available"], false);
-            assert_eq!(entry("NaI_5891")["availability"][model]["available"], false);
+            assert_eq!(entry("NaI_5891")["availability"][model]["available"], model == "c23-fg20");
         }
         assert_eq!(entry("NeIX_13")["band"], "X-ray");
+        assert_eq!(entry("CaII_3934")["notes"], serde_json::json!(["gamma_lower_limit", "no_dust_depletion", "strongly_depleted"]));
+        assert_eq!(entry("OVI_1037")["notes"], serde_json::json!([]));
+        assert!(entry("NiII_1741")["availability"]["c23-fg20"]["reason"].as_str().unwrap().contains("charge exchange"));
         let resp = app.clone().oneshot(get("/api/lines?list=halosight-v1")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = app.clone().oneshot(get("/api/lines?list=trident")).await.unwrap();
