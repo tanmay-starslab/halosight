@@ -122,19 +122,20 @@ describe('HaloSight Switchable Icon System (Monochrome Integrated Default + 6 Ex
     assert.ok(appearanceStart > 0 && renderingStart > appearanceStart, 'Appearance pane must precede Rendering pane');
 
     const appearanceSlice = modalSrc.slice(appearanceStart, renderingStart);
-    const terminalGroupIdx = appearanceSlice.indexOf('data-slot="terminal-developer-group"');
+    const layoutIdx = appearanceSlice.indexOf('data-setting-seg="workspaceLayoutPreset"');
     const cosmeticGroupIdx = appearanceSlice.indexOf('data-slot="cosmetic-identity-group"');
     const brandLogoIdx = appearanceSlice.indexOf('data-setting-seg="brandLogo"');
     const iconStyleIdx = appearanceSlice.indexOf('data-setting-seg="iconStyle"');
 
-    assert.ok(terminalGroupIdx > 0, 'Appearance pane must contain terminal-developer-group');
-    assert.ok(cosmeticGroupIdx > terminalGroupIdx, 'Brand & Icon Style group must appear at the bottom of Appearance');
+    assert.equal(appearanceSlice.includes('terminal-developer-group'), false, 'Terminal has its own category');
+    assert.ok(layoutIdx > 0, 'Appearance pane must contain the layout preset');
+    assert.ok(cosmeticGroupIdx > layoutIdx, 'Brand & Icon Style group must appear at the bottom of Appearance');
     assert.ok(brandLogoIdx > cosmeticGroupIdx, 'Logo Style must be inside the bottom cosmetic group');
     assert.ok(iconStyleIdx > brandLogoIdx, 'Icon Style must appear alongside Logo Style at the bottom of Appearance');
 
-    // Verify no stale top-placed brandLogo block remains before terminal-developer-group
+    // Verify no stale top-placed brandLogo block remains before the layout group
     assert.equal(
-      appearanceSlice.slice(0, terminalGroupIdx).includes('data-setting-seg="brandLogo"'),
+      appearanceSlice.slice(0, layoutIdx).includes('data-setting-seg="brandLogo"'),
       false,
       'Logo Style must not appear near the top of Appearance',
     );
