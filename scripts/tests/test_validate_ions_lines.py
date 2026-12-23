@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
+import re
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +37,8 @@ def test_the_twenty_lines_are_ground_state_lines_of_nine_elements():
     # Trident counterpart is checked on the saved results, which come from Trident's own list.
     assert ("He", 2) in vil.StageTable().rows
     assert not any(r["element"] == "He" for r in cat.values())
+    trident = ROOT / "crates/cgs-core/tests/data/line_catalog/trident_lines_v1.4.2.txt"
+    assert not re.search(r"^He\b", trident.read_text(), re.M)
 
 
 def test_stage_table_decode_returns_node_values_and_interpolates_in_log_f():
@@ -145,7 +150,7 @@ def test_saved_results_hold_twenty_lines_on_three_rays_and_meet_the_asserted_tol
         for r in ray["rows"]:
             assert abs(r["closure_dex"]) <= vil.CLOSURE_TOL_DEX, r["line_id"]
             assert "logN_trident_hm2012" in r and "ew_mA_trident_hm2012" in r, r["line_id"]
-            if r["ew_mA_halosight"] >= vil.EW_FLOOR_MA:
+            if vil.tests_synthesis(r):
                 assert abs(r["ew_synthesis_ratio"] - 1.0) <= vil.SYNTH_TOL, r["line_id"]
         # Table against table, H I differs by the background and the shielding, not by 1 dex.
         assert abs(ray["logN_hi_halosight_table"] - ray["logN_hi_trident_hm2012"]) < 0.5
@@ -177,6 +182,154 @@ def test_saved_tables_and_figure_are_the_ones_the_json_gives(tmp_path):
         assert (RESULTS / f"{vil.STEM}.{suffix}").stat().st_size > 10_000
 
 
+def test_a_line_black_across_the_window_does_not_count_as_a_synthesis_test():
+    full = vil.window_ma(1215.67)
+    row = {"lambda_a": 1215.67, "ew_synthesis_ratio": 1.0}
+    assert full == pytest.approx(1e3 * 1215.67 * 1200.5 / 299792.458)
+    assert not vil.tests_synthesis({**row, "ew_mA_halosight": full})
+    assert vil.tests_synthesis({**row, "ew_mA_halosight": 0.9 * full})
+    assert not vil.tests_synthesis({**row, "ew_mA_halosight": 0.5})
+    assert not vil.tests_synthesis({"lambda_a": 1215.67, "ew_mA_halosight": 100.0})
+    assert saved()["summary"]["arm_b_window_filled"] == ["HI_1215 at 20 kpc"]
+
+
+def document() -> str:
+    """The page with every run of whitespace as one space, so a line break never hides a number."""
+    return " ".join((ROOT / "docs" / "IONS_AND_LINES.md").read_text(encoding="utf-8").split())
+
+
+def test_the_document_quotes_each_line_and_ray_it_discusses():
+    doc, rep = document(), saved()
+    rays = rep["rays"]
+    rows = [{r["line_id"]: r for r in ray["rows"]} for ray in rays]
+
+    def offsets(line):
+        return [r[line]["dlogN"] for r in rows]
+
+    def triple(line):
+        return ", ".join(f"{v:+.2f}".replace("+0.00", "0.00").replace("-0.00", "0.00") for v in offsets(line))
+
+    def low_high(lines):
+        v = sorted(abs(x) for line in lines for x in offsets(line))
+        return f"{v[0]:.2f} to {v[-1]:.2f} dex"
+
+    def three(key):
+        return ", ".join(f"{ray[key]:.2f}" for ray in rays)
+
+    hi = [abs(ray["logN_hi_halosight_snapshot"] - ray["logN_hi_halosight_table"]) for ray in rays]
+    ne7 = [r["NeVII_465"]["ew_mA_halosight"] / r["NeVII_465"]["ew_mA_trident_hm2012"] for r in rows]
+    near, lyb, n7 = rows[0], rows[0]["HI_1025"], rows[0]["NeVII_465"]
+    arm_b = sorted(r["ew_mA_halosight"] for ray in rays for r in ray["rows"] if vil.tests_synthesis(r))
+    solar = rep["provenance"]["trident_solar_abundance"]
+    s = rep["summary"]
+    nist = (RESULTS / "nist_asd_Ne_VII_465.tsv").read_text().splitlines()
+    nist_f, nist_grade = nist[1].split("\t")[5].strip('"'), nist[1].split("\t")[6]
+    for quoted in (
+        "({}, {} and {} cells; log N_H = ".format(*(ray["num_cells"] for ray in rays)) + three("log_total_nh"),
+        f"Mg X {triple('MgX_609')}", f"O IV {triple('OIV_787')}", f"O VI {triple('OVI_1031')}",
+        f"Sulfur is {low_high(['SVI_933'])} lower in S VI",
+        f"{math.log10(solar['S'] / 10.0**-4.88):.3f} dex is the solar ratio",
+        f"Trident S/H = {solar['S']:.2e}".replace("e-05", "e-5"),
+        f"N/H = {solar['N']:.2e}".replace("e-05", "e-5"),
+        f"N V is {low_high(['NV_1238'])} lower",
+        f"Ne VII and Ne VIII {low_high(['NeVII_465', 'NeVIII_770'])} higher",
+        f"Si III {near['SiIII_1206']['dlogN']:.2f}, N II {near['NII_1083']['dlogN']:.2f} and "
+        f"C III {near['CIII_977']['dlogN']:.2f} dex", f"O I {rows[1]['OI_1302']['dlogN']:+.2f} dex at 100 kpc",
+        f"log N = {three('logN_hi_halosight_table')} from the FG20 table and {three('logN_hi_trident_hm2012')}",
+        f"neutral fraction) gives {three('logN_hi_halosight_snapshot')}",
+        f"differ by {hi[0]:.2f}, {hi[1]:.2f} and {hi[2]:.2f} dex in log N(H I)",
+        f"{rays[2]['logN_hi_trident_hm2012'] - rays[2]['logN_hi_halosight_table']:.2f} dex less H I",
+        f"{min(ne7):.1f} to {max(ne7):.1f} times stronger",
+        f"{n7['ew_mA_halosight']:.0f} against {n7['ew_mA_trident_hm2012']:.0f} mA at 20 kpc",
+        f"a factor of {n7['f'] / n7['f_trident']:.1f} in f and {n7['dlogN']:.2f} dex",
+        f"differ by a factor of {n7['f'] / n7['f_trident']:.1f}",
+        f"f = {n7['f']:g} (Verner et al. 1996), Trident's list has {n7['f_trident']:g}",
+        f"f = {float(nist_f):.3f} with accuracy grade {nist_grade}",
+        f"{lyb['ew_mA_halosight']:.0f} against {lyb['ew_mA_trident_hm2012']:.0f} mA for {lyb['dlogN']:+.2f} dex",
+        f"{lyb['gamma'] / 1e8:.3f}e8", f"{lyb['gamma_trident'] / 1e7:.2f}e7",
+        f"Over {s['arm_b_comparisons']} comparisons, from {arm_b[0]:.1f} mA (S II 1259) to {arm_b[-1]:.0f} mA "
+        "(damped Ly-beta)",
+        f"the {s['c17_comparisons']} metal columns",
+        f"median of {s['c17_median_abs_dlogN']:.2f} dex and at most {s['c17_max_abs_dlogN']:.2f} dex (O I at 150 kpc)",
+    ):
+        assert quoted in doc, quoted
+    assert arm_b[-1] == lyb["ew_mA_halosight"] and arm_b[0] == rows[1]["SII_1259"]["ew_mA_halosight"]
+    left_out = [(r["line_id"], ray["impact_kpc"]) for ray in rays for r in ray["rows"] if not vil.tests_synthesis(r)]
+    assert left_out == [("HI_1215", 20.0), ("OI_1302", 150.0), ("SII_1259", 150.0), ("FeII_1608", 150.0)]
+    mid = json.loads((RESULTS / f"{vil.STEM}_grid_midpoints.json").read_text())["rows"]
+    err = [(r["table"] - r["direct"], r) for r in mid if r["redshift"] == 0.25]
+    assert f"(mean {np.mean([e for e, _ in err]):.2f} dex)" in doc
+    worst = max(err, key=lambda x: abs(x[0]))[1]
+    assert (worst["element"], worst["stage"], worst["log_nh"], worst["log_t"]) == ("O", 4, -2.9, 4.25)
+    assert f"log f = {worst['table']:.2f} and CLOUDY gives {worst['direct']:.2f}" in doc
+
+
+def test_the_document_counts_the_line_list_as_it_is():
+    doc, rows = document(), list(catalog().values())
+    lam = [float(r["lambda_vac_A"]) for r in rows]
+    by, kind = Counter(r["source"] for r in rows), Counter(r["kind"] for r in rows)
+    excited = [r for r in rows if float(r["e_lower_cm1"]) > 0]
+    table = {el for el, _ in vil.StageTable().rows}
+    ground = [r for r in rows if float(r["e_lower_cm1"]) == 0]
+    ions = json.loads((vil.DATA / "cloudy_ions_c23_fg20_meta.json").read_text())["ions"]
+    c17 = [r for r in ground if r["element"] + vil.ROMAN[int(r["stage"]) - 1] in ions]
+    pinned = (ROOT / "crates/cgs-core/tests/data/line_catalog/disagreements_v1.tsv").read_text().splitlines()
+    for quoted in (
+        f"{len(rows)} lines of {len({(r['element'], r['stage']) for r in rows})} ions of "
+        f"{len({r['element'] for r in rows})} elements, {min(lam):.2f} to {max(lam):.2f} A",
+        f"Table 2 | {by['Morton2003']} |", f"Table 1 | {by['Verner1996']} |", f"Database 5.12 | {by['NIST_ASD']} |",
+        f"{sum(r['element'] in table for r in ground)} lines under `c23-fg20`, {len(c17)} under `c17-fg11`",
+        f"{len(excited)} absorb from an excited level",
+        f"{sum(r['element'] not in table for r in ground)} belong to the ten elements",
+        f"{Counter(r['gamma_kind'] for r in rows)['A_ki']} lines carry only", f"{kind['multiplet']} are unresolved",
+        f"({sum(not line.startswith('#') for line in pinned) - 1} rows)",
+    ):
+        assert quoted in doc, quoted
+
+
+def test_the_document_states_what_the_shipped_tables_hold():
+    """Direct CLOUDY runs, the molecular corner and c17.03 against c23.01, from the table files."""
+    doc, t = document(), vil.StageTable()
+    data = ROOT / "crates/cgs-core/tests/data/stage_table/direct_cloudy_c2301.tsv"
+    runs = [line.split("\t") for line in data.read_text().splitlines() if not line.startswith("#")][1:]
+    off = [abs(math.log10(t.fraction(el, int(st), [10 ** float(n)], [10 ** float(lt)], [10 ** float(m)], float(z))[0])
+               - float(want))
+           for z, n, m, lt, el, st, want in runs if float(want) >= -12.0 + 12.0 / 255]
+    assert (f"{len({tuple(r[:4]) for r in runs})} direct single-model runs, {len(off):,} values above the floor, "
+            f"worst difference {max(off):.4f} dex") in doc
+    rows = [t.rows[("C", s)] for s in range(1, 8)]
+    carbon = sum(np.where(t.q[r] > 0, 10.0 ** t.logf(r), 0.0) for r in rows)
+    assert f"(carbon {carbon.min():.3f} at the densest" in doc
+    meta = json.loads((vil.DATA / "cloudy_ions_c23_fg20_meta.json").read_text())
+    assert f"{meta['provenance']['model_wall_hours']} hours" in doc and "102,480 models" in doc
+    old, new = (np.fromfile(vil.DATA / f, np.uint8).reshape(meta["shape"]).astype(int)
+                for f in ("cloudy_ions_16.bin", "cloudy_ions_16_c23_fg20.bin"))
+    hot = np.ix_(range(16), range(5), t.axes["log nH"] > 0.99, range(6), t.axes["log T"] > 4.99)
+    steps = np.where((old[hot] > 0) & (new[hot] > 0), abs(old[hot] - new[hot]), 0)
+    beyond = np.argwhere(steps > 1)
+    assert {meta["ions"][i] for i in beyond[:, 0]} == {"OVIII"}
+    temps = t.axes["log T"][t.axes["log T"] > 4.99][beyond[:, 4]]
+    assert (f"O VIII differs by up to {steps.max() * 12 / 255:.2f} dex in {len(beyond)} cells at log T "
+            f"{temps.min():.1f} to {temps.max():.1f}") in doc
+
+
+def test_the_document_states_the_fg20_rates():
+    spec = importlib.util.spec_from_file_location("grid", ROOT / "scripts" / "cloudy_c23_fg20_grid.py")
+    grid = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(grid)
+    if not grid.FG20_FILE.exists():
+        pytest.skip("the FG20 spectrum is not redistributed here")
+    doc = document()
+    rate = {z: grid.fg20_photoion_params(z)[0] for z in (0.0, 0.5, 1.0, 2.0, 3.0)}
+    for z in (0.0, 0.5):
+        assert f"{rate[z]:.2e} s^-1 at z = {z:g}" in doc
+    assert f"rises by {math.log10(rate[0.5] / rate[0.0]):.2f} dex" in doc
+    zs = np.arange(0.0, 3.001, 0.02)
+    exact = [math.log10(grid.fg20_photoion_params(float(z))[0]) for z in zs]
+    err = np.abs(np.interp(zs, list(rate), [math.log10(v) for v in rate.values()]) - exact)
+    assert f"{err.max():.3f} dex in log Gamma_HI at z = {zs[err.argmax()]:.2f}" in doc
+
+
 def test_the_document_quotes_the_saved_numbers():
     doc = (ROOT / "docs" / "IONS_AND_LINES.md").read_text(encoding="utf-8")
     rep = saved()
@@ -197,7 +350,6 @@ def test_the_document_quotes_the_saved_numbers():
         row = f"| {g['values']} | {g['median_dex']:.3f} | {g['p95_dex']:.3f} | {g['max_dex']:.3f} |"
         assert row in doc, row
     # Every test the document names exists.
-    import re
     sources = {
         "line_synthesis.rs": ROOT / "crates/cgs-core/tests/line_synthesis.rs",
         "stage_table.rs": ROOT / "crates/cgs-core/tests/stage_table.rs",
@@ -206,6 +358,7 @@ def test_the_document_quotes_the_saved_numbers():
         "hi_ionization_consistency.rs": ROOT / "crates/cgs-core/tests/hi_ionization_consistency.rs",
         "ionization.rs": ROOT / "crates/cgs-core/src/ionization.rs",
         "voigt.rs": ROOT / "crates/cgs-core/src/voigt.rs",
+        "test_validate_ions_lines.py": Path(__file__),
         "test_cloudy_c23_fg20_grid.py": ROOT / "scripts/tests/test_cloudy_c23_fg20_grid.py",
     }
     code = "\n".join(p.read_text(encoding="utf-8") for p in sources.values())

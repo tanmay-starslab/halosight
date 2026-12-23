@@ -1,12 +1,17 @@
 {
  "provenance": {
   "script": "scripts/validate_ions_lines.py",
-  "commit": "f4a6a24d40fda5fda78637e9af42ae9ec7907d51",
+  "commit": "ed7099346267e652218a003b68097eafac59eff3",
   "snapshot": "cutout_slim_R400_sub488530.hdf5",
   "snapshot_sha256": "52e11e9b1577e447ed48e862f200fbdda67b04b3a4f7446691b458da692b8b3d",
   "trident_table": "hm2012_ss_hr.h5",
   "trident_table_sha256": "46d86fc9d3c950da4e8f9b0a602d195b3d56991031ed4f98a61959d122735616",
   "stage_table_raw_sha256": "f764263cefe401c4f0a100a89dab2eef1f7783b8eab13e59ffd4e40f6d208cc1",
+  "trident_solar_abundance": {
+   "N": 8.51e-05,
+   "Ne": 0.0001,
+   "S": 1.84e-05
+  },
   "trident": "1.4.2",
   "yt": "4.4.1",
   "numpy": "1.26.0",
@@ -20,7 +25,8 @@
    "pixels": 2401,
    "closure_tol_dex": 0.01,
    "synth_tol": 0.02,
-   "ew_floor_mA": 1.0
+   "ew_floor_mA": 1.0,
+   "window_fill_max": 0.99
   }
  },
  "rays": [
@@ -71,7 +77,8 @@
      "gamma_trident": 469000000.0,
      "lambda_trident": 1215.67,
      "ew_mA_trident_synthesis": 4867.593634763735,
-     "ew_synthesis_ratio": 1.0000000525474764
+     "ew_synthesis_ratio": 1.0000000525474764,
+     "logN_halosight_c17_fg11": 20.929022993772627
     },
     {
      "line_id": "HI_1025",
@@ -98,7 +105,8 @@
      "gamma_trident": 55700000.0,
      "lambda_trident": 1025.7222,
      "ew_mA_trident_synthesis": 2812.0399162007825,
-     "ew_synthesis_ratio": 0.9999263221718561
+     "ew_synthesis_ratio": 0.9999263221718561,
+     "logN_halosight_c17_fg11": 20.929022993772627
     },
     {
      "line_id": "CII_1334",
@@ -122,7 +130,8 @@
      "gamma_trident": 241000000.0,
      "lambda_trident": 1334.532,
      "ew_mA_trident_synthesis": 1121.7443161512244,
-     "ew_synthesis_ratio": 0.9998011804904074
+     "ew_synthesis_ratio": 0.9998011804904074,
+     "logN_halosight_c17_fg11": 17.136045565392966
     },
     {
      "line_id": "CIII_977",
@@ -146,7 +155,8 @@
      "gamma_trident": 1767000000.0,
      "lambda_trident": 977.02,
      "ew_mA_trident_synthesis": 818.9023239161962,
-     "ew_synthesis_ratio": 1.0003467685449634
+     "ew_synthesis_ratio": 1.0003467685449634,
+     "logN_halosight_c17_fg11": 16.013513932205587
     },
     {
      "line_id": "CIV_1548",
@@ -170,7 +180,8 @@
      "gamma_trident": 265000000.0,
      "lambda_trident": 1548.187,
      "ew_mA_trident_synthesis": 404.64396853624606,
-     "ew_synthesis_ratio": 0.9998411324288116
+     "ew_synthesis_ratio": 0.9998411324288116,
+     "logN_halosight_c17_fg11": 14.72195115404183
     },
     {
      "line_id": "NII_1083",
@@ -218,7 +229,8 @@
      "gamma_trident": 340000000.0,
      "lambda_trident": 1238.821,
      "ew_mA_trident_synthesis": 95.51290580607869,
-     "ew_synthesis_ratio": 0.9997446409632437
+     "ew_synthesis_ratio": 0.9997446409632437,
+     "logN_halosight_c17_fg11": 13.797413430953274
     },
     {
      "line_id": "OI_1302",
@@ -242,7 +254,8 @@
      "gamma_trident": 341000000.0,
      "lambda_trident": 1302.168,
      "ew_mA_trident_synthesis": 1047.3751086397444,
-     "ew_synthesis_ratio": 0.9997113713470561
+     "ew_synthesis_ratio": 0.9997113713470561,
+     "logN_halosight_c17_fg11": 17.598964827421256
     },
     {
      "line_id": "OIV_787",
@@ -292,7 +305,8 @@
      "gamma_trident": 416000000.0,
      "lambda_trident": 1031.912,
      "ew_mA_trident_synthesis": 405.8325011519152,
-     "ew_synthesis_ratio": 0.9996644145162167
+     "ew_synthesis_ratio": 0.9996644145162167,
+     "logN_halosight_c17_fg11": 14.67589776220881
     },
     {
      "line_id": "NeVII_465",
@@ -344,7 +358,8 @@
      "gamma_trident": 572000000.0,
      "lambda_trident": 770.409,
      "ew_mA_trident_synthesis": 165.56413995033685,
-     "ew_synthesis_ratio": 0.9995128055030802
+     "ew_synthesis_ratio": 0.9995128055030802,
+     "logN_halosight_c17_fg11": 14.55526750890262
     },
     {
      "line_id": "MgII_2796",
@@ -370,7 +385,8 @@
      "gamma_trident": 261200000.0,
      "lambda_trident": 2796.352,
      "ew_mA_trident_synthesis": 2268.7825359242715,
-     "ew_synthesis_ratio": 0.999624597568201
+     "ew_synthesis_ratio": 0.999624597568201,
+     "logN_halosight_c17_fg11": 16.411145699095865
     },
     {
      "line_id": "MgX_609",
@@ -423,7 +439,8 @@
      "gamma_trident": 2950000000.0,
      "lambda_trident": 1260.422,
      "ew_mA_trident_synthesis": 1120.563012927719,
-     "ew_synthesis_ratio": 0.999704816654091
+     "ew_synthesis_ratio": 0.999704816654091,
+     "logN_halosight_c17_fg11": 16.370493182093345
     },
     {
      "line_id": "SiIII_1206",
@@ -449,7 +466,8 @@
      "gamma_trident": 2480000000.0,
      "lambda_trident": 1206.5,
      "ew_mA_trident_synthesis": 789.2841661539227,
-     "ew_synthesis_ratio": 1.000106659381329
+     "ew_synthesis_ratio": 1.000106659381329,
+     "logN_halosight_c17_fg11": 14.887958660355654
     },
     {
      "line_id": "SiIV_1402",
@@ -475,7 +493,8 @@
      "gamma_trident": 863000000.0,
      "lambda_trident": 1402.77,
      "ew_mA_trident_synthesis": 212.9503162351615,
-     "ew_synthesis_ratio": 1.000419388376568
+     "ew_synthesis_ratio": 1.000419388376568,
+     "logN_halosight_c17_fg11": 14.126985737509301
     },
     {
      "line_id": "SII_1259",
@@ -549,7 +568,8 @@
      "gamma_trident": 191000000.0,
      "lambda_trident": 1608.45083,
      "ew_mA_trident_synthesis": 897.2435925730902,
-     "ew_synthesis_ratio": 0.9955039505990911
+     "ew_synthesis_ratio": 0.9955039505990911,
+     "logN_halosight_c17_fg11": 16.159589221829663
     }
    ]
   },
@@ -600,7 +620,8 @@
      "gamma_trident": 469000000.0,
      "lambda_trident": 1215.67,
      "ew_mA_trident_synthesis": 1088.2247675853966,
-     "ew_synthesis_ratio": 0.9999545909892757
+     "ew_synthesis_ratio": 0.9999545909892757,
+     "logN_halosight_c17_fg11": 18.101077083278376
     },
     {
      "line_id": "HI_1025",
@@ -627,7 +648,8 @@
      "gamma_trident": 55700000.0,
      "lambda_trident": 1025.7222,
      "ew_mA_trident_synthesis": 511.2852733470368,
-     "ew_synthesis_ratio": 0.9999434052707812
+     "ew_synthesis_ratio": 0.9999434052707812,
+     "logN_halosight_c17_fg11": 18.101077083278376
     },
     {
      "line_id": "CII_1334",
@@ -651,7 +673,8 @@
      "gamma_trident": 241000000.0,
      "lambda_trident": 1334.532,
      "ew_mA_trident_synthesis": 180.18984971598633,
-     "ew_synthesis_ratio": 0.9975876921065849
+     "ew_synthesis_ratio": 0.9975876921065849,
+     "logN_halosight_c17_fg11": 14.225057301479046
     },
     {
      "line_id": "CIII_977",
@@ -675,7 +698,8 @@
      "gamma_trident": 1767000000.0,
      "lambda_trident": 977.02,
      "ew_mA_trident_synthesis": 329.3279329314495,
-     "ew_synthesis_ratio": 0.9976175921184556
+     "ew_synthesis_ratio": 0.9976175921184556,
+     "logN_halosight_c17_fg11": 14.680173744990158
     },
     {
      "line_id": "CIV_1548",
@@ -699,7 +723,8 @@
      "gamma_trident": 265000000.0,
      "lambda_trident": 1548.187,
      "ew_mA_trident_synthesis": 189.3173670948395,
-     "ew_synthesis_ratio": 0.9998675778808858
+     "ew_synthesis_ratio": 0.9998675778808858,
+     "logN_halosight_c17_fg11": 13.85829723456671
     },
     {
      "line_id": "NII_1083",
@@ -747,7 +772,8 @@
      "gamma_trident": 340000000.0,
      "lambda_trident": 1238.821,
      "ew_mA_trident_synthesis": 24.864659221210037,
-     "ew_synthesis_ratio": 1.0000292497811878
+     "ew_synthesis_ratio": 1.0000292497811878,
+     "logN_halosight_c17_fg11": 13.097280819326292
     },
     {
      "line_id": "OI_1302",
@@ -771,7 +797,8 @@
      "gamma_trident": 341000000.0,
      "lambda_trident": 1302.168,
      "ew_mA_trident_synthesis": 20.91615306104959,
-     "ew_synthesis_ratio": 0.999627300055476
+     "ew_synthesis_ratio": 0.999627300055476,
+     "logN_halosight_c17_fg11": 13.491968012218166
     },
     {
      "line_id": "OIV_787",
@@ -821,7 +848,8 @@
      "gamma_trident": 416000000.0,
      "lambda_trident": 1031.912,
      "ew_mA_trident_synthesis": 190.83021410594105,
-     "ew_synthesis_ratio": 0.9997041032949957
+     "ew_synthesis_ratio": 0.9997041032949957,
+     "logN_halosight_c17_fg11": 14.333651293001127
     },
     {
      "line_id": "NeVII_465",
@@ -873,7 +901,8 @@
      "gamma_trident": 572000000.0,
      "lambda_trident": 770.409,
      "ew_mA_trident_synthesis": 86.44020124312209,
-     "ew_synthesis_ratio": 0.9996718545655616
+     "ew_synthesis_ratio": 0.9996718545655616,
+     "logN_halosight_c17_fg11": 14.271305089104223
     },
     {
      "line_id": "MgII_2796",
@@ -899,7 +928,8 @@
      "gamma_trident": 261200000.0,
      "lambda_trident": 2796.352,
      "ew_mA_trident_synthesis": 135.6638180658627,
-     "ew_synthesis_ratio": 0.9987610099124777
+     "ew_synthesis_ratio": 0.9987610099124777,
+     "logN_halosight_c17_fg11": 13.135323311477684
     },
     {
      "line_id": "MgX_609",
@@ -952,7 +982,8 @@
      "gamma_trident": 2950000000.0,
      "lambda_trident": 1260.422,
      "ew_mA_trident_synthesis": 85.80697630494755,
-     "ew_synthesis_ratio": 0.998710213381084
+     "ew_synthesis_ratio": 0.998710213381084,
+     "logN_halosight_c17_fg11": 13.352483217485322
     },
     {
      "line_id": "SiIII_1206",
@@ -978,7 +1009,8 @@
      "gamma_trident": 2480000000.0,
      "lambda_trident": 1206.5,
      "ew_mA_trident_synthesis": 192.04523276768126,
-     "ew_synthesis_ratio": 0.9978586719948657
+     "ew_synthesis_ratio": 0.9978586719948657,
+     "logN_halosight_c17_fg11": 13.771118807580653
     },
     {
      "line_id": "SiIV_1402",
@@ -1004,7 +1036,8 @@
      "gamma_trident": 863000000.0,
      "lambda_trident": 1402.77,
      "ew_mA_trident_synthesis": 29.72729605889206,
-     "ew_synthesis_ratio": 0.9997329770495529
+     "ew_synthesis_ratio": 0.9997329770495529,
+     "logN_halosight_c17_fg11": 12.952361821360299
     },
     {
      "line_id": "SII_1259",
@@ -1078,7 +1111,8 @@
      "gamma_trident": 191000000.0,
      "lambda_trident": 1608.45083,
      "ew_mA_trident_synthesis": 6.47318723520395,
-     "ew_synthesis_ratio": 0.9993722943940582
+     "ew_synthesis_ratio": 0.9993722943940582,
+     "logN_halosight_c17_fg11": 12.672233867852796
     }
    ]
   },
@@ -1129,7 +1163,8 @@
      "gamma_trident": 469000000.0,
      "lambda_trident": 1215.67,
      "ew_mA_trident_synthesis": 632.3776094116521,
-     "ew_synthesis_ratio": 0.9997109002683618
+     "ew_synthesis_ratio": 0.9997109002683618,
+     "logN_halosight_c17_fg11": 16.09027394321867
     },
     {
      "line_id": "HI_1025",
@@ -1156,7 +1191,8 @@
      "gamma_trident": 55700000.0,
      "lambda_trident": 1025.7222,
      "ew_mA_trident_synthesis": 345.9250976954506,
-     "ew_synthesis_ratio": 0.9996989141246426
+     "ew_synthesis_ratio": 0.9996989141246426,
+     "logN_halosight_c17_fg11": 16.09027394321867
     },
     {
      "line_id": "CII_1334",
@@ -1180,7 +1216,8 @@
      "gamma_trident": 241000000.0,
      "lambda_trident": 1334.532,
      "ew_mA_trident_synthesis": 77.90313479517613,
-     "ew_synthesis_ratio": 0.9996898680911087
+     "ew_synthesis_ratio": 0.9996898680911087,
+     "logN_halosight_c17_fg11": 13.8086612220864
     },
     {
      "line_id": "CIII_977",
@@ -1204,7 +1241,8 @@
      "gamma_trident": 1767000000.0,
      "lambda_trident": 977.02,
      "ew_mA_trident_synthesis": 131.27862044381482,
-     "ew_synthesis_ratio": 0.9997213146459284
+     "ew_synthesis_ratio": 0.9997213146459284,
+     "logN_halosight_c17_fg11": 14.63552560425185
     },
     {
      "line_id": "CIV_1548",
@@ -1228,7 +1266,8 @@
      "gamma_trident": 265000000.0,
      "lambda_trident": 1548.187,
      "ew_mA_trident_synthesis": 125.83975762444527,
-     "ew_synthesis_ratio": 0.9998393912243942
+     "ew_synthesis_ratio": 0.9998393912243942,
+     "logN_halosight_c17_fg11": 13.62092378486499
     },
     {
      "line_id": "NII_1083",
@@ -1276,7 +1315,8 @@
      "gamma_trident": 340000000.0,
      "lambda_trident": 1238.821,
      "ew_mA_trident_synthesis": 22.05593059100721,
-     "ew_synthesis_ratio": 1.000063003821378
+     "ew_synthesis_ratio": 1.000063003821378,
+     "logN_halosight_c17_fg11": 13.024341016943191
     },
     {
      "line_id": "OI_1302",
@@ -1300,7 +1340,8 @@
      "gamma_trident": 341000000.0,
      "lambda_trident": 1302.168,
      "ew_mA_trident_synthesis": 0.2740761317023371,
-     "ew_synthesis_ratio": 0.9999670788854123
+     "ew_synthesis_ratio": 0.9999670788854123,
+     "logN_halosight_c17_fg11": 11.390702912141236
     },
     {
      "line_id": "OIV_787",
@@ -1350,7 +1391,8 @@
      "gamma_trident": 416000000.0,
      "lambda_trident": 1031.912,
      "ew_mA_trident_synthesis": 89.34115341813784,
-     "ew_synthesis_ratio": 0.9996605117310415
+     "ew_synthesis_ratio": 0.9996605117310415,
+     "logN_halosight_c17_fg11": 13.979299714306789
     },
     {
      "line_id": "NeVII_465",
@@ -1402,7 +1444,8 @@
      "gamma_trident": 572000000.0,
      "lambda_trident": 770.409,
      "ew_mA_trident_synthesis": 70.4125910739341,
-     "ew_synthesis_ratio": 0.9997028933002745
+     "ew_synthesis_ratio": 0.9997028933002745,
+     "logN_halosight_c17_fg11": 14.185408967015606
     },
     {
      "line_id": "MgII_2796",
@@ -1428,7 +1471,8 @@
      "gamma_trident": 261200000.0,
      "lambda_trident": 2796.352,
      "ew_mA_trident_synthesis": 32.642513802651564,
-     "ew_synthesis_ratio": 0.9994940868132762
+     "ew_synthesis_ratio": 0.9994940868132762,
+     "logN_halosight_c17_fg11": 12.011920948980732
     },
     {
      "line_id": "MgX_609",
@@ -1481,7 +1525,8 @@
      "gamma_trident": 2950000000.0,
      "lambda_trident": 1260.422,
      "ew_mA_trident_synthesis": 29.438515144723407,
-     "ew_synthesis_ratio": 1.0009652156029052
+     "ew_synthesis_ratio": 1.0009652156029052,
+     "logN_halosight_c17_fg11": 12.458515017371663
     },
     {
      "line_id": "SiIII_1206",
@@ -1507,7 +1552,8 @@
      "gamma_trident": 2480000000.0,
      "lambda_trident": 1206.5,
      "ew_mA_trident_synthesis": 78.85084779051365,
-     "ew_synthesis_ratio": 1.0045155220093827
+     "ew_synthesis_ratio": 1.0045155220093827,
+     "logN_halosight_c17_fg11": 13.727361641775504
     },
     {
      "line_id": "SiIV_1402",
@@ -1533,7 +1579,8 @@
      "gamma_trident": 863000000.0,
      "lambda_trident": 1402.77,
      "ew_mA_trident_synthesis": 24.915064185369907,
-     "ew_synthesis_ratio": 1.0014325292057673
+     "ew_synthesis_ratio": 1.0014325292057673,
+     "logN_halosight_c17_fg11": 12.957012972112228
     },
     {
      "line_id": "SII_1259",
@@ -1607,7 +1654,8 @@
      "gamma_trident": 191000000.0,
      "lambda_trident": 1608.45083,
      "ew_mA_trident_synthesis": 0.08072686207804469,
-     "ew_synthesis_ratio": 1.0002789918103936
+     "ew_synthesis_ratio": 1.0002789918103936,
+     "logN_halosight_c17_fg11": 10.639795330427447
     }
    ]
   }
@@ -1659,13 +1707,19 @@
   "arm_a_median_abs_dlogN": 0.15268848495854925,
   "arm_a_max_abs_dlogN": 0.6729074774241095,
   "arm_a_within_0p3_dex": 46,
-  "arm_b_comparisons": 57,
-  "arm_b_median_abs_ew_diff": 0.0002971066997254912,
+  "arm_b_comparisons": 56,
+  "arm_b_median_abs_ew_diff": 0.0002990962875414338,
   "arm_b_max_abs_ew_diff": 0.004515522009382655,
   "arm_b_worst_line": "SiIII_1206",
   "closure_stage_table_comparisons": 18,
   "closure_stage_table_max_abs_dex": 1.7763568394002505e-15,
   "closure_all_max_abs_dex": 1.7763568394002505e-15,
+  "arm_b_window_filled": [
+   "HI_1215 at 20 kpc"
+  ],
+  "c17_comparisons": 35,
+  "c17_median_abs_dlogN": 0.03775717525528144,
+  "c17_max_abs_dlogN": 0.190549417360371,
   "arm_b_not_feasible": []
  },
  "grid_midpoints": {

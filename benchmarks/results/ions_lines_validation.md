@@ -1,14 +1,14 @@
 # Ions and lines: HaloSight against yt/Trident on the same cells
 
-Written by `scripts/validate_ions_lines.py` at commit `f4a6a24d4`. 20 lines of 9 elements on 3 rays through `cutout_slim_R400_sub488530.hdf5`. Trident 1.4.2, yt 4.4.1, table `hm2012_ss_hr.h5`.
+Written by `scripts/validate_ions_lines.py` at commit `ed7099346`. 20 lines of 9 elements on 3 rays through `cutout_slim_R400_sub488530.hdf5`. Trident 1.4.2, yt 4.4.1, table `hm2012_ss_hr.h5`.
 
-Arm A is Trident's own model (HM2012 table, its abundances and atomic data): a physical difference, reported. Arm B is Trident's synthesis fed HaloSight's densities and atomic data: asserted to 2% in equivalent width above 1 mA. Closure is this script's own sum of HaloSight's per-cell density against the server's column. H I follows the snapshot's neutral fraction in HaloSight and the table in Trident, so its arm A rows compare two H I sources (open markers in the figure; the table-to-table H I columns are listed below).
+Arm A is Trident's own model (HM2012 table, its abundances and atomic data): a physical difference, reported. Arm B is Trident's synthesis fed HaloSight's densities and atomic data: asserted to 2% in equivalent width above 1 mA. Closure is this script's own sum of HaloSight's per-cell density against the server's column. H I follows the snapshot's neutral fraction in HaloSight and the table in Trident, so its arm A rows compare two H I sources (open markers in the figure; the table-to-table H I columns are listed below). A line that is black across the whole velocity window has no arm B entry: its equivalent width is the window's in any code.
 
 ## b = 20 kpc: 227 cells, log N_H = 21.04
 
 | Line | Density | Abundance | log N HaloSight | log N Trident HM2012 | A: dex | EW HaloSight [mA] | EW Trident HM2012 [mA] | f HaloSight | f Trident | Closure [dex] | EW Trident synthesis [mA] | B: EW diff |
 | :-- | :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| H I 1215 | engine_ion | hydrogen | 20.93 | 20.65 | +0.27 | 4867.59 | 4813.85 | 0.4164 | 0.416 | +0.0000 | 4867.59 | +0.00% |
+| H I 1215 | engine_ion | hydrogen | 20.93 | 20.65 | +0.27 | 4867.59 | 4813.85 | 0.4164 | 0.416 | +0.0000 | 4867.59 |  |
 | H I 1025 | engine_ion | hydrogen | 20.93 | 20.65 | +0.27 | 2811.83 | 1648.79 | 0.07914 | 0.0791 | +0.0000 | 2812.04 | -0.01% |
 | C II 1334 | engine_ion | tracked | 17.14 | 17.27 | -0.12 | 1121.52 | 1130.62 | 0.128 | 0.129 | +0.0000 | 1121.74 | -0.02% |
 | C III 977 | engine_ion | tracked | 15.89 | 16.32 | -0.42 | 819.19 | 859.02 | 0.757 | 0.7586 | +0.0000 | 818.90 | +0.03% |
@@ -82,7 +82,8 @@ Arm A is Trident's own model (HM2012 table, its abundances and atomic data): a p
 ## Summary
 
 - Arm A, metal lines with log N above 11 (53 comparisons): median |difference| 0.15 dex, largest 0.67 dex, 46 within 0.3 dex.
-- Arm B (57 comparisons above 1 mA): median |EW difference| 0.03%, largest 0.45% (SiIII_1206).
+- The same columns under `c17-fg11` (35 comparisons, lines of the 16 engine ions): median |difference| 0.04 dex, largest 0.19 dex.
+- Arm B (56 comparisons above 1 mA): median |EW difference| 0.03%, largest 0.45% (SiIII_1206).
 - Closure of the six stage-table lines (18 comparisons): largest |difference| 0.0000 dex.
 
 ## H I column by source

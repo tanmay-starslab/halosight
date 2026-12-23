@@ -36,23 +36,28 @@ Mg X 609 in one spectrum come from the same CLOUDY runs. The c17.03 / FG11 table
 and no others exist for it. The 20 stages the two c23 files share are byte-identical
 (`crates/cgs-core/tests/stage_table.rs::rows_the_app_already_ships_are_byte_identical`).
 
-**Newer atomic rates.** c23.01 (Chatzikos et al. 2023) carries six years of atomic-data
-updates over c17.03 (Ferland et al. 2017), which is kept because THOR, temet and the published
-SALSA spectra use it. Where the background does not matter (log nH >= 1, log T >= 5) the two shipped
-tables agree within one storage step for 15 of the 16 ions; O VIII differs by up to 0.42 dex in
-46 cells at log T 5.6 to 5.7 (`scripts/cloudy_c23_fg20_grid.py`, header).
+**Newer atomic rates.** The c23 release moved to Chianti 10 (from 7) and to newer H-like and
+He-like collisional rates (Chatzikos et al. 2023). c17.03 (Ferland et al. 2017) is kept because
+THOR, temet and the published SALSA spectra use it. Where the background does not matter
+(log nH >= 1, log T >= 5) the two shipped tables agree within one storage step for 15 of the 16
+ions; O VIII differs by up to 0.42 dex in 46 cells at log T 5.6 to 5.7
+(`scripts/tests/test_validate_ions_lines.py::test_the_document_states_what_the_shipped_tables_hold`).
 
-**A background calibrated at low redshift.** FG20 was built to match the measured H I
-photoionization rate at z < 0.5, where Haardt & Madau (2012) falls short of the rate the
-low-redshift Lyman-alpha forest requires (Kollmeier et al. 2014; Shull et al. 2015; Khaire &
-Srianand 2019). This is literature, not measured here. What is measured here: integrating the
-FG20 spectrum the grid uses gives Gamma_HI = 3.52e-14 s^-1 at z = 0 and 2.33e-13 s^-1 at
-z = 0.5 (`fg20_photoion_params` in the grid script), and in optically thin gas the FG20 table
-gives 0.13 dex less H I than Trident's HM2012 table on the same cells (section 7, b = 150 kpc).
+**A background calibrated on recent measurements.** FG20 is matched to measured H I and He II
+photoionization rates over z = 0 to 6 (Faucher-Giguère 2020). At low redshift that matters:
+simulated Lyman-alpha forests need a photoionization rate five times that of the
+models of the time (Kollmeier et al. 2014), and Shull et al. (2015) fit
+Gamma_HI = 4.6e-14 (1 + z)^4.4 s^-1 for z < 0.47. These two sentences are literature, not
+measured here. Measured here: integrating the FG20 spectrum the grid uses gives
+Gamma_HI = 3.52e-14 s^-1 at z = 0 and 2.33e-13 s^-1 at z = 0.5 (`fg20_photoion_params` in the
+grid script, `::test_the_document_states_the_fg20_rates`), and on the b = 150 kpc ray
+(log N(H I) below 17) the FG20 table gives 0.13 dex less H I than Trident's HM2012 table on the
+same cells (section 7).
 
-**What the choice changes.** Against `c17-fg11`, columns of photoionized gas move most: up to
-about 0.9 dex for C III on the IGM preset ray, at most 0.14 dex on the CGM preset ray
-(pull request #3282, "Old against new numbers"). Pre-computed hosted products made with
+**What the choice changes.** On the validation rays (measured, section 7) the 35 metal columns
+of the 16 engine ions differ from `c17-fg11` by a median of 0.04 dex and at most 0.19 dex (O I at
+150 kpc). More dilute gas moves more: one run of the IGM preset, recorded in pull request #3282
+and not pinned by a test, lost 0.9 dex of C III. Pre-computed hosted products made with
 c17.03 / FG11 keep that label until they are regenerated.
 
 ## 3. Self-shielding
@@ -83,7 +88,7 @@ the c17.03 / FG11 table, so the two tables differ by CLOUDY version and backgrou
 ## 4. The grid and its interpolation error
 
 Axes: z = 0, 0.5, 1, 2, 3; log nH from -7 to 4 in steps of 0.2 (56); [Z/Zsun] from -3 to 1 in
-steps of 0.8 (6); log T from 3 to 9 in steps of 0.1 (61). 102,480 models, 453.97 CPU-hours.
+steps of 0.8 (6); log T from 3 to 9 in steps of 0.1 (61). 102,480 models, 453.97 hours of model run time.
 Stored as log10 f in one byte over 12 dex (0.047 dex per step, floor at -12) and interpolated
 linearly in log f along all four axes; queries outside an axis take the edge value.
 
@@ -195,8 +200,8 @@ probability of the line or its multiplet, a lower limit to the damping constant
 
 **One disagreement that matters.** Ne VII 465.221: `halosight-v1` has f = 0.389 (Verner et al.
 1996), Trident's list has 0.056. NIST ASD gives f = 0.383 with accuracy grade A (queried
-2026-12-22). With Trident's value the line is a factor of 8 weaker in equivalent width on the
-validation rays (section 7).
+2026-12-22). The saved query is
+`benchmarks/results/nist_asd_Ne_VII_465.tsv`. The two f values differ by a factor of 6.9.
 
 ## 7. Validation against yt and Trident on real sightlines
 
@@ -217,7 +222,7 @@ tenth and neither list has a helium line.
 *Top: log N from HaloSight (FG20 table) minus Trident (HM2012 table) for lines with log N above
 11; open symbols are H I, where HaloSight uses the snapshot's neutral fraction. Bottom:
 equivalent width from HaloSight minus Trident's SpectrumGenerator fed HaloSight's densities and
-atomic data, for lines above 1 mA; the band is the asserted 2%.*
+atomic data, for the 56 lines of arm B; the band is the asserted 2%.*
 
 **Arm A: Trident's own model** (its `hm2012_ss_hr.h5` table, its solar abundances times the
 cell's Z, its line list, its SpectrumGenerator). Differences are physical and are reported, not
@@ -237,16 +242,19 @@ largest 0.67 dex, 46 of 53 within 0.3 dex.
   against HM2012) and the shielding recipe differ most.
 - H I, table against table: log N = 20.86, 17.25, 15.71 from the FG20 table and 20.65, 16.90,
   15.84 from Trident's. The default (snapshot neutral fraction) gives 20.93, 18.10, 16.09.
-- Equivalent widths follow the columns except Ne VII 465 (190 against 23 mA at 20 kpc), which
-  is the oscillator strength of section 6.
+- Two differences in equivalent width come from atomic data, not from the column. Ne VII 465 is
+  8.1 to 8.9 times stronger in HaloSight (190 against 23 mA at 20 kpc): a factor of 6.9 in f and
+  0.15 dex in column. Ly-beta at 20 kpc is 2812 against 1649 mA for +0.27 dex: the line is
+  damped, and its damping constant is 1.897e8 s^-1 in `halosight-v1` (the total for the upper
+  level, Morton 2003) and 5.57e7 s^-1 in Trident's list.
 
 **Arm B: the synthesis alone.** Trident's SpectrumGenerator is given HaloSight's own density
 of each ion in every cell and HaloSight's wavelength, f and damping constant, so only the
-profile synthesis differs. This is asserted: the script exits nonzero above 2%. Over the 57
-comparisons above 1 mA, from 2.7 mA (S II 1259) to 4868 mA (damped Ly-alpha): median 0.03%,
-largest 0.45% (Si III 1206 at 150 kpc). All 20 lines enter on all three rays. With 1 km/s
-bins in Trident instead of HaloSight's 0.5 km/s the largest difference was 1.65% (Fe II 1608 at
-20 kpc, a saturated line): bin width, not physics.
+profile synthesis differs. This is asserted: the script exits nonzero above 2%. Over 56
+comparisons, from 2.7 mA (S II 1259) to 2812 mA (damped Ly-beta): median 0.03%, largest 0.45%
+(Si III 1206 at 150 kpc). Four of the 60 line and ray pairs are left out: O I 1302, S II 1259 and
+Fe II 1608 at 150 kpc are below 1 mA, and Ly-alpha at 20 kpc is black across the whole 1200 km/s
+window, so its equivalent width is the window's in any code and tests nothing.
 
 **Closure.** The per-cell densities given to arm B sum to the server's column for all 60
 line and ray pairs; for the 18 that use the all-stage table the densities are recomputed
@@ -275,7 +283,7 @@ the cutout, of Trident's table and of the stage table, and the yt, Trident and n
 | Equilibrium: steady-state collisional and photoionization | Rapidly cooling or shocked gas is not followed | same |
 | Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
-| Molecules | At log nH >= 1.2 and log T <= 4.0 the stages of C, N, O, Si and S sum to less than one (carbon 0.019 at the densest, coolest, most metal-rich node): the rest is in molecules the table does not list | `stage_table.rs` module comment |
+| Molecules | At log nH >= 1.2 and log T <= 4.0 the stages of C, N, O, Si and S sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node): the rest is in molecules the table does not list | `stage_table.rs` module comment |
 | Ten elements in the table | 61 ground-state lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused | 400 response with the reason |
 | Excited levels not modeled | 40 lines refused | 400 response with the reason |
 | One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
@@ -292,8 +300,7 @@ cells by design.
 
 Chatzikos et al. 2023, RMxAA 59, 327. Faucher-Giguère 2020, MNRAS 493, 1614. Ferland et al.
 2017, RMxAA 53, 385. Grevesse et al. 2010, Ap&SS 328, 179. Haardt & Madau 2012, ApJ 746, 125.
-Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident). Jenkins 2009, ApJ 700, 1299. Khaire &
-Srianand 2019, MNRAS 484, 4174. Kollmeier et al. 2014, ApJ 789, L32. Kramida et al., NIST ASD
+Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident). Jenkins 2009, ApJ 700, 1299. Kollmeier et al. 2014, ApJ 789, L32. Kramida et al., NIST ASD
 5.12. Morton 2003, ApJS 149, 205. Rahmati et al. 2013, MNRAS 430, 2427. Shull et al. 2015, ApJ
 811, 3. Verner, Ferland, Korista & Yakovlev 1996, ApJ 465, 487 (cross-sections). Verner, Verner
 & Ferland 1996, ADNDT 64, 1 (lines).
