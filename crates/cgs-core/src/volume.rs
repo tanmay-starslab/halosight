@@ -308,7 +308,7 @@ pub struct VolumeRequest {
     pub resolution: usize,
     pub field: VolumeField,
     pub redshift: Option<f64>,
-    /// CLOUDY grid for ion fields (`c17-fg11` when omitted).
+    /// CLOUDY grid for ion fields (the default model, `c23-fg20`, when omitted).
     #[serde(default)]
     pub model: crate::ionization::IonizationModel,
 }
@@ -1571,7 +1571,7 @@ pub struct MultilevelVolumeRequest {
     pub resolution: usize,
     pub field: VolumeField,
     pub redshift: Option<f64>,
-    /// CLOUDY grid for ion fields (`c17-fg11` when omitted).
+    /// CLOUDY grid for ion fields (the default model, `c23-fg20`, when omitted).
     #[serde(default)]
     pub model: crate::ionization::IonizationModel,
 }

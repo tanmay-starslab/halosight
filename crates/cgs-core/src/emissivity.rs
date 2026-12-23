@@ -72,7 +72,7 @@ pub fn sb_line_warning(
     let z_warn = uvb_redshift_warning(redshift);
     let model_warn = if requested_model != crate::ionization::IonizationModel::Cloudy17Fg11 {
         Some(format!(
-            "Requested {} model, but SB_<line> maps/volumes evaluate the embedded CLOUDY c17.03 (z = 0 FG11 UVB) emissivity table.",
+            "SB_<line> maps and volumes evaluate the embedded CLOUDY c17.03 (z = 0 FG11 UVB) emissivity table; the {} ionization model applies to ion fields only.",
             requested_model.id()
         ))
     } else {

@@ -1363,7 +1363,7 @@ export function resolveSpectraProvenanceDisplay(
       detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
       detailText: null,
       detailTipTitle: 'Local HDF5 Synthesis',
-      detailTip: 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis.',
+      detailTip: 'Live Rust KD-tree SALSA + CLOUDY synthesis.',
       rayId,
     };
   }
@@ -1413,7 +1413,7 @@ export class SpectraPane {
   private spectraLayoutMode: SpectraLayoutMode = 'grid';
   private analysisView: AnalysisView | null = null;
   private analysisViewPromise: Promise<AnalysisView | null> | null = null;
-  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
+  private selectedCloudyModel: CloudyModelId = 'c23-fg20';
   private pendingAnalysisIonId: string | null = null;
   private pendingAnalysisLocalSurvey: {
     objectId: string;
@@ -1554,7 +1554,7 @@ export class SpectraPane {
   private localSurveyObjectId: string | null = null;
   private localSurveyEntries: HostedSightlineEntry[] = [];
   private localSurveyElapsedMs: number | null = null;
-  private localSurveyModel = 'c17-fg11';
+  private localSurveyModel = 'c23-fg20';
   private localSurveyBusy = false;
   private localSurveyMenuOpen = false;
   private localSurveySelectedCount: 36 | 64 | 100 = 64;
@@ -2040,6 +2040,14 @@ export class SpectraPane {
       this.pendingInitialCast = false;
       void this.castRay();
     }
+  }
+
+  /** Ion model of the spectra on screen, for exported figures. */
+  getShownIonModel(): string {
+    if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload) return 'CLOUDY c17.03 / FG11';
+    if (this.lastSource === 'synthetic') return 'Offline preview';
+    if (this.lastSource === 'hf-cloud' && this.activeHosted?.ionModel) return this.activeHosted.ionModel;
+    return this.getSelectedCloudyModel() === 'c23-fg20' ? 'CLOUDY c23.01 / FG20' : 'CLOUDY c17.03 / FG11';
   }
 
   getSelectedCloudyModel(): CloudyModelId {
@@ -7804,7 +7812,14 @@ export class SpectraPane {
         this.provenanceDetailEl.removeAttribute('data-tip-title');
         this.provenanceDetailEl.removeAttribute('data-tip');
       } else {
-        this.provenanceDetailEl.innerHTML = display.detailHtml;
+        // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
+        // and a new ray can come from different models. The name stops before its self-shielding terms.
+        const ionModel = salsaProv || this.lastSource === 'synthetic' ? '' : this.getShownIonModel().split(' + ')[0];
+        // First, because a narrow split view clips the end of the line.
+        this.provenanceDetailEl.innerHTML =
+          (ionModel
+            ? `<span data-slot="ion-model">${escapeHtml(ionModel)}</span><span class="v-sep" aria-hidden="true"></span>`
+            : '') + display.detailHtml;
         if (display.detailTipTitle) {
           this.provenanceDetailEl.setAttribute('data-tip-title', display.detailTipTitle);
         }
@@ -7815,8 +7830,10 @@ export class SpectraPane {
 
       const physSettings = settingsStore.get();
       const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
+      // A library ray keeps the ion model it was made with; the selected one is for new rays.
+      const libraryModel = isHostedActive ? this.activeHosted?.ionModel : undefined;
       const activeModel =
-        this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
+        libraryModel ?? this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
       const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
       const zCosmo = getObservatoryState().zObs || state.activeObject.redshift || 0;
       const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
@@ -7837,7 +7854,10 @@ export class SpectraPane {
       ];
       const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
       // One item per tooltip line (no separator glyphs).
-      const physSummary = [activeModel, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
+      const modelLines = libraryModel
+        ? `Library: ${libraryModel}\nNew rays: ${this.getSelectedCloudyModel()}`
+        : activeModel;
+      const physSummary = [modelLines, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
       this.provenanceDetailEl.setAttribute('data-tip', existingTip ? `${existingTip}\n${physSummary}` : physSummary);
     }
 

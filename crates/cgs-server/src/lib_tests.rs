@@ -6075,7 +6075,8 @@ with h5py.File(path, "w") as f:
         assert_eq!(resp_models.status(), StatusCode::OK);
         let body_models = resp_models.into_body().collect().await.unwrap().to_bytes();
         let catalog: CloudyModelsResponse = serde_json::from_slice(&body_models).unwrap();
-        assert_eq!(catalog.default_model, "c17-fg11");
+        assert_eq!(catalog.default_model, "c23-fg20");
+        assert!(!catalog.models[0].is_default && catalog.models[1].is_default);
         assert_eq!(catalog.models.len(), 2);
         assert_eq!(catalog.models[0].id, "c17-fg11");
         assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
@@ -6160,6 +6161,148 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_lines_catalogue_and_raycast_lines_on_the_local_route() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-raycast-lines-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        state.load_snapshot_blocking(
+            GasSnapshot::generate_synthetic_cgm(4096, 42),
+            "synthetic-cgm-lines-test".to_string(),
+        );
+        let app = build_router(state);
+        let get = |uri: &str| {
+            Request::builder().uri(uri).body(Body::empty()).unwrap()
+        };
+        let json = |resp: axum::response::Response| async move {
+            serde_json::from_slice::<serde_json::Value>(
+                &resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap()
+        };
+
+        // 1. GET /api/lines: the whole list with availability per model.
+        let resp = app.clone().oneshot(get("/api/lines")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::ETAG).is_some());
+        let cat = json(resp).await;
+        assert_eq!(cat["list"], "halosight-v1");
+        assert_eq!(cat["max_lines_per_request"], 64);
+        assert_eq!(cat["models"], serde_json::json!(["c17-fg11", "c23-fg20"]));
+        let lines = cat["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), cgs_core::line_catalog().len());
+        assert_eq!(cat["count"], lines.len());
+        let entry = |id: &str| lines.iter().find(|l| l["id"] == id).unwrap_or_else(|| panic!("{id}"));
+        let o6 = entry("OVI_1037");
+        assert_eq!((o6["ion"].as_str(), o6["band"].as_str()), (Some("OVI"), Some("UV")));
+        assert_eq!(o6["source"], "Morton2003");
+        assert!(o6["citation"].as_str().unwrap().contains("ApJS 149"));
+        for model in ["c17-fg11", "c23-fg20"] {
+            assert_eq!(o6["availability"][model], serde_json::json!({ "available": true, "via": "engine_ion" }));
+        }
+        let s2 = entry("SII_1259");
+        assert_eq!(s2["availability"]["c23-fg20"], serde_json::json!({ "available": true, "via": "stage_table" }));
+        assert_eq!(s2["availability"]["c17-fg11"]["available"], false);
+        assert!(s2["availability"]["c17-fg11"]["reason"].as_str().unwrap().contains("c23-fg20"));
+        for model in ["c17-fg11", "c23-fg20"] {
+            assert_eq!(entry("CII_1335")["availability"][model]["available"], false);
+            assert_eq!(entry("NaI_5891")["availability"][model]["available"], false);
+        }
+        assert_eq!(entry("NeIX_13")["band"], "X-ray");
+        let resp = app.clone().oneshot(get("/api/lines?list=halosight-v1")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app.clone().oneshot(get("/api/lines?list=trident")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. POST /api/raycast with lines.
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let ray = serde_json::json!({
+            "origin_kpc": [45.0, 0.0, -180.0], "direction": [0.0, 0.0, 1.0],
+            "length_kpc": 360.0, "redshift": 0.0
+        });
+        let plain = json(
+            app.clone()
+                .oneshot(post("/api/raycast", serde_json::json!({ "ray": ray, "include_samples": false })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(plain.get("line_spectra").is_none(), "no lines asked, no new key");
+
+        let synthesis = serde_json::json!({
+            "v_min_kms": -400.0, "v_max_kms": 400.0, "num_pixels": 401, "b_turb_kms": 5.0,
+            "resolving_power": 20000.0, "snr": 25.0, "noise_seed": 11, "run_voigt_fit": false
+        });
+        let body = serde_json::json!({
+            "ray": ray, "include_samples": false, "model": "c23-fg20", "synthesis": synthesis,
+            "lines": ["OVI_1037", "SII_1259", "MgX_609", "HI_1025"], "line_list": "halosight-v1"
+        });
+        let resp = app.clone().oneshot(post("/api/raycast", body.clone())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let out = json(resp).await;
+        assert_eq!(out["spectra"].as_array().unwrap().len(), 16);
+        let ls = out["line_spectra"].as_array().unwrap();
+        let ids: Vec<&str> = ls.iter().map(|l| l["line_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["OVI_1037", "SII_1259", "MgX_609", "HI_1025"]);
+        for l in ls {
+            assert_eq!(l["ion_model"], "c23-fg20");
+            assert_eq!(l["velocity_kms"].as_array().unwrap().len(), 401);
+            assert_eq!(l["flux_true"].as_array().unwrap().len(), 401);
+        }
+        assert_eq!(ls[1]["abundance_source"], "solar_scaled");
+        assert_eq!(ls[2]["band"], "EUV");
+        assert!(ls[2]["notes"].as_array().unwrap().contains(&serde_json::json!("no_dust_depletion")));
+        let o6 = out["spectra"].as_array().unwrap().iter().find(|s| s["name"] == "OVI").unwrap();
+        assert_eq!(ls[0]["log10_n_cm2"], o6["log10_n_cm2"]);
+        // The noise seed is the request's: the same request gives the same noisy flux.
+        let again = json(app.clone().oneshot(post("/api/raycast", body.clone())).await.unwrap()).await;
+        assert_eq!(again["line_spectra"][1]["flux_observed"], ls[1]["flux_observed"]);
+        let mut reseeded = body.clone();
+        reseeded["synthesis"]["noise_seed"] = serde_json::json!(12);
+        let other = json(app.clone().oneshot(post("/api/raycast", reseeded)).await.unwrap()).await;
+        assert_ne!(other["line_spectra"][1]["flux_observed"], ls[1]["flux_observed"]);
+        assert_eq!(other["line_spectra"][1]["flux_lsf"], ls[1]["flux_lsf"]);
+
+        // 3. Refusals are 400 with a sentence; the model is never switched.
+        for (uri, bad, needle) in [
+            ("/api/raycast?model=c17-fg11", serde_json::json!({ "ray": ray, "lines": ["SII_1259"] }), "model=c23-fg20"),
+            ("/api/ray/cast", serde_json::json!({ "ray": ray, "model": "c17", "lines": ["MgX_609"] }), "model=c23-fg20"),
+            ("/api/raycast", serde_json::json!({ "ray": ray, "lines": ["OVI_1038"] }), "OVI_1037"),
+            ("/api/raycast", serde_json::json!({ "ray": ray, "lines": ["OVI_1037", "OVI_1037"] }), "twice"),
+            ("/api/raycast", serde_json::json!({ "ray": ray, "lines": [], "line_list": "temet" }), "halosight-v1"),
+            ("/api/raycast", serde_json::json!({ "ray": ray, "lines": vec!["OVI_1037"; 65] }), "at most 64"),
+            ("/api/raycast", serde_json::json!({ "ray": ray, "lines": ["SiII_1264"] }), "excited level"),
+        ] {
+            let resp = app.clone().oneshot(post(uri, bad.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let err = json(resp).await;
+            assert!(err["error"].as_str().unwrap().contains(needle), "{err}");
+        }
+        // An engine-ion line under c17 is served and labelled c17.
+        let resp = app
+            .clone()
+            .oneshot(post("/api/raycast?model=c17-fg11", serde_json::json!({ "ray": ray, "lines": ["CIV_1550"] })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let c17 = json(resp).await;
+        assert_eq!(c17["model"], "c17-fg11");
+        assert_eq!(c17["line_spectra"][0]["ion_model"], "c17-fg11");
+        assert_eq!(c17["line_spectra"][0]["density_source"], "engine_ion");
+        // An empty list is an explicit request: the key is present and empty.
+        let resp = app.clone().oneshot(post("/api/raycast", serde_json::json!({ "ray": ray, "lines": [] }))).await.unwrap();
+        assert_eq!(json(resp).await["line_spectra"], serde_json::json!([]));
     }
 
     #[tokio::test]
@@ -6312,6 +6455,7 @@ with h5py.File(path, "w") as f:
             "include_samples": false,
         });
         let resp_comp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6342,6 +6486,39 @@ with h5py.File(path, "w") as f:
             comp_lut.contains("c23.01"),
             "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
         );
+
+        // Compound rays and ROI bundles give the requested model's numbers, not the cast's.
+        let post = |uri: &str, body: serde_json::Value| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<serde_json::Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let ovi = cgs_core::IonId::OVI.index();
+        let mut compound = Vec::new();
+        let mut bundle = Vec::new();
+        for model in [None, Some("c23-fg20"), Some("c17-fg11")] {
+            let mut body = compound_payload.clone();
+            body["z_start"] = serde_json::json!(0.2);
+            let q = model.map_or(String::new(), |m| format!("?model={m}"));
+            let r = post(&format!("/api/raycast/compound{q}"), body).await;
+            compound.push(r["column_densities_cm2"][ovi].as_f64().unwrap());
+            let r = post("/api/ray/bundle", serde_json::json!({ "grid_n": 2, "ion": "OVI", "model": model })).await;
+            assert_eq!(r["model"], model.unwrap_or("c23-fg20"));
+            bundle.push(r["ray_log_ns"].clone());
+        }
+        assert!(compound[0] > 0.0 && compound[0] == compound[1]);
+        assert!((compound[2] / compound[0] - 1.0).abs() > 1e-3, "compound c17-fg11 {compound:?}");
+        assert_eq!(bundle[0], bundle[1]);
+        assert_ne!(bundle[0], bundle[2]);
     }
 
     #[tokio::test]
@@ -10475,9 +10652,10 @@ EOF
         );
         assert!(hf_bin_resp.headers().get(header::ETAG).is_some());
 
-        // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
+        // 4. All 6 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
         for uri in [
             "/api/ions",
+            "/api/lines",
             "/api/emission-lines",
             "/api/cloudy/models",
             "/api/sed-fitter/presets",
