@@ -648,6 +648,7 @@ async fn handle_ws_live_with_timeouts(
     }
 
     let mut last_activity = tokio::time::Instant::now();
+    let mut last_ping: Option<tokio::time::Instant> = None;
     let mut ping_interval = tokio::time::interval_at(
         tokio::time::Instant::now() + ping_interval_dur,
         ping_interval_dur,
@@ -675,9 +676,13 @@ async fn handle_ws_live_with_timeouts(
                 break;
             }
             _ = ping_interval.tick() => {
-                if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
+                let now = tokio::time::Instant::now();
+                // A tick delayed past the limit asks the client once more before giving up on it.
+                let asked = last_ping.is_some_and(|t| t >= last_activity);
+                if asked && now.saturating_duration_since(last_activity) >= idle_timeout {
                     break;
                 }
+                last_ping = Some(now);
                 if !send_ws_message(
                     &mut socket,
                     Message::Ping(bytes::Bytes::from_static(b"cgs-hb")),
@@ -3848,7 +3853,8 @@ mod tests {
                                 st,
                                 guard,
                                 Duration::from_millis(40),
-                                Duration::from_millis(120),
+                                // Every tick is past the limit, as on a stalled host: still ping, then close.
+                                Duration::ZERO,
                                 Duration::from_millis(500),
                             )
                             .await;

@@ -947,6 +947,7 @@ async fn handle_ws_telemetry_with_timeouts(
     let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_activity = tokio::time::Instant::now();
+    let mut last_ping: Option<tokio::time::Instant> = None;
     let mut ping_interval = tokio::time::interval_at(
         tokio::time::Instant::now() + ping_interval_dur,
         ping_interval_dur,
@@ -965,9 +966,13 @@ async fn handle_ws_telemetry_with_timeouts(
                 break;
             }
             _ = ping_interval.tick() => {
-                if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
+                let now = tokio::time::Instant::now();
+                // A tick delayed past the limit asks the client once more before giving up on it.
+                let asked = last_ping.is_some_and(|t| t >= last_activity);
+                if asked && now.saturating_duration_since(last_activity) >= idle_timeout {
                     break;
                 }
+                last_ping = Some(now);
                 if !send_telemetry_ws_message(
                     &mut socket,
                     Message::Ping(bytes::Bytes::from_static(b"cgs-tel-hb")),
@@ -2072,9 +2077,8 @@ mod bounded_http_tests {
                                 guard,
                                 Duration::from_millis(120),
                                 Duration::from_millis(40),
-                                // idle window well above the first telemetry collection, which can take
-                                // hundreds of ms on a loaded host and would close before any ping (#2776)
-                                Duration::from_secs(2),
+                                // Every tick is past the limit, as on a stalled host: still ping, then close (#2776).
+                                Duration::ZERO,
                                 Duration::from_millis(500),
                             )
                             .await;
