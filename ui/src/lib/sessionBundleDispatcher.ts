@@ -719,6 +719,8 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     objectId: obj.id,
     galaxyLabel: obj.name,
     suite: obj.suite,
+    ionModel: host.spectra.getShownIonModel(),
+    model: st.cloudyModel,
     bKpc,
     rVirKpc,
     redshift: obj.redshift,

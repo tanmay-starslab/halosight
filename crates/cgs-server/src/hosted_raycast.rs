@@ -96,6 +96,12 @@ pub struct HostedRayCastRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
+    #[serde(default)]
+    pub lines: Option<Vec<String>>,
+    /// Optional line list the ids belong to (`halosight-v1`, the only one).
+    #[serde(default)]
+    pub line_list: Option<String>,
     #[serde(default)]
     pub include_samples: bool,
     #[serde(default = "default_true")]
@@ -156,6 +162,9 @@ pub struct HostedRayCastResponse {
     /// Ray coverage against the loaded gas-cell cutout support.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<HostedRayCoverage>,
+    /// One spectrum per requested line, in request order; absent when `lines` was not sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_spectra: Option<Vec<cgs_core::voigt::LineSpectrum>>,
 }
 
 /// Cutout coverage summary for `POST /api/hosted/raycast`.
@@ -881,6 +890,11 @@ async fn try_oracle_upstream_proxy(
     if !has_spectra || is_synthetic || procedural_upstream {
         return Err("Oracle upstream did not return real non-synthetic spectra".to_string());
     }
+    // An upstream older than the `lines` field ignores it; answer locally instead of
+    // returning a response without the lines that were asked for.
+    if req.lines.is_some() && val.get("line_spectra").and_then(|l| l.as_array()).is_none() {
+        return Err("Oracle upstream did not return the requested line_spectra".to_string());
+    }
     if let Some(obj) = val.as_object_mut() {
         obj.entry("available".to_string())
             .or_insert(serde_json::Value::Bool(true));
@@ -1292,12 +1306,23 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    // Name the model in the forwarded request: an upstream with another default must not
+    // answer a model-less request with its own.
+    req.model = Some(model.id().to_string());
     let hi_model = match resolve_hi_model(req.hi_model.as_deref()) {
         Ok(h) => h,
         Err(resp) => return *resp,
     };
     let spice = match absorbers_for(req.include_absorbers, req.spice.clone()) {
         Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let lines = match crate::routes_spectra::resolve_requested_lines(
+        req.lines.as_deref(),
+        req.line_list.as_deref(),
+        model,
+    ) {
+        Ok(l) => l,
         Err(resp) => return *resp,
     };
 
@@ -1446,6 +1471,15 @@ pub(crate) async fn hosted_raycast_handler(
             synthesis.redshift = z_red;
         }
         let mut raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let line_spectra = crate::routes_spectra::synthesize_requested_lines(
+            lines.as_ref(),
+            model,
+            &rc.samples,
+            &loaded.snapshot,
+            z_red,
+            &synthesis,
+            (include_flux_true, include_flux_lsf),
+        );
         if let Some(ref filter) = ion_filter {
             if !filter.is_empty() {
                 raw_spectra.retain(|s| {
@@ -1544,6 +1578,7 @@ pub(crate) async fn hosted_raycast_handler(
                 support_radius_kpc,
                 partial_coverage,
             }),
+            line_spectra,
         }))
     })
     .await;
@@ -1734,6 +1769,108 @@ mod tests {
         assert_eq!(body2["cache_status"], "MEMORY-HIT");
         assert_eq!(body2["source"], "hosted_option_b");
         assert_eq!(body2["synthetic"], false);
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_synthesises_requested_lines_and_refuses_what_the_model_lacks() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-lines");
+        let cache_dir = tmp.join("cache");
+        let cached_file = cache_dir
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, make_real_arepo_cgs1_bytes()).unwrap();
+        let app = crate::build_router(AppState::new(tmp.join("ui"), cache_dir));
+        let payload = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "scale": "CGM",
+                "suite": "TNG50-1",
+                "include_absorbers": false,
+                "prefer_local": true
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+
+        // Without `lines` the response has no `line_spectra` key at all.
+        let (status, plain) = post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        assert!(plain.get("line_spectra").is_none());
+
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            payload(serde_json::json!({
+                "model": "c23-fg20",
+                "lines": ["OVI_1037", "SII_1259", "HI_1025"],
+                "line_list": "halosight-v1",
+                "ions": ["OVI"],
+                "include_flux_true": false,
+                "synthesis": { "v_min_kms": -300.0, "v_max_kms": 300.0, "num_pixels": 301,
+                    "b_turb_kms": 5.0, "resolving_power": 20000.0, "snr": 20.0,
+                    "noise_seed": 7, "run_voigt_fit": false }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "c23-fg20");
+        let lines = body["line_spectra"].as_array().expect("line_spectra");
+        let ids: Vec<&str> = lines.iter().map(|l| l["line_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["OVI_1037", "SII_1259", "HI_1025"], "request order");
+        for l in lines {
+            assert_eq!(l["ion_model"], "c23-fg20");
+            assert_eq!(l["line_list"], "halosight-v1");
+            assert_eq!(l["velocity_kms"].as_array().unwrap().len(), 301);
+            assert!(l.get("flux_true").is_none(), "include_flux_true=false applies to lines");
+            assert_eq!(l["flux_observed"].as_array().unwrap().len(), 301);
+            assert!(l["atomic_source"].as_str().unwrap().contains("Morton 2003"));
+        }
+        assert_eq!(lines[0]["density_source"], "engine_ion");
+        assert_eq!(lines[1]["density_source"], "stage_table");
+        assert_eq!(lines[1]["abundance_source"], "solar_scaled");
+        assert_eq!(lines[2]["abundance_source"], "hydrogen");
+        // The `ions` filter still trims the 16; the doublet partner has the engine's column.
+        let spectra = body["spectra"].as_array().unwrap();
+        assert_eq!(spectra.len(), 1);
+        assert_eq!(lines[0]["log10_n_cm2"], spectra[0]["log10_n_cm2"]);
+
+        // A stage only c23 holds is a 400 under c17 that says so; nothing is switched.
+        let (status, err) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            payload(serde_json::json!({ "model": "c17-fg11", "lines": ["SII_1259"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        let msg = err["error"].as_str().unwrap();
+        assert!(msg.contains("SII_1259") && msg.contains("model=c23-fg20"), "{msg}");
+        // The same model can still give a line of an engine ion.
+        let (status, c17) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            payload(serde_json::json!({ "model": "c17-fg11", "lines": ["OVI_1037"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{c17}");
+        assert_eq!(c17["line_spectra"][0]["ion_model"], "c17-fg11");
+        for bad in [
+            serde_json::json!({ "lines": ["OVI_1038"] }),
+            serde_json::json!({ "lines": ["OVI_1037"], "line_list": "trident" }),
+            serde_json::json!({ "lines": vec!["OVI_1037"; 65] }),
+            serde_json::json!({ "lines": ["CII_1335"] }),
+        ] {
+            let (status, err) = post_json(&app, "/api/hosted/raycast", payload(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {err}");
+            assert!(err["error"].is_string());
+        }
     }
 
     #[tokio::test]
@@ -2088,9 +2225,11 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_raycast_supports_oracle_upstream_proxy_and_local_fallthrough() {
+        // An upstream older than `lines`: it echoes the model it was sent and never returns
+        // `line_spectra`.
         let oracle_ok = Router::new().route(
             "/api/hosted/raycast",
-            post(|| async {
+            post(|Json(sent): Json<serde_json::Value>| async move {
                 (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -2098,6 +2237,7 @@ mod tests {
                         "source": "hosted_option_b",
                         "object_id": "cgm-488530",
                         "synthetic": false,
+                        "model": sent["model"],
                         "spectra": [{ "ion": "HI", "velocity_kms": [0.0], "flux_lsf": [0.9] }]
                     })),
                 )
@@ -2129,6 +2269,37 @@ mod tests {
         assert_eq!(body["source"], "hosted_option_b");
         assert_eq!(body["cache_status"], "ORACLE");
         assert_eq!(body["data_provenance"], "simulation_cells");
+        // The request named no model: the default is spelled out for the upstream, which may
+        // have another default.
+        assert_eq!(body["model"], "c23-fg20");
+
+        // Asked for lines, the old upstream's answer has none: it is not passed on. The
+        // cached bundle answers instead, with the lines.
+        let cached_file = tmp
+            .join("cache")
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, make_real_arepo_cgs1_bytes()).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "scale": "CGM",
+                "suite": "TNG50-1",
+                "lines": ["OVI_1037"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["oracle_proxied"], false, "an answer without the lines is not passed on");
+        assert_eq!(body["line_spectra"].as_array().map(Vec::len), Some(1));
 
         srv.abort();
     }

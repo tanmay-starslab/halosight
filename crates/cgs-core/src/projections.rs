@@ -1426,7 +1426,7 @@ mod tests {
             size: 64,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
-            ionization_model: IonizationModel::Cloudy17Fg11,
+            ionization_model: IonizationModel::default(),
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let p_center = 32 * 64 + 32;
@@ -1532,7 +1532,7 @@ mod tests {
             size,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
-            ionization_model: IonizationModel::Cloudy17Fg11,
+            ionization_model: IonizationModel::default(),
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let mid = size / 2;
@@ -1652,7 +1652,7 @@ mod tests {
             size,
             half_extent_kpc: half_ext,
             camera: cam,
-            ionization_model: IonizationModel::Cloudy17Fg11,
+            ionization_model: IonizationModel::default(),
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         assert_eq!(bundle.maps.len(), maps.len());
@@ -1925,7 +1925,7 @@ mod tests {
                     size,
                     half_extent_kpc: half_ext,
                     camera: cam,
-                    ionization_model: IonizationModel::Cloudy17Fg11,
+                    ionization_model: IonizationModel::default(),
                 },
             );
             assert_eq!(

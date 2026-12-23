@@ -697,7 +697,8 @@ describe('R8 Track 8 Wave 12: MultiMessengerModal & NeutronStarModal hardening',
       try {
         // Stale race: second response wins, late first response ignored
         modal.open('icm');
-        store.patch({ cloudyModel: 'c23-fg20' });
+        // Any change of model refetches; pick the one that is not selected.
+        store.patch({ cloudyModel: prevModel === 'c23-fg20' ? 'c17-fg11' : 'c23-fg20' });
         map2.resolve(makeJsonResponse(makeMmBundle({ source: 'newer-src', elapsed_ms: 1.2 })));
         await new Promise((r) => setTimeout(r, 20));
         map1.resolve(makeJsonResponse(makeMmBundle({ source: 'stale-src', elapsed_ms: 99.9 })));

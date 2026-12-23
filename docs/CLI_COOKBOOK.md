@@ -97,7 +97,7 @@ cgs raycast \
 ```
 
 ### H I Neutral-Fraction Model (`--hi-model`) & CLOUDY Grid (`--model`)
-Control whether H I uses the snapshot's native `NeutralHydrogenAbundance` (`snapshot`, default with CLOUDY fallback) or forces the CLOUDY LUT (`cloudy`), and switch between `c17-fg11` (default) and `c23-fg20`:
+Control whether H I uses the snapshot's native `NeutralHydrogenAbundance` (`snapshot`, default with CLOUDY fallback) or forces the CLOUDY LUT (`cloudy`), and switch between `c23-fg20` (default) and `c17-fg11`:
 
 ```bash
 # Force CLOUDY c23.01 / FG20 ionization table for all ions including H I

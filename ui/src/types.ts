@@ -244,6 +244,8 @@ export interface IonSpectrum {
   fluxErr?: Float32Array;
   /** Atomic data the spectrum was synthesized with, when it differs from the app table. */
   atom?: { lam0_A: number; f: number; gamma_s: number };
+  /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
+  line?: import('./lib/lineCatalog').LineProvenance;
 }
 
 export interface RayGeometry {
