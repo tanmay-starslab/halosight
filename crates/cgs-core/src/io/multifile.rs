@@ -3570,7 +3570,7 @@ mod tests {
         open_ok(&[]);
         assert_eq!(runs.get(), 7, "a file added to the catalogue must miss");
         open_ok(&[]);
-        assert_eq!(runs.get(), 5);
+        assert_eq!(runs.get(), 7);
 
         // Truncate every stored entry: the trailer check rejects it and the bridge runs again.
         let entries: Vec<PathBuf> = fs::read_dir(cache.dir())
