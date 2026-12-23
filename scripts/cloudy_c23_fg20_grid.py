@@ -49,6 +49,13 @@ Sub-commands::
     run    --shard i --nshards N --out DIR               run one shard (SLURM array task)
     gather --out DIR --h5 grid.hdf5                      assemble shards into HDF5
     pack   --h5 grid.hdf5 --dest crates/cgs-core/data     write the embedded u8 ion LUT + meta JSON
+    pack-stages --h5 grid.hdf5 --dest crates/cgs-core/data  write every stored stage (u8, gzip) + meta JSON
+    spot   --ids 1 2 3 --keep DIR --tsv FILE              direct single-model runs for the table tests
+
+``run`` and ``gather`` take ``--elements 10`` (default: the ten elements of the shipped tables) or
+``--elements 30`` (every element CLOUDY solves, H to Zn). The deck is the same for both: it has no
+``element off`` line, so CLOUDY always solves all 30 and ``--elements`` only chooses which rows of
+``ion.txt`` are kept.
 """
 
 from __future__ import annotations
@@ -93,6 +100,18 @@ ELEMENTS = {
     "Magnesium": 13, "Silicon": 15, "Sulphur": 17, "Iron": 27,
 }
 MAX_STAGES = 27
+
+# Every element CLOUDY solves, in order of atomic number: row label of 'save ionization means'
+# (c23.01 elementnames.h) -> symbol. Stages kept per element: Z + 1; hydrogen has a third column, H2.
+SYMBOLS = {
+    "Hydrogen": "H", "Helium": "He", "Lithium": "Li", "Beryllium": "Be", "Boron": "B", "Carbon": "C",
+    "Nitrogen": "N", "Oxygen": "O", "Fluorine": "F", "Neon": "Ne", "Sodium": "Na", "Magnesium": "Mg",
+    "Aluminium": "Al", "Silicon": "Si", "Phosphorus": "P", "Sulphur": "S", "Chlorine": "Cl", "Argon": "Ar",
+    "Potassium": "K", "Calcium": "Ca", "Scandium": "Sc", "Titanium": "Ti", "Vanadium": "V", "Chromium": "Cr",
+    "Manganese": "Mn", "Iron": "Fe", "Cobalt": "Co", "Nickel": "Ni", "Copper": "Cu", "Zinc": "Zn",
+}
+ELEMENTS_30 = {name: max(z + 1, 3) for z, name in enumerate(SYMBOLS, start=1)}
+ELEMENT_SETS = {"10": ELEMENTS, "30": ELEMENTS_30}
 
 # The 16 canonical cgs-core IonId rows (order = IonId::index()): (name, element, 0-based stage).
 IONS_16 = [
@@ -375,26 +394,40 @@ def make_deck(
 
 # ---------------------------------------------------------------- parsing
 _NUM = re.compile(r"-?\d+\.\d+")
+_LABEL = re.compile(r"[A-Za-z]+")
 
 
-def parse_ion_means(text: str) -> np.ndarray:
-    """'save last ionization means' -> (len(ELEMENTS), MAX_STAGES) log10 fractions (-30 = absent)."""
-    out = np.full((len(ELEMENTS), MAX_STAGES), -30.0, dtype=np.float32)
+def parse_ion_means(text: str, elements: dict[str, int] = ELEMENTS, strict: bool = False) -> np.ndarray:
+    """'save last ionization means' -> (len(elements), max stages) log10 fractions (-30 = absent).
+
+    CLOUDY does not print the upper stages it trimmed, so a short row is normal and its missing
+    stages stay at -30. ``strict`` raises when a whole row of ``elements`` is missing, so a grid
+    run cannot store a silent -30 for an element CLOUDY did print.
+    """
+    out = np.full((len(elements), max(elements.values())), -30.0, dtype=np.float32)
     text = text.replace("\r\n", "\n").replace("\n    ", "")
-    names = list(ELEMENTS)
+    names = list(elements)
+    seen = set()
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        tok = line.split()[0]
-        if tok not in ELEMENTS:
+        # CLOUDY prints the label as "%10.10s" and no space before a 7-character value such as
+        # -30.000, so "Phosphorus-30.000" has no whitespace to split on: take the leading letters.
+        label = _LABEL.match(line)
+        tok = label.group() if label else ""
+        if tok not in elements:
             continue
         vals = [float(v) for v in _NUM.findall(line[len(tok):])]
         k = names.index(tok)
-        n = min(len(vals), ELEMENTS[tok])
+        n = min(len(vals), elements[tok])
         if not all(math.isfinite(v) for v in vals[:n]):
             raise ValueError(f"non-finite ionization fraction for {tok}")
         out[k, :n] = vals[:n]
+        if n:
+            seen.add(tok)
+    if strict and len(seen) != len(elements):
+        raise ValueError(f"elements missing in the ionization output: {sorted(set(elements) - seen)}")
     return out
 
 
@@ -421,7 +454,11 @@ def parse_emissivity(text: str) -> np.ndarray:
     return out
 
 
-def run_model(mid: int, workdir: Path, shielding: str = DEFAULT_SHIELDING) -> tuple[np.ndarray, np.ndarray, float]:
+def run_model(
+    mid: int, workdir: Path, shielding: str = DEFAULT_SHIELDING, elements: dict[str, int] = ELEMENTS,
+    keep: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Run one model. ``keep``: directory that receives the deck, ``ion.txt`` and the main output."""
     if shielding not in SHIELDING_MODES:
         raise ValueError(f"unknown shielding mode {shielding!r}; expected one of {SHIELDING_MODES}")
     z, nh, metal, t = model_params(mid)
@@ -436,21 +473,29 @@ def run_model(mid: int, workdir: Path, shielding: str = DEFAULT_SHIELDING) -> tu
         if rc.returncode != 0 or "Cloudy exited OK" not in out_txt:
             tail = out_txt[-1500:]
             raise RuntimeError(f"model {mid} failed rc={rc.returncode}: {tail}")
-        ions = parse_ion_means((d / "ion.txt").read_text(encoding="utf-8"))
+        if keep is not None:
+            keep.mkdir(parents=True, exist_ok=True)
+            for name in ("m.in", "ion.txt", "m.out"):
+                shutil.copyfile(d / name, keep / f"m{int(mid)}_{name}")
+        # Strict for the 30-element set only: the 10-element path stays as the shipped table was built.
+        ions = parse_ion_means((d / "ion.txt").read_text(encoding="utf-8"), elements, strict=elements is not ELEMENTS)
         em = parse_emissivity((d / "em.txt").read_text(encoding="utf-8"))
         return ions, em, dt
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
-def _validate_shard_arrays(name: str, ids: np.ndarray, ions: np.ndarray, em: np.ndarray, cpu: np.ndarray) -> None:
+def _validate_shard_arrays(
+    name: str, ids: np.ndarray, ions: np.ndarray, em: np.ndarray, cpu: np.ndarray,
+    elements: dict[str, int] = ELEMENTS,
+) -> None:
     if ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer):
         raise ValueError(f"{name}: 'ids' must be a 1-D integer array")
     n = int(ids.size)
     if n and (int(ids.min()) < 0 or int(ids.max()) >= N_MODELS):
         raise ValueError(f"{name}: 'ids' out of range [0, {N_MODELS})")
-    if ions.shape != (n, len(ELEMENTS), MAX_STAGES):
-        raise ValueError(f"{name}: unexpected 'ions' shape {ions.shape}")
+    if ions.shape != (n, len(elements), max(elements.values())):
+        raise ValueError(f"{name}: unexpected 'ions' shape {ions.shape} for {len(elements)} elements")
     if em.shape != (n, len(EMISSION_LABELS)):
         raise ValueError(f"{name}: unexpected 'em' shape {em.shape}")
     if cpu.shape != (n,):
@@ -462,7 +507,7 @@ def _validate_shard_arrays(name: str, ids: np.ndarray, ions: np.ndarray, em: np.
         raise ValueError(f"{name}: shard contains infinite values")
 
 
-def _load_shard(path: Path) -> dict[str, np.ndarray]:
+def _load_shard(path: Path, elements: dict[str, int] = ELEMENTS) -> dict[str, np.ndarray]:
     try:
         with np.load(path, allow_pickle=False) as d:
             data = {k: d[k] for k in d.files}
@@ -472,7 +517,7 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
         if key not in data:
             raise SystemExit(f"malformed shard file {path.name}: missing key {key!r}")
     try:
-        _validate_shard_arrays(path.name, data["ids"], data["ions"], data["em"], data["cpu"])
+        _validate_shard_arrays(path.name, data["ids"], data["ions"], data["em"], data["cpu"], elements)
     except ValueError as exc:
         raise SystemExit(str(exc))
     return data
@@ -488,6 +533,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     shielding = getattr(a, "shielding", DEFAULT_SHIELDING)
     if shielding not in SHIELDING_MODES:
         sys.exit(f"unknown shielding mode {shielding!r}; expected one of {SHIELDING_MODES}")
+    elements = ELEMENT_SETS[getattr(a, "elements", "10")]
     ids = np.arange(a.shard, N_MODELS, a.nshards) if a.ids is None else np.array(a.ids, dtype=np.int64)
     for mid in ids:
         try:
@@ -496,7 +542,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             sys.exit(str(exc))
     path = out / f"shard_{a.shard:04d}.npz"
     done: dict[int, tuple] = {}
-    prev = _load_shard(path) if path.exists() else None
+    prev = _load_shard(path, elements) if path.exists() else None
     if prev is not None and str(prev.get("trim", "")) != TRIM:
         print(f"shard {a.shard}: discarding models run without {TRIM!r}", flush=True)
         prev = None
@@ -515,7 +561,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         try:
             np.savez_compressed(
                 tmp_npz, ids=np.array(ks, dtype=np.int64),
-                ions=np.array([done[k][0] for k in ks], dtype=np.float32).reshape(len(ks), len(ELEMENTS), MAX_STAGES),
+                ions=np.array([done[k][0] for k in ks], dtype=np.float32).reshape(
+                    len(ks), len(elements), max(elements.values())
+                ),
                 em=np.array([done[k][1] for k in ks], dtype=np.float64).reshape(len(ks), len(EMISSION_LABELS)),
                 cpu=np.array([done[k][2] for k in ks], dtype=np.float32), trim=np.array(TRIM),
                 shielding=np.array(shielding),
@@ -530,7 +578,9 @@ def cmd_run(a: argparse.Namespace) -> None:
             if int(mid) in done:
                 continue
             try:
-                if shielding == DEFAULT_SHIELDING:
+                if elements is not ELEMENTS:
+                    done[int(mid)] = run_model(int(mid), tmp, shielding=shielding, elements=elements)
+                elif shielding == DEFAULT_SHIELDING:
                     done[int(mid)] = run_model(int(mid), tmp)
                 else:
                     done[int(mid)] = run_model(int(mid), tmp, shielding=shielding)
@@ -553,11 +603,12 @@ def cmd_gather(a: argparse.Namespace) -> None:
     shielding = getattr(a, "shielding", DEFAULT_SHIELDING)
     if shielding not in SHIELDING_MODES:
         sys.exit(f"unknown shielding mode {shielding!r}; expected one of {SHIELDING_MODES}")
-    ions = np.full((N_MODELS, len(ELEMENTS), MAX_STAGES), np.nan, dtype=np.float32)
+    elements = ELEMENT_SETS[getattr(a, "elements", "10")]
+    ions = np.full((N_MODELS, len(elements), max(elements.values())), np.nan, dtype=np.float32)
     em = np.full((N_MODELS, len(EMISSION_LABELS)), np.nan, dtype=np.float64)
     cpu = np.zeros(N_MODELS, dtype=np.float32)
     for p in sorted(Path(a.out).glob("shard_*.npz")):
-        d = _load_shard(p)
+        d = _load_shard(p, elements)
         if str(d.get("trim", "")) != TRIM:
             sys.exit(f"{p.name} was run without {TRIM!r}; re-run that shard")
         shard_shielding = str(d.get("shielding", DEFAULT_SHIELDING))
@@ -573,7 +624,7 @@ def cmd_gather(a: argparse.Namespace) -> None:
         sys.exit(f"{missing} models missing; re-run failed shards first")
     shape = (REDSHIFTS.size, DENS.size, METALS.size, TEMPS.size)
     with h5py.File(a.h5, "w") as f:
-        for k, (el, nst) in enumerate(ELEMENTS.items()):
+        for k, (el, nst) in enumerate(elements.items()):
             arr = ions[:, k, :nst].T.reshape((nst,) + shape)
             f.create_dataset(el, data=arr, compression="gzip")
             f[el].attrs["NumIons"] = nst
@@ -605,14 +656,51 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def q8(logf: np.ndarray) -> np.ndarray:
+    norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
+    return np.round(norm * 255.0).astype(np.uint8)
+
+
+def _h5_provenance(f) -> tuple[str, dict]:
+    """(``source`` string, ``provenance`` dict) of the meta JSON, from the HDF5 attributes."""
+    cpu_h = float(f.attrs.get("cpu_hours", 0.0))
+    if not math.isfinite(cpu_h):
+        sys.exit(f"non-finite cpu_hours attribute: {cpu_h!r}")
+    shielding = str(f.attrs.get("self_shielding", DEFAULT_SHIELDING))
+    if shielding not in SHIELDING_MODES:
+        sys.exit(f"unknown self_shielding attribute {shielding!r}; expected one of {SHIELDING_MODES}")
+    shielding_label = (
+        "Rahmati+13 self-shielding (FG20-derived Gamma_HI and sigma_bar_HI)"
+        if shielding == "fg20-derived"
+        else "temet hydrogen.uvbPhotoionAtten self-shielding"
+    )
+    return f"CLOUDY c23.01 (FG20 UVB, GASS10 solar abundances, {shielding_label})", {
+        "cloudy_version": "c23.01", "cloudy_exe_sha256": str(f.attrs.get("cloudy_exe_sha256", "")),
+        "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
+        "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "model_wall_hours": round(cpu_h, 2),
+        "cloudy_trim": str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE)),
+        "self_shielding": shielding,
+        "generator": "scripts/cloudy_c23_fg20_grid.py",
+    }
+
+
+def _axes_meta() -> dict:
+    return {
+        "redshifts": REDSHIFTS.tolist(),
+        "nH_min": float(DENS[0]), "nH_max": float(DENS[-1]), "nH_len": int(DENS.size),
+        "Z_min": float(METALS[0]), "Z_max": float(METALS[-1]), "Z_len": int(METALS.size),
+        "T_min": float(TEMPS[0]), "T_max": float(TEMPS[-1]), "T_len": int(TEMPS.size),
+    }
+
+
+U8_ENCODING = "u8, q = round(255 * (log10 f - logf_min) / (logf_max - logf_min)), q = 0 at or below the floor"
+
+
 def cmd_pack(a: argparse.Namespace) -> None:
     """Quantize the 16 cgs-core ions to the embedded u8 LUT layout of ``cloudy_ions_16.bin``."""
     import h5py
 
     dest = Path(a.dest)
-    def q8(logf):
-        norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
-        return np.round(norm * 255.0).astype(np.uint8)
 
     def quantize(f, rows):
         ion_q = []
@@ -654,30 +742,15 @@ def cmd_pack(a: argparse.Namespace) -> None:
     with h5py.File(a.h5, "r") as f:
         ion_lut = quantize(f, IONS_16)  # (16, 5, 56, 6, 61), same order as IonId::index()
         extra_lut = np.concatenate([quantize(f, IONS_EXTRA), electron_row(f)])  # (5, 5, 56, 6, 61)
-        cpu_h = float(f.attrs.get("cpu_hours", 0.0))
-        if not math.isfinite(cpu_h):
-            sys.exit(f"non-finite cpu_hours attribute: {cpu_h!r}")
-        exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
-        trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
-        shielding = str(f.attrs.get("self_shielding", DEFAULT_SHIELDING))
-    if shielding not in SHIELDING_MODES:
-        sys.exit(f"unknown self_shielding attribute {shielding!r}; expected one of {SHIELDING_MODES}")
+        source, provenance = _h5_provenance(f)
     ion_bytes = ion_lut.tobytes()
     extra_bytes = extra_lut.tobytes()
-    shielding_label = (
-        "Rahmati+13 self-shielding (FG20-derived Gamma_HI and sigma_bar_HI)"
-        if shielding == "fg20-derived"
-        else "temet hydrogen.uvbPhotoionAtten self-shielding"
-    )
     meta = {
-        "source": f"CLOUDY c23.01 (FG20 UVB, GASS10 solar abundances, {shielding_label})",
+        "source": source,
         "units": "log10(ion_fraction)",
-        "encoding": "u8, q = round(255 * (log10 f - logf_min) / (logf_max - logf_min)), q = 0 at or below the floor",
+        "encoding": U8_ENCODING,
         "logf_min": LOGF_MIN, "logf_max": LOGF_MAX, "shape": list(ion_lut.shape),
-        "redshifts": REDSHIFTS.tolist(),
-        "nH_min": float(DENS[0]), "nH_max": float(DENS[-1]), "nH_len": int(DENS.size),
-        "Z_min": float(METALS[0]), "Z_max": float(METALS[-1]), "Z_len": int(METALS.size),
-        "T_min": float(TEMPS[0]), "T_max": float(TEMPS[-1]), "T_len": int(TEMPS.size),
+        **_axes_meta(),
         "ions": [x[0] for x in IONS_16],
         "raw_sha256": hashlib.sha256(ion_bytes).hexdigest(),
         "extra": {
@@ -688,14 +761,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
             "ne_abundances": "GASS10 (Grevesse et al. 2010, Ap&SS 328, 179), metals scaled by 10^[Z]",
             "raw_sha256": hashlib.sha256(extra_bytes).hexdigest(),
         },
-        "provenance": {
-            "cloudy_version": "c23.01", "cloudy_exe_sha256": exe_sha,
-            "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
-            "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "model_wall_hours": round(cpu_h, 2),
-            "cloudy_trim": trim,
-            "self_shielding": shielding,
-            "generator": "scripts/cloudy_c23_fg20_grid.py",
-        },
+        "provenance": provenance,
     }
     meta_bytes = (json.dumps(meta, indent=2, allow_nan=False) + "\n").encode("utf-8")
     _atomic_write_bytes(dest / "cloudy_ions_16_c23_fg20.bin", ion_bytes)
@@ -703,6 +769,117 @@ def cmd_pack(a: argparse.Namespace) -> None:
     _atomic_write_bytes(dest / "cloudy_ions_c23_fg20_meta.json", meta_bytes)
     print("packed", dest / "cloudy_ions_16_c23_fg20.bin", len(ion_bytes), "bytes")
     print("packed", dest / "cloudy_ions_extra_c23_fg20.bin", len(extra_bytes), "bytes")
+
+
+STAGES_BIN = "cloudy_stages_c23_fg20.bin.gz"
+STAGES_META = "cloudy_stages_c23_fg20_meta.json"
+
+
+def cmd_pack_stages(a: argparse.Namespace) -> None:
+    """Quantize every stage stored in the HDF5 to the u8 layout of ``cloudy_ions_16.bin`` and gzip it.
+
+    Rows run element by element in order of atomic number, stages in order of charge, so a
+    10-element and a 30-element HDF5 pack the same way. The meta JSON lists the elements with
+    their stage counts; ``crates/cgs-core/src/stage_table.rs`` reads the row layout from it.
+    """
+    import gzip
+
+    import h5py
+
+    elements, luts = [], []
+    with h5py.File(a.h5, "r") as f:
+        for el, sym in SYMBOLS.items():
+            if el not in f:
+                continue
+            logf = f[el][:].astype(np.float64)  # (stage, z, nH, Z, T)
+            if logf.ndim != 5 or logf.shape[0] != ELEMENTS_30[el] or (luts and logf.shape[1:] != luts[0].shape[1:]):
+                sys.exit(f"{el}: unexpected shape {logf.shape}")
+            if not np.isfinite(logf).all():
+                sys.exit(f"{el}: {int((~np.isfinite(logf)).sum())} missing or non-finite values; re-run them first")
+            luts.append(q8(logf))
+            if el == "Hydrogen":  # CLOUDY's third hydrogen column is H2, not an ion stage
+                elements += [{"symbol": "H", "stages": 2}, {"symbol": "H2", "stages": 1}]
+            else:
+                elements.append({"symbol": sym, "stages": int(logf.shape[0])})
+        source, provenance = _h5_provenance(f)
+    if not luts:
+        sys.exit("no element datasets in the HDF5")
+    lut = np.concatenate(luts)
+    raw = lut.tobytes()
+    meta = {
+        "source": source,
+        "units": "log10(stage fraction of the element); H2: fraction of hydrogen nuclei in H2",
+        "encoding": U8_ENCODING,
+        "file": STAGES_BIN,
+        "compression": "gzip of the row-major u8 array (row, z, nH, Z, T); raw_sha256 is of the decompressed bytes",
+        "logf_min": LOGF_MIN, "logf_max": LOGF_MAX, "shape": list(lut.shape),
+        **_axes_meta(),
+        "stage_numbering": "spectroscopic: stage 1 is the neutral atom, charge = stage - 1",
+        "elements": elements,
+        "raw_sha256": hashlib.sha256(raw).hexdigest(),
+        "provenance": provenance,
+    }
+    # mtime=0: the same input gives the same file (for one zlib build; raw_sha256 is the stable pin).
+    gz = gzip.compress(raw, compresslevel=9, mtime=0)
+    dest = Path(a.dest)
+    _atomic_write_bytes(dest / STAGES_BIN, gz)
+    _atomic_write_bytes(dest / STAGES_META, (json.dumps(meta, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+    print("packed", dest / STAGES_BIN, lut.shape[0], "rows,", len(raw), "bytes,", len(gz), "gzipped")
+
+
+def read_ion_columns(text: str) -> dict[str, list[float]]:
+    """``ion.txt`` by CLOUDY's print layout (label ``" %10.10s"``, values ``"%7.3f"``, 17 per line).
+
+    Independent of ``parse_ion_means`` on purpose: ``spot`` uses it to check the table that
+    ``parse_ion_means`` built.
+    """
+    out: dict[str, list[float]] = {}
+    last = None
+    for line in text.splitlines():
+        label = line[1:11].strip()
+        if label in SYMBOLS:
+            last = label
+            out[last] = []
+        elif not (last and line.startswith(" " * 11) and len(out[last]) == 17):
+            last = None
+            continue
+        for i in range(11, len(line), 7):
+            try:
+                out[last].append(float(line[i:i + 7]))
+            except ValueError:  # the "(H2) Log10 Mean Ionisation" tail of the hydrogen row
+                break
+    return out
+
+
+def cmd_spot(a: argparse.Namespace) -> None:
+    """Run single models and write one TSV row per stage: the reference of ``tests/stage_table.rs``."""
+    keep = Path(a.keep)
+    kept = ELEMENT_SETS[a.elements]
+    tmp = Path(tempfile.mkdtemp(prefix="c23spot_", dir=os.environ.get("TMPDIR", "/tmp")))
+    rows = [
+        "# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot --ids "
+        + " ".join(str(m) for m in a.ids),
+        f"# cloudy.exe sha256 {sha256(CLOUDY_EXE)}; deck of the grid ({TRIM}, shielding {DEFAULT_SHIELDING});",
+        "# ion.txt read by fixed 7-character columns. Stage 1 is the neutral atom; H2 is CLOUDY's third",
+        "# hydrogen column; -30.000 is a stage CLOUDY trimmed and did not print.",
+        "z\tlog_nh\tlog_z\tlog_t\telement\tstage\tlog10_f",
+    ]
+    try:
+        for mid in a.ids:
+            run_model(mid, tmp, elements=ELEMENTS_30, keep=keep)
+            z, nh, met, t = model_params(mid)
+            cols = read_ion_columns((keep / f"m{mid}_ion.txt").read_text(encoding="utf-8"))
+            for el in kept:
+                if not 1 <= len(cols.get(el, [])) <= ELEMENTS_30[el]:
+                    sys.exit(f"model {mid}: {el} has {len(cols.get(el, []))} columns, expected 1 to {ELEMENTS_30[el]}")
+                for st, v in enumerate(cols[el] + [-30.0] * (ELEMENTS_30[el] - len(cols[el]))):
+                    h2 = el == "Hydrogen" and st == 2
+                    rows.append(f"{z}\t{nh}\t{met}\t{t}\t{'H2' if h2 else SYMBOLS[el]}\t{1 if h2 else st + 1}\t{v:.3f}")
+            print(f"model {mid}: ok", flush=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    _atomic_write_bytes(Path(a.tsv), ("\n".join(rows) + "\n").encode("utf-8"))
+    print("wrote", a.tsv)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -720,14 +897,22 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--ids", type=int, nargs="*")
     r.add_argument("--out", required=True)
     r.add_argument("--shielding", choices=SHIELDING_MODES, default=DEFAULT_SHIELDING)
+    r.add_argument("--elements", choices=list(ELEMENT_SETS), default="10")
     g = sub.add_parser("gather")
     g.add_argument("--out", required=True)
     g.add_argument("--h5", required=True)
     g.add_argument("--allow-missing", action="store_true")
     g.add_argument("--shielding", choices=SHIELDING_MODES, default=DEFAULT_SHIELDING)
-    p = sub.add_parser("pack")
-    p.add_argument("--h5", required=True)
-    p.add_argument("--dest", required=True)
+    g.add_argument("--elements", choices=list(ELEMENT_SETS), default="10")
+    for name in ("pack", "pack-stages"):
+        p = sub.add_parser(name)
+        p.add_argument("--h5", required=True)
+        p.add_argument("--dest", required=True)
+    sp = sub.add_parser("spot")
+    sp.add_argument("--ids", type=int, nargs="+", required=True)
+    sp.add_argument("--keep", required=True)
+    sp.add_argument("--tsv", required=True)
+    sp.add_argument("--elements", choices=list(ELEMENT_SETS), default="10")
     a = ap.parse_args(argv)
     if a.cmd == "deck":
         try:
@@ -738,6 +923,10 @@ def main(argv: list[str] | None = None) -> None:
         cmd_run(a)
     elif a.cmd == "gather":
         cmd_gather(a)
+    elif a.cmd == "pack-stages":
+        cmd_pack_stages(a)
+    elif a.cmd == "spot":
+        cmd_spot(a)
     else:
         cmd_pack(a)
 

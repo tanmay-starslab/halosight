@@ -464,7 +464,7 @@ export class TopHeader {
                 class="menu-option"
                 role="menuitem"
                 data-cmd="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
+                data-tooltip="Browse DREAMS suites (Globus access per user) or open local DREAMS snapshots"
               >
                 <span>DREAMS Project</span>
               </button>
@@ -685,6 +685,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="release-notes">
+                <span>Release Notes ↗</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-about">
                 <span>About HaloSight v${APP_VERSION}</span>
@@ -1385,6 +1388,10 @@ export class TopHeader {
         }
         break;
       }
+      case 'release-notes':
+        uisfx.play('click');
+        window.open(`${GITHUB_REPO_URL}/releases/tag/v${APP_VERSION}`, '_blank', 'noopener,noreferrer');
+        break;
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');

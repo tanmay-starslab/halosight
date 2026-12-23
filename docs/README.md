@@ -6,7 +6,7 @@ Find the right guide by what you want to do.
 
 | If You Want To... | Start Here |
 | :--- | :--- |
-| Install, browse all 905 objects, cast sightlines, and learn keyboard shortcuts | **[docs/GUIDE.md](GUIDE.md)** |
+| Install, browse all 945 objects, cast sightlines, and learn keyboard shortcuts | **[docs/GUIDE.md](GUIDE.md)** |
 | Master the 4-workspace Pro-Studio UX, SSH/remote anti-lag architecture, and 4-way Hosted Option B parity | **[docs/PRO_STUDIO_AND_REMOTE_PERF.md](PRO_STUDIO_AND_REMOTE_PERF.md)** |
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), reverse proxy, or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY `c17.03` (FG11) / `c23.01` (FG20) LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
@@ -15,6 +15,7 @@ Find the right guide by what you want to do.
 | Inspect measured live latency, gzip compression, and hosted raycast verification on `sc021` | **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** |
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
 | Check or override the 3D quality tier (Mac "Apple GPU", low/mid/high, context loss) | **[docs/GPU_TIER.md](GPU_TIER.md)** |
+| See what WebGL2 and WebGPU each draw in the 3D view, and on which platforms | **[docs/GPU_BACKENDS.md](GPU_BACKENDS.md)** |
 | Set 2D map pixel limits, nearest-bin method, kernel scale, and smoothing | **[docs/MAPS_API.md](MAPS_API.md)** |
 | Try native-resolution detail on zoom (pilot, one TNG50 subhalo) | **[docs/hybrid-zoom.md](hybrid-zoom.md)** |
 | Add a simulation or data set, or change one, without losing anything (registry, conformance check, upload order, rollback) | **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** |

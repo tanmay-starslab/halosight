@@ -11,6 +11,7 @@ import {
 import {
   UnifiedTooltipController,
   anchorPopupOpen,
+  coversClearPopover,
   menuOpenElsewhere,
   parseTooltipPayload,
   promoteAncestorTitles,
@@ -350,6 +351,34 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     // an opener left expanded inside a hidden pane renders no boxes and must not silence tooltips
     (trigger as unknown as { getClientRects: () => unknown[] }).getClientRects = () => [];
     assert.equal(menuOpenElsewhere(other as unknown as Element), false);
+  });
+
+  it('shows no tooltip from another control over a data-tip-clear popover', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pop = mockDoc.createElement('div');
+    pop.setAttribute('data-tip-clear', '');
+    pop.setRect({ left: -10000, top: -10000, width: 20000, height: 20000 });
+    const own = mockDoc.createElement('button');
+    own.setAttribute('data-tooltip', 'Opens in your browser');
+    pop.appendChild(own);
+    const search = mockDoc.createElement('button');
+    search.setAttribute('data-tooltip', 'Search');
+    mockDoc.body.appendChild(pop);
+    mockDoc.body.appendChild(search);
+    controller.install();
+
+    mockDoc.dispatch('pointerover', { target: search, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), false, 'the search tooltip would cover the popover');
+    mockDoc.dispatch('pointerover', { target: own, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, "the popover's own buttons keep their tooltips");
+    mockDoc.dispatch('pointerout', { target: own, relatedTarget: null, pointerType: 'mouse' });
+    t.mock.timers.tick(400);
+    pop.setRect({ left: 50000, top: 50000, width: 10, height: 10 });
+    mockDoc.dispatch('pointerover', { target: search, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'clear of the popover it shows as usual');
   });
 
   it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', (t) => {
@@ -1327,7 +1356,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       'Download FITS-compatible spectral product bundle (JSON)',
       'Scale Radius (kpc)',
       'Download table (CSV)',
-      'Catalog summary (905 objects)',
+      'Catalog summary (945 objects)',
     ];
 
     for (const text of nonShortcuts) {
@@ -1544,6 +1573,21 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     } finally {
       freshCtrl.dispose();
     }
+  });
+});
+
+describe('coversClearPopover', () => {
+  it('is true only for a tooltip over a data-tip-clear popover that does not hold its anchor', () => {
+    const box = (left: number, right: number) => ({ left, right, top: 40, bottom: 80 });
+    const inside = {} as Element;
+    const outside = {} as Element;
+    const pop = { contains: (n: unknown) => n === inside, getBoundingClientRect: () => box(890, 1270) };
+    const doc = { querySelectorAll: (sel: string) => (sel === '[data-tip-clear]' ? [pop] : []) } as unknown as ParentNode;
+    const tip = (left: number, right: number) => ({ getBoundingClientRect: () => box(left, right) }) as unknown as Element;
+    assert.equal(coversClearPopover(tip(708, 925), outside, doc), true, 'the search tooltip at 1280 wide');
+    assert.equal(coversClearPopover(tip(708, 890), outside, doc), false, 'touching edges do not overlap');
+    assert.equal(coversClearPopover(tip(900, 1100), inside, doc), false, "the popover's own buttons keep their tooltips");
+    assert.equal(coversClearPopover(tip(708, 925), outside, null), false);
   });
 });
 

@@ -45,7 +45,7 @@ def test_real_repository_catalogs_pass_with_zero_violations() -> None:
     assert "portals/ism/data/catalog.json" not in by_source  # no precomputed ISM sightline library exists
     assert not (REPO_ROOT / "portals" / "ism" / "data" / "catalog.json").exists()
     assert by_source[auditor.COSMIC_WEB_HALOS_PATH].records_checked == 357
-    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 905
+    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 945
     assert by_source[auditor.LITERATURE_REGISTRY_PATH].records_checked >= 30
 
 

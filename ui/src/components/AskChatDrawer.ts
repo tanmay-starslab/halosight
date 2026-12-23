@@ -2985,7 +2985,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
   }
 
   // 11. Cosmic scales (ISM, CGM, ICM, IGM)
-  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|905|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
+  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|945|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
     const scaleTarget = /\b(ism|interstellar|tigress|starforge)\b/i.test(ql)
       ? 'ISM'
       : /\b(icm|intracluster|tng-?cluster|cluster)\b/i.test(ql)
@@ -3007,20 +3007,20 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
       : [];
 
     return {
-      heading: 'Four Cosmic Gas Scales (905 Objects Across 12+ Simulation Suites)',
+      heading: 'Four Cosmic Gas Scales (945 Objects Across 16 Simulation Projects)',
       paragraphs: [
         `HaloSight unifies four astrophysical portals spanning 11 orders of magnitude in physical length (1760 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {
-          label: 'ISM (0.009 pc to 40 kpc, 10 real simulation volumes)',
+          label: 'ISM (0.009 pc to 40 kpc, 38 real simulation volumes)',
           detail:
-            'Real CC-BY-4.0 simulation outputs: The Well supernova and self-gravitating turbulence boxes (Hirashima et al. 2023), Wibking & Krumholz (2023) Milky Way solar-circle patches, a CosmicGrain II Milky Way analogue, and Dhandha, Faes & Smith (2024) molecular clouds.',
+            'Real simulation outputs: The Well supernova and self-gravitating turbulence boxes (Hirashima et al. 2023), Wibking & Krumholz (2023) Milky Way solar-circle patches, a CosmicGrain II Milky Way analogue, Dhandha, Faes & Smith (2024) molecular clouds, TIGRESS R8 solar-neighbourhood boxes, STARFORGE star-forming clouds, SILCC stratified discs and FIRE-2 disc patches. Each object shows its own licence.',
         },
         {
-          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 15 suites)',
+          label: 'CGM (12 pc to 400 kpc, 519 galaxies, 17 suites)',
           detail:
-            'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, and AGORA multiphase halos.',
+            'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, AGORA multiphase halos, and DREAMS CDM and WDM Milky Way-mass zoom-ins (library spectra and one 256³ gas cube).',
         },
         {
           label: 'ICM (15 kpc to 4 Mpc, 382 clusters)',
