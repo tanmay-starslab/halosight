@@ -21,7 +21,7 @@ TAG = {name: i + 1.0 for i, (name, *_) in enumerate(RUNS)}
 TO_KPC = 1.0 / H
 
 
-def make(tmp_path, split=(70, 130), catalogue=True, z_cat=Z, drop_group=False, cutout=False, shuffle=False):
+def make(tmp_path, split=(70, 130), catalogue=True, z_cat=Z, drop_group=False, cutout=False, shuffle=False, clump=RUNS[1][2]):
     rng = np.random.default_rng(3)
     pos = np.concatenate([np.array(c) + rng.uniform(-w, w, (n, 3)) for _, n, c, w in RUNS])
     mass = np.concatenate([np.full(n, TAG[name]) for name, n, *_ in RUNS])
@@ -48,7 +48,7 @@ def make(tmp_path, split=(70, 130), catalogue=True, z_cat=Z, drop_group=False, c
         gdir = tmp_path / "groups_099"
         gdir.mkdir()
         gas = lambda *v: np.array([[x, 0, 0, 0, 0, 0] for x in v], dtype="i4")  # noqa: E731
-        files = [([90], [60, 20], [0, 0], [RUNS[0][2], RUNS[1][2]], [30.0, 6.0]), ([35], [30], [1], [RUNS[3][2]], [30.0])]
+        files = [([90], [60, 20], [0, 0], [RUNS[0][2], clump], [30.0, 6.0]), ([35], [30], [1], [RUNS[3][2]], [30.0])]
         for k, (glen, slen, grnr, spos, half) in enumerate(files[: 1 if drop_group else 2]):
             with h5py.File(gdir / f"fof_subhalo_tab_099.{k}.hdf5", "w") as f:
                 hd = f.create_group("Header").attrs
@@ -61,7 +61,7 @@ def make(tmp_path, split=(70, 130), catalogue=True, z_cat=Z, drop_group=False, c
 
 def load(path, center, radius=300.0, **kw):
     _, arrays, _, stats = b.load_parttype0_multifile(
-        str(path), center_kpc=tuple(c * TO_KPC for c in center), radius_kpc=radius * TO_KPC, **kw
+        str(path), center_kpc=tuple(c * TO_KPC for c in center), radius_kpc=radius and radius * TO_KPC, **kw
     )
     # back to the tag: Msun = tag x 1e10 / h
     return np.round(arrays["mass_msun"] / (1e10 / H)).astype(int), stats
@@ -91,6 +91,12 @@ def test_a_satellite_asked_for_by_position_gets_its_own_cells_and_its_hosts_halo
     assert set(tags(mass, h["fof"])) == {"c0", "s0", "u0"}
 
 
+def test_a_small_clump_nearer_to_a_rough_centre_does_not_win(tmp_path):
+    # 7 from the central (half-mass radius 30), 5 from the clump (half-mass radius 6)
+    _, stats = load(make(tmp_path, clump=(3012, 3000, 3000)), (3007, 3000, 3000))
+    assert stats["halo_cells"]["subhalo_id"] == 0
+
+
 def test_the_second_halo_counts_rows_across_shards(tmp_path):
     mass, stats = load(make(tmp_path), RUNS[3][2])
     h = stats["halo_cells"]
@@ -115,6 +121,10 @@ def test_a_crop_or_a_cell_budget_says_the_halo_is_partly_loaded(tmp_path):
         assert set(tags(mass, stats["halo_cells"]["subhalo"])) == {"c0"}, budget
         assert set(tags(mass, stats["halo_cells"]["fof"])) == {"c0", "s0", "u0"}, budget
         assert not stats["halo_cells"]["fof"]["complete"]
+    # no crop, only a budget: the file itself is read with a stride
+    mass, stats = load(snap, RUNS[0][2], radius=None, max_cells=50)
+    assert stats["sampling"] == "stride" and len(mass) == 50
+    assert tags(mass, stats["halo_cells"]["fof"]) == {"c0": 15, "s0": 5, "u0": 3}
 
 
 @pytest.mark.parametrize(
