@@ -23,6 +23,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields
 - **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** — Closed-form THOR/SALSA absorption, Voigt &amp; curve-of-growth validation
 - **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** — Sightline-by-sightline comparison against published SALSA TNG50-1 spectra
+- **[docs/VALIDATION_HOSTED_MAPS.md](VALIDATION_HOSTED_MAPS.md)** — Hosted 2D maps against the raw cells of 12 bundles
 - **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** — Real-data validation suite on ASU Sol (`CGS_SOL_DATA_DIR`)
 - **[docs/QA.md](QA.md)** — 69-step Playwright visual regression, accessibility &amp; SSD cache QA harness
 - **[docs/RELEASE_SIGNING.md](RELEASE_SIGNING.md)** — One-time key setup for signed in-app updates

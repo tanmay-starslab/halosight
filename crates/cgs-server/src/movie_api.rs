@@ -822,7 +822,7 @@ mod tests {
         assert!(dir.exists() && own.lock().unwrap().jobs.contains_key(&job));
 
         let removed = evict_expired_jobs_sync(&own, &test_root, Duration::ZERO);
-        assert_eq!(removed, [job.clone()]);
+        assert_eq!(removed, std::slice::from_ref(&job));
         assert!(!dir.exists());
         assert!(own.lock().unwrap().jobs.is_empty());
         assert!(remove_job_state(&bystander), "zero-TTL sweep evicted a job of another test");
