@@ -4,7 +4,7 @@
 //! Uses Weideman (1994) 40-term rational expansion of the Faddeeva function $w(z)$
 //! achieving $< 10^{-12}$ accuracy across the entire upper half-plane $a \ge 0$, $u \in \mathbb{R}$.
 
-use crate::fit_check::{check_column, weaker_lines, ColumnCheck, GasComparison};
+use crate::voigt_fit::fit_check::{check_column, weaker_lines, ColumnCheck, GasComparison};
 use crate::ionization::{band_of_wavelength, IonId, IonSpec, IonizationModel, ALL_IONS};
 use crate::line_catalog::{GammaKind, LineSpec, LINE_LIST_ID};
 use crate::raycast::RayCellSample;
@@ -1241,7 +1241,7 @@ fn synthesize_ion_spectrum_impl(
     }
 }
 
-/// Fill in what the fitted column is worth ([`crate::fit_check`]) and how it compares with the gas.
+/// Fill in what the fitted column is worth ([`crate::voigt_fit::fit_check`]) and how it compares with the gas.
 /// The weaker line is the one [`synthesize_lines`] would give for the same ray, noise included.
 fn check_fit(
     fit: &mut VoigtFitResult,

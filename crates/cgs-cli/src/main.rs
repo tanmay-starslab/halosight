@@ -4373,7 +4373,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     let Some(c) = &f.column else { continue };
                     let limit = c.log10_n_limit.map_or(String::new(), |v| format!(", at least {v:.2}"));
                     let gas = f.gas.filter(|g| g.disagrees).map_or(String::new(), |g| format!(" Gas {:.2}.", g.log10_n_gas));
-                    if c.status != cgs_core::fit_check::ColumnStatus::Measured || !gas.is_empty() {
+                    if c.status != cgs_core::voigt_fit::fit_check::ColumnStatus::Measured || !gas.is_empty() {
                         println!("{}: fitted log10(N) {:.2}, {}{limit}.{gas} {}", sp.label, c.log10_n_fit, c.status.id().replace('_', " "), f.warnings.join(" "));
                     }
                 }

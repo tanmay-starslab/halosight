@@ -121,7 +121,7 @@ A fitted b of 0.5 km/s is the lower limit of the fit, not a measurement. Fitted 
 An unresolved, saturated line has no unique answer: a narrow line with a large column and a broader one with a small
 column give the same profile. A comb of narrow saturated lines can even look like one broad, shallow line, and the fit
 then returns a well-constrained b and a column that is far too low. So every fit is judged from the spectra alone, as an
-observer would (`crates/cgs-core/src/fit_check.rs`). The true column of the gas is never used for this. The summed
+observer would (`crates/cgs-core/src/voigt_fit/fit_check.rs`). The true column of the gas is never used for this. The summed
 column is a **measurement** unless one of these holds:
 
 | Sign in the spectra | Rule |

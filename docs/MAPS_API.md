@@ -270,8 +270,9 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 | `maxip` T against temet's maximum | 0.151 | 0.360 | 0.477 | 0.861 |  |
 | `minip` T against temet's minimum | 1.437 | 2.261 | 2.614 | 3.483 |  |
 
-`minip_temet` differs in 6 of 65,536 pixels: the lowest scores there come from the outer 0.3 percent of a kernel and
-swap order between float32 (temet) and float64 (HaloSight). Everywhere else both temet rules agree to rounding.
+`minip_temet` differs in 6 of 65,536 pixels: the lowest scores there come from the outer edge of a kernel and swap order
+between float32 (temet) and float64 (HaloSight). temet itself gives HaloSight's value in all 6 when the support radius
+changes by 3e-7. Everywhere else both temet rules agree to rounding.
 
 HaloSight samples the kernel projected along the line of sight, temet the unprojected spline at the projected radius;
 that is what is left in the first rows. The run raised `CGS_MAP_EXACT_BUDGET` to 900 s; the temet

@@ -65,7 +65,6 @@ pub mod emissivity;
 pub mod environment;
 pub mod enzo_grackle_toolkit;
 pub mod exoplanet_spec;
-pub mod fit_check;
 pub mod fits_export;
 pub mod frame;
 pub mod frb_tomography;

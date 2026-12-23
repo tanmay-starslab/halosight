@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
 
+pub mod fit_check;
 mod influence;
 pub use influence::*;
 

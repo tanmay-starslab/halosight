@@ -1962,7 +1962,7 @@ pub struct AutoDeblendRequest {
     #[serde(default = "default_null_test")]
     pub null_test: bool,
     /// Weaker lines of the same ion, weakest first, that test the fitted column for hidden
-    /// saturation ([`crate::fit_check`]). They are not fitted.
+    /// saturation ([`crate::voigt_fit::fit_check`]). They are not fitted.
     #[serde(default)]
     pub weaker_lines: Vec<TransitionSpectrumInput>,
 }
@@ -2042,7 +2042,7 @@ pub struct AutoDeblendResult {
     pub warnings: Vec<String>,
     /// Whether the summed column is a measurement or a lower limit; absent without components.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<crate::fit_check::ColumnCheck>,
+    pub column: Option<crate::voigt_fit::fit_check::ColumnCheck>,
     pub elapsed_ms: f64,
 }
 
@@ -2165,8 +2165,8 @@ fn sort_spectrum_ascending(
     (xs, ys, es)
 }
 
-/// [`crate::fit_check`] on the weakest fitted transition: a joint fit has already met the others.
-fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendRequest) -> Option<crate::fit_check::ColumnCheck> {
+/// [`crate::voigt_fit::fit_check`] on the weakest fitted transition: a joint fit has already met the others.
+fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendRequest) -> Option<crate::voigt_fit::fit_check::ColumnCheck> {
     let t = best.transitions.iter().min_by(|a, b| (a.f_osc * a.lambda_rest_a).total_cmp(&(b.f_osc * b.lambda_rest_a)))?;
     // resolving power and LSF of this line as the caller sent them
     let sent = req.transitions.iter().find(|i| i.lambda_rest_a.is_some_and(|l| (l - t.lambda_rest_a).abs() < 1e-6));
@@ -2184,7 +2184,7 @@ fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendReques
         redshift: Some(req.redshift),
     };
     let components: Vec<_> = best.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
-    Some(crate::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
+    Some(crate::voigt_fit::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
 }
 
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across

@@ -835,7 +835,7 @@ pub struct VoigtComponentRow {
     pub log_n_total_cm2: f64,
     pub reduced_chi2: f64,
     pub impact_b_kpc: f64,
-    /// Verdict on the summed fitted column of the ion ([`crate::fit_check::ColumnStatus`]); empty
+    /// Verdict on the summed fitted column of the ion ([`crate::voigt_fit::fit_check::ColumnStatus`]); empty
     /// when no fit was judged.
     #[serde(default)]
     pub column_status: String,

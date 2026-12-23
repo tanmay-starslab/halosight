@@ -1,6 +1,6 @@
 //! A fitted column is reported as a measurement only where the spectra support one
-//! (`cgs_core::fit_check`, `docs/LINE_WIDTHS.md`).
-use cgs_core::fit_check::{check_column, weaker_lines, ColumnStatus};
+//! (`cgs_core::voigt_fit::fit_check`, `docs/LINE_WIDTHS.md`).
+use cgs_core::voigt_fit::fit_check::{check_column, weaker_lines, ColumnStatus};
 use cgs_core::voigt::{synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, AMU_G};
 use cgs_core::voigt_fit::TransitionSpectrumInput;
 use cgs_core::{IonId, RayCellSample};
