@@ -593,6 +593,53 @@ async fn an_old_sidecar_is_checked_with_the_host_and_never_read_as_a_hash() {
     assert_eq!(mock.gets.load(SeqCst), 0, "nothing was downloaded in this test");
 }
 
+// a record that is wrong (the bytes are the host's) does not cost the file: the host decides, the record is corrected
+#[tokio::test]
+async fn a_wrong_record_beside_a_good_file_is_corrected_not_deleted() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-wrong-record");
+    let bytes = mock.put("910038", bundle_bytes(3000, 910038));
+    seed_old_cache(&state, "910038", &bytes);
+    record_cached_sha256(state.cache.root(), &bundle_path(&state, "910038"), &"ef".repeat(32));
+    *mock.mode.lock().unwrap() = Mode::Xet;
+    let body = json!({ "source": "hosted_cells", "object_id": "910038", "n_pix": 32, "half_extent_kpc": 50.0 });
+    run(&state, body).await.expect("the host confirms the bytes");
+    assert_eq!(std::fs::read(bundle_path(&state, "910038")).unwrap(), *bytes);
+    assert_eq!(sidecar_json(&state, "910038")["sha256"], json!(cgs_core::derived_cache::sha256_hex(&bytes)));
+    assert_eq!(mock.gets.load(SeqCst), 0, "nothing was downloaded");
+}
+
+// a cached file past the disk TTL is downloaded again when the host sends new bytes: those are checked too
+#[tokio::test]
+async fn an_expired_file_downloaded_again_is_checked_against_the_published_hash() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-expired");
+    let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "n_pix": 32, "half_extent_kpc": 50.0 });
+    for (id, mode, ok) in [("910039", Mode::Xet, true), ("910040", Mode::BadLinkedEtag, false)] {
+        *mock.mode.lock().unwrap() = Mode::Xet;
+        mock.put(id, bundle_bytes(3000, 910039));
+        run(&state, body(id)).await.expect("first map");
+        let path = bundle_path(&state, id);
+        let old = std::time::SystemTime::now() - state.cache.binary_ttl() - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        evict(&state, &mock, id);
+        // the host now has another bundle under this name
+        let bytes = mock.put(id, bundle_bytes(3000, 910041));
+        *mock.mode.lock().unwrap() = mode;
+        let before = mock.gets.load(SeqCst);
+        let r = run(&state, body(id)).await;
+        assert_eq!(mock.gets.load(SeqCst), before + 1, "{id}: downloaded again");
+        if ok {
+            r.expect("the new bundle");
+            assert_eq!(sidecar_json(&state, id)["sha256"], json!(cgs_core::derived_cache::sha256_hex(&bytes)), "{id}");
+        } else {
+            let (s, e) = r.err().expect("bytes that are not the published ones");
+            assert_eq!((s, e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("sha256_mismatch")), "{id}: {e}");
+            assert!(!path.exists(), "{id}");
+        }
+    }
+}
+
 // the protection stays: cached bytes that changed on disk are refused and removed
 #[tokio::test]
 async fn cached_bytes_that_changed_on_disk_are_refused() {

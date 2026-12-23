@@ -796,8 +796,9 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     // hash. The stored ETag is never read as one: on Hugging Face it is the Xet storage key. A file
     // on disk without a matching record (cached by an older version or by the raycast route) is
     // checked with the host once; when the host cannot say, a missing record is not a mismatch.
+    // So is a file that was on disk past the cache TTL and has just been downloaded again.
     let unchanged = recorded.as_deref() == Some(sha256.as_str());
-    if !fresh && !unchanged && expect_sha.is_none() {
+    if local.is_some() && !unchanged {
         if let Head::Found(_, sha) = head(state, url).await {
             expect_sha = sha;
         }
