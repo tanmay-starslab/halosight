@@ -2727,7 +2727,11 @@ pub fn validate_session_bundle(raw: &Value) -> SessionValidationReport {
                 .and_then(|s| s.get("velWindow"))
                 .and_then(Value::as_f64)
                 .unwrap_or(600.0),
-            cloudy_model: default_cloudy_model(),
+            cloudy_model: obj
+                .get("analysis")
+                .and_then(|a| a.get("cloudyModel"))
+                .and_then(Value::as_str)
+                .map_or_else(default_cloudy_model, String::from),
             show_intrinsic: sc
                 .and_then(|s| s.get("showIntrinsic"))
                 .and_then(Value::as_bool)
@@ -3516,6 +3520,14 @@ mod tests {
         let old: SessionInstrumentState = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(old.cloudy_model, "c17-fg11");
         assert_eq!(SessionInstrumentState::default().cloudy_model, "c17-fg11");
+        // The app's own session file names its model under `analysis`.
+        let model_of = |analysis: serde_json::Value| {
+            let raw = serde_json::json!({ "schema": "cgs-session", "schemaVersion": 1, "scale": "CGM", "analysis": analysis });
+            let bundle = validate_session_bundle(&raw).normalized_bundle.expect("normalized bundle");
+            bundle.state.instrument.cloudy_model
+        };
+        assert_eq!(model_of(serde_json::json!({ "cloudyModel": "c23-fg20" })), "c23-fg20");
+        assert_eq!(model_of(serde_json::json!({})), "c17-fg11");
     }
 
     #[test]
