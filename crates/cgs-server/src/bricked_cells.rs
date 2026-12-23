@@ -274,7 +274,10 @@ pub async fn load_pack_entry(base: &str) -> Result<Option<PackEntry>, String> {
     let idx = get(&format!("{base}/{INDEX_FILE}"), None)
         .await?
         .ok_or_else(|| format!("{base}: {META_FILE} present but {INDEX_FILE} missing"))?;
-    let p = Arc::new(BrickedPack::parse(&meta, &idx)?);
+    let mut p = BrickedPack::parse(&meta, &idx)?;
+    let snap_meta = &mut p.meta.snapshot;
+    snap_meta.gas_kernel = snap_meta.gas_kernel.take().or_else(|| crate::hosted_raycast::hosted_gas_kernel(&base));
+    let p = Arc::new(p);
     let mut both = meta;
     both.extend_from_slice(&idx);
     let e = PackEntry {
@@ -418,6 +421,7 @@ pub async fn try_load(
     req: &HostedRayCastRequest,
     candidates: &[String],
     hi_model: HiModel,
+    estimator: cgs_core::kernel_ray::RayEstimator,
 ) -> Result<Option<BrickedLoad>, String> {
     let prefix = crate::hosted_raycast::allowed_hf_prefix(state);
     let mut bases: Vec<String> = Vec::new();
@@ -450,7 +454,7 @@ pub async fn try_load(
         let handle = tokio::runtime::Handle::current();
         let res = tokio::task::spawn_blocking(move || {
             let mut fetch = |ids: &[usize]| handle.block_on(fetch_bricks(&base2, &p2, ids, &st2));
-            p2.resolve_ray(&spec, hi_model, &mut fetch)
+            p2.resolve_ray(&spec, hi_model, estimator, &mut fetch)
         })
         .await
         .map_err(|e| format!("bricked worker failed: {e}"))??;
@@ -762,6 +766,7 @@ mod tests {
             synthesis: None,
             model: None,
             hi_model: None,
+            estimator: None,
             lines: None,
             line_list: None,
             include_samples: false,
@@ -779,7 +784,7 @@ mod tests {
             format!("{prefix}repo/resolve/main/%2e%2e/gas.cgs1"),
         ];
         // All candidates are skipped before any network request is issued.
-        let res = try_load(&state, &req, &bad_candidates, HiModel::Snapshot).await;
+        let res = try_load(&state, &req, &bad_candidates, HiModel::Snapshot, Default::default()).await;
         assert!(res.unwrap().is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         srv.abort();

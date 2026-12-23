@@ -145,7 +145,7 @@ describe('analysisLosFormat', () => {
       localSurveyMeta: null,
       localSurveyObjectId: null,
     });
-    assert.equal(losMeta.sourceText, 'SALSA Voronoi LOS Trace');
+    assert.equal(losMeta.sourceText, 'Simulation LOS Trace');
     assert.equal(losMeta.rayMetaText, 'b = 55.2 kpc');
     assert.equal(losMeta.rayMetaTipTitle, 'Sightline s001');
     assert.equal(losMeta.countPillText, '184 Voronoi cells');
@@ -161,7 +161,7 @@ describe('analysisLosFormat', () => {
       localSurveyMeta: { nRays: 64, elapsedMs: 1450 },
       localSurveyObjectId: sampleObj.id,
     });
-    assert.equal(surveyMeta.countPillText, '64 SALSA rays (1.45s)');
+    assert.equal(surveyMeta.countPillText, '64 rays (1.45s)');
 
     const estMeta = formatLosToolbarMeta({
       update: baseUpdate,

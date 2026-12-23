@@ -1,0 +1,438 @@
+//! Sightline estimators: moving-mesh and grid codes keep the cell tracing bit for bit, particle
+//! codes integrate the smoothing kernel (`docs/SIGHTLINE_ESTIMATORS.md`).
+
+use cgs_core::kernel_ray::{EstimatorRecord, GasKernel, KernelRadius, RayEstimator, SmoothingKernel};
+use cgs_core::maps::{render_field_map_opts, MapField, MapMethod, MapOpts, MapRequest, MapWeight};
+use cgs_core::projections::ProjectionCamera;
+use cgs_core::raycast::{cast_compound_periodic_ray, RayCastResult, RaySpec};
+use cgs_core::snapshot::{GasSnapshot, HiModel, SimFormat};
+use cgs_core::sph_deposit::{Deposition, SphKernel};
+use cgs_core::volume::VolumeField;
+use cgs_core::SpatialIndex;
+use std::f64::consts::PI;
+
+/// Deterministic uniform numbers in [0, 1): integer arithmetic only, so every platform agrees.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn range(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.next()
+    }
+}
+
+/// `n` cells filling `[-half, half]^3` with uncorrelated fields; no trigonometry, no logarithm.
+fn cloud(n: usize, half: f64, format: SimFormat, seed: u64) -> GasSnapshot {
+    let mut r = Lcg(seed);
+    let mut s = GasSnapshot::generate_synthetic_cgm(n, 7);
+    let n = s.len();
+    s.meta.format = format;
+    s.meta.redshift = 0.0;
+    s.meta.box_size_kpc = 2.0 * half;
+    s.meta.periodic = false;
+    s.meta.center_kpc = [0.0; 3];
+    s.meta.crop_radius_kpc = None;
+    for i in 0..n {
+        s.x_kpc[i] = r.range(-half, half) as f32;
+        s.y_kpc[i] = r.range(-half, half) as f32;
+        s.z_kpc[i] = r.range(-half, half) as f32;
+        s.vx_kms[i] = r.range(-200.0, 200.0) as f32;
+        s.vy_kms[i] = r.range(-200.0, 200.0) as f32;
+        s.vz_kms[i] = r.range(-200.0, 200.0) as f32;
+        s.nh_cm3[i] = r.range(1e-4, 1e-2) as f32;
+        s.temp_k[i] = r.range(1e4, 1e6) as f32;
+        s.metallicity_zsun[i] = r.range(0.1, 1.0) as f32;
+        s.hsml_kpc[i] = r.range(0.5, 6.0) as f32;
+        s.mass_msun[i] = r.range(1e4, 1e6) as f32;
+        s.x_hi[i] = r.range(0.0, 1.0) as f32;
+    }
+    s
+}
+
+/// Lattice of `m^3` cubic cells of width `dx`, as an AMR reader fills it (`hsml = dx`).
+fn grid(m: usize, dx: f64) -> GasSnapshot {
+    let mut s = cloud(m * m * m, 0.5 * m as f64 * dx, SimFormat::Ramses, 99);
+    assert_eq!(s.len(), m * m * m);
+    let at = |i: usize| ((i as f64 + 0.5 - 0.5 * m as f64) * dx) as f32;
+    for i in 0..s.len() {
+        s.x_kpc[i] = at(i % m);
+        s.y_kpc[i] = at((i / m) % m);
+        s.z_kpc[i] = at(i / (m * m));
+        s.hsml_kpc[i] = dx as f32;
+    }
+    s
+}
+
+fn rays(half: f64, n: usize, seed: u64) -> Vec<RaySpec> {
+    let mut r = Lcg(seed);
+    (0..n)
+        .map(|_| {
+            let mut d = [r.range(-1.0, 1.0), r.range(-1.0, 1.0), r.range(-1.0, 1.0)];
+            let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+            d.iter_mut().for_each(|v| *v /= norm);
+            let p = [r.range(-0.6, 0.6), r.range(-0.6, 0.6), r.range(-0.6, 0.6)];
+            RaySpec {
+                origin_kpc: std::array::from_fn(|a| (p[a] - 2.0 * d[a]) * half),
+                direction: d,
+                length_kpc: 4.0 * half,
+                step_kpc: None,
+                num_samples: None,
+                redshift: None,
+                hubble_flow: false,
+            }
+        })
+        .collect()
+}
+
+/// FNV-1a over the bits of every traced cell, path element, column and covered path.
+fn digest<'a>(results: impl IntoIterator<Item = &'a RayCastResult>) -> (usize, u64) {
+    let (mut h, mut n) = (0xcbf2_9ce4_8422_2325_u64, 0usize);
+    let mut put = |v: u64| {
+        for b in v.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for rc in results {
+        for s in &rc.samples {
+            put(s.cell_index as u64);
+            put(s.s_kpc.to_bits());
+            put(s.dl_kpc.to_bits());
+            put(s.v_los_kms.to_bits());
+            n += 1;
+        }
+        put(rc.total_nh_cm2.to_bits());
+        put(rc.multi_messenger.covered_path_kpc.to_bits());
+    }
+    (n, h)
+}
+
+fn cast_all(s: &GasSnapshot, rays: &[RaySpec], periodic: bool) -> (usize, u64) {
+    let index = SpatialIndex::build(s);
+    let out: Vec<_> = rays
+        .iter()
+        .map(|r| if periodic { index.cast_ray_periodic(s, r) } else { index.cast_ray(s, r) })
+        .collect();
+    digest(&out)
+}
+
+/// Digests recorded from the tracer of 709840f16, before any kernel code existed.
+#[test]
+fn mesh_grid_and_unrecorded_data_keep_the_cell_tracing_bit_for_bit() {
+    let mesh = cloud(4000, 50.0, SimFormat::ArepoTng, 12345);
+    let mut boxed = mesh.clone();
+    boxed.meta.periodic = true;
+    boxed.meta.periodic_origin_kpc = Some([-50.0; 3]);
+    let mut gizmo = mesh.clone();
+    gizmo.meta.format = SimFormat::GizmoFire;
+    let amr = grid(16, 5.0);
+    let index = SpatialIndex::build(&boxed);
+    let long = cast_compound_periodic_ray(&boxed, &index, [1.0, 2.0, 3.0], [0.6, 0.48, 0.64], 900.0, 0.0, true);
+    let got = [
+        ("moving mesh", cast_all(&mesh, &rays(50.0, 40, 1), false)),
+        ("moving mesh, periodic", cast_all(&boxed, &rays(50.0, 40, 2), true)),
+        ("grid", cast_all(&amr, &rays(40.0, 40, 3), false)),
+        ("GIZMO without a kernel record", cast_all(&gizmo, &rays(50.0, 40, 1), false)),
+        ("compound", (long.ray.samples.len(), long.ray.total_nh_cm2.to_bits())),
+    ];
+    let want: [(&str, (usize, u64)); 5] = [
+        ("moving mesh", (1179, 14929889571556884406)),
+        ("moving mesh, periodic", (2005, 14726888961668211761)),
+        ("grid", (1232, 2738074479700192163)),
+        ("GIZMO without a kernel record", (1179, 14929889571556884406)),
+        ("compound", (227, 4938415290431224269)),
+    ];
+    assert_eq!(got, want);
+}
+
+const KPC_CM: f64 = 3.085677581491367e21;
+const MSUN_G: f64 = 1.98841e33;
+const M_P_G: f64 = 1.67262192369e-24;
+
+fn gas_kernel(kernel: SmoothingKernel, radius: KernelRadius, n: Option<f64>) -> GasKernel {
+    GasKernel {
+        code: "test".into(),
+        kernel,
+        radius,
+        neighbour_number: n,
+        sampling_factor: 1.0,
+        source: "test".into(),
+    }
+}
+
+/// Particles whose stored kernel radius holds 32 neighbours, over a factor 1000 in volume.
+fn particles(n: usize, half: f64, kernel: SmoothingKernel, seed: u64) -> GasSnapshot {
+    let mut s = cloud(n, half, SimFormat::GizmoFire, seed);
+    let mut r = Lcg(seed ^ 0xabcd);
+    for i in 0..s.len() {
+        let v = (2.0 * half).powi(3) / n as f64 * 10f64.powf(r.range(-2.0, 1.0));
+        let m_h_g = s.nh_cm3[i] as f64 * M_P_G * v * KPC_CM.powi(3);
+        s.mass_msun[i] = (m_h_g / 0.76 / MSUN_G) as f32;
+        s.hsml_kpc[i] = (32.0 * v / (4.0 / 3.0 * PI)).cbrt() as f32;
+    }
+    s.meta.gas_kernel = Some(gas_kernel(kernel, KernelRadius::Stored, None));
+    s
+}
+
+fn along(origin: [f64; 3], d: [f64; 3], len: f64) -> RaySpec {
+    let mut r = rays(1.0, 1, 1).remove(0);
+    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    r.origin_kpc = origin;
+    r.direction = d.map(|v| v / n);
+    r.length_kpc = len;
+    r
+}
+
+/// Hydrogen column by direct sum over every particle and every image: no index, and the kernel
+/// integrated along the ray step by step.
+fn brute_force(s: &GasSnapshot, spec: &RaySpec, box_kpc: Option<f64>) -> f64 {
+    let g = s.meta.gas_kernel.as_ref().unwrap();
+    let (o, d, len) = (spec.origin_kpc, spec.direction, spec.length_kpc);
+    let images = box_kpc.map_or(0, |l| (len / l).ceil() as i64 + 1);
+    let l = box_kpc.unwrap_or(0.0);
+    let mut sum = 0.0;
+    for i in 0..s.len() {
+        let (h, v) = g.radius_and_volume(s, i).unwrap();
+        for k in 0..(2 * images + 1).pow(3) {
+            let m = 2 * images + 1;
+            let im = [k % m - images, k / m % m - images, k / (m * m) - images];
+            let p = [s.x_kpc[i], s.y_kpc[i], s.z_kpc[i]];
+            let r: [f64; 3] = std::array::from_fn(|a| p[a] as f64 + im[a] as f64 * l - o[a]);
+            let t = r[0] * d[0] + r[1] * d[1] + r[2] * d[2];
+            let b2: f64 = (0..3).map(|a| (r[a] - t * d[a]).powi(2)).sum();
+            if b2 >= h * h {
+                continue;
+            }
+            let half = (h * h - b2).sqrt();
+            let (a, b) = ((t - half).max(0.0), (t + half).min(len));
+            if b > a {
+                let f = g.kernel.partial_column(b2.sqrt() / h, (a - t) / h, (b - t) / h);
+                sum += s.nh_cm3[i] as f64 * v * f / (h * h) * KPC_CM;
+            }
+        }
+    }
+    sum
+}
+
+fn rel(a: f64, b: f64) -> f64 {
+    (a / b - 1.0).abs()
+}
+
+/// The tree must not lose a particle: large diffuse kernels far from the ray, rays that start or
+/// end inside kernels, every kernel shape.
+#[test]
+fn kernel_rays_equal_the_direct_sum_over_all_particles() {
+    for (k, kernel) in [
+        SmoothingKernel::CubicSpline,
+        SmoothingKernel::QuarticSpline,
+        SmoothingKernel::QuinticSpline,
+        SmoothingKernel::WendlandC2,
+        SmoothingKernel::WendlandC4,
+        SmoothingKernel::WendlandC6,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = particles(3000, 50.0, kernel, 7 + k as u64);
+        let index = SpatialIndex::build(&s);
+        let mut specs = rays(50.0, 12, 5 + k as u64);
+        specs.push(along([3.0, -4.0, 1.0], [0.2, 0.3, -0.9], 7.5));
+        specs.push(along([-45.0, 0.0, 0.0], [1.0, 0.0, 0.0], 60.0));
+        for spec in &specs {
+            let rc = index.cast_ray(&s, spec);
+            assert_eq!(rc.estimator.id, "kernel_integral");
+            let want = brute_force(&s, spec, None);
+            assert!(rel(rc.total_nh_cm2, want) < 1e-6, "{kernel:?}: {} vs {want}", rc.total_nh_cm2);
+            assert!(rc.multi_messenger.covered_path_kpc <= spec.length_kpc * (1.0 + 1e-12));
+            assert!(rc.samples.windows(2).all(|w| w[0].s_kpc <= w[1].s_kpc));
+        }
+    }
+}
+
+/// Splitting a ray splits the column: a ray that ends inside kernels takes only its part of them.
+#[test]
+fn a_ray_cut_in_two_carries_the_same_column() {
+    let s = particles(3000, 50.0, SmoothingKernel::CubicSpline, 3);
+    let index = SpatialIndex::build(&s);
+    let whole = index.cast_ray(&s, &along([-60.0, 1.0, 2.0], [1.0, 0.0, 0.0], 120.0));
+    let a = index.cast_ray(&s, &along([-60.0, 1.0, 2.0], [1.0, 0.0, 0.0], 71.3));
+    let b = index.cast_ray(&s, &along([11.3, 1.0, 2.0], [1.0, 0.0, 0.0], 48.7));
+    assert!(rel(a.total_nh_cm2 + b.total_nh_cm2, whole.total_nh_cm2) < 1e-6);
+    for k in 0..16 {
+        let (x, y, z) = (a.column_densities_cm2[k], b.column_densities_cm2[k], whole.column_densities_cm2[k]);
+        assert!((x + y - z).abs() <= 1e-6 * z.max(1.0));
+    }
+}
+
+/// The kernel spreads the gas and loses none: mean column times area equals the mass in the beam.
+#[test]
+fn mean_column_over_a_ray_grid_equals_the_mass() {
+    let mut s = particles(800, 20.0, SmoothingKernel::CubicSpline, 11);
+    s.nh_cm3.iter_mut().for_each(|v| *v = 1e-3);
+    let mass_h = |s: &GasSnapshot| -> f64 {
+        let g = s.meta.gas_kernel.as_ref().unwrap();
+        (0..s.len()).map(|i| 1e-3_f32 as f64 * g.radius_and_volume(s, i).unwrap().1).sum()
+    };
+    let index = SpatialIndex::build(&s);
+    let half = 45.0; // beyond every support radius
+    let n = 180;
+    let da = (2.0 * half / n as f64).powi(2);
+    let mut sum = 0.0;
+    for k in 0..n * n {
+        let y = ((k % n) as f64 + 0.5) / n as f64 * 2.0 * half - half;
+        let z = ((k / n) as f64 + 0.5) / n as f64 * 2.0 * half - half;
+        sum += index.cast_ray(&s, &along([-60.0, y, z], [1.0, 0.0, 0.0], 120.0)).total_nh_cm2;
+    }
+    let got = sum * da / KPC_CM;
+    assert!(rel(got, mass_h(&s)) < 2e-3, "{got} vs {}", mass_h(&s));
+}
+
+/// Periodic box: images across the faces contribute, whether or not the ray itself wraps, and the
+/// compound ray gives the same columns.
+#[test]
+fn periodic_kernel_rays_equal_the_direct_sum_over_images() {
+    let l = 40.0;
+    let mut s = particles(600, 0.5 * l, SmoothingKernel::CubicSpline, 21);
+    s.meta.periodic = true;
+    s.meta.box_size_kpc = l;
+    s.meta.periodic_origin_kpc = Some([-0.5 * l; 3]);
+    let index = SpatialIndex::build(&s);
+    for d in [[1.0, 0.0, 0.0], [0.6, 0.48, 0.64], [-0.3, 0.9, 0.1]] {
+        let spec = along([-19.9, 19.0, -7.0], d, 95.0);
+        let want = brute_force(&s, &spec, Some(l));
+        let rc = index.cast_ray_periodic(&s, &spec);
+        assert!(rel(rc.total_nh_cm2, want) < 1e-6, "{d:?}: {} vs {want}", rc.total_nh_cm2);
+        let long = cast_compound_periodic_ray(&s, &index, spec.origin_kpc, d, 95.0, 0.0, false);
+        assert_eq!(long.ray.estimator.id, "kernel_integral");
+        assert!(rel(long.ray.total_nh_cm2, want) < 1e-6);
+        assert!(long.covered_length_kpc.is_finite());
+    }
+    // Not wrapped: only the part inside the box, but with the neighbours across the faces.
+    let spec = along([-19.9, 19.0, -7.0], [1.0, 0.0, 0.0], 95.0);
+    let inside = along([-19.9, 19.0, -7.0], [1.0, 0.0, 0.0], 39.9);
+    let want = brute_force(&s, &inside, Some(l));
+    assert!(rel(index.cast_ray(&s, &spec).total_nh_cm2, want) < 1e-6);
+}
+
+/// A map pixel and a ray see the same kernel: the exact map converges to the ray through the
+/// pixel centre as the pixel shrinks.
+#[test]
+fn ray_column_equals_the_map_column_of_a_small_pixel() {
+    // With 32 neighbours the stored H exceeds 2 r_eq, so the map uses the same support radius.
+    let s = particles(1500, 30.0, SmoothingKernel::CubicSpline, 31);
+    let index = SpatialIndex::build(&s);
+    let camera = ProjectionCamera {
+        right: [0.0, 1.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        los: [1.0, 0.0, 0.0],
+        view_label: "test",
+    };
+    let worst = |pixel_kpc: f64| {
+        let n = 65;
+        (0..12)
+            .map(|k| {
+                let (y, z) = (-15.0 + 2.7 * k as f64, 9.0 - 1.9 * k as f64);
+                let req = MapRequest {
+                    field: MapField::Cell(VolumeField::NH),
+                    weight: MapWeight::Mass,
+                    method: MapMethod::Column,
+                    camera,
+                    half_extent_kpc: 0.5 * n as f64 * pixel_kpc,
+                    box_rvir: None,
+                    depth_kpc: None,
+                    n_pix: n,
+                    deposition: Deposition::Exact(SphKernel::CubicSpline),
+                    model: Default::default(),
+                };
+                let opts = MapOpts { center_kpc: Some([0.0, y, z]), ..MapOpts::default() };
+                let map = render_field_map_opts(&s, &req, &opts).unwrap();
+                assert_eq!((map.width, map.height), (n, n));
+                let log_n = map.values[(n / 2) * n + n / 2] as f64;
+                let ray = index.cast_ray(&s, &along([-200.0, y, z], [1.0, 0.0, 0.0], 400.0));
+                (log_n - ray.total_nh_cm2.log10()).abs()
+            })
+            .fold(0.0, f64::max)
+    };
+    let (coarse, fine) = (worst(2.0), worst(0.05));
+    assert!(fine < 5e-4 && fine < coarse, "coarse {coarse} dex, fine {fine} dex");
+}
+
+/// Stored radius without X_H, volume-equivalent radius and a strided load give one physical answer.
+#[test]
+fn radius_records_agree_where_they_describe_the_same_particles() {
+    let stored = particles(3000, 50.0, SmoothingKernel::CubicSpline, 41);
+    let mut from_volume = stored.clone();
+    let mut by_number = stored.clone();
+    for i in 0..stored.len() {
+        // Twice the volume-equivalent radius, as the hosted bundles store it.
+        from_volume.hsml_kpc[i] = (2.0 * stored.hsml_kpc[i] as f64 / 32f64.cbrt()) as f32;
+        by_number.mass_msun[i] *= 1.11; // hydrogen-poor gas: 0.76 would overstate V
+    }
+    from_volume.meta.gas_kernel =
+        Some(gas_kernel(SmoothingKernel::CubicSpline, KernelRadius::FromVolume, Some(32.0)));
+    by_number.meta.gas_kernel = Some(gas_kernel(SmoothingKernel::CubicSpline, KernelRadius::Stored, Some(32.0)));
+    // H at a floor, 20 percent above the 32-neighbour value: V stays that of the mass.
+    let mut floored = stored.clone();
+    floored.hsml_kpc[5] *= 1.2;
+    floored.meta.gas_kernel = by_number.meta.gas_kernel.clone();
+    let v_of = |s: &GasSnapshot| s.meta.gas_kernel.as_ref().unwrap().radius_and_volume(s, 5).unwrap().1;
+    assert!(rel(v_of(&floored), v_of(&stored)) < 1e-4);
+    let mut strided = stored.clone();
+    assert!(strided.rescale_extensive(8.0));
+    let g = strided.meta.gas_kernel.as_ref().unwrap();
+    assert_eq!(g.sampling_factor, 8.0);
+    let ((h, v), (h8, v8)) = (
+        stored.meta.gas_kernel.as_ref().unwrap().radius_and_volume(&stored, 5).unwrap(),
+        g.radius_and_volume(&strided, 5).unwrap(),
+    );
+    assert!(rel(h8, 2.0 * h) < 1e-6 && rel(v8, 8.0 * v) < 1e-6);
+    let [a, b, c] = [&stored, &from_volume, &by_number].map(|s| {
+        let index = SpatialIndex::build(s);
+        rays(50.0, 10, 9).iter().map(|r| index.cast_ray(s, r).total_nh_cm2).collect::<Vec<_>>()
+    });
+    for i in 0..a.len() {
+        assert!(rel(a[i], b[i]) < 1e-4 && rel(a[i], c[i]) < 1e-4, "{} {} {}", a[i], b[i], c[i]);
+    }
+}
+
+#[test]
+fn estimator_selection_and_its_reasons() {
+    let s = particles(500, 50.0, SmoothingKernel::CubicSpline, 51);
+    let index = SpatialIndex::build(&s);
+    let spec = along([-60.0, 0.0, 0.0], [1.0, 0.0, 0.0], 120.0);
+    let cast = |e| index.cast_ray_with_estimator(&s, &spec, HiModel::Snapshot, e);
+    assert_eq!(cast(RayEstimator::Auto).estimator.id, "kernel_integral");
+    assert_eq!(cast(RayEstimator::Kernel).estimator.reason, "requested");
+    // The nearest-cell option is the old tracer, on particle data too.
+    let mut plain = s.clone();
+    plain.meta.gas_kernel = None;
+    let old = SpatialIndex::build(&plain).cast_ray(&plain, &spec);
+    let new = cast(RayEstimator::NearestCell);
+    assert_eq!(digest([&old]), digest([&new]));
+    assert_eq!(old.column_densities_cm2, new.column_densities_cm2);
+    assert_ne!(old.total_nh_cm2, cast(RayEstimator::Auto).total_nh_cm2);
+
+    let gas = s.meta.gas_kernel.as_ref();
+    let mut unknown = gas.unwrap().clone();
+    unknown.radius = KernelRadius::Unknown;
+    unknown.source = "no neighbour number published".into();
+    let auto = EstimatorRecord::select(RayEstimator::Auto, Some(&unknown), false).unwrap();
+    assert_eq!(auto.id, "nearest_cell");
+    assert!(auto.reason.contains("no neighbour number published"));
+    assert!(EstimatorRecord::select(RayEstimator::Kernel, Some(&unknown), false).is_err());
+    assert!(EstimatorRecord::select(RayEstimator::Kernel, None, false).is_err());
+    assert!(EstimatorRecord::select(RayEstimator::Kernel, gas, true).is_err());
+    let step = EstimatorRecord::select(RayEstimator::Auto, gas, true).unwrap();
+    assert_eq!(step.id, "nearest_cell_fixed_step");
+}
+
+#[test]
+fn the_kernel_record_survives_a_cgs1_round_trip() {
+    let s = particles(200, 10.0, SmoothingKernel::WendlandC4, 61);
+    let back = GasSnapshot::from_cgs1_bytes(&s.to_cgs1_bytes().unwrap(), "x".into()).unwrap();
+    assert_eq!(back.meta.gas_kernel, s.meta.gas_kernel);
+    let plain = cloud(200, 10.0, SimFormat::ArepoTng, 61);
+    let bytes = plain.to_cgs1_bytes().unwrap();
+    assert!(GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap().meta.gas_kernel.is_none());
+}

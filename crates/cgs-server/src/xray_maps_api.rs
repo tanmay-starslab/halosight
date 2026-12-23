@@ -301,6 +301,8 @@ pub struct XrayMicrocalorimeterResponse {
     pub lx_soft_erg_s: f64,
     pub lx_hard_erg_s: f64,
     pub beam_dm_pc_cm3: f64,
+    /// Sightline estimator behind the `beam_*` integrals.
+    pub beam_estimator: cgs_core::kernel_ray::EstimatorRecord,
     pub beam_rm_rad_m2: f64,
     pub beam_compton_y: f64,
     pub beam_ksz_dt_uk: f64,
@@ -821,7 +823,7 @@ pub async fn xray_microcalorimeter_handler(
         };
         let spec = synthesize_xray_microcalorimeter(&extraction.cells, &cfg);
 
-        // Exact SALSA Voronoi sightline through the beam center for multi-messenger readouts
+        // Sightline through the beam center for multi-messenger readouts
         let center = snap.effective_center_kpc();
         let ray_origin = [
             center[0] + x_kpc * camera.right[0] + y_kpc * camera.up[0] - half_extent * camera.los[0],
@@ -866,6 +868,7 @@ pub async fn xray_microcalorimeter_handler(
             lx_soft_erg_s: spec.lx_soft_erg_s,
             lx_hard_erg_s: spec.lx_hard_erg_s,
             beam_dm_pc_cm3: mm.dm_pc_cm3,
+            beam_estimator: ray_res.estimator,
             beam_rm_rad_m2: mm.rm_rad_m2,
             beam_compton_y: mm.compton_y,
             beam_ksz_dt_uk: mm.ksz_dt_uk,
@@ -1102,6 +1105,7 @@ mod tests {
         assert_eq!(json["continuum"].as_array().unwrap().len(), 640);
         assert!(json["t_sl_kev"].as_f64().unwrap() > 1.0);
         assert!(json["beam_dm_pc_cm3"].as_f64().unwrap() > 10.0);
+        assert_eq!(json["beam_estimator"]["id"], "nearest_cell");
         assert!(json["beam_compton_y"].as_f64().unwrap() > 0.0);
         assert!(json["recovered_sigma_turb_kms"].as_f64().unwrap() > 100.0);
         assert!(json["requested_aperture_kpc"].as_f64().unwrap() > 0.0);

@@ -136,6 +136,7 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc,
         y_kpc,

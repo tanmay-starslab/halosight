@@ -2085,7 +2085,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Cast Local Simulation Sightline Survey (64 rays)',
-      'Rayon-parallel exact SALSA Voronoi survey (/api/simulation/cast-survey)',
+      'Parallel sightline survey (/api/simulation/cast-survey)',
       'cast local simulation sightline survey 64 rays 36 100 salsa rayon hdf5 radial azimuthal bimodal covering fraction',
       28,
       () => this.extraActions.onCastLocalSurvey?.(64),

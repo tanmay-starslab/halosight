@@ -19,6 +19,7 @@ use axum::{
     Json,
 };
 use bytes::Bytes;
+use cgs_core::kernel_ray::{EstimatorRecord, RayEstimator};
 use cgs_core::{
     io::{write_spectrum_fits_1d, SpectrumExportMeta},
     profiles::{compute_radial_profiles, RadialProfileRequest},
@@ -346,6 +347,8 @@ fn build_votable_for_request(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
+            let cast_here = req.absorber_summary.as_ref().is_none_or(Vec::is_empty);
+            let estimator = cast_here.then(|| estimator_note(pre_resolved.as_deref())).flatten();
             let rows = if let Some(ref provided) = req.absorber_summary {
                 if !provided.is_empty() {
                     provided.clone()
@@ -369,7 +372,8 @@ fn build_votable_for_request(
                     redshift,
                 )
             };
-            let doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
+            let mut doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
+            doc.description.push_str(estimator.as_deref().unwrap_or(""));
             Ok((doc, format!("cgs-{slug}-absorber-summary.vot")))
         }
         "radial_profiles" | "radial" | "profiles" => {
@@ -440,6 +444,8 @@ fn build_votable_for_request(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
 
+            let cast_here = req.components.as_ref().is_none_or(Vec::is_empty);
+            let estimator = cast_here.then(|| estimator_note(pre_resolved.as_deref())).flatten();
             let rows = if let Some(ref provided) = req.components {
                 if !provided.is_empty() {
                     provided.clone()
@@ -451,10 +457,18 @@ fn build_votable_for_request(
                 let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
                 synthesize_voigt_rows_from_snapshot(&loaded, req, &sightline_id, b_kpc, redshift)
             };
-            let doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
+            let mut doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
+            doc.description.push_str(estimator.as_deref().unwrap_or(""));
             Ok((doc, format!("cgs-{slug}-voigt-components.vot")))
         }
     }
+}
+
+/// Sentence for the table description of a sightline cast for this export.
+fn estimator_note(loaded: Option<&LoadedSnapshot>) -> Option<String> {
+    let gas = loaded?.snapshot.meta.gas_kernel.as_ref();
+    let used = EstimatorRecord::select(RayEstimator::Auto, gas, false).ok()?;
+    Some(format!(" Sightline estimator: {}.", used.id))
 }
 
 /// Full-box VO export sightline along +x at impact `b_kpc`, in redshift space.
@@ -1319,6 +1333,7 @@ pub async fn execute_samp_broadcast(
                             redshift,
                             resolving_power: 18_000.0,
                             snr: 25.0,
+                            estimator: ray_res.estimator.id.clone(),
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,

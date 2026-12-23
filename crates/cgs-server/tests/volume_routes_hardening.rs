@@ -194,6 +194,7 @@ fn hostile_nan_inf_negative_snapshot() -> (GasSnapshot, SpatialIndex) {
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc,
         y_kpc,

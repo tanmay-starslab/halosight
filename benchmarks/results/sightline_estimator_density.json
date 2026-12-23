@@ -1,0 +1,1051 @@
+{
+ "cgm-m11i": {
+  "particles": 1453307,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 32.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 32.0,
+    "form": "MFM",
+    "median_ratio": 1.0,
+    "scatter": 0.0004,
+    "median_abs_dev": 0.00041
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": 48.0,
+    "form": "MFM",
+    "median_ratio": 0.99872,
+    "scatter": 0.00308,
+    "median_abs_dev": 0.00311
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 64.0,
+    "form": "MFM",
+    "median_ratio": 0.99993,
+    "scatter": 0.00362,
+    "median_abs_dev": 0.00367
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": 32.0,
+   "form": "MFM",
+   "median_ratio": 1.0,
+   "scatter": 0.0004,
+   "median_abs_dev": 0.00041
+  }
+ },
+ "cgm-simba25_g6": {
+  "particles": 142672,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 64.0,
+    "form": "MFM",
+    "median_ratio": 1.00005,
+    "scatter": 0.00064,
+    "median_abs_dev": 0.00064
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": 90.0,
+    "form": "MFM",
+    "median_ratio": 1.00033,
+    "scatter": 0.00193,
+    "median_abs_dev": 0.00204
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 120.0,
+    "form": "MFM",
+    "median_ratio": 1.00058,
+    "scatter": 0.00324,
+    "median_abs_dev": 0.00339
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": 64.0,
+   "form": "MFM",
+   "median_ratio": 1.00005,
+   "scatter": 0.00064,
+   "median_abs_dev": 0.00064
+  }
+ },
+ "cgm-simba100_g723": {
+  "particles": 6496,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 64.0,
+    "form": "MFM",
+    "median_ratio": 1.0001,
+    "scatter": 0.00046,
+    "median_abs_dev": 0.00047
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": 90.0,
+    "form": "MFM",
+    "median_ratio": 0.99984,
+    "scatter": 0.00249,
+    "median_abs_dev": 0.0025
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 120.0,
+    "form": "MFM",
+    "median_ratio": 0.99963,
+    "scatter": 0.00433,
+    "median_abs_dev": 0.00429
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": 64.0,
+   "form": "MFM",
+   "median_ratio": 1.0001,
+   "scatter": 0.00046,
+   "median_abs_dev": 0.00047
+  }
+ },
+ "cgm-camels_simba_mw30": {
+  "particles": 1392,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 64.0,
+    "form": "MFM",
+    "median_ratio": 1.0001,
+    "scatter": 0.00113,
+    "median_abs_dev": 0.00107
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": 90.0,
+    "form": "MFM",
+    "median_ratio": 1.00266,
+    "scatter": 0.0062,
+    "median_abs_dev": 0.00479
+   },
+   {
+    "kernel": "wendland_c4",
+    "neighbour_number": 120.0,
+    "form": "MFM",
+    "median_ratio": 1.00817,
+    "scatter": 0.00919,
+    "median_abs_dev": 0.00905
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": 64.0,
+   "form": "MFM",
+   "median_ratio": 1.0001,
+   "scatter": 0.00113,
+   "median_abs_dev": 0.00107
+  }
+ },
+ "cgm-camels_crocodile_mw29": {
+  "particles": 19542,
+  "record": {
+   "code": "GADGET4-OSAKA SPH",
+   "kernel": "wendland_c4",
+   "radius": "from_volume",
+   "neighbour_number": 120.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324); it reproduces the stored densities of hosted objects to 0.18 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c4",
+    "neighbour_number": 120.0,
+    "form": "SPH",
+    "median_ratio": 1.00172,
+    "scatter": 0.00037,
+    "median_abs_dev": 0.00176
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99918,
+    "scatter": 0.00226,
+    "median_abs_dev": 0.0022
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 120.0,
+    "form": "SPH",
+    "median_ratio": 0.99761,
+    "scatter": 0.00121,
+    "median_abs_dev": 0.00255
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "wendland_c4",
+   "neighbour_number": 120.0,
+   "form": "SPH",
+   "median_ratio": 1.00172,
+   "scatter": 0.00037,
+   "median_abs_dev": 0.00176
+  }
+ },
+ "cgm-camels_astrid_mw26": {
+  "particles": 26311,
+  "record": {
+   "code": "MP-Gadget SPH",
+   "kernel": "quintic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 113.1,
+   "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99968,
+    "scatter": 0.00318,
+    "median_abs_dev": 0.00302
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 150.0,
+    "form": "SPH",
+    "median_ratio": 1.00332,
+    "scatter": 0.00326,
+    "median_abs_dev": 0.00502
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": 90.0,
+    "form": "SPH",
+    "median_ratio": 0.99731,
+    "scatter": 0.00494,
+    "median_abs_dev": 0.00523
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "quintic_spline",
+   "neighbour_number": 113.1,
+   "form": "SPH",
+   "median_ratio": 0.99968,
+   "scatter": 0.00318,
+   "median_abs_dev": 0.00302
+  }
+ },
+ "cgm-camels_astrid_mw63": {
+  "particles": 14229,
+  "record": {
+   "code": "MP-Gadget SPH",
+   "kernel": "quintic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 113.1,
+   "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 150.0,
+    "form": "SPH",
+    "median_ratio": 1.00343,
+    "scatter": 0.00449,
+    "median_abs_dev": 0.00538
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 0.99747,
+    "scatter": 0.00511,
+    "median_abs_dev": 0.00588
+   },
+   {
+    "kernel": "wendland_c4",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 1.00361,
+    "scatter": 0.00554,
+    "median_abs_dev": 0.00599
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "quintic_spline",
+   "neighbour_number": 113.1,
+   "form": "SPH",
+   "median_ratio": 0.99928,
+   "scatter": 0.00604,
+   "median_abs_dev": 0.00625
+  }
+ },
+ "cgm-camels_astrid_mw46": {
+  "particles": 21189,
+  "record": {
+   "code": "MP-Gadget SPH",
+   "kernel": "quintic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 113.1,
+   "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99965,
+    "scatter": 0.00249,
+    "median_abs_dev": 0.00258
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 0.99855,
+    "scatter": 0.00322,
+    "median_abs_dev": 0.00363
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 150.0,
+    "form": "SPH",
+    "median_ratio": 1.00347,
+    "scatter": 0.00229,
+    "median_abs_dev": 0.00429
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "quintic_spline",
+   "neighbour_number": 113.1,
+   "form": "SPH",
+   "median_ratio": 0.99965,
+   "scatter": 0.00249,
+   "median_abs_dev": 0.00258
+  }
+ },
+ "cgm-camels_astrid_mw35": {
+  "particles": 27863,
+  "record": {
+   "code": "MP-Gadget SPH",
+   "kernel": "quintic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 113.1,
+   "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 0.99846,
+    "scatter": 0.00509,
+    "median_abs_dev": 0.00528
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99924,
+    "scatter": 0.0053,
+    "median_abs_dev": 0.00533
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 150.0,
+    "form": "SPH",
+    "median_ratio": 1.00326,
+    "scatter": 0.00374,
+    "median_abs_dev": 0.00536
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "quintic_spline",
+   "neighbour_number": 113.1,
+   "form": "SPH",
+   "median_ratio": 0.99924,
+   "scatter": 0.0053,
+   "median_abs_dev": 0.00533
+  }
+ },
+ "cgm-camels_eagle_mw27": {
+  "particles": 8461,
+  "record": {
+   "code": "SWIFT SPHENIX SPH",
+   "kernel": "wendland_c2",
+   "radius": "from_volume",
+   "neighbour_number": 57.27,
+   "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.07 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 1.00009,
+    "scatter": 0.00049,
+    "median_abs_dev": 0.00049
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "MFM",
+    "median_ratio": 0.99855,
+    "scatter": 0.00198,
+    "median_abs_dev": 0.00285
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99579,
+    "scatter": 0.00526,
+    "median_abs_dev": 0.00662
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "wendland_c2",
+   "neighbour_number": 57.27,
+   "form": "SPH",
+   "median_ratio": 1.00009,
+   "scatter": 0.00049,
+   "median_abs_dev": 0.00049
+  }
+ },
+ "cgm-camels_eagle_mw67": {
+  "particles": 2945,
+  "record": {
+   "code": "SWIFT SPHENIX SPH",
+   "kernel": "wendland_c2",
+   "radius": "from_volume",
+   "neighbour_number": 57.27,
+   "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.07 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 1.00012,
+    "scatter": 0.0005,
+    "median_abs_dev": 0.00052
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "MFM",
+    "median_ratio": 0.99898,
+    "scatter": 0.00159,
+    "median_abs_dev": 0.00208
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99608,
+    "scatter": 0.00689,
+    "median_abs_dev": 0.00742
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "wendland_c2",
+   "neighbour_number": 57.27,
+   "form": "SPH",
+   "median_ratio": 1.00012,
+   "scatter": 0.0005,
+   "median_abs_dev": 0.00052
+  }
+ },
+ "cgm-camels_eagle_mw56": {
+  "particles": 1997,
+  "record": {
+   "code": "SWIFT SPHENIX SPH",
+   "kernel": "wendland_c2",
+   "radius": "from_volume",
+   "neighbour_number": 57.27,
+   "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.07 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 1.00014,
+    "scatter": 0.00054,
+    "median_abs_dev": 0.00055
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "MFM",
+    "median_ratio": 0.99858,
+    "scatter": 0.00191,
+    "median_abs_dev": 0.00288
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99706,
+    "scatter": 0.00679,
+    "median_abs_dev": 0.00667
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "wendland_c2",
+   "neighbour_number": 57.27,
+   "form": "SPH",
+   "median_ratio": 1.00014,
+   "scatter": 0.00054,
+   "median_abs_dev": 0.00055
+  }
+ },
+ "cgm-camels_eagle_mw35": {
+  "particles": 6904,
+  "record": {
+   "code": "SWIFT SPHENIX SPH",
+   "kernel": "wendland_c2",
+   "radius": "from_volume",
+   "neighbour_number": 57.27,
+   "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.07 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "SPH",
+    "median_ratio": 1.00026,
+    "scatter": 0.00075,
+    "median_abs_dev": 0.00078
+   },
+   {
+    "kernel": "wendland_c6",
+    "neighbour_number": 113.1,
+    "form": "SPH",
+    "median_ratio": 0.99582,
+    "scatter": 0.00616,
+    "median_abs_dev": 0.00761
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": 57.27,
+    "form": "MFM",
+    "median_ratio": 0.99597,
+    "scatter": 0.00552,
+    "median_abs_dev": 0.00767
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "wendland_c2",
+   "neighbour_number": 57.27,
+   "form": "SPH",
+   "median_ratio": 1.00026,
+   "scatter": 0.00075,
+   "median_abs_dev": 0.00078
+  }
+ },
+ "ism-fire2_m12i_centre": {
+  "particles": 133235,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "neighbour_number": 32.0,
+   "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.2356,
+    "scatter": 0.03558,
+    "median_abs_dev": 0.23607
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.35317,
+    "scatter": 0.0398,
+    "median_abs_dev": 0.35317
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.38282,
+    "scatter": 0.04879,
+    "median_abs_dev": 0.38282
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "MFM",
+   "median_ratio": 1.2356,
+   "scatter": 0.03558,
+   "median_abs_dev": 0.23607
+  }
+ },
+ "ism-starforge_m2e4_r10_s0600": {
+  "particles": 2473410,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "neighbour_number": 32.0,
+   "source": "SmoothingLength of the snapshot; header Kernel_Function_ID 3 (cubic spline) and Effective_Kernel_NeighborNumber 32 (Grudic et al. 2021, MNRAS 506, 2199)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.06219,
+    "scatter": 0.0,
+    "median_abs_dev": 0.06219
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.06219,
+    "scatter": 0.0,
+    "median_abs_dev": 0.06219
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.11354,
+    "scatter": 0.00858,
+    "median_abs_dev": 0.11354
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 1.06219,
+   "scatter": 0.0,
+   "median_abs_dev": 0.06219
+  }
+ },
+ "ism-wibking_mhd570_solar_circle": {
+  "particles": 217865,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "neighbour_number": 32.0,
+   "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline to 0.5 percent once their constant 2.4 to 2.7 percent hydrogen-fraction offset is removed"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.02339,
+    "scatter": 0.00196,
+    "median_abs_dev": 0.02339
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.02738,
+    "scatter": 0.00676,
+    "median_abs_dev": 0.02781
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.09802,
+    "scatter": 0.02019,
+    "median_abs_dev": 0.09802
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "MFM",
+   "median_ratio": 1.02339,
+   "scatter": 0.00196,
+   "median_abs_dev": 0.02339
+  }
+ },
+ "ism-wibking_hydro1000_solar_circle": {
+  "particles": 148913,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "neighbour_number": 32.0,
+   "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline to 0.5 percent once their constant 2.4 to 2.7 percent hydrogen-fraction offset is removed"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.02714,
+    "scatter": 0.00293,
+    "median_abs_dev": 0.02714
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.03034,
+    "scatter": 0.01147,
+    "median_abs_dev": 0.03168
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.11936,
+    "scatter": 0.02215,
+    "median_abs_dev": 0.11936
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "MFM",
+   "median_ratio": 1.02714,
+   "scatter": 0.00293,
+   "median_abs_dev": 0.02714
+  }
+ },
+ "ism-cosmicgrain_cg10_z0": {
+  "particles": 2660,
+  "record": {
+   "code": "GADGET-4 SPH",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel and reproduces the stored densities to 0.25 percent (median)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.00247,
+    "scatter": 0.00254,
+    "median_abs_dev": 0.00261
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.08836,
+    "scatter": 0.02128,
+    "median_abs_dev": 0.08926
+   },
+   {
+    "kernel": "quartic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.10332,
+    "scatter": 0.03756,
+    "median_abs_dev": 0.10465
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 1.00247,
+   "scatter": 0.00254,
+   "median_abs_dev": 0.00261
+  }
+ },
+ "snapshot_600.hdf5": {
+  "particles": 753678,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.0,
+    "scatter": 0.0001,
+    "median_abs_dev": 0.0001
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.00009,
+    "scatter": 0.00035,
+    "median_abs_dev": 0.0004
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.048,
+    "scatter": 0.00618,
+    "median_abs_dev": 0.048
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "MFM",
+   "median_ratio": 1.0,
+   "scatter": 0.0001,
+   "median_abs_dev": 0.0001
+  }
+ },
+ "gizmo_mhd_mwdisk.hdf5": {
+  "particles": 409013,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.0,
+    "scatter": 0.0,
+    "median_abs_dev": 0.0
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.00661,
+    "scatter": 0.01755,
+    "median_abs_dev": 0.01779
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.08309,
+    "scatter": 0.0245,
+    "median_abs_dev": 0.08322
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "MFM",
+   "median_ratio": 1.0,
+   "scatter": 0.0,
+   "median_abs_dev": 0.0
+  }
+ },
+ "snap_N64L16_127.hdf5": {
+  "particles": 232474,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.0,
+    "scatter": 7e-05,
+    "median_abs_dev": 7e-05
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.0,
+    "scatter": 7e-05,
+    "median_abs_dev": 7e-05
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.05593,
+    "scatter": 0.01536,
+    "median_abs_dev": 0.05686
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 1.0,
+   "scatter": 7e-05,
+   "median_abs_dev": 7e-05
+  }
+ },
+ "snapshot_200.hdf5": {
+  "particles": 4334546,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "best": [
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.0,
+    "scatter": 4e-05,
+    "median_abs_dev": 4e-05
+   },
+   {
+    "kernel": "quintic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 0.99999,
+    "scatter": 0.00016,
+    "median_abs_dev": 0.00016
+   },
+   {
+    "kernel": "wendland_c4",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.00997,
+    "scatter": 0.00076,
+    "median_abs_dev": 0.01
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 0.97674,
+   "scatter": 0.03646,
+   "median_abs_dev": 0.03935
+  }
+ },
+ "eagle_0005.hdf5": {
+  "particles": 800648,
+  "record": {
+   "code": "SWIFT",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLengths and HydroScheme 'Kernel function' = Cubic spline (M4) of the snapshot"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.00158,
+    "scatter": 0.00032,
+    "median_abs_dev": 0.00159
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 1.0012,
+    "scatter": 0.00105,
+    "median_abs_dev": 0.00184
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.03478,
+    "scatter": 0.01217,
+    "median_abs_dev": 0.03486
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 1.00158,
+   "scatter": 0.00032,
+   "median_abs_dev": 0.00159
+  }
+ },
+ "snap_033.0.hdf5": {
+  "particles": 1941226,
+  "record": {
+   "code": "Gadget-3 (OWLS element tables)",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: Gadget's default (Springel 2005)"
+  },
+  "best": [
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.0,
+    "scatter": 0.00038,
+    "median_abs_dev": 0.00038
+   },
+   {
+    "kernel": "cubic_spline",
+    "neighbour_number": null,
+    "form": "MFM",
+    "median_ratio": 0.99929,
+    "scatter": 0.00172,
+    "median_abs_dev": 0.00187
+   },
+   {
+    "kernel": "wendland_c2",
+    "neighbour_number": null,
+    "form": "SPH",
+    "median_ratio": 1.04889,
+    "scatter": 0.02225,
+    "median_abs_dev": 0.04889
+   }
+  ],
+  "recorded_kernel": {
+   "kernel": "cubic_spline",
+   "neighbour_number": null,
+   "form": "SPH",
+   "median_ratio": 1.0,
+   "scatter": 0.00038,
+   "median_abs_dev": 0.00038
+  }
+ }
+}

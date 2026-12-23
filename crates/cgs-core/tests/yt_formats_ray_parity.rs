@@ -169,9 +169,8 @@ fn cholla_hdf5_ray_matches_yt_within_1_percent() {
 
 #[test]
 fn gadget_multifile_binary_ray_matches_yt() {
-    // SPH kernel deposition in yt vs nearest-cell Voronoi ray sampling in cgs-core on a 10^3
-    // uniform lattice agrees well within 1% for a constant-density periodic box.
-    check_format_ray_parity("gadget_multi", SimFormat::YtGeneric, 0.01);
+    // Both integrate the same cubic-spline kernels: yt's SPH ray and the kernel estimator.
+    check_format_ray_parity("gadget_multi", SimFormat::YtGeneric, 1e-3);
 }
 
 #[test]

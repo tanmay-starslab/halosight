@@ -2497,6 +2497,7 @@ mod tests {
                     vsys_kms: None,
                     file_to_local_basis: None,
                     sanitized_counts: Default::default(),
+                    gas_kernel: None,
                 },
                 x_kpc: gas_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
                 y_kpc: gas_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),

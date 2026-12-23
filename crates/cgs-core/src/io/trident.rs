@@ -617,6 +617,11 @@ pub fn trident_lightray_to_raycast(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         truncated: false,
         warnings,
+        estimator: crate::kernel_ray::EstimatorRecord {
+            id: "imported_light_ray".to_string(),
+            reason: "the path elements come from the imported file".to_string(),
+            gas_kernel: None,
+        },
     })
 }
 
