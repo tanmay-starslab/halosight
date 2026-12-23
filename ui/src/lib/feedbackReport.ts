@@ -5,8 +5,8 @@
  * Nothing is sent by the app: the user reviews the form on GitHub and presses Submit there.
  * Only the diagnostics listed in `Diagnostics` are included; paths, tokens, credentials, and user names are scrubbed.
  */
-import { openExternalHttpsUrl, isTauriRuntime } from '../api/coreClient';
-import { gpuTierText } from './gpuTierInfo';
+import { getDesktopOsVersion, openExternalHttpsUrl, isTauriRuntime } from '../api/coreClient';
+import { gpuTierText, webGpuText } from './gpuTierInfo';
 import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import { getLastErrorToast } from './feedbackToastLog';
@@ -69,6 +69,8 @@ export interface Diagnostics {
   view: string;
   /** 3D tier, GPU name, pixel ratio and why, as reported by the viewer (absent until a 3D view has loaded) */
   gpuTier?: string;
+  /** WebGPU API, adapter, overlay state and governor choice of the 3D view (absent until it has loaded) */
+  webgpu?: string;
   lastError?: string;
 }
 
@@ -369,11 +371,32 @@ function detectOs(ua: string): string {
   const safeUa = typeof ua === 'string' ? sliceSafe(ua, MAX_UA_CHARS) : '';
   if (/Windows NT 10/.test(safeUa)) return 'Windows 10/11';
   if (/Windows/.test(safeUa)) return 'Windows';
-  if (/Mac OS X/.test(safeUa)) return 'macOS';
-  if (/Android/.test(safeUa)) return 'Android';
   if (/iPhone|iPad/.test(safeUa)) return 'iOS';
+  const mac = /Mac OS X (\d+)[._](\d+)/.exec(safeUa);
+  // Browsers froze this number at 10.15 on every later macOS, so 10.15 says nothing.
+  if (mac && !(mac[1] === '10' && mac[2] === '15')) return `macOS ${mac[1]}.${mac[2]}`;
+  if (/Mac OS X/.test(safeUa)) return 'macOS (version not reported)';
+  if (/Android/.test(safeUa)) return 'Android';
   if (/Linux|X11/.test(safeUa)) return 'Linux';
   return 'unknown';
+}
+
+let hintedOs = '';
+
+type ClientHints = { platform?: string; platformVersion?: string };
+type HintSource = { getHighEntropyValues?: (hints: string[]) => Promise<ClientHints> };
+
+/** Chromium tells the true OS version through client hints; other browsers have no such API. */
+async function loadHintedOs(source: HintSource): Promise<void> {
+  try {
+    const { platform, platformVersion = '' } = (await source.getHighEntropyValues?.(['platformVersion'])) ?? {};
+    const major = parseInt(platformVersion, 10);
+    // Windows 11 reports 13 or higher here, Windows 10 reports 1 to 10.
+    if (platform === 'Windows') hintedOs = major >= 13 ? 'Windows 11' : major > 0 ? 'Windows 10' : '';
+    else hintedOs = platform ? `${platform} ${platformVersion}`.trim() : '';
+  } catch {
+    // Keep the user-agent answer.
+  }
 }
 
 function detectBrowser(ua: string): string {
@@ -448,6 +471,13 @@ export function collectDiagnostics(): Diagnostics {
     gpuTier = undefined;
   }
 
+  let webgpu: string | undefined;
+  try {
+    webgpu = sanitizeLineField(webGpuText(), 512) || undefined;
+  } catch {
+    webgpu = undefined;
+  }
+
   const rawLastError = getLastErrorToast();
   const scrubbedLastError = rawLastError ? sanitizeLineField(rawLastError, MAX_LAST_ERROR_CHARS) : '';
 
@@ -455,13 +485,14 @@ export function collectDiagnostics(): Diagnostics {
     version: sanitizeLineField(APP_VERSION, MAX_VERSION_CHARS) || 'unknown',
     build,
     engine: detectEngine(),
-    os: detectOs(ua),
+    os: sanitizeLineField(getDesktopOsVersion() || hintedOs, 64) || detectOs(ua),
     browser: detectBrowser(ua),
     scale: activeScale,
     suite,
     objectId,
     view,
     gpuTier,
+    webgpu,
     lastError: scrubbedLastError || undefined,
   };
 }
@@ -478,6 +509,7 @@ export function diagnosticsLines(d: Diagnostics): string[] {
   const objectId = sanitizeLineField(safeD.objectId, 256) || 'unknown';
   const view = sanitizeLineField(safeD.view, MAX_FIELD_CHARS) || 'unknown';
   const gpuTier = sanitizeLineField(safeD.gpuTier, 512);
+  const webgpu = sanitizeLineField(safeD.webgpu, 512);
   const lastError = sanitizeLineField(safeD.lastError, MAX_LAST_ERROR_CHARS);
 
   const lines = [
@@ -491,6 +523,7 @@ export function diagnosticsLines(d: Diagnostics): string[] {
     `Object: ${objectId}`,
     `View: ${view}`,
     ...(gpuTier ? [`3D tier: ${gpuTier}`] : []),
+    ...(webgpu ? [`WebGPU: ${webgpu}`] : []),
     `Last error message: ${lastError || 'none'}`,
   ];
   return lines.map((l) => scrubSensitive(l));
@@ -560,6 +593,9 @@ export async function runFeedbackCommand(
   },
 ): Promise<void> {
   const safeNotify = typeof notify === 'function' ? notify : () => {};
+  // Awaited only where it exists, so Safari still copies and opens inside the click.
+  const hints = typeof navigator === 'undefined' ? undefined : (navigator as { userAgentData?: HintSource }).userAgentData;
+  if (hints?.getHighEntropyValues) await loadHintedOs(hints);
   if (cmd === 'copy-diagnostics') {
     let ok = false;
     try {

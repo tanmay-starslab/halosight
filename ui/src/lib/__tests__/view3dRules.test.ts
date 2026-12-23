@@ -75,13 +75,14 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
 
   it('WebGPU needs support, an integral scalar map and SVO bricks (no synthetic seed volume)', () => {
     assert.equal(rules({ ...CGM, mode: 'integral' }).webgpu, null);
-    assert.equal(rules({ ...CGM, webgpuSupported: false }).webgpu, 'WebGPU unavailable on this GPU');
-    assert.equal(rules({ ...CGM, mode: 'emission' }).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules(CGM).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on adaptive LOD bricks first');
+    assert.equal(rules({ ...CGM, webgpuSupported: false }).webgpu, 'WebGPU is not available here');
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuFallback: true }).webgpu, 'WebGPU needs a hardware GPU');
+    assert.equal(rules({ ...CGM, mode: 'emission' }).webgpu, 'Switch to integral mode first');
+    assert.equal(rules(CGM).webgpu, 'Switch to integral mode first');
+    assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'Not available for velocity fields');
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on 3D Brick Wireframe in Adaptive Spatial LOD first');
     // The WGSL raymarcher casts perspective rays only (extractWebGpuCameraState reads camera.fov)
-    assert.equal(rules({ ...CGM, mode: 'integral', projection: 'ortho' }).webgpu, 'WebGPU needs the perspective camera');
+    assert.equal(rules({ ...CGM, mode: 'integral', projection: 'ortho' }).webgpu, 'Switch to the perspective camera first');
     // Disk frame is now supported by WebGPU (extractWebGpuCameraState transforms into loaded frame, #1446)
     assert.equal(rules({ ...CGM, mode: 'integral', webgpuFrameRotated: true }).webgpu, null);
   });
@@ -148,5 +149,17 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.equal(decls.length, 1, 'exactly one webgpuUsable declaration');
     assert.ok(init > 0 && set > init, 'panel init sets webgpuUsable');
     assert.ok(decls[0] < init, 'declared before initOptionalWebGpuPanel runs, so its initializer cannot reset true to false');
+  });
+
+  it('unified3d feeds the adapter probe into the WebGPU rule and reports it to the app', () => {
+    // Source-level on purpose: the probe needs a real navigator.gpu in the portal's inline script; the refusal itself is driven in headless Chrome (docs/GPU_BACKENDS.md, measured row).
+    const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+    const at = html.indexOf('void probeWebGpu().then(');
+    const probe = html.slice(at, at + 500);
+    assert.ok(at > 0 && probe.includes('webgpuFallback = facts.fallback;'), 'a software adapter reaches the rule');
+    assert.ok(probe.includes('if (!facts.adapter) webgpuUsable = false;'), 'no adapter means not available');
+    assert.ok(probe.includes('scheduleView3dRules();'), 'the button is re-evaluated when the probe answers');
+    assert.match(html, /webgpuSupported: webgpuUsable,\s*webgpuFallback,/, 'both facts reach view3dControlRules');
+    assert.ok(html.includes('postToParent({ type: "cgs:webgpu-state", ...webgpuFacts, overlay })'), 'Copy Diagnostics gets the adapter and overlay state');
   });
 });
