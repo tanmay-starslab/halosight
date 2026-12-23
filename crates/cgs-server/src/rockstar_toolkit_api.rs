@@ -494,10 +494,10 @@ pub async fn rockstar_toolkit_run_handler(
     let Some(obj) = raw.as_object() else {
         return bad_request("Request body must be a JSON object.");
     };
-    let prefer_upstream = obj
-        .get("prefer_upstream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let mode = effective_rockstar_mode(&state);
+    // `engine_mode: "upstream"` counts too, not only `prefer_upstream`.
+    let should_try_upstream = crate::toolkit_guard::choose_engine(false, mode, &raw)
+        != crate::toolkit_guard::EngineChoice::Preview;
     let uploaded_rows: Vec<Value> = obj
         .get("uploaded_rows")
         .and_then(Value::as_array)
@@ -512,7 +512,6 @@ pub async fn rockstar_toolkit_run_handler(
         return bad_request(msg);
     }
 
-    let mode = effective_rockstar_mode(&state);
     if mode == BackendExecutionMode::Upstream {
         let (python_exe, managed_group) = state
             .envs
@@ -550,8 +549,6 @@ pub async fn rockstar_toolkit_run_handler(
             obj_mut.insert("uploaded_summary".to_string(), u_sum);
         }
 
-        let should_try_upstream = mode != BackendExecutionMode::Preview
-            && (mode == BackendExecutionMode::Upstream || prefer_upstream);
         let mut engine_used = "builtin_rust";
         if should_try_upstream {
             let worker_in = json!({

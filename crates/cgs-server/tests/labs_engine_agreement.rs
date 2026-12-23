@@ -354,7 +354,7 @@ fn write_report(lines: &[String]) {
 #[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
 async fn real_envs_agree() {
     let (_, labs) = real_app();
-    let requests = [json!({}), json!({"engine_mode": "preview"}), json!({"prefer_upstream": true})];
+    let requests = [json!({}), json!({"engine_mode": "preview"}), json!({"prefer_upstream": true}), json!({"engine_mode": "upstream"})];
     let mut findings = Vec::new();
     let mut report = Vec::new();
     for slug in &labs {
