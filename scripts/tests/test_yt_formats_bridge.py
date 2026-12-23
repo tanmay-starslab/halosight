@@ -321,6 +321,36 @@ class YtFormatsTest(unittest.TestCase):
         self.assertEqual(len(arr["x_kpc"]), 1000)
         np.testing.assert_allclose(arr["vx_kms"], 25.0, rtol=1e-4)
 
+    def test_isolated_sph_run_is_centred_on_its_gas(self):
+        # A galaxy far from the domain centre: a clump of 1/r^2 density at (23, -17, 31) kpc.
+        # The view origin was yt's domain centre, 1 Mpc from the galaxy in the public TipsyGalaxy.
+        path = fx.write_tipsy_binary(os.path.join(self.tmp.name, "tipsy_off"), box_kpc=80.0)
+        clump = np.array([23.0, -17.0, 31.0])
+        with open(path, "r+b") as f:
+            head = f.read(32)
+            rows = np.frombuffer(f.read(), dtype="<f4").reshape(1000, 12).copy()
+            unit = np.random.default_rng(3).normal(size=(900, 3))
+            r = np.linspace(0.05, 3.0, 900)[:, None]
+            rows[:900, 1:4] = (clump + r * unit / np.linalg.norm(unit, axis=1)[:, None]) / 80.0
+            rows[:900, 7] *= (100.0 / r[:, 0]) ** 2
+            f.seek(0)
+            f.write(head + rows.tobytes())
+        with open(os.path.join(os.path.dirname(path), "galaxy.param"), "w", encoding="ascii") as f:
+            f.write("dKpcUnit = 80.0\ndMsolUnit = 1e12\nbComove = 0\nbPeriodic = 0\n")
+        import yt
+
+        ds = yt.load(path)
+        self.assertFalse(any(ds.periodicity))
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(ds, code_type=bridge.YT_GENERIC_CODE_TYPE, ptype="Gas")
+        np.testing.assert_allclose(meta["center_kpc"], clump, atol=0.2)
+        peak = int(np.argmax(arrays["nh_cm3"]))
+        self.assertLess(max(abs(float(arrays[f"{ax}_kpc"][peak])) for ax in "xyz"), 0.3)
+        # A centre the user gives is kept.
+        meta, _, _, _ = bridge.amr_cells_from_yt(
+            ds, code_type=bridge.YT_GENERIC_CODE_TYPE, ptype="Gas", center_kpc=(1.0, 2.0, 3.0)
+        )
+        np.testing.assert_allclose(meta["center_kpc"], (1.0, 2.0, 3.0))
+
     def test_inspect_path_yt_backed_formats_accurate_and_no_fabricated_boxsize(self):
         flash_path = fx.write_flash_astro(os.path.join(self.tmp.name, "ins_flash"), box_kpc=80.0)
         amrex_path = fx.write_amrex_plotfile(os.path.join(self.tmp.name, "ins_amrex"), box_kpc=80.0)

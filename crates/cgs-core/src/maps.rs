@@ -860,7 +860,9 @@ fn render_field_map_opts_impl(
     let shift_vec = [0, 1, 2].map(|k| {
         opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
     });
-    let shifted = |d: [f64; 3]| [d[0] - shift_vec[0], d[1] - shift_vec[1], d[2] - shift_vec[2]];
+    // A periodic box wraps about the shifted view centre, not about the snapshot centre.
+    let period = if opts.shift_kpc == [0.0; 3] { 0.0 } else { snap.periodic_box_kpc().unwrap_or(0.0) };
+    let shifted = |d: [f64; 3]| crate::io::multifile::periodic_displacement(d, shift_vec, period);
     // Field value of cell `i`; `d0` is its unshifted displacement, `dir` the line-of-sight unit vector.
     let eval_val = |i: usize, d0: [f64; 3], dir: [f64; 3]| -> f64 {
         let vel = [
@@ -5997,6 +5999,36 @@ mod view_option_tests {
                 assert!((a - b).abs() < 1e-4 || (a.is_nan() && b.is_nan()), "({x},{y}) {a} vs {b}");
             }
         }
+    }
+
+    /// Native-load audit D3b: a full-box view of a periodic snapshot keeps all its gas wherever
+    /// the view centre is (a third to two thirds of it fell outside the frame).
+    #[test]
+    fn center_shift_of_a_periodic_box_wraps_about_the_view_centre() {
+        let l = 64.0_f64;
+        let mut snap = textured();
+        let n = snap.len() as f64;
+        for i in 0..snap.len() {
+            let u = |k: f64| ((((i as f64) * k) % n) / n - 0.5) * l;
+            (snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]) = (u(1.0) as f32, u(7.0) as f32, u(13.0) as f32);
+        }
+        snap.meta.box_size_kpc = l;
+        snap.meta.center_kpc = [0.5 * l; 3];
+        snap.meta.file_to_local_basis = Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        // One pixel per cell: no kernel support to lose at the frame edge.
+        let mut r = req(&snap, "nH", MapMethod::Histo);
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        r.depth_kpc = Some(l);
+        (r.n_pix, r.half_extent_kpc) = (32, 0.5 * l);
+        let o = opts();
+        let moved = MapOpts { shift_kpc: [12.0 * 2.0, 7.0 * 2.0, 0.3 * l], ..o };
+        let sum = |m: &FieldMap| m.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(f64::from(*v))).sum::<f64>();
+        let mut ratio = |periodic: bool| {
+            snap.meta.periodic = periodic;
+            sum(&render_field_map_opts(&snap, &r, &moved).unwrap()) / sum(&render_field_map_opts(&snap, &r, &o).unwrap())
+        };
+        assert!((ratio(true) - 1.0).abs() < 1e-6, "periodic box lost gas: {}", ratio(true));
+        assert!(ratio(false) < 0.7, "a non-periodic cutout must not wrap: {}", ratio(false));
     }
 
     #[test]

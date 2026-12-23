@@ -125,6 +125,7 @@ import {
 import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
 import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
+import { mapSamplingLabel } from '../lib/loadSampling';
 import { FIELDS } from '../data/catalog';
 import {
   axisPlaneLabel,
@@ -4362,7 +4363,10 @@ export class FitsWorkspace {
         : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
-      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
+      // first, so a narrow badge truncates the source and not the subsampling note
+      const samplingTag = mapSamplingLabel(resp.provenance);
+      const backendProvenance =
+        ionTag || samplingTag ? joinInlineParts([samplingTag, baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
