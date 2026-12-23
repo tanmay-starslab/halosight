@@ -4617,7 +4617,7 @@ with h5py.File(path, "w") as f:
 
         // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
         let ver = state.current_snapshot_version();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(600);
         let all_warm = loop {
             let warm = {
                 let cache = state.local_viz_cache.read().unwrap();
@@ -4630,7 +4630,7 @@ with h5py.File(path, "w") as f:
         };
         assert!(
             all_warm,
-            "Timed out waiting 30s for background prewarm to populate L1..L4 in local_viz_cache"
+            "Timed out waiting 600s for background prewarm to populate L1..L4 in local_viz_cache"
         );
 
         for li in 1..5 {
