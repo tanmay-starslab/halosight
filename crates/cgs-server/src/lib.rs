@@ -717,6 +717,18 @@ pub struct LoadSampling {
     pub extensive_rescaled: bool,
 }
 
+impl LoadSampling {
+    /// One line for the COMMENT cards of exported files.
+    pub(crate) fn comment(&self) -> String {
+        format!(
+            "Subsampled load ({}, 1 in {:.2}): masses {}",
+            self.sampling,
+            self.stride_factor,
+            if self.extensive_rescaled { "rescaled, totals conserved" } else { "NOT RESCALED" }
+        )
+    }
+}
+
 impl AppState {
     /// Record (or clear) how the snapshot just published as `source` was subsampled.
     pub fn note_load_sampling(

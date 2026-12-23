@@ -827,6 +827,7 @@ pub async fn export_fits_2d_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    let load_sampling = state.load_sampling_of(&loaded, false);
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
@@ -877,6 +878,7 @@ pub async fn export_fits_2d_handler(
             "2D M4 cubic-spline projection along {}-axis (source: {source})",
             axis.label()
         ));
+        meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
@@ -1014,6 +1016,7 @@ pub async fn export_fits_cube_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    let load_sampling = state.load_sampling_of(&loaded, false);
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
@@ -1056,6 +1059,7 @@ pub async fn export_fits_cube_handler(
             "3D N^3 voxelized datacube (source: {source}, cells: {})",
             cube.active_cells_used
         ));
+        meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)

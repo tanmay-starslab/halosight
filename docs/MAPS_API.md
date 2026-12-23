@@ -145,7 +145,7 @@ A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` t
 | `cache` | `{hit, bundle_download_ms, parse_ms}`; on a hit both times are 0 |
 | `route`, `bricked` | only for a bricked pack: `"bricked"` and the bricks and bytes read, see above |
 
-Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL`, and `.npy` has the header only.
+Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL` (hosted cells) or `SAMPLING SUBSAMP RESCALED` (subsampled local snapshot), and `.npy` has the header only.
 
 ### `GET /api/maps/hosted/preflight?object_id=...`
 

@@ -5741,6 +5741,32 @@ with h5py.File(path, "w") as f:
         assert_eq!(ray["load_sampling"]["stride_factor"], 8.0);
         assert_eq!(ray["provenance"]["column_estimator"], "nearest_cell");
 
+        // Exported files say so too.
+        let fits_head = |uri: &'static str, body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8_lossy(&bytes[..bytes.len().min(2880 * 3)]).to_string()
+            }
+        };
+        let head = fits_head("/api/maps/fits", map_body.clone()).await;
+        for card in ["SAMPLING= 'stride", "SUBSAMP = '8.0", "RESCALED= 'T"] {
+            assert!(head.contains(card), "missing {card}: {head}");
+        }
+        let small = serde_json::json!({ "field": "nH", "nx": 16, "ny": 16, "grid_n": 16 });
+        for uri in ["/api/export/fits-2d", "/api/export/fits-cube"] {
+            let head = fits_head(uri, small.clone()).await;
+            assert!(head.contains("Subsampled load (stride, 1 in 8.00)"), "{uri}: {head}");
+        }
+
         // Stars are thinned on their own: a star map carries their record, not the gas one.
         let mut stats = cgs_core::io::StreamingLoadStats {
             stride_factor: Some(8.0),
@@ -5765,13 +5791,22 @@ with h5py.File(path, "w") as f:
         let (_, map) = post("/api/maps/render", map_body.clone()).await;
         assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
 
+        // A snapshot installed by another route does not inherit the record of the last open.
+        stats.stride_factor = Some(8.0);
+        state.note_load_sampling(&loaded.source, loaded.snapshot.len(), Some(&stats));
+        assert!(state.load_sampling_of(&loaded, false).is_some());
+        state.load_snapshot_blocking(cgs_core::GasSnapshot::generate_synthetic_cgm(500, 3), "other".into());
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
+        assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
+
         // The same file opened in full carries no sampling record.
         let (status, full) =
             post("/api/simulation/open", serde_json::json!({ "path": path.to_string_lossy() })).await;
         assert_eq!(status, StatusCode::OK, "{full}");
         assert_eq!(full["streaming_stats"]["extensive_rescaled"], false);
-        let (_, map) = post("/api/maps/render", map_body).await;
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
         assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
+        assert!(!fits_head("/api/maps/fits", map_body).await.contains("SUBSAMP"));
         let (_, ray) = post("/api/ray/cast", ray_body).await;
         assert!(ray.get("load_sampling").is_none());
         let _ = std::fs::remove_dir_all(&dir);
