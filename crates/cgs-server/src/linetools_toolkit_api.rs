@@ -122,6 +122,40 @@ pub async fn linetools_status_handler(State(state): State<AppState>) -> Response
     (StatusCode::OK, Json(status)).into_response()
 }
 
+/// Replace each line's equivalent width and column density by linetools' own; returns how many lines matched.
+/// Limits keep the built-in column density.
+fn overlay_linetools_measurements(payload: &mut LinetoolsToolkitResult, val: &serde_json::Value) -> usize {
+    let Some(rows) = val.get("identified_lines").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let num = |r: &serde_json::Value, k: &str| r.get(k).and_then(|v| v.as_f64()).filter(|x| x.is_finite());
+    let mut n = 0;
+    for a in &mut payload.analyses {
+        let Some(row) = rows.iter().find(|r| {
+            num(r, "rest_wave_a").is_some_and(|w| (w - a.transition.lambda_rest_a).abs() < 0.02)
+        }) else {
+            continue;
+        };
+        let (Some(ew), Some(sig)) = (num(row, "ew_est_ma"), num(row, "ew_err_ma").filter(|s| *s > 0.0)) else {
+            continue;
+        };
+        a.ew_rest_ma = ew;
+        a.ew_rest_a = ew / 1000.0;
+        a.sigma_ew_rest_ma = sig;
+        a.snr_ew = ew / sig;
+        if a.flag != "upper_limit" {
+            if let Some(log_n) = num(row, "log_n_aodm").filter(|x| *x > 0.0) {
+                a.log_n_a = log_n;
+                a.n_a_cm2 = 10f64.powf(log_n);
+                a.sigma_log_n_a = num(row, "sig_log_n").unwrap_or(a.sigma_log_n_a);
+                a.sigma_n_a_cm2 = a.n_a_cm2 * std::f64::consts::LN_10 * a.sigma_log_n_a;
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
 /// `POST /api/toolkits/linetools/run`
 pub async fn linetools_run_handler(
     State(state): State<AppState>,
@@ -163,24 +197,26 @@ pub async fn linetools_run_handler(
         }
     };
 
-    if prefer_upstream {
-        // Build a compact observed-frame spectrum around the target redshift for real linetools line_id
-        let z_abs = payload.z_abs;
-        let n_pts = 400usize;
-        let w_min = 1200.0 * (1.0 + z_abs);
-        let w_max = 1600.0 * (1.0 + z_abs);
-        let wave_a: Vec<f64> = (0..n_pts)
-            .map(|i| w_min + (w_max - w_min) * (i as f64) / ((n_pts - 1) as f64))
+    let symmetric = (payload.v_int_max_kms + payload.v_int_min_kms).abs() < 1e-6;
+    if prefer_upstream && !symmetric {
+        crate::provenance::note_upstream_failure("linetools is called with a symmetric velocity window only");
+    } else if prefer_upstream {
+        // linetools measures the pixels this lab shows, over the same window.
+        let mut px: Vec<(f64, f64, f64)> = payload
+            .analyses
+            .iter()
+            .flat_map(|t| t.slice.iter().map(|p| (p.lambda_obs_a, p.flux, p.error)))
             .collect();
-        let flux = vec![1.0_f64; n_pts];
-        let err = vec![0.03_f64; n_pts];
+        px.sort_by(|x, y| x.0.total_cmp(&y.0));
+        px.dedup_by(|x, y| x.0 == y.0);
         let up_req = serde_json::json!({
             "step": "line_id",
-            "z_abs": z_abs,
-            "wave_a": wave_a,
-            "flux": flux,
-            "err": err,
-            "continuum": flux,
+            "z_abs": payload.z_abs,
+            "velocity_tol_kms": payload.v_int_max_kms,
+            "wave_a": px.iter().map(|p| p.0).collect::<Vec<_>>(),
+            "flux": px.iter().map(|p| p.1).collect::<Vec<_>>(),
+            "err": px.iter().map(|p| p.2).collect::<Vec<_>>(),
+            "continuum": vec![1.0_f64; px.len()],
         });
         let (status, val) = run_managed_python_worker_value(
             &state,
@@ -192,6 +228,7 @@ pub async fn linetools_run_handler(
         .await;
         if status == StatusCode::OK
             && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+            && overlay_linetools_measurements(&mut payload, &val) > 0
         {
             let ver = val
                 .get("upstream_version")
@@ -207,9 +244,6 @@ pub async fn linetools_run_handler(
                         "engine_used".to_string(),
                         serde_json::json!(format!("upstream_linetools ({ver})")),
                     );
-                    if let Some(lines) = val.get("lines") {
-                        obj.insert("upstream_line_id".to_string(), lines.clone());
-                    }
                     if let Some(eg) = val.get("env_group") {
                         obj.insert("env_group".to_string(), eg.clone());
                     }
@@ -235,13 +269,33 @@ pub async fn linetools_run_handler(
 
 #[cfg(test)]
 mod tests {
-    use crate::{build_router, AppState};
+    use super::*;
+    use crate::build_router;
     use axum::{
         body::Body,
         http::{header, Request, StatusCode},
     };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[test]
+    fn linetools_values_replace_the_built_in_ones_line_by_line() {
+        let req = resolve_linetools_request(serde_json::json!({})).unwrap();
+        let mut r = run_linetools_toolkit(&req).unwrap();
+        let (w0, w1) = (r.analyses[0].transition.lambda_rest_a, r.analyses[1].transition.lambda_rest_a);
+        let before = r.analyses[1].ew_rest_ma;
+        r.analyses[0].flag = "detected".into();
+        let row = |w: f64, ew: f64| serde_json::json!({"rest_wave_a": w, "ew_est_ma": ew, "ew_err_ma": 5.0, "log_n_aodm": 14.0, "sig_log_n": 0.1});
+        // The second row is a neighbour 0.5 A away, not this line.
+        let n = overlay_linetools_measurements(&mut r, &serde_json::json!({"identified_lines": [row(w0, 200.0), row(w1 + 0.5, 1.0)]}));
+        assert_eq!((n, r.analyses[0].ew_rest_ma, r.analyses[0].ew_rest_a, r.analyses[0].snr_ew), (1, 200.0, 0.2, 40.0));
+        assert!((r.analyses[0].n_a_cm2 / 1e14 - 1.0).abs() < 1e-9);
+        assert_eq!(r.analyses[1].ew_rest_ma, before);
+        r.analyses[0].flag = "upper_limit".into();
+        overlay_linetools_measurements(&mut r, &serde_json::json!({"identified_lines": [{"rest_wave_a": w0, "ew_est_ma": 1.0, "ew_err_ma": 5.0, "log_n_aodm": 11.0}]}));
+        assert_eq!((r.analyses[0].ew_rest_ma, r.analyses[0].log_n_a), (1.0, 14.0));
+        assert_eq!(overlay_linetools_measurements(&mut r, &serde_json::json!({})), 0);
+    }
 
     #[tokio::test]
     async fn api_toolkits_linetools_run_and_status_succeed() {
