@@ -195,7 +195,7 @@ Without charge exchange CLOUDY and CHIANTI agree, so the ionization and recombin
 the cause. Trident's shielded table is the far side of a slab one Jeans length deep, at most 100 pc
 (Li et al. 2021), where less neutral hydrogen is left (log f(H I) = -4.46 against -2.54) and charge
 exchange stops. It is not the local balance of a thin cell. Other singly ionized species share part
-of that offset. Against CHIANTI at this node Ti II, Cr II and Zn II are 0.85, 2.19 and 0.73 dex lower
+of that offset. Against CHIANTI at this node Ti II, Cr II and Zn II are 0.85, 2.21 and 0.74 dex lower
 here; only part of the Cr II difference is charge exchange, and the rest was not traced.
 
 - Tracked elements rescale table lines exactly as they rescale the 16 ions:
@@ -330,6 +330,25 @@ window, so its equivalent width is the window's in any code and tests nothing.
 line and ray pairs; for the 18 that use the all-stage table the densities are recomputed
 independently (section 5) and the largest difference is 0.0000 dex.
 
+**The solar-scaled lines.** The same script with `--solar-scaled` runs 11 lines of the nine elements
+without a tracked abundance (sulfur is above) on the same rays: Na I 5891, Al II 1670, Al III 1854,
+P V 1117, Ar I 1048, Ca II 3934 and 3969, Ti II 3384, Cr II 2056, Mn II 2576 and Zn II 2026. The
+list has no P II line, so P V stands for phosphorus. Trident's list has no line of Na I, Ca II, Ti II,
+Cr II, Mn II or Zn II; for those the HM2012 equivalent width uses its densities with HaloSight's
+atomic data.
+
+- HaloSight against Trident's own model, 17 comparisons with log N above 11: median |difference|
+  0.15 dex, largest 0.82 dex, 12 within 0.3 dex. At 20, 100 and 150 kpc: Al II -0.03, +0.20, +0.40,
+  Al III +0.10, +0.06, +0.26, Ca II -0.32, -0.15, -0.05, Zn II +0.06, +0.31, +0.55.
+- The largest, Na I at 20 kpc is -0.82 dex, of which -0.09 dex is abundance (Trident
+  Na/H = 2.14e-6, GASS10 1.74e-6); the rest is ionization in shielded gas.
+- Synthesis alone: 19 of the 33 line and ray pairs are above 1 mA (11, 5 and 3 on the three rays), median
+  0.10%, largest 1.81% (Na I at 20 kpc, close to the 2% limit). The other pairs are too weak to test it.
+- Closure: largest difference 0.0000 dex over all 33 pairs.
+
+Results: `benchmarks/results/ions_lines_solar_scaled.{json,md,tsv,png,pdf}`; the Ni II trace of
+section 5 is `benchmarks/results/ni2_ion_balance.json`.
+
 Reproduce (the `trident` conda environment; Trident's table is not redistributed here):
 
 ```bash
@@ -337,6 +356,7 @@ cgs serve --port 8842 --snapshot cutout_slim_R400_sub488530.hdf5 &
 python scripts/validate_ions_lines.py --cloudy-midpoints          # needs CLOUDY c23.01; 24 models
 python scripts/validate_ions_lines.py --url http://127.0.0.1:8842 \
     --snapshot cutout_slim_R400_sub488530.hdf5 --trident-table ~/.trident/hm2012_ss_hr.h5
+# the same command with --solar-scaled for the lines scaled from the solar ratio
 python scripts/validate_ions_lines.py --replot                     # tables and figure from the saved JSON
 ```
 
