@@ -1241,7 +1241,9 @@ function methodsText(sbi) {
   }
   for (const k of ["tau", "ions", "atomic"]) { const el = MEL[k]; if (!el) continue; if (!(k in MTX)) MTX[k] = el.innerHTML;
     if (sbi) el.textContent = (k === "ions" && SBI_IONS[sk]) || SBI_TXT[k]; else if (k === "ions" && SIM_IONS[sk]) el.textContent = SIM_IONS[sk]; else el.innerHTML = MTX[k]; }
-  MEL.src.hidden = !sbi; MEL.src.textContent = sbi ? (SRC.text || "") : "";
+  /* the hosted DREAMS note still describes the TNG50 library (53,248 rays, cubes within 400 kpc): the DREAMS text above replaces it */
+  const srcNote = sbi && sk !== "dreams";
+  MEL.src.hidden = !srcNote; MEL.src.textContent = srcNote ? (SRC.text || "") : "";
 }
 function aboutText() {
   const g = CFG.galaxy || {}; if (!g.R200c_kpc) return;

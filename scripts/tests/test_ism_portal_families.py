@@ -119,7 +119,11 @@ class TestIsmFamiliesAndDreams(unittest.TestCase):
         self.assertNotIn("DREAMS", thanks.split("for making these simulations public")[0])
         self.assertIn("not a public release", thanks)
         # ... and the paragraph about the 197 other TNG50 galaxies is not marked "This galaxy" on a DREAMS galaxy.
-        self.assertIn('[MEL.lic2, sbi && sk !== "dreams"]', (ROOT / "portals/cgm/js/app.js").read_text(encoding="utf-8"))
+        app_js = (ROOT / "portals/cgm/js/app.js").read_text(encoding="utf-8")
+        self.assertIn('[MEL.lic2, sbi && sk !== "dreams"]', app_js)
+        # ... and the hosted source note (it describes the TNG50 library: 53,248 rays, cubes within 400 kpc) is not printed for DREAMS.
+        self.assertIn('const srcNote = sbi && sk !== "dreams";', app_js)
+        self.assertNotIn('MEL.src.textContent = sbi ?', app_js)
 
 
 if __name__ == "__main__":
