@@ -567,16 +567,17 @@ pub struct TerminalState {
     /// Deterministic test override for `CGS_ENABLE_LOCAL_TERMINAL` so unit tests do not
     /// race on process-global environment variables.
     enabled_override: Option<bool>,
-    /// Optional working directory override for deterministic tests.
-    cwd_override: Option<PathBuf>,
+    /// Optional working directory override for deterministic tests. The overrides are boxed to
+    /// keep `AppState` small: a debug `build_router` holds hundreds of copies on the stack.
+    cwd_override: Option<Box<Path>>,
     /// Optional allowed workspace roots override for deterministic cwd-confinement tests.
-    allowed_roots_override: Option<Vec<PathBuf>>,
+    allowed_roots_override: Option<Box<[PathBuf]>>,
     /// Deterministic test override for `CGS_DATA_ROOTS` so parallel tests do not race on env vars.
-    data_roots_env_override: Option<std::ffi::OsString>,
+    data_roots_env_override: Option<Box<std::ffi::OsStr>>,
     /// Optional Python/Mamba environment prefix override for deterministic env tests.
-    python_env_override: Option<PathBuf>,
+    python_env_override: Option<Box<Path>>,
     /// Test override: run the PTY shell as `/bin/sh` with this `HOME`, so the user's rc files do not run.
-    shell_home_override: Option<PathBuf>,
+    shell_home_override: Option<Box<Path>>,
     /// Active interactive terminal sessions keyed by session ID.
     sessions: Arc<RwLock<HashMap<String, Arc<TerminalSession>>>>,
     /// Monotonic counter for session IDs.
@@ -664,33 +665,33 @@ impl TerminalState {
 
     /// Override default working directory.
     pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()));
+        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()).into());
         self
     }
 
     /// Override allowed cwd confinement roots (for deterministic tests).
     pub fn with_allowed_roots_override(mut self, roots: Vec<PathBuf>) -> Self {
-        self.allowed_roots_override = Some(roots);
+        self.allowed_roots_override = Some(roots.into());
         self
     }
 
     /// Override `CGS_DATA_ROOTS` value deterministically without mutating process-global env vars.
     #[cfg(test)]
     pub fn with_data_roots_env_override(mut self, raw: impl Into<std::ffi::OsString>) -> Self {
-        self.data_roots_env_override = Some(raw.into());
+        self.data_roots_env_override = Some(raw.into().into());
         self
     }
 
     /// Override auto-activated Python/Mamba environment prefix (for deterministic tests).
     pub fn with_python_env_override(mut self, prefix: impl Into<PathBuf>) -> Self {
-        self.python_env_override = Some(prefix.into());
+        self.python_env_override = Some(prefix.into().into());
         self
     }
 
     /// Run the PTY shell as `/bin/sh` with an isolated `HOME` (for deterministic tests).
     #[cfg(test)]
     pub fn with_shell_home_override(mut self, home: impl Into<PathBuf>) -> Self {
-        self.shell_home_override = Some(home.into());
+        self.shell_home_override = Some(home.into().into());
         self
     }
 
@@ -731,7 +732,7 @@ impl TerminalState {
     /// Resolve default working directory for terminal commands.
     pub fn default_cwd(&self) -> PathBuf {
         if let Some(ref dir) = self.cwd_override {
-            return dir.clone();
+            return dir.to_path_buf();
         }
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
@@ -761,7 +762,8 @@ impl TerminalState {
 
         let raw_data_roots = self
             .data_roots_env_override
-            .clone()
+            .as_deref()
+            .map(std::ffi::OsStr::to_os_string)
             .or_else(|| std::env::var_os("CGS_DATA_ROOTS"));
         let has_explicit_data_roots = raw_data_roots.as_deref().is_some_and(|raw| {
             std::env::split_paths(raw).any(|p| !p.as_os_str().is_empty())
