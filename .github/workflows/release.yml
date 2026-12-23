@@ -26,6 +26,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       state: ${{ steps.meta.outputs.state }}
       allow_unsigned: ${{ steps.meta.outputs.allow_unsigned }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +89,19 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "state=${STATE}" >> "$GITHUB_OUTPUT"
           echo "allow_unsigned=${ALLOW_UNSIGNED}" >> "$GITHUB_OUTPUT"
+
+      # Fails before any build when the CHANGELOG section has no usable highlights. The output is the
+      # short form: tauri-action copies it into latest.json, the notes signed apps show.
+      - name: Check and write the release notes
+        id: notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 scripts/release_notes.py --version "${VERSION}" > "${RUNNER_TEMP}/notes.md"
+          python3 scripts/release_notes.py --version "${VERSION}" --short > "${RUNNER_TEMP}/notes-short.md"
+          cat "${RUNNER_TEMP}/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          EOF_MARK="notes-$(python3 -c 'import uuid; print(uuid.uuid4())')"
+          { echo "notes<<${EOF_MARK}"; cat "${RUNNER_TEMP}/notes-short.md"; echo "${EOF_MARK}"; } >> "$GITHUB_OUTPUT"
 
   ci:
     name: CI
@@ -235,17 +249,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
-          releaseName: "HaloSight v__VERSION__"
-          releaseBody: |
-            ### HaloSight v__VERSION__
-
-            **Standalone Native Desktop Installers** (bundled with the pure-Rust `cgs-core` engine + embedded `cgs-server` + CLOUDY c17.03 12-line emission LUT):
-            - **macOS (Apple Silicon M1/M2/M3/M4)**: `.dmg` (`aarch64`)
-            - **macOS (Intel)**: `.dmg` (`x64`)
-            - **Windows (x64)**: `.msi` / NSIS `.exe`
-            - **Linux (x64)**: `.AppImage` / `.deb` / `.rpm`, built on Ubuntu 22.04: needs glibc 2.35 or newer and WebKitGTK 4.1. RHEL/Rocky 8 and 9 hosts are older; use the Apptainer image there (docs/DEPLOYMENT.md).
-
-            `SHA256SUMS` lists the checksum of every file in this release.
+          releaseName: "HaloSight __VERSION__"
+          releaseBody: ${{ needs.prepare-release.outputs.notes }}
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.updater.outputs.args }} -- --locked
@@ -253,6 +258,9 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare-release, publish-tauri]
+    # Without a condition GitHub skips this job whenever clean-draft was skipped, which is every release
+    # without a stale draft. A failed CI or build leaves publish-tauri without 'success', so nothing publishes.
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.publish-tauri.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -289,7 +297,8 @@ jobs:
           done
           python3 scripts/release_checks.py glibc --max 2.35 "${RUNNER_TEMP}"/linux-pkg-check/deb/usr/bin/*
 
-          for appimage in assets/*.AppImage; do
+          # Absolute path: the extraction below runs from another directory.
+          for appimage in "${PWD}"/assets/*.AppImage; do
             [ -f "${appimage}" ] || continue
             chmod +x "${appimage}"
             (cd "${RUNNER_TEMP}/linux-pkg-check/appimage" && "${appimage}" --appimage-extract >/dev/null)
@@ -337,6 +346,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
+          python3 scripts/release_notes.py --version "${VERSION}" > "${RUNNER_TEMP}/notes.md"
           echo "Publishing draft release ${TAG}..."
-          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${RUNNER_TEMP}/notes.md" --draft=false

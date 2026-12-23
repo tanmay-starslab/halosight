@@ -9,10 +9,12 @@ import {
   getApiBase,
   getDesktopAuthToken,
   getDesktopBackendError,
+  getDesktopOsVersion,
   initDesktopBackend,
   installDesktopLinkRouting,
   toServerAssetUrl,
 } from '../client';
+import { collectDiagnostics, diagnosticsText } from '../../lib/feedbackReport';
 import { resolveLiveWsUrl } from '../liveRpc';
 
 const originalWindow = (globalThis as Record<string, unknown>).window;
@@ -55,6 +57,7 @@ describe('Tauri desktop dynamic port & token discovery', () => {
               port: 49152,
               base_url: 'http://127.0.0.1:49152',
               token: 'deadbeefcafebabe',
+              os_version: 'macOS 26.1 Tahoe',
             };
           },
         },
@@ -67,6 +70,8 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(API_BASE, 'http://127.0.0.1:49152');
     assert.equal(getApiBase(), 'http://127.0.0.1:49152');
     assert.equal(getDesktopAuthToken(), 'deadbeefcafebabe');
+    assert.equal(getDesktopOsVersion(), 'macOS 26.1 Tahoe');
+    assert.match(diagnosticsText(collectDiagnostics()), /^OS: macOS 26\.1 Tahoe$/m);
 
     // WebSocket URL uses discovered port and per-launch token
     assert.equal(resolveLiveWsUrl(), 'ws://127.0.0.1:49152/ws/live?token=deadbeefcafebabe');
