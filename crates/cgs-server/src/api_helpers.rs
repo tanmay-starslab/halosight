@@ -1643,6 +1643,27 @@ pub mod toolkit_guard {
         }
     }
 
+    /// serde's "invalid type: string \"abc\", expected f64" as the field that held the value and what it must be.
+    fn wrong_type_field(err: &str, sent: &Map<String, Value>) -> Option<(String, &'static str)> {
+        let (got, want) = err.split_once("invalid type: ")?.1.rsplit_once(", expected ")?;
+        let mut hits = sent.iter().filter(|(_, v)| match v {
+            Value::String(s) => got == format!("string {s:?}"),
+            Value::Bool(b) => got == format!("boolean `{b}`"),
+            Value::Null => got == "null",
+            Value::Array(_) => got == "sequence",
+            Value::Object(_) => got == "map",
+            Value::Number(n) => got.ends_with(&format!("`{n}`")),
+        });
+        let (Some((k, _)), None) = (hits.next(), hits.next()) else { return None };
+        let word = want.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        Some((k.clone(), match word {
+            "f64" | "f32" => "must be a number",
+            "usize" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" => "must be a whole number",
+            _ if want.starts_with("a boolean") => "must be true or false",
+            _ => "has the wrong type",
+        }))
+    }
+
     fn field_error(status: StatusCode, field: &str, msg: &str) -> Response {
         let safe_field = crate::api_helpers::truncate_error_value(field, 64);
         (
@@ -1655,9 +1676,6 @@ pub mod toolkit_guard {
             .into_response()
     }
 
-    /// Guards `POST /api/toolkits/<slug>/run`: a number the toolkit clamped by far is a 400 naming the
-    /// field, a 4xx without a field name gets one when the request sent a single number, and a body that
-    /// is not valid JSON (for example 1e999) never reaches a 200.
     /// Numbers three toolkits clamp without echoing the value they used, so [`clamped_field`] cannot see
     /// it: `(slug, JSON pointer, min, max)`, the same limits as the kernels.
     const UNECHOED_BOUNDS: &[(&str, &str, f64, f64)] = &[
@@ -1666,6 +1684,9 @@ pub mod toolkit_guard {
         ("pynbody-tangos", "/align_radius_kpc", 1.0, 50.0),
     ];
 
+    /// Guards `POST /api/toolkits/<slug>/run`: a number the toolkit clamped by far is a 400 naming the
+    /// field, a 4xx without a field name gets one when the request sent a single number, and a body that
+    /// is not valid JSON (for example 1e999) never reaches a 200.
     pub async fn toolkit_input_guard_middleware(req: Request, next: Next) -> Response {
         if !(req.method() == Method::POST && toolkit_slug(req.uri().path(), "/run").is_some()) {
             return next.run(req).await;
@@ -1696,11 +1717,8 @@ pub mod toolkit_guard {
                 .into_response();
         }
         let Some(sent) = sent else { return resp };
-        if !sent.values().any(Value::is_number) {
-            return resp;
-        }
         let status = resp.status();
-        if !(status == StatusCode::OK || status.is_client_error()) {
+        if !(status.is_client_error() || status == StatusCode::OK && sent.values().any(Value::is_number)) {
             return resp;
         }
         let (rparts, rbody) = resp.into_parts();
@@ -1725,6 +1743,9 @@ pub mod toolkit_guard {
                 .and_then(|v| v.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or(&text);
+            if let Some((field, msg)) = wrong_type_field(err, &sent) {
+                return field_error(status, &field, msg);
+            }
             let words: Vec<&str> = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
             if let Some(k) = sent.keys().find(|k| words.contains(&k.as_str())) {
                 if rjson.is_none() {
@@ -1799,6 +1820,17 @@ pub mod toolkit_guard {
             assert_eq!(default_engine(Upstream, false, true), "upstream");
             assert_eq!(default_engine(Upstream, false, false), "unavailable");
             assert_eq!(default_engine(Preview, true, true), "builtin_rust");
+        }
+
+        #[test]
+        fn a_type_error_names_the_field_in_plain_words() {
+            let f = |err: &str, v: Value| wrong_type_field(err, v.as_object().unwrap());
+            let e = r#"invalid colossus request payload: invalid type: string "abc", expected f64"#;
+            assert_eq!(f(e, json!({"omega_m":"abc","mdef":"200m"})), Some(("omega_m".into(), "must be a number")));
+            assert_eq!(f(e, json!({"omega_m":"abc","mdef":"abc"})), None);
+            let e = "invalid type: floating point `1.5`, expected usize";
+            assert_eq!(f(e, json!({"n_steps":1.5})), Some(("n_steps".into(), "must be a whole number")));
+            assert_eq!(f("redshift must be positive", json!({"redshift":-1})), None);
         }
 
         #[test]
