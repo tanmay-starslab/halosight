@@ -33,7 +33,7 @@ import type {
   IncomingHandsFreeMessage,
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
-import { setGpuTierInfo } from '../lib/gpuTierInfo';
+import { setGovernorSource, setGpuTierInfo, setWebGpuInfo } from '../lib/gpuTierInfo';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import type { CosmicObject, LayerState, StudioState } from '../types';
@@ -1069,6 +1069,7 @@ export class Viewport3D {
         cooldownSamples: 4,
       },
     );
+    setGovernorSource(() => this.fpsGovernor.getDirective());
     this.interactiveDpr = new InteractiveDprController({
       settleMs: DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
       onActiveChange: (active) => this.handleInteractiveDprChange(active),
@@ -1388,6 +1389,8 @@ export class Viewport3D {
     });
 
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      // A new quality tier replaces an earlier 128/256 pick in the 3D panel.
+      if (changed.has('gpuTier')) this.localVizN = null;
       if (
         changed.has('rendererPreference') ||
         changed.has('fpsCap') ||
@@ -1467,7 +1470,7 @@ export class Viewport3D {
     if (isLocal) {
       return {
         mode: 'local',
-        n: this.localVizN,
+        n: this.localVizN ?? (settingsStore.get().gpuTier === 'low' ? 128 : 256),
         model: state.cloudyModel,
         viz_base: null,
         manifest_url: null,
@@ -3250,6 +3253,8 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:gpu-tier') {
       setGpuTierInfo(msg);
+    } else if (msg.type === 'cgs:webgpu-state') {
+      setWebGpuInfo(msg);
     } else if (msg.type === 'cgs:telemetry') {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);

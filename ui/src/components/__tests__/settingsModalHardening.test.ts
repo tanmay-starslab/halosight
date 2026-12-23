@@ -13,10 +13,12 @@ import { settingsStore } from '../../state/settingsStore';
 import { store } from '../../state/store';
 
 const CATEGORIES = [
+  'general',
   'appearance',
   'rendering',
   'spectra',
   'data_hpc',
+  'terminal',
   'scientific_backends',
   'ai_providers',
   'shortcuts',
@@ -96,7 +98,7 @@ describe('SettingsModal hardening (happy-dom)', () => {
       const modal = new SettingsModal();
       document.body.appendChild(modal.el);
       try {
-        modal.open('appearance');
+        modal.open('general');
 
         const tab = (id: string) =>
           modal.el.querySelector<HTMLButtonElement>(`[data-settings-nav="${id}"]`)!;
@@ -113,8 +115,8 @@ describe('SettingsModal hardening (happy-dom)', () => {
           }
         };
 
-        // Step down through every category and wrap back to appearance
-        tab('appearance').focus();
+        // Step down through every category and wrap back to general
+        tab('general').focus();
         for (let i = 1; i <= CATEGORIES.length; i++) {
           const nextCat = CATEGORIES[i % CATEGORIES.length];
           const prevCat = CATEGORIES[i - 1];
@@ -124,17 +126,17 @@ describe('SettingsModal hardening (happy-dom)', () => {
           assertOnlyTabActive(nextCat);
         }
 
-        // ArrowUp wraps from appearance to shortcuts
-        keydown(tab('appearance'), 'ArrowUp');
+        // ArrowUp wraps from general to shortcuts
+        keydown(tab('general'), 'ArrowUp');
         assert.equal(document.activeElement, tab('shortcuts'));
         assertOnlyTabActive('shortcuts');
 
         // Home / End
         keydown(tab('shortcuts'), 'Home');
-        assert.equal(document.activeElement, tab('appearance'));
-        assertOnlyTabActive('appearance');
+        assert.equal(document.activeElement, tab('general'));
+        assertOnlyTabActive('general');
 
-        keydown(tab('appearance'), 'End');
+        keydown(tab('general'), 'End');
         assert.equal(document.activeElement, tab('shortcuts'));
         assertOnlyTabActive('shortcuts');
 
@@ -157,12 +159,12 @@ describe('SettingsModal hardening (happy-dom)', () => {
         tab('shortcuts').focus();
         keydown(tab('shortcuts'), 'ArrowDown');
         assert.equal(search.value, '');
-        assert.equal(document.activeElement, tab('appearance'));
-        assertOnlyTabActive('appearance');
+        assert.equal(document.activeElement, tab('general'));
+        assertOnlyTabActive('general');
 
-        // Invalid tab ID falls back safely to appearance
+        // Invalid tab ID falls back safely to general
         modal.setTab('nonexistent-tab' as SettingsTabId);
-        assertOnlyTabActive('appearance');
+        assertOnlyTabActive('general');
       } finally {
         modal.destroy();
         settingsStore.reset();

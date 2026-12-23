@@ -21,6 +21,8 @@ tauri-plugin-updater = "2"
 tauri-plugin-opener = "2.7"
 # Launch token from the OS CSPRNG on every platform
 getrandom = "0.4"
+# OS name and version for Copy Diagnostics (same version as cgs-server)
+sysinfo = "0.40"
 # generate_context! emits serde_json code for the plugins.updater config
 serde_json = "1.0"
 
