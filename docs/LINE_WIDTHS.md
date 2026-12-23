@@ -164,45 +164,44 @@ more than 0.3 dex (a factor of 2) is flagged. Real data have no such column.
 28 real rays per set (TNG50, AGORA-AREPO, TIGRESS, SILCC, FIRE-2; R = 20,000, S/N 30, lines above 20 mÅ) at three
 azimuths, made with `scripts/validate_fit_columns.py`; every fit is in `benchmarks/results/fit_columns_28_rays.json`.
 Ray requests: three noise seeds at 0 km/s and two at 5 km/s, summed. The app's fitter: one seed. "Flagged" counts the
-spectra's own verdict only, not the comparison with the gas. "Before" counts any warning of the old fit. A false
-alarm is a flagged fit within 0.3 dex of the gas.
+spectra's own verdict only, not the comparison with the gas. "Before" counts any warning of the old fit. It is not given
+for the app's fitter, which marked saturated components but judged no total. A false alarm is a flagged fit within
+0.3 dex of the gas.
 
 | Rays | b_turb [km/s] | fits | off by > 0.3 dex | flagged before, now | off by > 1 dex | flagged before, now | false alarms before, now |
 |:--|--:|--:|--:|--:|--:|--:|--:|
-| ray request, set 1 | 0 | 671 | 321 | 193, 317 | 179 | 81, 179 | 163, 211 of 350 |
-| ray request, set 1 | 5 | 448 | 194 | 124, 191 | 80 | 38, 80 | 109, 156 of 254 |
-| ray request, set 2 | 0 | 699 | 333 | 191, 330 | 136 | 54, 135 | 187, 246 of 366 |
+| ray request, set 1 | 0 | 671 | 321 | 193, 318 | 179 | 81, 179 | 163, 214 of 350 |
+| ray request, set 1 | 5 | 448 | 194 | 124, 191 | 80 | 38, 80 | 109, 157 of 254 |
+| ray request, set 2 | 0 | 699 | 333 | 191, 332 | 136 | 54, 136 | 187, 246 of 366 |
 | ray request, set 2 | 5 | 468 | 193 | 125, 192 | 70 | 32, 70 | 128, 182 of 275 |
 | ray request, set 3 | 0 | 709 | 315 | 170, 311 | 142 | 55, 142 | 177, 231 of 394 |
-| ray request, set 3 | 5 | 473 | 180 | 105, 177 | 75 | 34, 75 | 127, 179 of 293 |
-| app, weaker lines shown, set 1 | 0 | 221 | 100 | 0, 99 | 64 | 0, 64 | 0, 60 of 121 |
-| app, weaker lines shown, set 1 | 5 | 221 | 84 | 0, 83 | 45 | 0, 45 | 0, 72 of 137 |
-| app, weaker lines shown, set 2 | 0 | 233 | 108 | 0, 108 | 51 | 0, 51 | 0, 70 of 125 |
-| app, weaker lines shown, set 2 | 5 | 233 | 97 | 0, 97 | 48 | 0, 48 | 0, 74 of 136 |
-| app, weaker lines shown, set 3 | 0 | 234 | 93 | 0, 93 | 43 | 0, 43 | 0, 69 of 141 |
-| app, weaker lines shown, set 3 | 5 | 234 | 88 | 0, 88 | 40 | 0, 40 | 0, 69 of 146 |
-| app, strong line only, set 1 | 0 | 221 | 100 | 0, 99 | 64 | 0, 64 | 0, 73 of 121 |
-| app, strong line only, set 1 | 5 | 221 | 84 | 0, 83 | 45 | 0, 45 | 0, 89 of 137 |
-| app, strong line only, set 2 | 0 | 233 | 108 | 0, 107 | 51 | 0, 51 | 0, 86 of 125 |
-| app, strong line only, set 2 | 5 | 233 | 97 | 0, 97 | 48 | 0, 48 | 0, 95 of 136 |
-| app, strong line only, set 3 | 0 | 234 | 93 | 0, 92 | 43 | 0, 43 | 0, 85 of 141 |
-| app, strong line only, set 3 | 5 | 234 | 88 | 0, 88 | 40 | 0, 40 | 0, 88 of 146 |
+| ray request, set 3 | 5 | 473 | 180 | 105, 177 | 75 | 34, 75 | 127, 180 of 293 |
+| app, weaker lines shown, set 1 | 0 | 221 | 100 | 99 | 64 | 64 | 61 of 121 |
+| app, weaker lines shown, set 1 | 5 | 221 | 84 | 83 | 45 | 45 | 73 of 137 |
+| app, weaker lines shown, set 2 | 0 | 233 | 108 | 108 | 51 | 51 | 71 of 125 |
+| app, weaker lines shown, set 2 | 5 | 233 | 97 | 97 | 48 | 48 | 75 of 136 |
+| app, weaker lines shown, set 3 | 0 | 234 | 93 | 93 | 43 | 43 | 69 of 141 |
+| app, weaker lines shown, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 69 of 146 |
+| app, strong line only, set 1 | 0 | 221 | 100 | 99 | 64 | 64 | 73 of 121 |
+| app, strong line only, set 1 | 5 | 221 | 84 | 83 | 45 | 45 | 89 of 137 |
+| app, strong line only, set 2 | 0 | 233 | 108 | 107 | 51 | 51 | 86 of 125 |
+| app, strong line only, set 2 | 5 | 233 | 97 | 97 | 48 | 48 | 95 of 136 |
+| app, strong line only, set 3 | 0 | 234 | 93 | 92 | 43 | 43 | 85 of 141 |
+| app, strong line only, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 88 of 146 |
 
-- **Reach.** 681 of the 682 ray-request fits that are more than 1 dex off are flagged (294 before), and 1,518 of the
-  1,536 beyond 0.3 dex (908 before). So the spectra alone do not catch every fit beyond 0.3 dex.
-- **What is missed.** 18 fits, all too low. The large one is Si II 1260 on a TIGRESS ray, 2.4 dex low, with one noise
-  seed of three. The others are 0.30 to 0.69 dex low, and 15 of the 18 have a gas column below 10¹⁴ cm⁻². The comparison
-  with the gas flags them, as it flags every fit beyond 0.3 dex by definition.
-- **False alarms.** 62% of the fits within 0.3 dex are flagged (46% with the old warnings), and 79% of all fits. These
-  fits are not safe: 1,009 of the 1,205 are saturated lines, and of the 220 at 0 km/s, seed 1, 106 come out more than
-  0.3 dex off with another noise seed. Their median spread over three seeds is 0.32 dex, against 0.07 dex for fits
-  without a flag.
-- **Limits.** Of 2,548 lower limits one lies above the gas column, by 0.01 dex. They are weak: the median lies 0.76 dex
+- **Reach.** All 682 ray-request fits that are more than 1 dex off are flagged (294 before), and 1,521 of the 1,536
+  beyond 0.3 dex (908 before). So the spectra alone do not catch every fit beyond 0.3 dex.
+- **What is missed.** 15 fits, all too low, by 0.30 to 0.69 dex. In 13 of them the gas column is below 10¹⁴ cm⁻². The
+  comparison with the gas flags them, as it flags every fit beyond 0.3 dex by definition.
+- **False alarms.** 63% of the fits within 0.3 dex are flagged (46% with the old warnings), and 79% of all fits. These
+  fits are not safe: 1,011 of the 1,210 are saturated lines, and of the 221 at 0 km/s, seed 1, 106 come out more than
+  0.3 dex off with another noise seed. Their median spread over three seeds is 0.30 dex, against 0.07 dex for fits
+  without a flag. An unflagged fit can still be unlucky: 38 of 146 are more than 0.3 dex off with another seed.
+- **Limits.** Of 2,556 lower limits one lies above the gas column, by 0.01 dex. They are weak: the median lies 0.77 dex
   below the gas.
 - **Independence.** The thresholds are conventional values, but the rules were adjusted after runs on set 1 and again
-  after set 2. Set 3 was first used with every rule in place; only the significance for several lines was raised after it.
-- **Cost.** With fits, 16 ions take 0.52 s on a TNG50 ray and 0.66 s on a TIGRESS ray, as before, and 0.95 s on a FIRE-2
-  ray, where it was 0.75 s (24 cores).
+  after set 2. Set 3 was first used with the rules as they are now. A higher significance for several weaker lines was
+  tried after that and dropped, because a fit 2.4 dex low in set 2 then passed.
 - Blends with lines of other ions are not modelled, so on real data a weaker line can be contaminated where this one is not.
 
 ## References

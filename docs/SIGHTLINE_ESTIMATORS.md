@@ -176,7 +176,7 @@ Two larger values have a cause. `snap_N64L16_127` is periodic and this compariso
 
 Maps of particle data take kernel, support radius and volume from the same record, so a small pixel holds the column of
 the ray through its centre. 10 pc pixels, 25 rays per object that run past every kernel of the bundle
-(`benchmarks/results/sightline_estimator_volume.json`):
+(`benchmarks/results/map_pixel_minus_ray.json`):
 
 | Object | map minus ray, default | map minus ray at two cell radii, the default before 2026-12-23 |
 |---|---|---|
