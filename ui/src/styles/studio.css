@@ -992,7 +992,8 @@ button {
 
 .rail-active-metrics {
   display: grid;
-  grid-template-columns: minmax(0, auto) auto minmax(0, 1fr);
+  /* A long suite name (DREAMS CDM SB5) gives way with an ellipsis; the mass keeps its one line. */
+  grid-template-columns: minmax(0, auto) auto minmax(max-content, 1fr);
   column-gap: 8px;
   row-gap: 4px;
 }

@@ -40,7 +40,7 @@ A capability declared `yes` that fails is an error. A `no` that turns out to be 
    (`docs/bricked-cells.md`). Hybrid zoom packs: `docs/hybrid-zoom.md`.
 4. Add the catalog entries (`ui/src/data/catalog_901.json`, and the portal `catalog.json` where the scale has a portal).
 5. Add the registry record. Copy a similar record, then change every field. Count the catalog objects.
-6. Add the licence and citation entry to `USEOFDATA.md` (Section 7: read the simulation's own data-release terms, quote or paraphrase them, give URL and date, never invent a licence; also a card in `docs/dataset_cards/`) and put its name in `licence_key`. DREAMS data stays private.
+6. Add the licence and citation entry to `USEOFDATA.md` (Section 7: read the simulation's own data-release terms, quote or paraphrase them, give URL and date, never invent a licence; also a card in `docs/dataset_cards/`) and put its name in `licence_key`. Owner decision of 2026-12-21: derived products of DREAMS, and of ISM simulations whose publisher states no redistribution terms, may be hosted publicly; the owner handles permission with the upstream teams. The card quotes the upstream terms as found, credits the team, names the paper and DOI, says the files are derived products hosted for HaloSight and removed on request, and makes no statement about permission. Original snapshots are not redistributed.
 7. Atlas parity: if the dataset renders with its own look, add a fixture under `scripts/tests/fixtures/` and run
    `python scripts/e2e_atlas_parity.py` (synthetic cubes, offline). For a CGM simulation also add one real galaxy to
    `scripts/tests/fixtures/atlas_parity_live/galaxies.json` and set `atlas_parity` to `live:atlas_parity_live`: after the upload,

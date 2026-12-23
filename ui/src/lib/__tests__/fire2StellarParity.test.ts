@@ -235,6 +235,7 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
   );
 
   // Every hosted FIRE-2 galaxy in catalog_901.json routes through CGM scale -> /portals/cgm/js/viewer3d.js
+  // (the FIRE-2 disc patches of the ISM picker are gas-only boxes of the same suite name: a different scale and repo)
   const catalog = JSON.parse(readRepoFile('ui/src/data/catalog_901.json')) as Array<{
     id: string;
     rawId?: string;
@@ -243,8 +244,13 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
     baseUrl?: string | null;
   }>;
   const fire2 = catalog.filter(
-    (entry) => entry.suite === 'FIRE-2' || /^(?:m11|m12)/i.test(entry.rawId ?? ''),
+    (entry) => entry.scale !== 'ISM' && (entry.suite === 'FIRE-2' || /^(?:m11|m12)/i.test(entry.rawId ?? '')),
   );
+  const fire2Ism = catalog.filter((entry) => entry.scale === 'ISM' && entry.suite === 'FIRE-2');
+  assert.equal(fire2Ism.length, 7);
+  for (const entry of fire2Ism) {
+    assert.match(String(entry.baseUrl ?? ''), /\/tanmay-starslab\/ism-fire2-web-0\/resolve\/main\//, entry.id);
+  }
   assert.ok(fire2.length >= 20, `Expected >= 20 FIRE-2 galaxies in catalog_901.json, found ${fire2.length}`);
   for (const entry of fire2) {
     assert.equal(entry.scale, 'CGM', `${entry.id} must use CGM scale so unified3d loads /portals/cgm/js/viewer3d.js`);
@@ -253,5 +259,13 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
       /^https:\/\/huggingface\.co\/datasets\/tanmay-starslab\/fire2-core-web-\d+\/resolve\/main\//,
       `${entry.id} must point to hosted FIRE-2 HF dataset matching standalone CGM Atlas`,
     );
+  }
+});
+
+test('both viewers still refresh the star legend in legendTail (not lost behind a line comment)', () => {
+  for (const file of ['portals/cgm/js/viewer3d.js', 'portals/ism/js/viewer3d.js']) {
+    const tail = readRepoFile(file).split('function legendTail(L) {')[1]?.split('\n  function ')[0] ?? '';
+    const code = tail.replace(/\s\/\/.*$/gm, '');
+    assert.match(code, /lastMuTxt = ""; starLegend\(\);/, file);
   }
 });
