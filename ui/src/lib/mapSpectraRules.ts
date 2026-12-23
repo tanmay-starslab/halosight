@@ -182,7 +182,7 @@ export function spectraControlRules(f: SpectraFacts): ControlRules {
   const rules: ControlRules = {
     preset: salsa,
     uvLsf,
-    estimator: salsa ?? (f?.hosted ? LIBRARY_RAY_REASON : null),
+    estimator: salsa ?? (f?.hosted && !f?.generatedLines ? LIBRARY_RAY_REASON : null),
     rUV: salsa ?? lsfOff,
     rEUV: salsa ?? lsfOff,
     rXray: salsa ?? lsfOff,
