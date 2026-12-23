@@ -667,6 +667,9 @@ pub struct RbcodesToolkitResult {
     /// rbcodes version when `rb_spec` made the measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_version: Option<String>,
+    /// The column density is `rb_spec`'s too: it is kept only when both f-values agree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_n_from_rbcodes: bool,
     /// Why a requested `rb_spec` measurement is not in the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
@@ -2224,6 +2227,7 @@ pub fn run_rbcodes_toolkit_with_python(
 
     let mut engine_used = "native_rust_rbcodes".to_string();
     let mut upstream_version = None;
+    let mut log_n_from_rbcodes = false;
     let mut fallback_reason = None;
     if req.prefer_python_bridge && req.continuum_basis != ContinuumBasis::Legendre {
         fallback_reason = Some("upstream rb_spec fits only Legendre continua".to_string());
@@ -2265,6 +2269,7 @@ pub fn run_rbcodes_toolkit_with_python(
                 // column density only matches the request when that f-value equals req.f_osc.
                 // Synchronize linear col_density_aodm_cm2 and its uncertainty with log_n_aodm.
                 if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
+                    log_n_from_rbcodes = true;
                     measurements.log_n_aodm =
                         sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
                     measurements.log_n_aodm_err =
@@ -2317,6 +2322,7 @@ pub fn run_rbcodes_toolkit_with_python(
         preset_id: req.preset_id.clone(),
         engine_used,
         upstream_version,
+        log_n_from_rbcodes,
         fallback_reason,
         instrument: instrument_info(req.instrument),
         available_instruments: all_instrument_presets(),

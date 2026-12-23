@@ -205,7 +205,23 @@ fn note(slug: &str, body: &Value) -> Option<&'static str> {
         "emcee-dynesty" => Some("Built-in: nested sampling, chains and plots"),
         "eazy-sextractor" => Some("Built-in: photometric redshifts"),
         "pyneb" => Some("Built-in: abundances and diagnostic curves"),
+        "rbcodes" if body.get("log_n_from_rbcodes").and_then(Value::as_bool) != Some(true) => {
+            Some("Built-in: column density, continuum curve and profiles")
+        }
         "rbcodes" => Some("Built-in: continuum curve and profiles"),
+        "bagpipes" => Some("Built-in: posterior, SFH, spectrum and photometry"),
+        "camb-class" => Some("Built-in: sound horizon at recombination, growth, equality and neutrino scales"),
+        "galax" => Some("Built-in: orbit, stream, gradients and rotation curve"),
+        "galfit" => Some("Built-in: Sersic fit, images and profile"),
+        "galpy-gala" => Some("Built-in: orbit, actions, stream and rotation curve"),
+        "halox" => Some("Built-in: mass function, bias, concentration and power spectrum"),
+        "linetools" => Some("Built-in: velocities, profiles, limits and ion totals"),
+        "phoebe" => Some("Built-in: Roche geometry, masses and fit chi2"),
+        "pyigm" => Some("Built-in: CGM covering fraction"),
+        "pynbody-tangos" => Some("Built-in: profiles, alignment and circularity"),
+        "rockstar" => Some("Built-in: halo catalogue, subhalos and merger history"),
+        "trident-yt" => Some("Built-in: map, ray and spectrum"),
+        "voigtfit" => Some("Built-in: fit and profiles"),
         _ => None,
     }
 }
@@ -573,7 +589,14 @@ mod tests {
     fn upstream_answers_name_the_parts_they_did_not_compute() {
         let e = build("emcee-dynesty", &json!({"engine_used":"upstream_emcee (3.1.6)","sampler_used":"emcee"}), 5, ex(None));
         assert_eq!(e["note"], "Built-in: nested sampling, chains and plots");
-        assert!(build("halox", &json!({"engine_used":"upstream_halox (2.1.1)"}), 5, ex(None))["note"].is_null());
+        assert!(build("radex", &json!({"engine_used":"upstream_pythonradex"}), 5, ex(None))["note"].is_null());
+        // These windows draw the built-in model: the package's own values travel in the answer only.
+        for slug in ["galax", "galpy-gala", "halox", "pynbody-tangos", "rockstar", "trident-yt", "voigtfit", "bagpipes"] {
+            let r = build(slug, &json!({"engine_used":"upstream_x (1)"}), 5, ex(None));
+            assert!(r["note"].as_str().is_some_and(|n| n.starts_with("Built-in: ")), "{slug}: {r}");
+        }
+        let rb = |own: bool| build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","log_n_from_rbcodes":own}), 5, ex(None))["note"].as_str().unwrap().contains("column density");
+        assert!(rb(false) && !rb(true));
         let p = build("pyneb", &json!({"engine_used":"external_pyneb","upstream_version":"1.1.32"}), 5, ex(None));
         assert_eq!((p["kind"].as_str(), p["package"].as_str(), p["version"].as_str()), (Some("upstream"), Some("pyneb"), Some("1.1.32")));
         let r = build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","upstream_version":"3.1.0"}), 5, ex(None));
