@@ -72,17 +72,21 @@ H I, N V, Ne VIII, O VII, O VIII and Fe XVII change by 1.2% or less. The column 
 ## Lines narrower than a pixel
 
 At b_turb = 0 a line can be far narrower than a pixel. Its optical depth is therefore evaluated on a finer
-grid (three points per b) and averaged over each pixel. For b from 0.5 to 10 km/s, on every grid from
+grid (three points per b) and averaged over each pixel. On grids finer than 16,384 points the smooth damping
+wing of a strong line takes one point per pixel. For b from 0.5 to 10 km/s, on every grid from
 61 to 16,384 pixels and windows up to ±10,000 km/s, the integrated optical depth is kept to 0.01% and the
 equivalent width to 0.05%; at the 0.1 km/s floor the equivalent width is kept to 0.3%
 (`crates/cgs-core/tests/zero_turbulence.rs`).
 
-The Voigt fitter averages its model over each pixel in the same way. On noiseless Fe II lines with
-log N = 12.8 it recovers b from 1.7 to 10 km/s to 5% and log N to 0.03 dex, on 5 km/s pixels at R = 18,000
-and on 2 km/s pixels at R = 45,000.
+The Voigt fitter averages its model over each pixel in the same way. On single, noiseless Fe II lines with
+log N = 12.8 (peak optical depth 0.6 to 3.5) it recovers b from 1.7 to 10 km/s to 5% and log N to 0.03 dex, on
+5 km/s pixels at R = 18,000 and on 2 km/s pixels at R = 45,000. Stronger lines that narrow can still fail: at
+R = 18,000 on 5 km/s pixels, b = 1.7 km/s with log N = 13.5 came out 0.44 dex low at one pixel phase of two, and
+b = 3 km/s with log N = 14.5 came out 0.8 dex low.
 
 An unresolved, saturated line has no unique answer: a narrow line with a large column and a broader one with
-a small column give the same profile. The fit then returns a warning that b is not constrained. On the CGM ray
+a small column give the same profile. The fit then returns a warning that b is not constrained. A fitted b of
+0.5 km/s is the lower limit of the fit, not a measurement. On the CGM ray
 above, the Fe II fit returns log N = 14.1 where the gas holds 16.4. Use a weaker transition or the known
 column density in that case. Fitted b is limited to 0.5 to 250 km/s.
 
