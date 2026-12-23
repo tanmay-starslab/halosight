@@ -299,6 +299,7 @@ fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
     let lam = atom.lambda_a * 1e-8;
     let s = particles(3000, 50.0, SmoothingKernel::CubicSpline, 11);
     let index = SpatialIndex::build(&s);
+    let mut worst = (0.0_f64, 0.0_f64);
     for (r, spec) in rays(50.0, 3, 21).iter().enumerate() {
         let rc = index.cast_ray(&s, spec);
         assert!(rc.estimator.is_kernel() && rc.samples.len() > 30, "{}", rc.samples.len());
@@ -310,16 +311,16 @@ fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
                     g.temp_k = atom.mass_amu * AMU_G * (b * 1e5_f64).powi(2) / (2.0 * 1.380649e-16);
                     g.ion_densities[ion.index()] = g.nh_cm3 / rc.total_nh_cm2 * 10f64.powf(log_n);
                 }
-                // Reference: every line on a grid of b / 8, summed here.
-                let (half, dv) = (260.0, b / 8.0);
+                // Reference: every line, with its whole damping wing, on a grid of b / 8.
+                let (half, dv) = (400.0, b / 8.0);
+                assert!(gas.iter().all(|g| g.v_los_kms.abs() < half - 20.0));
                 let mut tau = vec![0.0; (2.0 * half / dv) as usize];
                 let v_of = |i: usize| -half + (i as f64 + 0.5) * dv;
                 let a = atom.gamma_s * lam / (4.0 * PI * b * 1e5);
                 for g in &gas {
                     let tau0 = SQRT_PI_E2_OVER_MEC * atom.f_osc * lam * g.ion_densities[ion.index()] * g.dl_kpc * KPC_CM / (b * 1e5);
-                    let near = |v: f64| (((v + half) / dv).max(0.0) as usize).min(tau.len());
-                    for i in near(g.v_los_kms - 12.0 * b)..near(g.v_los_kms + 12.0 * b) {
-                        tau[i] += tau0 * voigt_profile_scalar((v_of(i) - g.v_los_kms) / b, a);
+                    for (i, t) in tau.iter_mut().enumerate() {
+                        *t += tau0 * voigt_profile_scalar((v_of(i) - g.v_los_kms) / b, a);
                     }
                 }
                 let want = tau.iter().map(|t| -(-t).exp_m1()).sum::<f64>() * dv;
@@ -334,10 +335,12 @@ fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
                     assert!(rel(column, 10f64.powf(log_n)) < 1e-3, "{at}: log N {}", column.log10());
                     let ew = sp.ew_angstrom * 299_792.458 / atom.lambda_a;
                     assert!(rel(ew, want) < 2e-3, "{at}: EW {ew} against {want} km/s");
+                    worst = (worst.0.max(rel(column, 10f64.powf(log_n))), worst.1.max(rel(ew, want)));
                 }
             }
         }
     }
+    println!("largest relative deviation: column {:.1e}, equivalent width {:.1e}", worst.0, worst.1);
 }
 
 /// Periodic box: images across the faces contribute, whether or not the ray itself wraps, and the
