@@ -64,6 +64,9 @@ pub struct SelectionEvaluateRequest {
     pub vel_window_kms: Option<f64>,
     #[serde(default)]
     pub profile_pixels: Option<usize>,
+    /// Turbulent broadening of the spectrum the overlay is drawn on [km/s]; the engine default when absent.
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +288,7 @@ pub async fn selection_evaluate_handler(
             req.los_parcels.as_deref(),
             vel_window,
             profile_pixels,
+            req.b_turb_kms.unwrap_or(cgs_core::voigt::DEFAULT_B_TURB_KMS),
         );
 
         // Also match any supplied catalog sightline points against the subset stack

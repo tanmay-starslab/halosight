@@ -174,6 +174,13 @@ def test_turbulent_broadening_has_one_default_and_the_docs_state_it() -> None:
     client = _read("python/cgs_client/cgs_client/client.py") + _read("python/cgs_client/cgs_client/mcp.py")
     assert not re.search(r"b_turb_kms\W+(?:float = )?\d", client)
 
+    # The 3D-selection overlay and the blind line finder each once hardcoded their own value.
+    for path in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
+        if "toolkit" in path.name or "tests" in path.name:
+            continue  # the toolkits take a turbulent width per fitted component
+        production = path.read_text(encoding="utf-8").split("#[cfg(test)]\nmod tests")[0]
+        assert not re.search(r"\bb_turb_kms: [\d.]+,", production), f"{path}: a fixed turbulent broadening"
+
     fit = "crates/cgs-core/src/voigt_fit.rs"
     b_min, b_max = (number(fit, rf"pub const B_KMS_{end}: f64 = ([\d.]+);") for end in ("MIN", "MAX"))
     assert f"const B_LIM = [{b_min:g}, {b_max:g}] as const;" in _read("ui/src/components/spectra/sightlineFit.ts")

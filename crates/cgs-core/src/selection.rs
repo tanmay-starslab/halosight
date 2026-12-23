@@ -8,7 +8,9 @@
 use crate::ionization::{all_16_ion_densities, ion_number_density, IonId, ALL_IONS, NUM_IONS};
 use crate::raycast::RayCellSample;
 use crate::snapshot::GasSnapshot;
-use crate::voigt::{oversample_factor, synthesize_ion_spectrum_with_k, SynthesisConfig};
+use crate::voigt::{
+    oversample_factor, synthesize_ion_spectrum_with_k, SynthesisConfig, DEFAULT_B_TURB_KMS,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -389,6 +391,8 @@ pub struct IonColumnContribution {
 pub struct SubsetIonFluxOverlay {
     pub ion: String,
     pub label: String,
+    /// Turbulent broadening the overlay was made with [km/s].
+    pub b_turb_kms: f64,
     pub velocity_kms: Vec<f64>,
     pub tau_subset: Vec<f64>,
     pub flux_subset: Vec<f64>,
@@ -1172,6 +1176,7 @@ pub fn synthesize_subset_ion_profiles(
     mask: &[bool],
     vel_window_kms: f64,
     num_pixels: usize,
+    b_turb_kms: f64,
 ) -> Vec<SubsetIonFluxOverlay> {
     let v_win = if vel_window_kms.is_finite() && vel_window_kms > 10.0 {
         vel_window_kms.clamp(50.0, 5000.0)
@@ -1189,10 +1194,11 @@ pub fn synthesize_subset_ion_profiles(
         lsf: None,
         redshift: 0.0,
         snr: None,
-        b_turb_kms: 10.0,
+        b_turb_kms,
         noise_seed: 0,
         run_voigt_fit: false,
-    };
+    }
+    .sanitized();
 
     let subset_samples: Vec<RayCellSample> = samples
         .iter()
@@ -1211,6 +1217,7 @@ pub fn synthesize_subset_ion_profiles(
             SubsetIonFluxOverlay {
                 ion: spec.name.to_string(),
                 label: spec.label.to_string(),
+                b_turb_kms: cfg.b_turb_kms,
                 velocity_kms: total.velocity_kms,
                 tau_subset: sub.tau,
                 flux_subset: sub.flux_true,
@@ -1227,17 +1234,19 @@ pub fn evaluate_subsets(
     subsets: &[SubsetSpec],
     active_los_opt: Option<&[LosParcelInput]>,
 ) -> SubsetEvalResult {
-    evaluate_subsets_with_vel_grid(snap, subsets, active_los_opt, 500.0, 201)
+    evaluate_subsets_with_vel_grid(snap, subsets, active_los_opt, 500.0, 201, DEFAULT_B_TURB_KMS)
 }
 
 /// Evaluate stacked GlueViz-style subsets on `snap` with an explicit spectral velocity grid
-/// `[-vel_window_kms, +vel_window_kms]` and `num_pixels` for subset-isolated flux overlays.
+/// `[-vel_window_kms, +vel_window_kms]` and `num_pixels` for subset-isolated flux overlays, which are
+/// drawn over a spectrum and must carry the same turbulent broadening `b_turb_kms`.
 pub fn evaluate_subsets_with_vel_grid(
     snap: &GasSnapshot,
     subsets: &[SubsetSpec],
     active_los_opt: Option<&[LosParcelInput]>,
     vel_window_kms: f64,
     num_pixels: usize,
+    b_turb_kms: f64,
 ) -> SubsetEvalResult {
     let n = snap.len();
 
@@ -1355,7 +1364,7 @@ pub fn evaluate_subsets_with_vel_grid(
     // Never return synthetic-chord profiles for hosted/library rays (would violate F_subset >= F_total).
     let subset_ion_profiles =
         if has_enabled_subset && has_explicit_los && !ray_samples.is_empty() {
-            synthesize_subset_ion_profiles(&ray_samples, &los_mask, vel_window_kms, num_pixels)
+            synthesize_subset_ion_profiles(&ray_samples, &los_mask, vel_window_kms, num_pixels, b_turb_kms)
         } else {
             Vec::new()
         };
@@ -2141,12 +2150,36 @@ mod tests {
             enabled: true,
         };
 
-        let eval_sub = evaluate_subsets_with_vel_grid(&snap, &[sub_vel], Some(&parcels), 500.0, 201);
+        let eval_sub = evaluate_subsets_with_vel_grid(&snap, &[sub_vel], Some(&parcels), 500.0, 201, DEFAULT_B_TURB_KMS);
         let eval_comp =
-            evaluate_subsets_with_vel_grid(&snap, &[sub_vel_comp], Some(&parcels), 500.0, 201);
+            evaluate_subsets_with_vel_grid(&snap, &[sub_vel_comp], Some(&parcels), 500.0, 201, DEFAULT_B_TURB_KMS);
 
         assert_eq!(eval_sub.matched_los_indices, vec![1, 2]);
         assert_eq!(eval_comp.matched_los_indices, vec![0, 3]);
+        // The overlay carries the broadening it is asked for, and none by default.
+        let mask = [false, true, true, false];
+        let samples: Vec<RayCellSample> = parcels
+            .iter()
+            .enumerate()
+            .map(|(i, p)| RayCellSample {
+                s_kpc: i as f64,
+                dl_kpc: 10.0,
+                v_los_kms: p.v_los_kms,
+                nh_cm3: 1e-2,
+                temp_k: 1e4,
+                z_zsun: 1.0,
+                cell_index: i,
+                ion_densities: [1e-9; NUM_IONS],
+            })
+            .collect();
+        let fe = |b_turb_kms: f64| {
+            let all = synthesize_subset_ion_profiles(&samples, &mask, 500.0, 201, b_turb_kms);
+            let p = all.into_iter().find(|p| p.ion == IonId::FeII.spec().name).unwrap();
+            (p.b_turb_kms, p.flux_total.iter().map(|f| 1.0 - f).sum::<f64>())
+        };
+        assert!(eval_sub.subset_ion_profiles.iter().all(|p| p.b_turb_kms == DEFAULT_B_TURB_KMS));
+        assert_eq!(fe(5.0).0, 5.0);
+        assert!(fe(5.0).1 > 1.2 * fe(0.0).1, "{:?} {:?}", fe(5.0), fe(0.0));
         assert_eq!(eval_sub.subset_ion_profiles.len(), NUM_IONS);
         assert_eq!(eval_comp.subset_ion_profiles.len(), NUM_IONS);
 
@@ -2210,6 +2243,7 @@ mod tests {
             Some(&parcels),
             500.0,
             201,
+            DEFAULT_B_TURB_KMS,
         );
         let eval_ph_comp = evaluate_subsets_with_vel_grid(
             &snap,
@@ -2224,6 +2258,7 @@ mod tests {
             Some(&parcels),
             500.0,
             201,
+            DEFAULT_B_TURB_KMS,
         );
         for (a, b) in eval_ph
             .subset_ion_profiles
@@ -2259,6 +2294,7 @@ mod tests {
             None,
             500.0,
             201,
+            DEFAULT_B_TURB_KMS,
         );
         assert!(
             eval_no_los.los_is_reference,
@@ -2275,6 +2311,7 @@ mod tests {
             Some(&[]),
             500.0,
             201,
+            DEFAULT_B_TURB_KMS,
         );
         assert!(eval_empty_los.los_is_reference);
         assert!(eval_empty_los.subset_ion_profiles.is_empty());
@@ -2295,6 +2332,7 @@ mod tests {
             Some(&explicit_parcels),
             500.0,
             201,
+            DEFAULT_B_TURB_KMS,
         );
         assert!(!eval_explicit.los_is_reference);
         assert_eq!(eval_explicit.subset_ion_profiles.len(), NUM_IONS);

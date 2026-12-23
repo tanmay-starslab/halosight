@@ -3024,6 +3024,7 @@ export class SpectraPane {
       losParcels: buildLosParcelsFromProfile(this.lastLosProfile, boxSizeKpc),
       velWindowKms: st.spectraControls.velWindow,
       profilePixels: 201,
+      bTurbKms: st.spectraControls.bTurbKms,
     };
   }
 
