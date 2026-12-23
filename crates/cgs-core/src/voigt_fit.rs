@@ -2003,7 +2003,7 @@ pub fn fit_voigt_lm_with_max_components(
         }
         let mut next = req.clone();
         // It starts beside its solution and each step costs up to 13 times the first pass's.
-        next.max_iterations = Some(req.max_iterations.unwrap_or(80).min(30));
+        next.max_iterations = Some(req.max_iterations.unwrap_or(80).min(50));
         next.initial_components = res
             .components
             .iter()
