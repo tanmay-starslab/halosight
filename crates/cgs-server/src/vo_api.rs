@@ -1251,7 +1251,7 @@ pub async fn execute_samp_broadcast(
                         size: 96,
                         half_extent_kpc: 0.0,
                         camera: ProjectionCamera::from_view_name(&loaded.snapshot, "face"),
-                        ionization_model: cgs_core::ionization::IonizationModel::Cloudy17Fg11,
+                        ionization_model: cgs_core::ionization::IonizationModel::default(),
                     };
                     let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
                     let bytes = bundle

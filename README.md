@@ -207,7 +207,7 @@ make dev     # serve on http://127.0.0.1:8790
 ## Also included
 
 - The `cgs` command line, with recipes in [docs/CLI_COOKBOOK.md](docs/CLI_COOKBOOK.md)
-- A 113-method Python SDK and a 56-tool MCP server, for scripts and agents
+- A 114-method Python SDK and a 56-tool MCP server, for scripts and agents
 - Render Studio for figures: camera presets, stars and slices, with PNG and PDF export from the 3D view
 - Remote compute over SSH and Slurm
 - VOTable export, SAMP messaging and TAP archive queries
@@ -215,7 +215,7 @@ make dev     # serve on http://127.0.0.1:8790
 
 ## Physics and limits
 
-- Ionization uses CLOUDY c17.03 (FG11 UVB) or CLOUDY c23.01 (FG20 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
+- Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
 - At each step a sightline takes the nearest gas cell or particle. For particle codes this is not the smoothing kernel.
 - A new spectrum adds 5 km/s of turbulent broadening to every line by default. Set `b_turb_kms` to change it.

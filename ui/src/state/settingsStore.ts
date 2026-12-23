@@ -1783,7 +1783,7 @@ export function getDefaultSettings(): StudioSettings {
     defaultInstrument: 'COS_G130M',
     lsfMode: 'instrument',
     velocityFrame: 'rest',
-    ionizationTable: 'fg11',
+    ionizationTable: 'fg20',
     continuumOrder: 2,
     cosmologyPreset: 'planck18',
 

@@ -57,7 +57,7 @@ function makeAnalysisSnap(overrides: Partial<AnalysisHistorySnapshot> = {}): Ana
     phaseVmax: null,
     showCloudyContours: true,
     showCloudyRatio: true,
-    selectedCloudyModel: 'c17-fg11',
+    selectedCloudyModel: 'c23-fg20',
     showMapFc: false,
     ...overrides,
   };
