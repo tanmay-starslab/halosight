@@ -1,3 +1,4 @@
+import { DEFAULT_B_TURB_KMS } from '../data/catalog';
 import '../styles/ion-zoom-export-glass.css';
 import '../styles/export-modal.css';
 import { API_BASE } from '../api/client';
@@ -46,6 +47,7 @@ export interface ExportContext {
   theme: 'dark' | 'light';
   rUV?: number;
   snr?: number;
+  bTurbKms?: number;
   azimuthDeg?: number;
   inclinationDeg?: number;
   capture3dDataUrl: () => Promise<string | null>;
@@ -235,6 +237,7 @@ export function buildReproducibleScriptsForContext(
     | 'azimuthDeg'
     | 'rUV'
     | 'snr'
+    | 'bTurbKms'
     | 'activeTab'
   >,
   baseUrlOverride?: string,
@@ -263,6 +266,7 @@ export function buildReproducibleScriptsForContext(
   const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
   const rPower = Number.isFinite(ctx.rUV) && ctx.rUV! > 0 ? Math.round(ctx.rUV!) : 20000;
   const snr = Number.isFinite(ctx.snr) && ctx.snr! > 0 ? Math.round(ctx.snr!) : 30;
+  const bTurb = Number.isFinite(ctx.bTurbKms) ? ctx.bTurbKms! : DEFAULT_B_TURB_KMS;
   const zVal = Number.isFinite(ctx.redshift) ? Number(ctx.redshift.toFixed(3)) : 0;
   const tabTitle = sanitizePythonDocstring(formatActiveTabTitle(ctx.activeTab));
   const docSummary = sanitizePythonDocstring(`${galaxyLabel} (${suite}, ${scale})`);
@@ -289,6 +293,7 @@ export function buildReproducibleScriptsForContext(
     `        redshift=${zVal},`,
     `        resolving_power=${rPower}.0,`,
     `        snr=${snr}.0,`,
+    `        b_turb_kms=${bTurb},`,
     ...(ctx.model ? [`        model=${escapePythonString(ctx.model)},`] : []),
     '    )',
     '    for spec in ray["spectra"]:',
@@ -314,6 +319,7 @@ export function buildReproducibleScriptsForContext(
     synthesis: {
       resolving_power: rPower,
       snr,
+      b_turb_kms: bTurb,
     },
   });
   const escapedEndpoint = escapeShellSingleQuoted(`${baseUrl}/api/ray/cast`);

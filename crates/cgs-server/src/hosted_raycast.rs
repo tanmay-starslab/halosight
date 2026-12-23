@@ -1810,6 +1810,13 @@ mod tests {
         let (status, plain) = post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({}))).await;
         assert_eq!(status, StatusCode::OK, "{plain}");
         assert!(plain.get("line_spectra").is_none());
+        assert_eq!(plain["spectra"][0]["b_turb_kms"], 0.0);
+        let (_, turbulent) =
+            post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({ "b_turb_kms": 5.0, "lines": ["OVI_1037"] }))).await;
+        assert_eq!(turbulent["spectra"][0]["b_turb_kms"], 5.0);
+        assert_eq!(turbulent["line_spectra"][0]["b_turb_kms"], 5.0);
+        let (status, _) = post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({ "b_turb_kms": -1.0 }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = post_json(
             &app,

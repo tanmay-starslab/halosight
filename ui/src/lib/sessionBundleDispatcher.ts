@@ -729,6 +729,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     theme: st.theme,
     rUV: st.spectraControls.rUV,
     snr: st.spectraControls.snr,
+    bTurbKms: st.spectraControls.bTurbKms,
     azimuthDeg: st.ray.azimuthDeg,
     inclinationDeg: st.ray.inclinationDeg,
     capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),

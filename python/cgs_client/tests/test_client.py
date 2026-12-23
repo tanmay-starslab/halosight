@@ -1084,6 +1084,9 @@ def test_wave72c_sdk_parity_methods_and_error_hardening() -> None:
         assert ray_body["synthesis"]["v_min_kms"] == -300.0
         assert ray_body["synthesis"]["num_pixels"] == 301
         assert ray_body["synthesis"]["noise_seed"] == 99
+        assert ray_body["synthesis"]["b_turb_kms"] == 0.0
+        c.cast_ray(b_turb_kms=5)
+        assert calls[-1][2]["synthesis"]["b_turb_kms"] == 5.0
         assert "lines" not in ray_body and "line_list" not in ray_body
 
         # 3b. Named lines of the halosight-v1 list ride on the same ray request

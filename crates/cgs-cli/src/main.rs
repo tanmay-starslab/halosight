@@ -12292,6 +12292,25 @@ mod tests {
     }
 
     #[test]
+    fn b_turb_is_zero_unless_given_on_both_raycasts() {
+        let local = |args: &[&str]| match Cli::try_parse_from(args).expect("parse").command {
+            Commands::Raycast { b_turb_kms, subcommand, .. } => match subcommand {
+                Some(RaycastSubcommand::Hosted(h)) => {
+                    let body = build_hosted_raycast_request_body(&h).expect("body");
+                    (h.b_turb_kms, body.get("b_turb_kms").and_then(|v| v.as_f64()))
+                }
+                _ => (b_turb_kms, None),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(local(&["cgs", "raycast"]).0, 0.0);
+        assert_eq!(local(&["cgs", "raycast", "--b-turb", "5"]).0, 5.0);
+        assert_eq!(local(&["cgs", "raycast", "hosted", "-b", "30"]), (0.0, None));
+        assert_eq!(local(&["cgs", "raycast", "hosted", "-b", "30", "--b-turb", "5"]), (5.0, Some(5.0)));
+        assert!(validate_b_turb(-1.0).is_err() && validate_b_turb(f64::NAN).is_err() && validate_b_turb(5.0).is_ok());
+    }
+
+    #[test]
     fn test_raycast_two_point_cli_parsing_and_geometry_resolution() {
         let cli = Cli::try_parse_from([
             "cgs",

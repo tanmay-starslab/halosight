@@ -503,11 +503,15 @@ def test_raycast_two_point_populates_full_synthesis_config_and_validates() -> No
         assert required_key in synth, f"missing required SynthesisConfig field {required_key}"
     assert synth["snr"] == 30.0
     assert synth["run_voigt_fit"] is False
+    assert synth["b_turb_kms"] == 0.0
 
     # Invalid snr / redshift rejected with JSONRPC_INVALID_PARAMS
     for bad_args in (
         {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "snr": -5.0},
         {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "snr": True},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "b_turb_kms": -1},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "b_turb_kms": True},
+        {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "b_turb_kms": float("nan")},
         {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "redshift": -0.1},
         {"p0_kpc": [0, 0, -10], "p1_kpc": [0, 0, 10], "redshift": float("nan")},
     ):

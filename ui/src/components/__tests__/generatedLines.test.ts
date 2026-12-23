@@ -98,8 +98,13 @@ describe('line catalog', () => {
     const line = { ionModel: 'c23-fg20', atomicSource: 'Morton 2003', abundanceSource: 'solar_scaled', notes: ['no_dust_depletion'] };
     assert.equal(lineProvenanceText(line), 'on the fly, CLOUDY c23.01 FG20, solar-scaled, Morton 2003, no dust depletion');
     assert.equal(lineTags({ ...line, abundanceSource: 'tracked' })[0], 'on the fly, CLOUDY c23.01 FG20');
-    assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11', 'library']);
-    assert.deepEqual(libraryTags(undefined), ['library']);
+    assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11, thermal widths', 'library, thermal widths', 'library']);
+    assert.deepEqual(libraryTags(undefined), ['library, thermal widths', 'library']);
+    assert.deepEqual(lineTags({ ...line, abundanceSource: 'tracked' }, 5), [
+      'on the fly, CLOUDY c23.01 FG20, 5 km/s turbulence',
+      'on the fly, 5 km/s turbulence',
+      'on the fly',
+    ]);
   });
 });
 

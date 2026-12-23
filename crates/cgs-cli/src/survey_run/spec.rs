@@ -1055,6 +1055,21 @@ resolving_power = 20000
         assert_ne!(a.physics_hash("1"), a.physics_hash("2"));
     }
 
+    /// A run started with an explicit or an older default turbulence never resumes with another: its
+    /// rays carry a different hash, so they are cast again rather than mixed.
+    #[test]
+    fn b_turb_default_is_the_engines_and_is_part_of_the_resume_hash() {
+        let absent = Spec::parse(GOOD).unwrap();
+        assert_eq!(absent.observation.b_turb_kms, cgs_core::voigt::DEFAULT_B_TURB_KMS);
+        let with = |b: &str| {
+            Spec::parse(&GOOD.replace("[observation]", &format!("[observation]\nb_turb_kms = {b}"))).unwrap()
+        };
+        assert_eq!(with("5").observation.b_turb_kms, 5.0);
+        assert_eq!(absent.physics_hash("1"), with("0").physics_hash("1"));
+        assert_ne!(absent.physics_hash("1"), with("5").physics_hash("1"));
+        assert_eq!(crate::survey_run::record::synthesis_json(&with("5"), 1)["b_turb_kms"], 5.0);
+    }
+
     #[test]
     fn standin_objects_are_listed() {
         let t = GOOD.replace("id = \"cgm-1\"", "id = \"cgm-1\"\nsource = \"procedural\"");

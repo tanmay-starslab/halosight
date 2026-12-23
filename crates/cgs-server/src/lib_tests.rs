@@ -513,6 +513,30 @@ use std::io::Read;
         assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
+        // Every spectrum says what turbulence it was made with: the request's, or none.
+        let b_turb = |v: &serde_json::Value| -> Vec<f64> {
+            v["spectra"].as_array().unwrap().iter().map(|s| s["b_turb_kms"].as_f64().unwrap()).collect()
+        };
+        assert_eq!(b_turb(&v), [5.0; 16]);
+        let mut unset = cast.clone();
+        unset["synthesis"].as_object_mut().unwrap().remove("b_turb_kms");
+        unset["synthesis"]["num_pixels"] = serde_json::json!(64);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(unset.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let unset: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b_turb(&unset), [0.0; 16]);
 
         // /api/ray/cast must reject zero-width attribution windows just like /api/spectrum.
         let mut zero_win = cast.clone();
