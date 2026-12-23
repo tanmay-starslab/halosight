@@ -30,14 +30,15 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
-/// Bounded timeout for probing local Python / PyNeb availability. `import pyneb` alone took
-/// 3.1-3.6 s on a loaded node (89C, 2026-12-04), so 3 s made the upstream path unreachable; with other
-/// labs running on the node it also passed 10 s, and Run fell back to the built-in solver.
+/// Bounded timeout for probing local Python / PyNeb availability.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reads the installed version without importing: `import pyneb` takes 4 s warm and over 30 s the first
+/// time on a node, so a probe that imported made the first Runs fall back to the built-in solver.
+const PROBE_SCRIPT: &str = "import importlib.metadata as m, importlib.util as u, sys\nif u.find_spec('pyneb') is None: sys.exit(1)\ntry: print(m.version('pyneb'))\nexcept m.PackageNotFoundError: print('installed')";
 /// TTL for caching the local Python / PyNeb probe result.
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bounded timeout for executing a local PyNeb `getCrossTemDen` call.
-const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+const RUN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum stdout bytes buffered for toolkit probe and PyNeb JSON bridge responses (64 KiB).
 pub(crate) const TOOLKIT_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum concurrent local Python subprocesses to prevent fork exhaustion.
@@ -265,18 +266,8 @@ async fn probe_local_pyneb_uncached_for(py_bin: String, group: Option<&'static s
         }
     };
 
-    let args: Vec<&str> = if group.is_some() {
-        vec![
-            "-I",
-            "-c",
-            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-        ]
-    } else {
-        vec![
-            "-c",
-            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-        ]
-    };
+    let mut args: Vec<&str> = if group.is_some() { vec!["-I"] } else { vec![] };
+    args.extend(["-c", PROBE_SCRIPT]);
     match run_bounded_command_with_python_isolation(
         &py_bin,
         &args,
@@ -658,6 +649,26 @@ mod tests {
         );
         assert_eq!(sanitize_executable_label("python3"), "python3");
         assert_eq!(sanitize_executable_label(""), "python3");
+    }
+
+    #[tokio::test]
+    async fn probe_reads_the_version_without_importing_the_package() {
+        let dir = crate::test_temp::unique_test_dir("pyneb-probe-no-import");
+        std::fs::write(dir.join("pyneb.py"), "raise SystemExit('imported')\n").unwrap();
+        let info = dir.join("pyneb-9.9.9.dist-info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("METADATA"), "Metadata-Version: 2.1\nName: pyneb\nVersion: 9.9.9\n").unwrap();
+        let script = format!("import sys; sys.path.insert(0, {:?})\n{PROBE_SCRIPT}", dir.to_str().unwrap());
+        let python = crate::resolve_python_executable();
+        let run = |s: String| {
+            let python = python.clone();
+            async move { run_bounded_command(&python, &["-c", s.as_str()], PROBE_TIMEOUT, 4096, 4096).await.unwrap() }
+        };
+        let out = run(script.clone()).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9.9.9", "{}", String::from_utf8_lossy(&out.stderr));
+        let missing = run(script.replace("pyneb", "pyneb_nosuchpackage")).await;
+        assert!(!missing.status.success());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

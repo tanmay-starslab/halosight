@@ -55,7 +55,8 @@ const MIN_CUSTOM_PIXELS: usize = 16;
 const MAX_CUSTOM_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
 const MAX_COMPONENTS: usize = 6;
-/// `import rb_spec` alone takes 3.5 s on a warm node, so 3 s made the upstream path unreachable.
+/// The probe finds `rb_spec` without importing it: that import takes 3.5 s warm, and the former 3 s limit
+/// made the upstream path unreachable.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_BRIDGE_PROCS: usize = 4;
@@ -1886,8 +1887,8 @@ pub fn detect_local_rbcodes_bridge_with_python(
     status
 }
 
-/// Uncached probe against a specific Python executable. Requires `import rbcodes` and
-/// `from rbcodes.GUIs.rb_spec import rb_spec` to succeed before reporting `rbcodes` ready.
+/// Uncached probe against a specific Python executable. Requires `import rbcodes` to
+/// succeed and `rbcodes.GUIs.rb_spec` to exist before reporting `rbcodes` ready.
 pub fn probe_local_rbcodes_uncached_for(
     python_exe: &str,
     isolate_managed_env: bool,
@@ -1901,9 +1902,8 @@ rb_ok = False
 if has("rbcodes"):
     try:
         import rbcodes
-        from rbcodes.GUIs.rb_spec import rb_spec  # noqa: F401
-        rb_ver = getattr(rbcodes, "__version__", "installed")
-        rb_ok = True
+        rb_ok = has("rbcodes.GUIs.rb_spec")
+        rb_ver = getattr(rbcodes, "__version__", "installed") if rb_ok else None
     except Exception:
         rb_ok = False
         rb_ver = None
@@ -2120,7 +2120,7 @@ print(json.dumps(out))
     let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
         payload_bytes,
-        Duration::from_secs(60),
+        Duration::from_secs(180),
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
     );
