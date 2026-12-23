@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildHostedIonSpectra, lineCastKey, mapRustSpectraPayload } from '../../api/coreClient';
+import { buildHostedIonSpectra, lineCastKey, mapRustSpectraPayload, type DecodedTngs } from '../../api/coreClient';
 import { buildReproducibleScriptsForContext } from '../../components/ExportModal';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
 import { store } from '../../state/store';
@@ -58,7 +58,7 @@ describe('turbulent broadening', () => {
     const flux = Float64Array.from({ length: n }, (_, i) => Math.exp(-2 * Math.exp(-(((u0 + i * du - 3) / 1.5) ** 2))));
     const want = flux.reduce((sum, f) => sum + (1 - f) * du, 0);
     const controls = { ...store.get().spectraControls, velWindow: 1500, bTurbKms: 5 };
-    const decoded = { version: 2, vSys: 0, skipped: [], lines: { MgII: { n, u0, du, rest: 2796.35, flux } } };
+    const decoded: DecodedTngs = { version: 2, vSys: 0, skipped: [], lines: { MgII: { n, u0, du, rest: 2796.35, flux } } };
     const { spectra } = buildHostedIonSpectra({ id: 't', b_kpc: 50 }, decoded, { ions: {}, atomic: {} } as never, controls);
     assert.ok(Math.abs(spectra[0].ewMilliA / ((want / 299792.458) * 2796.35 * 1000) - 1) < 1e-6);
     assert.equal(spectra[0].bTurbKms, 0);
