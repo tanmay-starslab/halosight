@@ -10,6 +10,7 @@
  */
 
 import { escapeCsvCell, escapeLatex } from './exportUtils';
+import { findCatalogLine } from './lineCatalog';
 
 export { escapeLatex };
 
@@ -104,12 +105,28 @@ export function getIonAtomicLine(
   const norm = raw.toLowerCase().replace(/[\s_-]+/g, '');
   const byNorm = exact ?? ION_ATOMIC_BY_NORM.get(norm);
   const species = (raw.split(/[\s_]+/)[0] ?? '').toLowerCase();
-  const found = byNorm ?? ION_ATOMIC_BY_SPECIES.get(species);
 
   const hasOverride =
     typeof overrideLambda0A === 'number' &&
     Number.isFinite(overrideLambda0A) &&
     overrideLambda0A > 0;
+
+  // A line of the server's list the table lacks, before the species fallback gives it a sibling's f.
+  const listed =
+    byNorm && !(hasOverride && Math.abs(overrideLambda0A - byNorm.lambda0A) > 0.5)
+      ? null
+      : findCatalogLine(raw, hasOverride ? overrideLambda0A : undefined);
+  if (listed) {
+    return {
+      id: listed.id,
+      ion: listed.ion,
+      label: listed.label,
+      lambda0A: hasOverride ? overrideLambda0A : listed.wavelengthA,
+      fOsc: listed.fOsc,
+      gammaS: listed.gamma,
+    };
+  }
+  const found = byNorm ?? ION_ATOMIC_BY_SPECIES.get(species);
 
   if (found) {
     // An override far from the found line means another multiplet member (hosted Si IV is 1403, not 1394).

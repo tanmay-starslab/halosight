@@ -762,6 +762,8 @@ mod tests {
             synthesis: None,
             model: None,
             hi_model: None,
+            lines: None,
+            line_list: None,
             include_samples: false,
             include_flux_true: false,
             include_flux_lsf: false,

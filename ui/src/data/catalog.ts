@@ -135,7 +135,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'ISM',
     name: 'Interstellar Medium',
     rangeLabel: '0.009 pc – 40 kpc',
-    statsLabel: '10 volumes',
+    statsLabel: '38 volumes',
     pluralNoun: 'volumes',
     singularNoun: 'volume',
     unit: 'pc',
@@ -147,7 +147,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'CGM',
     name: 'Circumgalactic Medium',
     rangeLabel: '12 pc – 400 kpc',
-    statsLabel: '507 galaxies, 15 suites',
+    statsLabel: '519 galaxies, 17 suites',
     pluralNoun: 'galaxies',
     singularNoun: 'galaxy',
     unit: 'kpc',
@@ -296,6 +296,11 @@ export const ENGINE_ONLY_LINES: IonTransition[] = [
   { id: 'OI_1302', ion: 'OI', wavelengthA: 1302.1685, label: 'OI 1302', band: 'UV', logTpeak: 3.7, fOsc: 0.0480, gamma: 5.65e8, defaultEnabled: true },
   { id: 'FeII_2600', ion: 'FeII', wavelengthA: 2600.1729, label: 'FeII 2600', band: 'UV', logTpeak: 4.12, fOsc: 0.2394, gamma: 2.70e8, defaultEnabled: true },
 ];
+
+/** The Si IV member the sightline library holds; the engine's own Si IV line is 1394. */
+export const LIBRARY_SIIV_LINE: IonTransition = {
+  id: 'SiIV_1403', ion: 'SiIV', wavelengthA: 1402.7729, label: 'SiIV 1403', band: 'UV', logTpeak: 4.9, fOsc: 0.254, gamma: 8.63e8, defaultEnabled: true,
+};
 
 /** Every line the Spectra pane can name: the line picker reads labels and atomic data from here. */
 export const SPECTRA_LINE_CATALOG: IonTransition[] = [...IONS_16, ...ENGINE_ONLY_LINES];
@@ -528,10 +533,10 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
 
 /**
  * Compact inline seed covering the default benchmark galaxy/cluster, one default object
- * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 905-object
+ * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 945-object
  * catalog (`catalog_901.json`, ~422 KB) is dynamically code-split and hydrated on demand
  * via `ensureFullCatalogLoaded()` so initial boot avoids both the payload and synchronous
- * normalization of all 905 entries.
+ * normalization of all 945 entries.
  */
 const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   {
@@ -697,7 +702,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   },
 ];
 
-export const CATALOG_TOTAL_COUNT = 905;
+export const CATALOG_TOTAL_COUNT = 945;
 
 /** Default ISM object: a real simulation bundle whose viz manifest is bundled with the app. */
 export const ISM_DEFAULT_ID = 'ism-supernova_explosion_64_t29';

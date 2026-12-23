@@ -884,16 +884,26 @@ struct HfCacheMeta {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_modified: Option<String>,
+    /// SHA-256 of the cached bytes (lowercase hex), set by [`record_cached_sha256`] from a hash of
+    /// the file. Never taken from a response header: on Hugging Face the download's `ETag` is the
+    /// Xet storage key, not the content hash. Sidecars written before this field existed lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
 }
 
 impl HfCacheMeta {
     fn is_empty(&self) -> bool {
-        self.etag.is_none() && self.last_modified.is_none()
+        self.etag.is_none() && self.last_modified.is_none() && self.sha256.is_none()
     }
 
     fn if_range_value(&self) -> Option<&str> {
         self.etag.as_deref().or(self.last_modified.as_deref())
     }
+}
+
+/// 64 hexadecimal digits.
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_valid_hf_meta_header_value(s: &str) -> bool {
@@ -925,6 +935,7 @@ fn extract_hf_cache_meta(headers: &reqwest::header::HeaderMap) -> HfCacheMeta {
     HfCacheMeta {
         etag: clean(reqwest::header::ETAG),
         last_modified: clean(reqwest::header::LAST_MODIFIED),
+        sha256: None,
     }
 }
 
@@ -969,15 +980,27 @@ fn read_hf_meta_confined(cache_root: &Path, meta_path: &Path) -> Option<HfCacheM
             .last_modified
             .map(|s| s.trim().to_string())
             .filter(|s| is_valid_hf_meta_header_value(s)),
+        sha256: meta
+            .sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_sha256_hex(s)),
     };
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
-/// The `ETag` stored next to a cached download (quotes and a weak prefix stripped), if any.
-pub(crate) fn cached_etag(cache_root: &Path, cache_path: &Path) -> Option<String> {
+/// The SHA-256 recorded next to a cached download by [`record_cached_sha256`], if any. The stored
+/// `ETag` is never a substitute, whatever it looks like.
+pub(crate) fn cached_sha256(cache_root: &Path, cache_path: &Path) -> Option<String> {
     let sidecar = cgs_core::atlas::cache_meta_sidecar_path(cache_path)?;
-    let etag = read_hf_meta_confined(cache_root, &sidecar)?.etag?;
-    Some(etag.trim_start_matches("W/").trim_matches('"').to_string())
+    read_hf_meta_confined(cache_root, &sidecar)?.sha256
+}
+
+/// Record the SHA-256 of the cached bytes next to them, keeping the stored HTTP validators.
+pub(crate) fn record_cached_sha256(cache_root: &Path, cache_path: &Path, sha256: &str) {
+    let Some(sidecar) = cgs_core::atlas::cache_meta_sidecar_path(cache_path) else { return };
+    let mut meta = read_hf_meta_confined(cache_root, &sidecar).unwrap_or_default();
+    meta.sha256 = Some(sha256.to_ascii_lowercase());
+    let _ = write_hf_meta_confined(cache_root, &sidecar, &meta);
 }
 
 fn write_hf_meta_confined(
@@ -1811,12 +1834,15 @@ async fn fetch_and_cache_to_disk_inner(
                 let resp = resp_opt.expect("request loop always returns or breaks with response");
 
                 if has_stale && resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-                    let resp_meta = extract_hf_cache_meta(resp.headers());
+                    let mut resp_meta = extract_hf_cache_meta(resp.headers());
+                    let kept_sha256 = stale_meta.as_ref().and_then(|m| m.sha256.clone());
                     let root = state.cache.root().to_path_buf();
                     let dest_touch = cache_path.to_path_buf();
                     let touched = tokio::task::spawn_blocking(move || {
                         touch_cache_file_mtime_confined(&root, &dest_touch)?;
                         if !resp_meta.is_empty() {
+                            // same bytes: their recorded hash stays
+                            resp_meta.sha256 = kept_sha256;
                             if let Some(sidecar_path) =
                                 cgs_core::atlas::cache_meta_sidecar_path(&dest_touch)
                             {
@@ -6104,7 +6130,7 @@ mod tests {
             &confined,
             &HfCacheMeta {
                 etag: Some("\"canon-v1\"".to_string()),
-                last_modified: None,
+                ..Default::default()
             },
         )
         .expect("write_hf_meta_confined must accept canonicalized path");
@@ -6328,6 +6354,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn sidecar_sha256_is_its_own_field_and_an_etag_is_never_read_as_one() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-sidecar-sha256");
+        let dest = tmp.join("hf/repo/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"bundle").unwrap();
+        let sidecar = cgs_core::atlas::cache_meta_sidecar_path(&dest).unwrap();
+        let sha = cgs_core::derived_cache::sha256_hex(b"bundle");
+        // a sidecar written before the field existed: Hugging Face's Xet key as the ETag, 64 hex digits
+        let xet = "0136baf9d74d1c10240a72a3361f2390ceb71bc49ef1b5bc6e25af532084c989";
+        std::fs::write(&sidecar, format!(r#"{{"etag":"\"{xet}\""}}"#)).unwrap();
+        assert_eq!(cached_sha256(&tmp, &dest), None, "an ETag is not a content hash");
+
+        // recording keeps the validators and is read back
+        record_cached_sha256(&tmp, &dest, &sha.to_ascii_uppercase());
+        assert_eq!(cached_sha256(&tmp, &dest), Some(sha.clone()));
+        let meta = read_hf_meta_confined(&tmp, &sidecar).unwrap();
+        assert_eq!(meta.etag, Some(format!("\"{xet}\"")));
+        let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(on_disk, serde_json::json!({ "etag": format!("\"{xet}\""), "sha256": sha }));
+
+        // no sidecar yet (the host sent no validators): one with the hash alone is written and read
+        std::fs::remove_file(&sidecar).unwrap();
+        record_cached_sha256(&tmp, &dest, &sha);
+        assert_eq!(cached_sha256(&tmp, &dest), Some(sha.clone()));
+
+        // a value that is not 64 hex digits is ignored, the rest of the sidecar still counts
+        for bad in ["", "abc", &"g".repeat(64), &"a".repeat(63), &"a".repeat(65)] {
+            std::fs::write(&sidecar, serde_json::json!({ "etag": "\"v1\"", "sha256": bad }).to_string()).unwrap();
+            assert_eq!(cached_sha256(&tmp, &dest), None, "{bad:?}");
+            assert_eq!(read_hf_meta_confined(&tmp, &sidecar).unwrap().etag.as_deref(), Some("\"v1\""));
+        }
+        // unreadable sidecars read as "no hash"
+        std::fs::write(&sidecar, b"not json").unwrap();
+        assert_eq!(cached_sha256(&tmp, &dest), None);
+    }
+
     #[tokio::test]
     async fn test_hf_cache_upstream_miss_hit_prefer_local_and_etag_revalidation() {
         use axum::{routing::get, Router};
@@ -6425,6 +6488,10 @@ mod tests {
                 .unwrap();
         assert_eq!(hdr2, "HIT");
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        // a download stores the validators only; the content hash is recorded by whoever hashed the file
+        assert_eq!(cached_sha256(&cache_dir, &dest), None);
+        let sha = cgs_core::derived_cache::sha256_hex(&b1);
+        record_cached_sha256(&cache_dir, &dest, &sha);
 
         // 3. Age the cached file past TTL -> with prefer_local=true, serves STALE offline without upstream
         let stale_time = std::time::SystemTime::now() - Duration::from_secs(300);
@@ -6452,6 +6519,10 @@ mod tests {
                 .unwrap();
         assert_eq!(hdr4, "HIT");
         assert_eq!(reval_304_hits.load(Ordering::SeqCst), 1);
+        // 304: the bytes are the same, so their recorded hash survives the sidecar rewrite
+        assert_eq!(cached_sha256(&cache_dir, &dest), Some(sha));
+        let sidecar = cgs_core::atlas::cache_meta_sidecar_path(&dest).unwrap();
+        assert_eq!(read_hf_meta_confined(&cache_dir, &sidecar).unwrap().etag.as_deref(), Some("\"etag-v1\""));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
@@ -7229,7 +7300,7 @@ mod tests {
             if let Some(tag) = etag {
                 let meta = HfCacheMeta {
                     etag: Some(tag.to_string()),
-                    last_modified: None,
+                    ..Default::default()
                 };
                 write_hf_meta_confined(&cache_dir, &part_meta, &meta).unwrap();
             }

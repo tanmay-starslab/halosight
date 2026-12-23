@@ -2,12 +2,13 @@
  * Line picker popover for the Spectra pane: search, element or band grouping, presets and
  * favorites. Checking lines shows only those; with nothing checked every available line is shown.
  *
- * Interface (kept narrow so lane U2 can add on-the-fly lines without a redesign)
- * ------------------------------------------------------------------------------
- * - `setLines(lines, redshift)` is the only input: the host builds `PickerLine[]`. The picker
- *   never reads the catalog or the spectra itself.
+ * Interface
+ * ---------
+ * - `setLines(lines, redshift)`: the host builds `PickerLine[]`. The picker never reads the
+ *   catalog or the spectra itself. `setMissing` names picked lines that are not drawn yet; while
+ *   they are being generated "Show all" is "Cancel".
  * - A row is selectable unless `availability === 'unavailable'`; `tag` is printed in the row
- *   (for example `on the fly` or `solar-scaled`).
+ *   (for example `library` or `on the fly`), `reason` is the tooltip of a disabled row.
  * - `onChange(ids | null)` is the only output: line ids in list order, null for "show all".
  * - Favorites are stored by `lib/lineSelection.ts` under their own storage key.
  *
@@ -33,6 +34,8 @@ import {
 export interface LinePickerOptions {
   onChange: (ids: string[] | null) => void;
   onClose?: () => void;
+  /** Stop generating the lines last passed to `setMissing`. */
+  onCancel?: () => void;
 }
 
 function formatWavelength(a: number): string {
@@ -52,6 +55,8 @@ export class LinePicker {
   private favorites: string[] = loadLineFavorites();
   private grouping: LineGrouping = 'element';
   private openState = false;
+  private missing: ReadonlySet<string> = new Set();
+  private generating = false;
 
   constructor(opts: LinePickerOptions) {
     this.opts = opts;
@@ -81,7 +86,7 @@ export class LinePicker {
     this.clearBtn = this.el.querySelector('[data-lp="clear"]')!;
 
     this.searchEl.addEventListener('input', () => this.renderList());
-    this.clearBtn.addEventListener('click', () => this.commit(null));
+    this.clearBtn.addEventListener('click', () => (this.generating ? this.opts.onCancel?.() : this.commit(null)));
     this.el.addEventListener('click', (e) => this.handleClick(e));
     this.el.addEventListener('change', (e) => {
       const id = (e.target as HTMLElement | null)?.dataset?.lpLine;
@@ -118,7 +123,7 @@ export class LinePicker {
     const same =
       z === this.redshift &&
       lines.length === this.lines.length &&
-      lines.every((l, i) => l.id === this.lines[i].id && l.availability === this.lines[i].availability && l.tag === this.lines[i].tag);
+      lines.every((l, i) => l.id === this.lines[i].id && l.availability === this.lines[i].availability && l.tag === this.lines[i].tag && l.reason === this.lines[i].reason);
     if (same) return;
     this.lines = [...lines];
     this.redshift = z;
@@ -132,12 +137,16 @@ export class LinePicker {
     this.syncState();
   }
 
-  destroy(): void {
-    this.el.remove();
+  /** Picked lines that are not drawn: being generated, or failed when `generating` is false. */
+  setMissing(ids: readonly string[], generating: boolean): void {
+    if (generating === this.generating && ids.length === this.missing.size && ids.every((id) => this.missing.has(id))) return;
+    this.missing = new Set(ids);
+    this.generating = generating;
+    this.syncState();
   }
 
-  private drawable(): PickerLine[] {
-    return this.lines.filter((l) => l.availability !== 'unavailable');
+  destroy(): void {
+    this.el.remove();
   }
 
   private commit(ids: string[] | null): void {
@@ -240,7 +249,7 @@ export class LinePicker {
     const label = escapeHtml(l.label);
     return `
       <div class="line-picker-row" data-lp-row="${id}">
-        <label class="line-picker-pick">
+        <label class="line-picker-pick"${l.reason ? ` data-tooltip="${escapeHtml(l.reason)}"` : ''}>
           <input type="checkbox" data-lp-line="${id}" />
           <span class="line-picker-name">${label}</span>
           <span class="line-picker-num mono">${formatWavelength(l.wavelengthA)}</span>
@@ -269,16 +278,21 @@ export class LinePicker {
       row.querySelector('[data-lp-star]')?.setAttribute('aria-pressed', String(favs.has(id)));
     }
 
-    const drawable = this.drawable();
-    const shown = drawable.filter((l) => picked.has(l.id)).length;
-    this.statusEl.textContent =
-      picked.size === 0
-        ? `All ${drawable.length} shown`
-        : shown === 0
+    const inData = this.lines.filter((l) => l.availability === 'available').length;
+    const shown = this.lines.filter((l) => l.availability !== 'unavailable' && picked.has(l.id) && !this.missing.has(l.id));
+    this.statusEl.textContent = this.generating
+      ? `Generating ${this.missing.size}`
+      : picked.size === 0
+        ? `All ${inData} shown`
+        : shown.length === 0
           ? // Kept short: the status has about 145 px beside the group toggle and "Show all".
-            `None here, all ${drawable.length} shown`
-          : `${shown} of ${drawable.length} shown`;
+            `None here, all ${inData} shown`
+          : shown.some((l) => l.availability === 'on-the-fly')
+            ? `${shown.length} shown`
+            : `${shown.length} of ${inData} shown`;
     this.clearBtn.disabled = picked.size === 0;
+    this.clearBtn.textContent = this.generating ? 'Cancel' : 'Show all';
+    this.clearBtn.dataset.tooltip = this.generating ? 'Stop generating and unpick these lines' : 'Show every available line';
 
     for (const chip of Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-lp-preset]'))) {
       const presetId = chip.dataset.lpPreset as LinePresetId;

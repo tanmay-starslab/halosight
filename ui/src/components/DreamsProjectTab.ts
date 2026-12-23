@@ -3,7 +3,7 @@
  *
  * Links the DREAMS Globus docs and the Mass-Varied paper (arXiv:2612.02576) and assembles a
  * `globus transfer` command from collection IDs and paths the user copies from those docs.
- * HaloSight hosts no DREAMS data; access is granted per user.
+ * HaloSight hosts no DREAMS snapshots (the CGM tab shows derived products of 12 galaxies); access to the snapshots is granted per user.
  */
 
 import {
@@ -238,7 +238,7 @@ export class DreamsProjectTab {
             <div class="tng-info-wrap">
               <button type="button" class="tng-info-btn" data-action="dreams-info" aria-label="About DREAMS data access" aria-expanded="false" aria-controls="${escapeHtml(this.infoPopoverId)}">i</button>
               <div id="${escapeHtml(this.infoPopoverId)}" class="tng-info-popover" data-slot="dreams-info-popover" role="region" aria-label="About DREAMS data access" hidden>
-                Dark matter models: ${escapeHtml(DREAMS_DM_MODELS.map((m) => m.label).join(', '))}. Codes: ${escapeHtml(DREAMS_SIMULATION_CODES.map((c) => c.label).join(', '))}. Mass-Varied Suite: ${escapeHtml(DREAMS_MASS_VARIED_CITATION)}. The datasets are private: access is granted per user through the DREAMS Globus collection, and HaloSight hosts no DREAMS data. The collection endpoint ID and paths come from the DREAMS documentation. Downloaded snap_*.hdf5, fof_subhalo_tab_*.hdf5 and RAMSES outputs open in Local Files.
+                Dark matter models: ${escapeHtml(DREAMS_DM_MODELS.map((m) => m.label).join(', '))}. Codes: ${escapeHtml(DREAMS_SIMULATION_CODES.map((c) => c.label).join(', '))}. Mass-Varied Suite: ${escapeHtml(DREAMS_MASS_VARIED_CITATION)}. The snapshots are not public: access is granted per user through the DREAMS Globus collection, and HaloSight hosts no DREAMS snapshots (the CGM tab shows derived products of 12 galaxies). The collection endpoint ID and paths come from the DREAMS documentation. Downloaded snap_*.hdf5, fof_subhalo_tab_*.hdf5 and RAMSES outputs open in Local Files.
               </div>
             </div>
           </div>
@@ -248,7 +248,7 @@ export class DreamsProjectTab {
           </div>
         </div>
         <div class="dreams-access-notice" data-slot="dreams-access-notice">
-          Private datasets (per-user Globus access). HaloSight hosts no public DREAMS data.
+          Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies in the CGM tab, not the snapshots.
         </div>
         <div class="dreams-local-row">
           <button

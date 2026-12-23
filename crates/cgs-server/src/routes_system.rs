@@ -1093,6 +1093,77 @@ pub(crate) async fn ions_handler(req_headers: axum::http::HeaderMap) -> Response
     static_resp.to_cached_response(&req_headers, "public, max-age=3600")
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct LinesQuery {
+    #[serde(default)]
+    list: Option<String>,
+}
+
+/// `GET /api/lines`: the `halosight-v1` line list, each line with its atomic data, its
+/// citation and whether each ionisation model can synthesise it (and why not).
+pub(crate) async fn lines_handler(
+    req_headers: axum::http::HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<LinesQuery>,
+) -> Response {
+    use cgs_core::ionization::{band_of_wavelength, IonizationModel, ALL_IONIZATION_MODELS};
+    use cgs_core::voigt::{line_density_source, MAX_LINES_PER_REQUEST};
+    if let Some(list) = q.list.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        if list != cgs_core::LINE_LIST_ID {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": format!(
+                        "Unknown line list '{}'. Supported: {}",
+                        crate::api_helpers::truncate_error_value(list, 64),
+                        cgs_core::LINE_LIST_ID
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+    static CACHED: OnceLock<crate::StaticJsonResponse> = OnceLock::new();
+    let static_resp = CACHED.get_or_init(|| {
+        let lines: Vec<serde_json::Value> = cgs_core::line_catalog()
+            .iter()
+            .map(|line| {
+                let mut v = serde_json::to_value(line).unwrap_or_default();
+                let availability: serde_json::Map<String, serde_json::Value> =
+                    ALL_IONIZATION_MODELS
+                        .iter()
+                        .map(|&model| {
+                            let entry = match line_density_source(line, model) {
+                                Ok(src) => {
+                                    serde_json::json!({ "available": true, "via": src.id() })
+                                }
+                                Err(reason) => {
+                                    serde_json::json!({ "available": false, "reason": reason })
+                                }
+                            };
+                            (model.id().to_string(), entry)
+                        })
+                        .collect();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("ion".into(), line.ion().into());
+                    obj.insert("band".into(), band_of_wavelength(line.lambda_a).into());
+                    obj.insert("citation".into(), line.source.citation().into());
+                    obj.insert("availability".into(), availability.into());
+                }
+                v
+            })
+            .collect();
+        crate::StaticJsonResponse::from_serializable(&serde_json::json!({
+            "list": cgs_core::LINE_LIST_ID,
+            "count": lines.len(),
+            "max_lines_per_request": MAX_LINES_PER_REQUEST,
+            "default_model": IonizationModel::default().id(),
+            "models": ALL_IONIZATION_MODELS.iter().map(|m| m.id()).collect::<Vec<_>>(),
+            "lines": lines,
+        }))
+    });
+    static_resp.to_cached_response(&req_headers, "public, max-age=3600")
+}
+
 pub(crate) async fn emission_lines_handler(req_headers: axum::http::HeaderMap) -> Response {
     static CACHED: OnceLock<crate::StaticJsonResponse> = OnceLock::new();
     let static_resp = CACHED.get_or_init(|| {

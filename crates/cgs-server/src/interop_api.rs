@@ -211,7 +211,7 @@ pub async fn trident_load_lightray_handler(
                     .into_response();
             }
         },
-        None => IonizationModel::Cloudy17Fg11,
+        None => IonizationModel::default(),
     };
 
     let t_total = Instant::now();

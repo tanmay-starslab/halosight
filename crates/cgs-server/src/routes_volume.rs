@@ -128,7 +128,7 @@ pub struct VolumeApiRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -165,7 +165,7 @@ pub struct VolumeQueryRequest {
     pub stretch: Option<String>,
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -469,8 +469,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch,
     // default full-box halo-centered geometry (center [0,0,0], default half_width/box_size/redshift),
     // and CLOUDY c17.03 / FG11 for ion fields. Bypassing any of these parameters falls back to local voxelization.
-    let hosted_cube_matches_model =
-        !matches!(field, VolumeField::Ion(_)) || model == IonizationModel::Cloudy17Fg11;
+    // The hosted ion cube is c17-fg11 and its response says so (`x-cgs-ionization-model`), so a
+    // request that names no model still gets it; naming another model voxelizes cells instead.
+    let model_named = req.model.as_deref().is_some_and(|m| !m.trim().is_empty());
+    let hosted_cube_matches_model = !matches!(field, VolumeField::Ion(_))
+        || !model_named
+        || model == IonizationModel::Cloudy17Fg11;
     let is_default_geometry = req.center_kpc.iter().all(|v| v.abs() <= 1e-9)
         && req.half_width_kpc.is_none()
         && req.box_size.is_none()
@@ -1273,7 +1277,7 @@ pub struct MultilevelVolumeApiRequest {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub stretch: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -1306,7 +1310,7 @@ pub struct MultilevelVolumeQueryRequest {
     pub encoding: String,
     #[serde(default)]
     pub stretch: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -3054,6 +3058,41 @@ mod tests {
         assert!(resp_hit.headers().get("x-cgs-box-size-kpc").is_some());
         let hit_bytes = resp_hit.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(hit_bytes.as_ref(), raw_bytes.as_slice());
+
+        // 1b. An ion cube: the hosted cube is c17-fg11. With no model named it is still served,
+        // labeled c17-fg11; naming the default model (c23-fg20) voxelizes cells instead.
+        let ion_path = cache_path.with_file_name("cgm-488530_OVI.bin");
+        std::fs::write(&ion_path, &raw_bytes).unwrap();
+        let ion_request = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "object_id": "cgm-488530", "scale": "CGM", "field": "OVI",
+                "resolution": 16, "encoding": "f32", "remote_hf": true
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            Request::builder()
+                .method("POST")
+                .uri("/api/volume")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let header_of = |resp: &axum::response::Response, name: &str| {
+            resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        let hosted = app.clone().oneshot(ion_request(serde_json::json!({}))).await.unwrap();
+        assert_eq!(hosted.status(), StatusCode::OK);
+        assert_eq!(header_of(&hosted, "x-cgs-source").as_deref(), Some("hf-remote"));
+        assert_eq!(header_of(&hosted, "x-cgs-ionization-model").as_deref(), Some("c17-fg11"));
+        let named = app
+            .clone()
+            .oneshot(ion_request(serde_json::json!({ "model": "c23-fg20" })))
+            .await
+            .unwrap();
+        assert_eq!(named.status(), StatusCode::OK);
+        assert_ne!(header_of(&named, "x-cgs-source").as_deref(), Some("hf-remote"));
+        assert_eq!(header_of(&named, "x-cgs-ionization-model").as_deref(), Some("c23-fg20"));
 
         // 2. encoding: "json" must NOT return raw binary bytes
         let resp_json = app

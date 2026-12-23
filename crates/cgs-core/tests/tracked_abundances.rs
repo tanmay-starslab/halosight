@@ -138,7 +138,7 @@ fn rays_and_maps_use_tracked_element_fractions() {
     let z = base.meta.redshift;
     let lut = cgs_core::ionization::FixedRedshiftCloudyLut::new(
         z,
-        cgs_core::ionization::IonizationModel::Cloudy17Fg11,
+        cgs_core::ionization::IonizationModel::default(),
         &ALL_IONS,
     );
     for s in r1.samples.iter().filter(|s| s.z_zsun >= 1e-6) {

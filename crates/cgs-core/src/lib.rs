@@ -751,7 +751,7 @@ pub use regions::{
     RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
 };
 pub use roi::{
-    cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
+    cast_ion_bundle_from_snapshot, cast_ion_bundle_from_snapshot_with_model, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
 };

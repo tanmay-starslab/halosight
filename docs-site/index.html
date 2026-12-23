@@ -510,8 +510,10 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
         <section id="dreams-project" class="doc-section" data-keywords="dreams project globus dark matter cdm wdm h-peak k-peak ethos atomic dm zoom-in mass-varied cosmobox garcia torrey 2026 arxiv 2612.02576 arepo ramses n-body snap hdf5 fof_subhalo_tab">
           <h2>1C. DREAMS Project</h2>
           <p>
-            The DREAMS datasets are private. Access is granted per user through the DREAMS Globus collection;
-            HaloSight hosts no DREAMS data. The collection endpoint ID and paths are listed in the
+            The DREAMS snapshots are not public. Access is granted per user through the DREAMS Globus collection;
+            HaloSight hosts no DREAMS snapshots. The CGM tab shows derived products (sightline spectra and one 256³ gas cube)
+            of 12 DREAMS Milky Way-mass zoom-ins, hosted for HaloSight and removed on request.
+            The collection endpoint ID and paths are listed in the
             <a href="https://dreams-project.readthedocs.io/en/latest/data_access.html" target="_blank" rel="noopener noreferrer">DREAMS data access documentation</a>.
             The suites and dark matter models (CDM, WDM, h-peak/k-peak, ETHOS, Atomic DM) are described in
             <a href="https://arxiv.org/abs/2612.02576" target="_blank" rel="noopener noreferrer">Garcia, Torrey et al. 2026 (arXiv:2612.02576)</a>.
@@ -545,15 +547,15 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
           <div class="card-grid">
             <div class="info-card">
               <h4>Volume</h4>
-              <p>Transfer function opacity, density/temperature/metallicity/ion channels, emission blending, and step-size quality.</p>
+              <p>Render engine, gamma, 2D transfer functions, step quality and isosurface. Opacity, range and colormap are in the 3D Controls drawer.</p>
             </div>
             <div class="info-card">
               <h4>Stars</h4>
-              <p>Resolved multi-band stellar luminosity (<code>i/r/g</code>), dark dust attenuation lanes, and point-spread bloom.</p>
+              <p>Star point size, sharpness and dust strength. Star and dust visibility, mix and dust law are in the 3D Controls drawer.</p>
             </div>
             <div class="info-card">
               <h4>Camera</h4>
-              <p>Orbit, fly-through, halo-centric <code>R_vir</code> framing, face-on/edge-on disk alignment, and keyframed camera paths.</p>
+              <p>Turntable, core, virial and wide framing, and keyframed camera paths. Face-on and edge-on views are on the camera rail.</p>
             </div>
             <div class="info-card">
               <h4>Post-FX</h4>
@@ -1031,7 +1033,7 @@ cgs orchestrator</code></pre>
 
           <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
           <p>
-            <code>CgsClient</code> (<code>cgs_client</code>) is a zero-dependency Python 3.10+ client with <strong>113 public methods</strong> supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
+            <code>CgsClient</code> (<code>cgs_client</code>) is a zero-dependency Python 3.10+ client with <strong>114 public methods</strong> supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
             NumPy 3D volume push, <code>yt</code>/Trident LightRay streaming, interactive JupyterLab widgets, and all 46 Dual-Engine Toolkits.
           </p>
           <div class="code-block" data-lang="bash">

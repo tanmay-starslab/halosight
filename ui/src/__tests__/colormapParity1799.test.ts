@@ -11,7 +11,6 @@ import {
   cssGradient as tsCssGradient,
   lut as tsLut,
 } from '../engine/colormaps';
-import { STUDIO_COLORMAPS } from '../components/RenderStudioPanel';
 import { buildLayerLegendReadout } from '../components/explorerHudModel';
 import * as jsColormaps from '../../../portals/shared/js/colormaps.js';
 // @ts-expect-error -- plain JS portal parity module
@@ -39,7 +38,6 @@ describe('R14 #1799: Cross-runtime colormap parity, luts.json, and Render Studio
     const infernoTable = tsLut('inferno', 256);
 
     const allNames = new Set<string>([
-      ...STUDIO_COLORMAPS.map((c) => c.id),
       ...jsColormaps.NAMES,
       ...jsColormaps.VEL_NAMES.signed,
       ...jsColormaps.VEL_NAMES.unsigned,
