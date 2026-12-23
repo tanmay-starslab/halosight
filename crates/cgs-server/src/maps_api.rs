@@ -1883,13 +1883,14 @@ mod tests {
             state.set_loaded_snapshot_arc(std::sync::Arc::new(crate::LoadedSnapshot { snapshot: snap.clone(), index, source: "t".into(), version: 0 }))
         };
         let version = load(&snap);
-        state.set_halo_cells(Some(super::HaloCells {
+        let halo = |n_cells: usize| super::HaloCells {
             group_id: 7,
             subhalo_id: 42,
-            n_cells: n,
+            n_cells,
             fof: super::CellRange { range: [100, 2100], complete: true },
             subhalo: super::CellRange { range: [100, 900], complete: false },
-        }));
+        };
+        state.set_halo_cells(Some(halo(n)));
         let app = build_router(state.clone());
         let send = |method: &'static str, uri: &'static str, body: serde_json::Value| {
             let app = app.clone();
@@ -1935,6 +1936,11 @@ mod tests {
         assert_eq!(send("POST", "/api/maps/render", body("subhalo")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, _, b) = send("GET", "/api/maps/limits", serde_json::Value::Null).await;
         assert_eq!(sets(&b)[1..], [(false, 0), (false, 0)]);
+        // nor may ranges counted over another number of cells be used
+        state.set_halo_cells(Some(halo(n + 1)));
+        assert_eq!(send("POST", "/api/maps/render", body("subhalo")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        state.set_halo_cells(Some(halo(n)));
+        assert_eq!(send("POST", "/api/maps/render", body("subhalo")).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

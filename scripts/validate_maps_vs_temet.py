@@ -258,6 +258,8 @@ def fixture(args):
         min_T=grid(temet_sph(pos, H, mass, T, cen, W, all_los, n, minIntProj=True)[1]),
         # 16 pixels at half the support: some cells are narrower than a pixel and get kernel weight 1
         max_T_16_hsml_fac_0p5=grid(temet_sph(pos, 0.5 * H, mass, T, cen, W, all_los, 16, maxIntProj=True)[1]),
+        # a 1 kpc view with supports of 4000 pixels: temet stops every one at 500, which decides the cell that wins
+        max_T_16_width_1_hsml_fac_20=grid(temet_sph(pos, 20.0 * H, mass, T, cen, 1.0, all_los, 16, maxIntProj=True)[1]),
         histo_sigma_depth=grid(np.where((s := temet_histo(pos, mass, None, cen, W, D, n)[0]) > 0, s, np.nan)),
         histo_T_depth=grid(temet_histo(pos, mass, T, cen, W, D, n)[1]),
         histo_max_T_depth=grid(temet_histo(pos, mass, T, cen, W, D, n, "max")[1]),

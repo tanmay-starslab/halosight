@@ -7029,13 +7029,16 @@ mod temet_parity_tests {
             assert!(e.values.iter().zip(&m.values).all(|(e, t)| sign * (e - t) >= 0.0), "{key} beyond the true extremum");
             assert!(e.values != m.values, "{key}: the two rules must differ on this cloud");
         }
-        // pixels wider than some cells: those cells have kernel weight 1
+        // pixels wider than some cells: those cells have kernel weight 1; and supports past 500 pixels, cut there
         let mut r = req(&snap, "T", MapMethod::TemetMaxIp);
         r.camera = ProjectionCamera::from_view_name(&snap, "xy");
         r.n_pix = 16;
-        let m = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 0.5, ..Default::default() }).unwrap();
-        let (_, _, worst) = dex(&m, &fx, "max_T_16_hsml_fac_0p5");
-        assert!(worst < 1e-5, "narrow cells: worst {worst} dex");
+        for (hsml_fac, half, key) in [(0.5, 50.0, "max_T_16_hsml_fac_0p5"), (20.0, 0.5, "max_T_16_width_1_hsml_fac_20")] {
+            r.half_extent_kpc = half;
+            let m = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac, ..Default::default() }).unwrap();
+            let (_, _, worst) = dex(&m, &fx, key);
+            assert!(worst < 1e-5, "{key}: worst {worst} dex");
+        }
         // above 4096 cells the work is split and merged: one accumulator and many give the same map
         let mut big = slab(32, 20, 50.0, 40.0, |_| 1.0);
         for (i, t) in big.temp_k.iter_mut().enumerate() {
