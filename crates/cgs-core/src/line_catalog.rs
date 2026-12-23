@@ -3,14 +3,16 @@
 //! Trident 1.4.2 and temet 0.9.3 share 68 lines and differ on 32 of them (f by more than 5%
 //! or gamma by more than 20%), so neither is adopted. Every wavelength, oscillator strength, damping
 //! constant and lower-level energy here is copied from one row of a published table, named
-//! per line in [`LineSpec::source`] and [`LineSpec::source_ref`]:
+//! per line in [`LineSpec::source`] and [`LineSpec::source_ref`] (a multiplet mean takes the
+//! Gamma its components share, and three O I blends the A of their multiplet):
 //!
 //! 1. Morton (2003, ApJS 149, 205), Table 2, for lines longward of the Lyman limit. It is
 //!    the critical compilation the quasar absorption-line literature uses, and it lists the
 //!    total damping constant of the upper level. Single-isotope sections are skipped, except
 //!    Ar I, which Morton gives only for 40Ar. A Gamma below the line's own A is not used.
 //! 2. Verner, Verner & Ferland (1996, ADNDT 64, 1), Table 1, for everything else it lists
-//!    (the EUV and X-ray lines Morton does not cover).
+//!    (the EUV and X-ray lines Morton does not cover, and Ca II: the machine-readable
+//!    Table 2 has no calcium section).
 //! 3. NIST Atomic Spectra Database 5.12 for lines in neither table (H I Lyman 32 to 40,
 //!    O I 922.008) and for Fe XVII 15.015, where the engine already prefers NIST's
 //!    evaluated f = 2.31 to Verner's theoretical 2.95 (`docs/VALIDATION_THOR_SALSA.md`).
