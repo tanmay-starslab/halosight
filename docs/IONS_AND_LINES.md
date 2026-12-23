@@ -54,11 +54,11 @@ grid script, `::test_the_document_states_the_fg20_rates`), and on the b = 150 kp
 (log N(H I) below 17) the FG20 table gives 0.13 dex less H I than Trident's HM2012 table on the
 same cells (section 7).
 
-**What the choice changes.** On the validation rays (measured, section 7) the 35 metal columns
-of the 16 engine ions differ from `c17-fg11` by a median of 0.04 dex and at most 0.19 dex (O I at
-150 kpc). More dilute gas moves more: one run of the IGM preset, recorded in pull request #3282
-and not pinned by a test, lost 0.9 dex of C III. Pre-computed hosted products made with
-c17.03 / FG11 keep that label until they are regenerated.
+**What the choice changes.** On the validation rays (measured, section 7) the 35 metal columns of
+the 16 engine ions with log N above 11 differ from `c17-fg11` by a median of 0.04 dex and at most
+0.19 dex (O I at 150 kpc). More dilute gas moves more: one run of the IGM preset, recorded in pull
+request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed hosted products made
+with c17.03 / FG11 keep that label until they are regenerated.
 
 ## 3. Self-shielding
 
@@ -99,7 +99,8 @@ ship before included (`stage_table.rs::the_table_reproduces_direct_single_model_
 for the 16 ions `ionization.rs::test_cloudy23_fg20_matches_direct_cloudy_c2301_runs`). Stage
 fractions sum to one outside the molecular corner
 (`stage_table.rs::stage_fractions_sum_to_one_outside_the_molecular_corner`). CLOUDY's ion
-trimming is switched off (`set trim -20`), and the result equals a `trim -30` run
+trimming is switched off (`set trim -20`); four nodes that trimming used to change are pinned
+to direct runs, which gave the same digits with `set trim -30`
 (`ionization.rs::test_cloudy23_fg20_shipped_table_is_trim_20_converged`).
 
 **Between the nodes** (measured: `validate_ions_lines.py --cloudy-midpoints`). 24 direct CLOUDY
@@ -230,17 +231,22 @@ cell's Z, its line list, its SpectrumGenerator). Differences are physical and ar
 asserted. Over the 53 metal comparisons with log N above 11: median |difference| 0.15 dex,
 largest 0.67 dex, 46 of 53 within 0.3 dex.
 
-- Collisionally ionized high ions agree to hundredths of a dex: Mg X -0.02, -0.02, -0.03;
+- O IV, O VI and Mg X agree to hundredths of a dex: Mg X -0.02, -0.02, -0.03;
   O IV 0.00, -0.01, -0.03; O VI +0.04, +0.01, +0.02 (b = 20, 100, 150 kpc).
-- Offsets that do not depend on the ray follow the abundances. Sulfur is 0.18 to 0.21 dex
+- The script splits each metal offset in two (`dlogN_abundance` in the JSON): what the different
+  abundances alone do to the column at HaloSight's ion fractions, and the rest, which is
+  ionization.
+- Offsets that are nearly the same on all three rays are mostly abundance. Sulfur is 0.18 to 0.21 dex
   lower in S VI, of which 0.145 dex is the solar ratio (Trident S/H = 1.84e-5, GASS10
-  1.32e-5). N V is 0.36 to 0.38 dex lower and Ne VII and Ne VIII 0.13 to 0.16 dex higher:
-  HaloSight uses the cell's own N/H and Ne/H, Trident a solar ratio (N/H = 8.51e-5 against
-  GASS10 6.76e-5) times Z.
-- Offsets that depend on the ray follow the ionization model: Si III -0.67, N II -0.58 and
-  C III -0.42 dex on the b = 20 kpc ray through log N_H = 21 gas, O I +0.48 dex at 100 kpc.
+  1.32e-5). N V is 0.36 to 0.38 dex lower, of which 0.31 dex is abundance, and Ne VII and
+  Ne VIII 0.13 to 0.16 dex higher, where abundance alone gives 0.17 to 0.18 dex: HaloSight uses
+  the cell's own N/H and Ne/H, Trident a solar ratio (N/H = 8.51e-5 against GASS10 6.76e-5)
+  times Z.
+- Offsets that change from ray to ray carry an ionization part as well. On the b = 20 kpc ray
+  through log N_H = 21 gas: Si III -0.67, N II -0.58 and C III -0.42 dex, of which ionization
+  is -0.57, -0.28 and -0.24 dex. O I is +0.48 dex at 100 kpc, of which ionization is +0.44 dex.
   These are low and intermediate ions in partly shielded gas, where the background (FG20
-  against HM2012) and the shielding recipe differ most.
+  against HM2012) and the shielding recipe differ.
 - H I, table against table: log N = 20.86, 17.25, 15.71 from the FG20 table and 20.65, 16.90,
   15.84 from Trident's. The default (snapshot neutral fraction) gives 20.93, 18.10, 16.09.
 - Two differences in equivalent width come from atomic data, not from the column. Ne VII 465 is

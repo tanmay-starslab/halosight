@@ -132,6 +132,32 @@ def test_small_helpers():
     assert z[0] == 0.0 and z[1] == pytest.approx(300.0 / vil.C_KMS, rel=1e-3) and z[2] < 0
 
 
+def test_tracked_ratios_use_the_cells_own_hydrogen_and_the_right_metal_column(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    # GFM_Metals: H, He, C, N, O, Ne, Mg, Si, Fe, other. Every metal differs, and so does X_H.
+    metals = np.array([[0.70, 0.27, 1e-3, 2e-3, 3e-3, 4e-3, 5e-3, 6e-3, 7e-3, 0.0],
+                       [0.50, 0.40, 0.0, 2e-3, 3e-3, 4e-3, 5e-3, 6e-3, 7e-3, 0.0]])
+    with h5py.File(tmp_path / "s.hdf5", "w") as f:
+        f["PartType0/GFM_Metals"] = metals
+    masses = {"C": 12.0, "N": 14.0, "O": 16.0, "Ne": 20.0, "Mg": 24.0, "Si": 28.0, "Fe": 56.0}
+    got = vil.tracked_number_ratios(tmp_path / "s.hdf5", np.array([1, 0, 1]), masses)
+    for k, el in enumerate(masses):
+        for cell, x_h, want in ((0, 0.50, 1e-3 * (k + 1)), (1, 0.70, 1e-3 * (k + 1))):
+            if el == "C" and cell == 0:
+                assert np.isnan(got[el][cell])  # no carbon recorded: the solar ratio is used instead
+            else:
+                assert got[el][cell] == pytest.approx(want / x_h * 1.00794 / masses[el], rel=1e-12)
+        assert got[el][2] == pytest.approx(got[el][0], nan_ok=True)
+
+
+def test_abundance_offset_weights_cells_by_the_column():
+    # Twice the reference ratio everywhere is log10(2), whatever the columns.
+    ref = np.array([1e-4, 3e-4])
+    assert vil.abundance_offset(np.array([1.0, 5.0]), 2 * ref, ref) == pytest.approx(math.log10(2.0))
+    # Columns 3 and 1 with ratios 1 and 1/2 of the reference: 4 against 3 + 2.
+    assert vil.abundance_offset(np.array([3.0, 1.0]), ref * [1.0, 0.5], ref) == pytest.approx(math.log10(4 / 5))
+
+
 def rounded(obj):
     """The object with every float at 9 significant digits (numpy versions differ in the last bits)."""
     return json.loads(json.dumps(obj), parse_float=lambda t: float(f"{float(t):.9g}"))
@@ -213,11 +239,18 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         v = sorted(abs(x) for line in lines for x in offsets(line))
         return f"{v[0]:.2f} to {v[-1]:.2f} dex"
 
+    def parts(line):
+        return [r[line]["dlogN_abundance"] for r in rows]
+
+    def ionization(row):
+        return row["dlogN"] - row["dlogN_abundance"]
+
     def three(key):
         return ", ".join(f"{ray[key]:.2f}" for ray in rays)
 
     hi = [abs(ray["logN_hi_halosight_snapshot"] - ray["logN_hi_halosight_table"]) for ray in rays]
     ne7 = [r["NeVII_465"]["ew_mA_halosight"] / r["NeVII_465"]["ew_mA_trident_hm2012"] for r in rows]
+    neon = parts("NeVII_465") + parts("NeVIII_770")
     near, lyb, n7 = rows[0], rows[0]["HI_1025"], rows[0]["NeVII_465"]
     arm_b = sorted(r["ew_mA_halosight"] for ray in rays for r in ray["rows"] if vil.tests_synthesis(r))
     solar = rep["provenance"]["trident_solar_abundance"]
@@ -235,6 +268,11 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         f"Ne VII and Ne VIII {low_high(['NeVII_465', 'NeVIII_770'])} higher",
         f"Si III {near['SiIII_1206']['dlogN']:.2f}, N II {near['NII_1083']['dlogN']:.2f} and "
         f"C III {near['CIII_977']['dlogN']:.2f} dex", f"O I {rows[1]['OI_1302']['dlogN']:+.2f} dex at 100 kpc",
+        f"of which {-np.mean(parts('NV_1238')):.2f} dex is abundance",
+        f"abundance alone gives {min(neon):.2f} to {max(neon):.2f} dex",
+        "of which ionization is {:+.2f}, {:+.2f} and {:+.2f} dex".format(
+            *(ionization(near[i]) for i in ("SiIII_1206", "NII_1083", "CIII_977"))),
+        f"of which ionization is {ionization(rows[1]['OI_1302']):+.2f} dex",
         f"log N = {three('logN_hi_halosight_table')} from the FG20 table and {three('logN_hi_trident_hm2012')}",
         f"neutral fraction) gives {three('logN_hi_halosight_snapshot')}",
         f"differ by {hi[0]:.2f}, {hi[1]:.2f} and {hi[2]:.2f} dex in log N(H I)",
@@ -249,7 +287,7 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         f"{lyb['gamma'] / 1e8:.3f}e8", f"{lyb['gamma_trident'] / 1e7:.2f}e7",
         f"Over {s['arm_b_comparisons']} comparisons, from {arm_b[0]:.1f} mA (S II 1259) to {arm_b[-1]:.0f} mA "
         "(damped Ly-beta, inside the window)",
-        f"the {s['c17_comparisons']} metal columns",
+        f"the {s['c17_comparisons']} metal columns of the 16 engine ions with log N above 11",
         f"median of {s['c17_median_abs_dlogN']:.2f} dex and at most {s['c17_max_abs_dlogN']:.2f} dex (O I at 150 kpc)",
     ):
         assert quoted in doc, quoted

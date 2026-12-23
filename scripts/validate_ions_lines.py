@@ -269,6 +269,12 @@ def halosight_densities(spec, line, cells, engine, table, ratios, redshift):
         "table file, cell element fraction"
 
 
+def abundance_offset(column, own, reference) -> float:
+    """Part of a column offset [dex] that is abundance: the same ion fractions with the
+    per-cell n_X / n_H changed from `reference` to `own`."""
+    return math.log10(float(np.sum(column)) / float(np.sum(column * reference / own)))
+
+
 def write_light_ray(path: Path, cells: dict, redshift: float, ion_fields: dict | None = None):
     """Write the cells as a Trident LightRay dataset and load it with yt."""
     import trident
@@ -396,6 +402,12 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
         n_tri = float((ad["gas", field] * ad["gas", "dl"]).sum().to("cm**-2"))
         r["logN_trident_hm2012"] = log10(n_tri)
         r["dlogN"] = r["logN_halosight"] - r["logN_trident_hm2012"]
+        if r["element"] != "H":
+            el, column = r["element"], own[field] * cells["dl_cm"]
+            ours = ratios[el] if el in ratios else 10.0 ** LOG_ABUND_NO_ENGINE_ION[el] * cells["z"]
+            theirs = float(trident.ion_balance.solar_abundance[el]) * cells["z"]
+            on = column > 0
+            r["dlogN_abundance"] = abundance_offset(column[on], ours[on], theirs[on])
         a = trident_ew_ma(ray_a, r["element"], r["stage"], r["lambda_a"], "lines.txt")
         if a:
             r.update(ew_mA_trident_hm2012=a["ew_mA"], f_trident=a["f"],
