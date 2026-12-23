@@ -283,3 +283,12 @@ def test_run_colossus_real_upstream_when_installed() -> None:
     assert len(res["concentration_curve"]) == 32
     assert len(res["profile_curve"]) == 32
     assert 0.5 < res["summary"]["r_sp_over_r200m"] < 2.0
+
+
+def test_real_colossus_values_of_the_default_run() -> None:
+    """The lab's plain Run gives these numbers (colossus 1.4.0, the managed cgm env)."""
+    pytest.importorskip("colossus")
+    s = _load_worker().run_colossus({'cosmology_name': 'planck18', 'omega_m': 0.3153, 'omega_b': 0.0493, 'h': 0.6736, 'sigma8': 0.8111, 'n_s': 0.9649, 'redshift': 0, 'log10_halo_mass': 14, 'gamma_accretion': 2, 'mdef': '200m', 'hmf_model': 'tinker08', 'conc_model': 'diemer19', 'include_bao': True, 'grid_points': 72})["summary"]
+    assert s["target_c200c"] == pytest.approx(4.63267, rel=1e-3)
+    assert s["target_nu"] == pytest.approx(1.80735, rel=1e-3)
+    assert s["target_r_sp_kpc_h"] == pytest.approx(1028.559, rel=1e-3)

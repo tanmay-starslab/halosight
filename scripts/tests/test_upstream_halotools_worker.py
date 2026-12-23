@@ -310,3 +310,13 @@ def test_real_halomod_large_scale_power_is_bias_squared_times_linear() -> None:
     for p in res["power_spectrum"]:
         if p["k_h_mpc"] < 0.01:
             assert abs(p["p_gg"] / (b2 * p["p_lin"]) - 1.0) < 0.05, p
+
+
+def test_real_halomod_values_of_the_default_run() -> None:
+    """The lab's plain Run gives these numbers (halomod 2.2.3, the managed dyn env)."""
+    pytest.importorskip("halomod")
+    res = _load_worker().run_halotools({"preset": "sdss_mr21", "log_m_min": 12.78, "sigma_log_m": 0.68, "log_m0": 12.71, "log_m1": 13.76, "alpha": 1.15, "modulate_with_cen": True, "redshift": 0.1, "pi_max_mpc_h": 60, "sat_conc_ratio": 1, "halo_model": "tinker10", "omega_m": 0.3111, "omega_b": 0.0493, "h": 0.6766, "sigma_8": 0.8102, "n_s": 0.9665, "uploaded_rows": []})
+    assert res["summary"]["b_gal"] == pytest.approx(1.33119, rel=1e-3)
+    assert res["summary"]["n_gal_h3_mpc3"] == pytest.approx(1.69907e-3, rel=1e-3)
+    assert res["power_spectrum"][0]["p_gg"] == pytest.approx(6116.73, rel=1e-3)
+    assert res["projected_corr"][0]["wp_tot"] == pytest.approx(795.138, rel=1e-3)

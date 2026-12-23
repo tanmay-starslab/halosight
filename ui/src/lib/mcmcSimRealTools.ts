@@ -788,15 +788,17 @@ export class McmcSimRealToolsBar {
     this.abortController = null;
   }
 
-  public setAnalyticalPreviewMode(): void {
+  /** A plain Run replaced the Run Upstream result: the badge goes back to what that Run used. */
+  public clearUpstreamResult(): void {
     if (this.disposed) return;
     this.upstreamGeneration += 1;
     this.upstreamAbortController?.abort();
     this.upstreamAbortController = null;
     this.runUpstreamBtn.disabled = false;
-    if (this.engineMode !== 'analytical_preview' || this.lastUpstream !== null) {
+    const mode: EngineProvenanceMode = this.ranWith ? 'upstream' : 'analytical_preview';
+    if (this.engineMode !== mode || this.lastUpstream !== null) {
       this.lastUpstream = null;
-      this.engineMode = 'analytical_preview';
+      this.engineMode = mode;
       this.renderState();
     }
   }

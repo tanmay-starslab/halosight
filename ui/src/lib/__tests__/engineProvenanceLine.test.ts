@@ -99,6 +99,8 @@ describe('engine provenance line', () => {
       assert.equal(badge(), 'Upstream (statmorph 0.7.3)');
       assert.equal(bar.getEngineMode(), 'upstream');
       assert.equal(labels.at(-1), 'Upstream (statmorph 0.7.3)');
+      bar.clearUpstreamResult();
+      assert.equal(badge(), 'Upstream (statmorph 0.7.3)', 'the plain Run used upstream, so the badge stays');
       await w.fetch('/api/toolkits/swift/run');
       assert.equal(badge(), 'Upstream (statmorph 0.7.3)', "another lab's run is not this bar's");
       next = pre('galfit', null);

@@ -76,3 +76,12 @@ def test_emcee_repeats_for_a_seed_and_follows_the_chain_controls() -> None:
     assert worker.run_upstream_sampler(base)["n_samples"] == 12 * 280  # 400 steps kept, 30 percent burned
     assert worker.run_upstream_sampler({**base, "burn_in_frac": 0.6})["n_samples"] == 12 * 160
     assert worker.run_upstream_sampler({**base, "burn_in_frac": "x"})["ok"] is False
+
+
+def test_emcee_values_of_the_default_radial_velocity_run() -> None:
+    """Seeded chain with the lab's default controls (emcee 3.1.6, the managed cgm env)."""
+    pytest.importorskip("emcee")
+    body = {**_body("exoplanet_rv", "emcee"), "n_walkers": 24, "n_steps": 360, "seed": 42, "burn_in_frac": 0.3, "stretch_a": 2.0}
+    res = worker.run_upstream_sampler(body)
+    assert [p["median"] for p in res["parameters"]] == pytest.approx([55.1598, 4.27276, 1.28637], rel=0.02)
+    assert res["acceptance_fraction"] == pytest.approx(0.652, abs=0.03)

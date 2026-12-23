@@ -157,6 +157,12 @@ function plainReason(reason: string): string {
     .trim();
 }
 
+/** "sep 1.4.1"; for two packages the version text already names both ("yt 4.4.4, trident 1.4.2"). */
+function packageText(name: string, version: string | null): string {
+  const ver = typeof version === 'string' ? sanitizeField(version) : '';
+  return name.includes('+') && ver.includes(' ') ? ver : `${name} ${ver}`.trim();
+}
+
 /** The sentence for a record. Never says upstream for a preview. */
 export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
   if (!isRecord(rec)) {
@@ -166,11 +172,7 @@ export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
   if (rec.kind === 'upstream') {
     const pkg = typeof rec.package === 'string' ? sanitizeField(rec.package) : '';
     const fallbackPkg = safeToolkit ? sanitizeField(getToolkitById(safeToolkit)?.upstreamPackage ?? '') : '';
-    const name = pkg || fallbackPkg || safeToolkit || 'unknown package';
-    const verText = typeof rec.version === 'string' ? sanitizeField(rec.version) : '';
-    const ver = verText ? ` ${verText}` : '';
-    // Two packages: the version text already names both ("yt 4.4.4, trident 1.4.2").
-    const named = name.includes('+') && verText.includes(' ') ? verText : `${name}${ver}`;
+    const named = packageText(pkg || fallbackPkg || safeToolkit || 'unknown package', rec.version);
     const note = typeof rec.note === 'string' ? plainReason(rec.note) : '';
     return `Ran ${named}, upstream code, ${seconds(rec.run_ms)}${note ? `. ${note}` : ''}`;
   }
@@ -245,7 +247,7 @@ export function onEngineRun(toolkit: string, fn: (rec: EngineProvenanceRecord) =
 
 /** "Upstream (sep 1.4.1)" for the package that ran, null for a preview. */
 export function ranLabel(rec: EngineProvenanceRecord): string | null {
-  return rec.kind === 'upstream' ? `Upstream (${[rec.package, rec.version].filter(Boolean).join(' ')})` : null;
+  return rec.kind === 'upstream' ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
 }
 
 /** Show the line in `host` (replacing an earlier one). Preview with a missing env gets an install button. */
