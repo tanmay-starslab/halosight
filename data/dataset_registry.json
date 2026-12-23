@@ -389,7 +389,7 @@
     "kernel": "cubic_spline",
     "radius": "stored",
     "neighbour_number": 32.0,
-    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours, not checked against the raw file"
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
    }
   },
   {
@@ -464,7 +464,7 @@
     "kernel": "cubic_spline",
     "radius": "stored",
     "neighbour_number": 32.0,
-    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours, not checked against the raw file"
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
    }
   },
   {
@@ -540,7 +540,7 @@
     "code": "GADGET-4 SPH",
     "kernel": "cubic_spline",
     "radius": "stored",
-    "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel, not checked against the run's Config"
+    "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel and reproduces the stored densities to 0.26 percent (median)"
    }
   },
   {
@@ -2241,7 +2241,7 @@
     "kernel": "cubic_spline",
     "radius": "from_volume",
     "neighbour_number": 64.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
    }
   },
   {
@@ -2274,7 +2274,7 @@
     "kernel": "cubic_spline",
     "radius": "from_volume",
     "neighbour_number": 64.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
    }
   },
   {
@@ -2359,7 +2359,7 @@
     "kernel": "cubic_spline",
     "radius": "from_volume",
     "neighbour_number": 64.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
    }
   },
   {
@@ -2390,8 +2390,9 @@
    "gas_kernel": {
     "code": "MP-Gadget SPH",
     "kernel": "quintic_spline",
-    "radius": "unknown",
-    "source": "the bundle stores only a volume-equivalent radius and the ASTRID paper (Bird et al. 2022, arXiv:2111.01160) gives the quintic spline kernel but no neighbour number"
+    "radius": "from_volume",
+    "neighbour_number": 113.1,
+    "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
    }
   },
   {
@@ -2421,9 +2422,10 @@
    ],
    "gas_kernel": {
     "code": "SWIFT SPHENIX SPH",
-    "kernel": "quartic_spline",
-    "radius": "unknown",
-    "source": "the bundle stores only a volume-equivalent radius and the resolution parameter eta of these runs is not recorded with it"
+    "kernel": "wendland_c2",
+    "radius": "from_volume",
+    "neighbour_number": 57.27,
+    "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.08 percent (median)"
    }
   },
   {
@@ -2456,7 +2458,7 @@
     "kernel": "wendland_c4",
     "radius": "from_volume",
     "neighbour_number": 120.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324), not measured on a raw snapshot"
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324); it reproduces the stored densities of hosted objects to 0.18 percent (median)"
    }
   },
   {
@@ -3799,7 +3801,7 @@
     "kernel": "cubic_spline",
     "radius": "from_volume",
     "neighbour_number": 64.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
    }
   },
   {

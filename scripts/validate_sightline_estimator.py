@@ -11,6 +11,7 @@ Every number comes from a running cgs-server and from an independent numpy sum o
   yt       rays through public yt sample snapshots against yt's SPH ray, particle by particle
   map      a small map pixel against the ray through its centre
   mesh     moving-mesh and grid snapshots: this server against a server built before the change
+  density  which kernel and neighbour number reproduce the stored densities, by object id or snapshot file
   radius   (4 pi / 3) H^3 rho / m in raw GIZMO snapshots, the relation behind `from_volume`
 
 Equivalent widths cover -600 to 600 km/s. H I through a disc patch absorbs all of that window, so its width there
@@ -435,9 +436,72 @@ def radius(a):
     return out
 
 
+def density(a):
+    """The kernel behind the data, measured: rho_i = sum_j m_j W(r_ij, H_i) (SPH) or m_i sum_j W(r_ij, H_i) (MFM).
+    Only the right kernel with the right H gives the stored density of every particle."""
+    from scipy.spatial import cKDTree
+
+    def p(q, edge, n):
+        return np.clip(edge - q, 0, None) ** n
+
+    pi = np.pi
+    kernels = {
+        "cubic_spline": lambda q: 16 / pi * (p(q, 1, 3) - 4 * p(q, 0.5, 3)),
+        "quartic_spline": lambda q: 15625 / (512 * pi) * (p(q, 1, 4) - 5 * p(q, 0.6, 4) + 10 * p(q, 0.2, 4)),
+        "quintic_spline": lambda q: 2187 / (40 * pi) * (p(q, 1, 5) - 6 * p(q, 2 / 3, 5) + 15 * p(q, 1 / 3, 5)),
+        "wendland_c2": lambda q: 21 / (2 * pi) * p(q, 1, 4) * (1 + 4 * q),
+        "wendland_c4": lambda q: 495 / (32 * pi) * p(q, 1, 6) * (1 + 6 * q + 35 / 3 * q**2),
+        "wendland_c6": lambda q: 1365 / (64 * pi) * p(q, 1, 8) * (1 + 8 * q + 25 * q**2 + 32 * q**3),
+    }
+    repo = Path(__file__).resolve().parents[1]
+    records = {(d["scale"], d["suite"]): d.get("gas_kernel") for d in json.loads((repo / "data/dataset_registry.json").read_text())["datasets"]}
+    catalog = {o["id"]: o for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text())}
+    head = struct.Struct("<4sIQddddddII")
+    out = {}
+    for name in a.paths:
+        if name in catalog:
+            o = catalog[name]
+            raw = urllib.request.urlopen(o["baseUrl"].rstrip("/") + "/gas.cgs1", timeout=600).read()
+            n, flags = head.unpack_from(raw)[2], head.unpack_from(raw)[-1]
+            c = np.frombuffer(raw, "<f4", 12 * n, head.size).reshape(12, n).astype(float)
+            n_opt = 3 * (flags & 1) + (flags >> 1 & 1) + (flags >> 2 & 1) + (flags >> 3 & 1)
+            x_h = np.frombuffer(raw, "<f4", n, head.size + 4 * n * (12 + n_opt + 7)).astype(float) if flags >> 7 & 1 else 0.76
+            pos, nh, size, mass, rec = c[:3].T, c[6], c[9], c[10], records[(o["scale"], o["suite"])]
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import hdf5_mmap_bridge as bridge
+
+            meta, arr, *_ = bridge.load_parttype0_multifile(name)
+            pos = np.stack([arr[k] for k in ("x_kpc", "y_kpc", "z_kpc")], 1).astype(float)
+            nh, size, mass = (arr[k].astype(float) for k in ("nh_cm3", "hsml_kpc", "mass_msun"))
+            x_h, rec = arr.get("elem_h_frac", 0.76), meta["gas_kernel"]
+        rho = nh * M_P / x_h * KPC**3 / MSUN
+        stored = rec["radius"] == "stored"
+        tree, r = cKDTree(pos), np.linalg.norm(pos - np.median(pos, 0), axis=1)
+        fits = []
+        for n_ngb in [None] if stored else sorted({32.0, 48.0, 57.27, 64.0, 90.0, 113.1, 120.0, 150.0, rec["neighbour_number"]}):
+            h = size if stored else 0.5 * size * n_ngb ** (1 / 3)
+            # Particles whose whole kernel lies inside the data.
+            ok = np.flatnonzero((r < np.percentile(r, 60)) & (pos - pos.min(0) > h[:, None]).all(1) & (pos.max(0) - pos > h[:, None]).all(1))
+            use = np.random.default_rng(2).choice(ok, min(500, len(ok)), replace=False)
+            near = tree.query_ball_point(pos[use], h[use])
+            for kernel, w in kernels.items():
+                ww = [w(np.linalg.norm(pos[b] - pos[i], axis=1) / h[i]) / h[i] ** 3 for i, b in zip(use, near)]
+                for form, est in (("SPH", [(mass[b] * k).sum() for b, k in zip(near, ww)]), ("MFM", [mass[i] * k.sum() for i, k in zip(use, ww)])):
+                    q = np.array(est) / rho[use]
+                    mid = float(np.median(q))  # a constant offset is a hydrogen-fraction convention, not a kernel
+                    fits.append({"kernel": kernel, "neighbour_number": n_ngb, "form": form, "median_ratio": round(mid, 5),
+                                 "scatter": round(float(np.median(np.abs(q / mid - 1))), 5), "median_abs_dev": round(float(np.median(np.abs(q - 1))), 5)})
+        fits.sort(key=lambda f: f["scatter"] if stored else f["median_abs_dev"])
+        same = [f for f in fits if f["kernel"] == rec["kernel"] and f["neighbour_number"] in (None, rec.get("neighbour_number"))]
+        out[name if name in catalog else Path(name).name] = {"particles": len(pos), "record": rec, "best": fits[:3], "recorded_kernel": same[0]}
+        print(name, "best", fits[0], "recorded", same[0], flush=True)
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["hosted", "volume", "sizes", "yt", "map", "mesh", "radius"])
+    p.add_argument("what", choices=["hosted", "volume", "sizes", "yt", "map", "mesh", "density", "radius"])
     p.add_argument("paths", nargs="*", help="(sizes takes none) bundle folders (hosted), catalogue ids (volume) or snapshot files")
     p.add_argument("--server", default="http://127.0.0.1:8811")
     p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh)")
@@ -446,7 +510,7 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     a.bundles = a.snapshots = a.paths
-    run = {"hosted": hosted, "volume": volume, "sizes": sizes, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
+    run = {"hosted": hosted, "volume": volume, "sizes": sizes, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "density": density, "radius": radius}[a.what]
     Path(a.out).write_text(json.dumps(run(a), indent=1) + "\n")
 
 

@@ -7421,6 +7421,9 @@ with h5py.File(path, "w") as f:
                 assert_eq!(status, StatusCode::OK, "{uri}: {text}");
                 let json: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(json["estimator"]["id"], want, "{uri} asked {asked:?}");
+                if !uri.contains("survey") {
+                    assert_eq!(json["provenance"]["column_estimator"], want, "{uri} asked {asked:?}");
+                }
             }
             for (app, why) in [(&unknown, "no neighbour number published"), (&cells, "no smoothing kernel is recorded")] {
                 let mut body = body.clone();
@@ -7437,6 +7440,12 @@ with h5py.File(path, "w") as f:
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             assert!(text.contains("auto, kernel or nearest_cell"), "{uri}: {text}");
         }
+        // Casts through the catalogue object's own snapshot, which records no kernel.
+        let (status, text) = post(cells, "/api/spectrum", serde_json::json!({ "ray": ray })).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["estimator"]["id"], "nearest_cell");
+        assert_eq!(json["provenance"]["column_estimator"], "nearest_cell");
         let csv = post(particles.clone(), "/api/survey/absorber-catalog?format=csv", serde_json::json!({"num_rays": 16})).await.1;
         let mut lines = csv.lines();
         assert!(lines.next().unwrap().ends_with(",estimator"));
@@ -7468,7 +7477,8 @@ with h5py.File(path, "w") as f:
         assert_eq!(seen["CGM FIRE-2"], from_volume(32.0, SmoothingKernel::CubicSpline));
         assert_eq!(seen["CGM SIMBA-100"], from_volume(64.0, SmoothingKernel::CubicSpline));
         assert_eq!(seen["CGM CAMELS-CROCODILE"], from_volume(120.0, SmoothingKernel::WendlandC4));
-        assert_eq!(seen["CGM CAMELS-Astrid"].unwrap().0, KernelRadius::Unknown);
+        assert_eq!(seen["CGM CAMELS-Astrid"], from_volume(113.1, SmoothingKernel::QuinticSpline));
+        assert_eq!(seen["CGM CAMELS-Swift-EAGLE"], from_volume(57.27, SmoothingKernel::WendlandC2));
         for cells in ["CGM TNG50-1", "CGM Auriga", "CGM Illustris-1", "ICM TNG-Cluster", "CGM DREAMS-CDM_SB5", "CGM CAMELS-IllustrisTNG", "ISM TIGRESS-R8", "ISM SILCC"] {
             assert_eq!(seen[cells], None, "{cells}");
         }
