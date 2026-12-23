@@ -239,7 +239,22 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 619,251 cells in a 200 kpc view and depth, 256 pixels, HaloSight minus temet in dex
 (`benchmarks/results/maps_vs_temet_tng50_488530.json`, pinned by `scripts/tests/test_validate_maps_vs_temet.py`):
 
-@@TABLE@@
+| Map | median abs | 95 percent | 99 percent | worst pixel | total ratio |
+|---|---|---|---|---|---|
+| column, same support | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
+| column, both with the temet preset | 0.0010 | 0.0075 | 0.027 | 0.091 | 1.000001 |
+| column, each tool at its default | 0.010 | 0.032 | 0.043 | 0.133 | 0.997967 |
+| `sigma_gas` | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
+| mass-weighted T, same support | 0.0009 | 0.012 | 0.032 | 0.104 |  |
+| `histo` N_H and T, with a depth | 0 | 0 | 0 | 0 | 1.000000 |
+| `histo_maxip` and `histo_minip` T | 0 | 0 | 0 | 0 |  |
+| `maxip_temet` T | 0 | 0 | 0 | 0 |  |
+| `minip_temet` T | 0 | 0 | 0 | 1.713 |  |
+| `maxip` T against temet's maximum | 0.151 | 0.365 | 0.481 | 0.901 |  |
+| `minip` T against temet's minimum | 1.437 | 2.265 | 2.615 | 3.578 |  |
+
+`minip_temet` differs in 3 of 65,536 pixels, where the score comes from the outermost edge of a kernel and temet's float32
+decides differently; everywhere else both temet rules agree to rounding.
 
 HaloSight samples the kernel projected along the line of sight, temet the unprojected spline at the projected radius;
 that is what is left in the first rows. `crates/cgs-core/src/maps.rs` (`temet_parity_tests`) pins the same comparison on a
@@ -247,7 +262,16 @@ that is what is left in the first rows. `crates/cgs-core/src/maps.rs` (`temet_pa
 
 Cell sets on TNG50-4 snapshot 91 with its group catalogue (`benchmarks/results/maps_cell_sets_tng50_4.json`):
 
-@@SETS@@
+| Set | Cells, catalogue | Cells, mapped | Map mass / catalogue mass | median abs against temet [dex] | 95 percent |
+|---|---|---|---|---|---|
+| FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 |
+| Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 |
+| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 |
+| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 |
+| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 |
+| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 |
+
+The largest differences there sit at the rim of a halo, where the edge of one kernel is all there is.
 
 ## Wide cells
 

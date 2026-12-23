@@ -67,8 +67,24 @@ def test_committed_results_pin_the_agreement_with_temet():
         assert (row["only_halosight"], row["only_temet"]) == (0, 0), name
         assert row["abs_max"] < 1e-5, name
     assert abs(c["histo N_H, depth cut"]["total_ratio"] - 1) < 1e-6
+    # temet's own maximum and minimum rule is reproduced; a kernel edge can flip a pixel in float32
+    for name in ("maximum T, temet rule", "minimum T, temet rule"):
+        assert c[name]["abs_p99"] < 1e-6 and c[name]["over_1e_4"] <= 5, name
     # maximum and minimum are a different definition in temet; the difference is recorded, not hidden
     assert c["maximum T"]["abs_median"] > 0.1 and c["minimum T"]["abs_median"] > 1.0
+
+
+def test_committed_cell_sets_hold_the_catalogues_cells_and_mass():
+    c = cases("maps_cell_sets_tng50_4.json")
+    assert sorted(row["label"] for row in c.values()) == [
+        "FoF halo 104", "FoF halo 2", "FoF halo 2", "Subhalo 2585", "Subhalo 504", "Subhalo 505",
+    ]  # fmt: skip
+    for name, row in c.items():
+        assert row["cells_mapped"] == row["cells_catalogue"], name
+        assert abs(row["mass_over_file"] - 1) < 1e-5 and abs(row["mass_over_catalogue"] - 1) < 1e-3, name
+        # the largest differences sit where a halo ends and only the rim of one kernel is left
+        assert row["sphMap"]["abs_median"] < 0.002 and row["sphMap"]["abs_p95"] < 0.01, name
+        assert row["sphMap"]["only_temet"] == 0, name
 
 
 def test_committed_baseline_records_the_defects_on_main():

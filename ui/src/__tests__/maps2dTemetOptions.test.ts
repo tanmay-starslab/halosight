@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
-import { FitsWorkspace } from '../components/FitsWorkspace';
+import { computeFitsCanvasHudLayout, FitsWorkspace } from '../components/FitsWorkspace';
 import {
   applyMapOptions,
   DEFAULT_MAPS2D_PREFS,
@@ -100,6 +100,14 @@ describe('2D maps temet options: request body', () => {
   it('a hosted object never gets a halo cell set, whatever local file the server holds', () => {
     assert.deepEqual(hostedMapLimits(withSets).cellSets, []);
     assert.equal('cell_set' in applyMapOptions(body(), P({ cellSet: 'subhalo' }), hostedMapLimits(withSets)), false);
+  });
+
+  it('the badge has room for the longest provenance line at laptop size', () => {
+    const longest = 'Live Backend Projection   temet smoothing   Subhalo 123456, partly loaded';
+    // the canvas at 1024 by 768, and 6 px per character of the 10 px monospace badge
+    const { provenanceRect, mapRect } = computeFitsCanvasHudLayout(540, 547, 1);
+    assert.ok(provenanceRect.w >= longest.length * 5.8 + 12, `${provenanceRect.w}`);
+    assert.ok(provenanceRect.w <= mapRect.w);
   });
 
   it('the badge names the smoothing and the cell set only when they are not the defaults', () => {

@@ -7032,6 +7032,18 @@ mod temet_parity_tests {
         let m = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 0.5, ..Default::default() }).unwrap();
         let (_, _, worst) = dex(&m, &fx, "max_T_16_hsml_fac_0p5");
         assert!(worst < 1e-5, "narrow cells: worst {worst} dex");
+        // above 4096 cells the work is split and merged: one accumulator and many give the same map
+        let mut big = slab(32, 20, 50.0, 40.0, |_| 1.0);
+        for i in 0..big.len() {
+            big.temp_k[i] = 1.0e4 * (1.0 + (i * 7919 % 1009) as f32);
+        }
+        for method in [MapMethod::TemetMaxIp, MapMethod::TemetMinIp] {
+            let split = |n: usize| {
+                render_field_map_opts(&big, &req(&big, "T", method), &MapOpts { max_accumulators: Some(n), ..Default::default() }).unwrap().values
+            };
+            let (one, many) = (split(1), split(16));
+            assert!(one.iter().zip(&many).all(|(a, b)| a.to_bits() == b.to_bits()), "{method:?}");
+        }
         // refused where it has no meaning
         assert!(render_field_map_opts(&snap, &req(&snap, "T", MapMethod::TemetMaxIp), &MapOpts { smooth_fwhm_kpc: 2.0, ..Default::default() }).is_err());
         assert_eq!(MapMethod::from_name("maxip_temet", None), Some(MapMethod::TemetMaxIp));

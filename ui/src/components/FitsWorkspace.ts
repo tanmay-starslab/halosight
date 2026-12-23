@@ -267,10 +267,8 @@ export function computeFitsCanvasHudLayout(
   const provH = compact ? 18 : 20;
   const provGap = 5;
   const provY = Math.max(4, mapY - provH - provGap);
-  const provW = Math.max(
-    48,
-    Math.min(compact ? 210 : 280, Math.max(mapW, 48), Math.max(48, safeW - mapX - 4)),
-  );
+  // Nothing else is drawn in this lane, and the badge must name the cell set and smoothing in full.
+  const provW = Math.max(48, Math.min(Math.max(mapW, 48), Math.max(48, safeW - mapX - 4)));
   const provenanceRect: FitsCanvasRect = {
     x: mapX,
     y: provY,

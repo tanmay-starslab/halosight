@@ -36,6 +36,7 @@ from validate_hires_maps import KPC_TO_CM, VOLC, Bundle, Srv  # noqa: E402
 # A large finite box, never 0: with boxSizeSim=0 temet truncates negative pixel coordinates toward zero and
 # folds the strip just outside the low-x and low-y edges into the first row and column.
 BOX = 1.0e5
+UNIT_MASS_MSUN = 1.989e43 / 1.988409870698051e33  # TNG code mass unit [g] over the server's solar mass [g]
 FIXTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "cgs-core", "tests", "fixtures")
 
 
@@ -213,8 +214,8 @@ def cellsets(args):
                                        ("subhalo", s0, int(slen[s]), cat["SubhaloMassType"][s, 0], s)):  # fmt: skip
             d = rows("Coordinates", r0, n).astype("f8") - cen
             pos = (d - box * np.round(d / box)) * a / hh @ R.T
-            m = rows("Masses", r0, n).astype("f8") * 1e10 / hh
-            rho = rows("Density", r0, n).astype("f8") * 1e10 / hh / (a / hh) ** 3
+            m = rows("Masses", r0, n).astype("f8") * UNIT_MASS_MSUN / hh
+            rho = rows("Density", r0, n).astype("f8") * UNIT_MASS_MSUN / hh / (a / hh) ** 3
             # the server's cell volume: from mass and n_H at a hydrogen fraction of 0.76
             H = 2.0 * np.cbrt(3.0 / (4.0 * np.pi) * m / rho * 0.76 / rows("GFM_Metals", r0, n)[:, 0])
             view = dict(right=[1, 0, 0], up=[0, 1, 0], los=[0, 0, 1], n_pix=N, field="sigma_gas", cell_set=name)
@@ -225,7 +226,7 @@ def cellsets(args):
             ref = temet_sph(pos, 1.25 * H, m, None, [0.0] * 3, W, BOX, N)[0]
             row = dict(case=f"{name} of subhalo {s}", halo_id=hid, label=whole["map"]["cell_set_label"],
                        cells_catalogue=n, cells_mapped=int(whole["map"]["cells_used"]),
-                       mass_over_file=mmap / m.sum(), mass_over_catalogue=mmap / (float(mcat) * 1e10 / hh))  # fmt: skip
+                       mass_over_file=mmap / m.sum(), mass_over_catalogue=mmap / (float(mcat) * UNIT_MASS_MSUN / hh))  # fmt: skip
             row["sphMap"] = diff_stats(zoom["vals"].astype("f8"), log10(np.where(ref > 0, ref, np.nan)))
             res["cases"].append(row)
             print(json.dumps(row), flush=True)
