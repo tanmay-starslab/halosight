@@ -288,7 +288,7 @@ describe('WCAG 2.2 SC 2.5.8 target size and global prefers-reduced-motion (Issue
 });
 
 describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset pill clearance (PR #503)', () => {
-  it('keeps .cgs-cam-preset-pill at top: 374px on viewports <= 1180px so it clears #v3d-left-rail', () => {
+  it('keeps .cgs-cam-preset-pill at top: 240px on viewports <= 1180px so it clears #v3d-left-rail', () => {
     const css = uiSrc('styles/studio.css');
     const narrowBlockMatch = css.match(
       /@media\s*\(max-width:\s*1180px\)\s*\{[\s\S]*?\.viewport-root\s+\.cgs-cam-preset-pill\s*\{([^}]*)\}/,
@@ -296,8 +296,8 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
     assert.ok(narrowBlockMatch, 'expected @media (max-width: 1180px) rule for .viewport-root .cgs-cam-preset-pill');
     const decls = narrowBlockMatch[1];
     assert.ok(
-      /top:\s*374px\s*;/.test(decls),
-      `expected top: 374px in <=1180px media query, got: ${decls.trim()}`,
+      /top:\s*240px\s*;/.test(decls),
+      `expected top: 240px in <=1180px media query, got: ${decls.trim()}`,
     );
     assert.ok(!/top:\s*246px\s*;/.test(decls), 'stale top: 246px override must not be present');
   });
@@ -305,9 +305,9 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
   it('wires id, aria-controls, roving tabindex, and tabpanel aria-labelledby on 3D drawer tabs', () => {
     const u3dSrc = repoSrc('portals/unified3d/index.html');
 
-    for (const tab of ['render', 'field', 'overlays', 'camera'] as const) {
-      const expectedSelected = tab === 'render' ? 'true' : 'false';
-      const expectedTabindex = tab === 'render' ? '0' : '-1';
+    for (const tab of ['field', 'render', 'overlays', 'camera', 'rays'] as const) {
+      const expectedSelected = tab === 'field' ? 'true' : 'false';
+      const expectedTabindex = tab === 'field' ? '0' : '-1';
       const re = new RegExp(
         `<button[^>]*id="v3d-tab-${tab}"[^>]*role="tab"[^>]*aria-selected="${expectedSelected}"[^>]*aria-controls="v3d-controls-scroll"[^>]*tabindex="${expectedTabindex}"[^>]*data-drawer-tab-btn="${tab}"`,
       );
@@ -315,10 +315,10 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
     }
 
     assert.ok(
-      /<div[^>]*id="v3d-controls-scroll"[^>]*role="tabpanel"[^>]*aria-labelledby="v3d-tab-render"/.test(
+      /<div[^>]*id="v3d-controls-scroll"[^>]*role="tabpanel"[^>]*aria-labelledby="v3d-tab-field"/.test(
         u3dSrc,
       ),
-      '#v3d-controls-scroll must declare role="tabpanel" and initial aria-labelledby="v3d-tab-render"',
+      '#v3d-controls-scroll must declare role="tabpanel" and initial aria-labelledby="v3d-tab-field"',
     );
 
     const setDrawerTabMatch = u3dSrc.match(/function setDrawerTab\([\s\S]*?\n\}/);

@@ -263,8 +263,8 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
       const rects: Rect[] = [
         computeRect('#v3d-stage .v3d-scale', scaleRule, vw, vh, 96, 30),
         computeRect('#v3d-stage .v3d-msg', msgRule, vw, vh, 260, 26),
-        computeRect('.v3d-left-rail', leftRailRule, vw, vh, 44, 308),
-        computeRect('.cgs-cam-preset-pill', camPresetRule, vw, vh, 44, 131),
+        computeRect('.v3d-left-rail', leftRailRule, vw, vh, 44, 176),
+        computeRect('.cgs-cam-preset-pill', camPresetRule, vw, vh, 44, 225),
         lodRect,
         loadingRect,
         rsRootRect,
@@ -641,19 +641,19 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
     );
   });
 
-  test('A64-09 (P1): .cgs-cam-preset-pill has no conflicting max-height: 680px clamp and hides below height < 564px', () => {
+  test('A64-09 (P1): .cgs-cam-preset-pill has no conflicting max-height: 680px clamp and hides below height < 530px', () => {
     assert.ok(
       !viewportSrc.includes('top: clamp(296px, calc(100% - 172px), 374px)'),
       'Viewport3D.ts must not contain the conflicting @media (max-height: 680px) clamp rule'
     );
     assert.ok(
-      viewportSrc.includes('height < 564'),
-      'Viewport3D.ts hideForTinyHeight threshold must be height < 564 to guarantee zero overlap with .v3d-scale'
+      viewportSrc.includes('height < 530'),
+      'Viewport3D.ts hideForTinyHeight threshold must be height < 530 to guarantee zero overlap with .v3d-scale'
     );
-    // Verify geometry at exact threshold height = 564px
-    const pillRect: Rect = { name: '.cgs-cam-preset-pill', left: 12, top: 374, right: 56, bottom: 374 + 135 };
-    const scaleRect: Rect = { name: '.v3d-scale', left: 14, top: 564 - 14 - 30, right: 110, bottom: 564 - 14 };
-    assertZeroPairwiseOverlap([pillRect, scaleRect], 'A64-09 height=564px');
+    // Verify geometry at exact threshold height = 530px
+    const pillRect: Rect = { name: '.cgs-cam-preset-pill', left: 12, top: 240, right: 56, bottom: 240 + 237 };
+    const scaleRect: Rect = { name: '.v3d-scale', left: 14, top: 530 - 14 - 30, right: 110, bottom: 530 - 14 };
+    assertZeroPairwiseOverlap([pillRect, scaleRect], 'A64-09 height=530px');
   });
 
   test('A64-10 (P2): .perf-hud offsets above #v3d-stage .v3d-leg in 3D-only / cgm workspace (including with workflow stepper visible)', () => {

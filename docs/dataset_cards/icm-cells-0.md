@@ -7,7 +7,7 @@ pretty_name: ICM 400 kpc bricked gas-cell packs, icm-cells-0
 
 # ICM 400 kpc bricked gas-cell packs (`tanmay-starslab/icm-cells-0`)
 
-Bricked real gas-cell packs (`cgs-bricked/1`: `gas.cgsb`, `gas.cgsb-idx`, and `gas.cgsb.json` with per-brick `brick_max_map_h_kpc` map index) for the 400 kpc spherical cutouts of 362 z = 0 galaxy clusters (35.55 GB across 1,086 files; 421,912,920 gas cells in 1,648,275 Morton-ordered bricks of up to 256 cells): 352 TNG-Cluster halos (35.16 GB, 417,210,183 cells, 1,629,905 bricks) and 10 SIMBA-100 halos (396.28 MB, 4,702,737 cells, 18,374 bricks). Used by HaloSight for HTTP range-read 2D field maps and custom sightlines without downloading full cluster snapshots; the 20 TNG300-1 ICM halos use their `gas.cgs1` bundles in `tanmay-starslab/tng-illustris-z0-web-0`, while sightline libraries and 3D cubes remain in `icm-atlas-web-{0,1}` and `icm-atlas-3d-{0,1}`.
+Bricked real gas-cell packs (`cgs-bricked/1`: `gas.cgsb`, `gas.cgsb-idx`, and `gas.cgsb.json` with per-brick `brick_max_map_h_kpc` map index) for the 400 kpc spherical cutouts of 362 z = 0 galaxy clusters (35.55 GB across 1,086 files; 421,912,920 gas cells in 1,648,275 Morton-ordered bricks of up to 256 cells): 352 TNG-Cluster halos (35.16 GB, 417,210,183 cells, 1,629,945 bricks) and 10 SIMBA-100 halos (396.28 MB, 4,702,737 cells, 18,374 bricks). Used by HaloSight for HTTP range-read 2D field maps and custom sightlines without downloading full cluster snapshots; the 20 TNG300-1 ICM halos use their `gas.cgs1` bundles in `tanmay-starslab/tng-illustris-z0-web-0`, while sightline libraries and 3D cubes remain in `icm-atlas-web-{0,1}` and `icm-atlas-3d-{0,1}`.
 
 ## Data terms
 

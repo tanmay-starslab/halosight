@@ -15,7 +15,7 @@ HaloSight organizes analysis across four synchronized top-level workspace tabs (
 
 Shared chrome and controls across workspaces:
 
-- **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **905 real simulated objects** (`ISM (10)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
+- **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **945 real simulated objects** (`ISM (38)`, `CGM (519)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
 - **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **120 astrophysics tools** (including **46/46 Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane &amp; Focus Layouts (`Alt+1` / `Alt+2` / `Alt+3`):** Inside `3D View`, switch between Split (`Alt+1`) and 3D Focus (`Alt+2`), or press `Alt+3` to switch to the full-window **Spectra** workspace tab. Drag the vertical divider (`22%–72%`, persisted across sessions; double-click the divider, press `0`/`Home`/`Enter` while focused, or press `Alt+0` to reset to `42/58`).
@@ -24,12 +24,12 @@ Shared chrome and controls across workspaces:
 
 ---
 
-## 2. 905-Object Multi-Scale Catalog
+## 2. 945-Object Multi-Scale Catalog
 
 | Scale | Objects | Physical Range | Included Simulation Suites |
 | :--- | ---: | :--- | :--- |
-| **ISM** | 10 | 0.009 pc – 40 kpc | The Well supernova_explosion_64 (2) and turbulence_gravity_cooling (3), Wibking & Krumholz 2023 MHD and hydro (2), CosmicGrain II (1), Dhandha, Faes & Smith 2024 (2); real CC-BY-4.0 gas bundles |
-| **CGM** | 507 | 12 pc – 400 kpc | TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), AGORA-AREPO (1) |
+| **ISM** | 38 | 0.009 pc – 40 kpc | The Well supernova_explosion_64 (2) and turbulence_gravity_cooling (3), Wibking & Krumholz 2023 MHD and hydro (2), CosmicGrain II (1), Dhandha, Faes & Smith 2024 (2), TIGRESS R8 (6), STARFORGE (7), SILCC (8), FIRE-2 disc and centre patches (7); real gas bundles, each with its own licence or data terms (`USEOFDATA.md` Section 7) |
+| **CGM** | 519 | 12 pc – 400 kpc | TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), DREAMS CDM SB5 (7), DREAMS WDM SB4 (5), AGORA-AREPO (1). The DREAMS galaxies have library spectra and one 256³ gas cube; no real-cell sightlines or maps |
 | **ICM** | 382 | 15 kpc – 4 Mpc | TNG-Cluster (352), TNG300-1 (20), SIMBA-100 (10) |
 | **IGM** | 6 | 25 kpc – 303 Mpc | TNG300-1, TNG100-1, TNG50-1, Illustris-1, SIMBA-100, CAMELS-TNG |
 
@@ -39,7 +39,7 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 
 ## 3. 6-Tab Pro 3D Render Studio, 3D Layers &amp; THOR Live Controls
 
-- **6-Tab Pro 3D Render Studio:** Docked controls organized into six specialized tabs — **Volume** (transfer functions, 9 colormaps, opacity, density bounds, gas/emission field), **Stars** (Lupton `asinh` stretch, 5 dust extinction laws, star/dust balance), **Camera** (Perspective/Orthographic projection, `FOV 15°–90°`, reproducible Face-On / Edge-On / Iso / Core Zoom / Virial `R200c` / CGM Wide presets), **Post-FX** (exposure, tone mapping, bloom, contrast, background), **Slice** (zero-reload `Near / Far` depth-slab clipping `[0.00, 1.00]` and focal-plane slicing), and **Presets** (curated cinema and science looks such as `Crisp FIRE-2 Stars` and `Deep CGM Halo`).
+- **3D Controls and Render Studio:** each setting has one home. The **3D Controls** drawer owns the field, its range, colormap, opacity and transfer function, gas, stars and dust, projection, `FOV 15°–90°` and orbit speed. The camera rail has Face, Edge, Iso and Reset. **Render Studio** has what neither of them offers: **Volume** (render engine, gamma, 2D transfer functions, step quality, isosurface), **Stars** (point size, sharpness, dust strength), **Camera** (turntable, Core Zoom, Virial `R200c` and CGM Wide framing, camera path), **Post-FX** (exposure, tone mapping, bloom, contrast, background), **Slice** (clip planes and overlays) and **Presets** (whole looks such as `Crisp FIRE-2 Stars`, which also set the drawer).
 
 - **Volumetric Gas (`L0–L4`):** Nested concentric WebGL2 GLSL3 cubes with fine-into-coarse streaming as you zoom in.
 - **Lupton `asinh` Stars &amp; 5 Dust Laws:** Stellar bulge/disk/halo rendering with `SKIRT (THEMIS + HG)`, `Temet MW (Cardelli+89)`, `Calzetti+00`, `Milky Way (CCM89)`, and `FIRE Studio (Pei+92)` extinction laws.

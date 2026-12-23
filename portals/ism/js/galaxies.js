@@ -16,13 +16,15 @@ const GENERIC_META = {label: "ISM simulation", shortLabel: "ISM simulation", tit
   msg: "Interstellar medium simulation volumes", tip: "Show this simulation", topTip: "Switch simulation", tag: "ISM", tagTip: "ISM simulation volume",
   sub: "Simulation volume", credit: "Simulation: see Data and methods"};
 export const SIM_META = {ism: GENERIC_META};
+/* a "LicenseRef-..." entry marks a publisher that states no licence: say so in words (terms are in the credits) */
+export const licenceWord = e => (e && e.license ? (/^LicenseRef-/.test(e.license) ? "no licence stated upstream" : String(e.license)) : "");
 export const SIM_ORDER = [];
 function registerSim(e) {
   const sk = e.simKey; if (!sk || sk === "ism" || SIM_META[sk]) return;
   const fam = String(e.family || e.sim || sk), sub = [e.code, e.physics].filter(Boolean).join(", ");
   SIM_META[sk] = {label: fam, shortLabel: fam, title: "ISM simulations", groupTitle: sub ? `${fam} (${e.code || sub})` : fam, msg: sub ? `${fam}: ${sub}` : fam,
     tip: `Show only ${fam}`, topTip: `Switch to ${fam}`, tag: fam, tagTip: sub || fam, sub: sub || "Simulation volume",
-    credit: `Simulation: ${e.paper || fam}${e.license ? ` (${e.license})` : ""}`};
+    credit: `Simulation: ${e.paper || fam}${e.license ? ` (${licenceWord(e)})` : ""}`};
   SIM_ORDER.push(sk);
 }
 export const galNoun = () => "Volume";
@@ -134,7 +136,7 @@ export const fmtBox = pc => { const v = +pc; return !Number.isFinite(v) || v <= 
 export const fmtCells = n => (Number.isFinite(+n) && +n > 0 ? (+n).toLocaleString("en-US") : "–");
 /* what the volume is, in the release's own terms: family, code, physics, time, box, cells, paper, licence */
 export const galaxyFacts = e => [e.family, e.code, e.physics, e.time_label, e.box_size_pc ? `box ${fmtBox(e.box_size_pc)}` : "",
-  e.num_cells ? `${fmtCells(e.num_cells)} cells` : "", e.paper, e.license].filter(Boolean);
+  e.num_cells ? `${fmtCells(e.num_cells)} cells` : "", e.paper, licenceWord(e)].filter(Boolean);
 export function galaxyAria(e) {
   if (!e) return "";
   return [galWord(e), ...galaxyFacts(e), e.n ? `${e.n} sightlines` : "", e.viz ? "" : "no 3D data"].filter(Boolean).join(", ");
@@ -231,7 +233,7 @@ export function galaxyCard(e) {
   return `<span class="gxid">${esc(galWord(e))}</span>${simTagHtml(e)}` +
     kv("box", fmtBox(e.box_size_pc), "Box size") + kv("cells", fmtCells(e.num_cells), "Gas cells in the hosted bundle") +
     (e.time_label ? kv("time", e.time_label, "Simulation time or snapshot, as released") : "") +
-    (e.code ? kv("code", e.code, [e.physics, e.paper, e.license].filter(Boolean).join(", ")) : "");
+    (e.code ? kv("code", e.code, [e.physics, e.paper, licenceWord(e)].filter(Boolean).join(", ")) : "");
 }
 
 /* ---------------- sightline matching across volumes (review2_ux S1) ---------------- */
@@ -296,7 +298,7 @@ export function createGalaxyPicker(els, opts) {
     }
     msgEl.textContent = simFilter !== "all" && SIM_META[simFilter]
       ? SIM_META[simFilter].msg
-      : "Real ISM simulation volumes (CC-BY-4.0); see Data and methods for each paper";
+      : "Real ISM simulation volumes; see Data and methods for each paper and licence";
   }
   els.head.innerHTML = COLS.map(([k, lab, tip]) => `<button type="button" class="gxs" data-sort="${k}" data-tip="${esc(tip)}" aria-sort="none">${lab}<b aria-hidden="true"></b></button>`).join("") + "<span></span>";
   function row(e, i, cur) {
