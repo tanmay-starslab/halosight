@@ -156,7 +156,7 @@ describe('sightline fit flags and readout', () => {
   });
 
   it('flags bound, unconstrained, poor and capped fits', () => {
-    const bound = parseFitResult(reply([[0, 1, 12.5, 0.1, 1.0, 0.5]], 0.1) as any, input()).components[0];
+    const bound = parseFitResult(reply([[0, 1, 12.5, 0.1, 0.5, 0.5]], 0.1) as any, input()).components[0];
     assert.equal(fitQuality(bound), 'bound');
     const loose = parseFitResult(reply([[0, 1, 12.5, 1.4, 20, 5]], 0.05) as any, input()).components[0];
     assert.equal(fitQuality(loose), 'unconstrained');

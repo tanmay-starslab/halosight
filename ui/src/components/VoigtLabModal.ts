@@ -29,7 +29,7 @@ export const MAX_VOIGT_UPLOAD_BYTES = 16 * 1024 * 1024;
 
 const MIN_LOG_N = 10.0;
 const MAX_LOG_N = 22.5;
-const MIN_B_KMS = 1.0;
+const MIN_B_KMS = 0.5;
 const MAX_B_KMS = 250.0;
 const MAX_ABS_VEL_KMS = 300_000;
 const MIN_LINE_TOL_A = 0.2;

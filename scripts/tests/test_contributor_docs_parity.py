@@ -174,6 +174,11 @@ def test_turbulent_broadening_has_one_default_and_the_docs_state_it() -> None:
     client = _read("python/cgs_client/cgs_client/client.py") + _read("python/cgs_client/cgs_client/mcp.py")
     assert not re.search(r"b_turb_kms\W+(?:float = )?\d", client)
 
+    fit = "crates/cgs-core/src/voigt_fit.rs"
+    b_min, b_max = (number(fit, rf"pub const B_KMS_{end}: f64 = ([\d.]+);") for end in ("MIN", "MAX"))
+    assert f"const B_LIM = [{b_min:g}, {b_max:g}] as const;" in _read("ui/src/components/spectra/sightlineFit.ts")
+    assert f"Fitted b is limited to {b_min:g} to {b_max:g} km/s." in _read("docs/LINE_WIDTHS.md")
+
     stated = f"{default:g}"
     assert f"of {stated} km/s is added in quadrature by default" in _read("USEOFDATA.md")
     assert f"{stated} km/s of turbulent broadening is added by default" in _read("README.md")
