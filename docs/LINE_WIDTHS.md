@@ -126,7 +126,7 @@ column is a **measurement** unless one of these holds:
 
 | Sign in the spectra | Rule |
 | :-- | :-- |
-| A weaker line of the same ion does not fit | its equivalent width differs from what the fit predicts by more than 3σ |
+| A weaker line of the same ion does not fit | its equivalent width differs from what the fit predicts by more than 3σ (up to 3.9σ when several lines are tested) |
 | Saturated | mean flux over one resolution element below 0.1, or below 3σ |
 | Not testable | no weaker line of the ion is available, and that flux is below 0.37 (apparent optical depth 1) |
 | Unresolved | a component with over 20% of the column and optical depth above 1 has b below the instrument's (FWHM / 1.665) |
@@ -134,14 +134,15 @@ column is a **measurement** unless one of these holds:
 | Incomplete | more than 3σ and 25% of the equivalent width is not in the fit |
 | Poor fit | reduced χ² above 2 |
 
-The weaker line is the weakest one of the line list that is detected at 5σ. Where it agrees with the fit and is itself
-thin (it keeps 70% of its thin-line equivalent width), the column counts as measured even if the fitted line is
+Every weaker line of the line list is tested, from 0.002 to 0.8 of the strength of the fitted one. The weakest one
+detected at 5σ decides the rest: where it is itself thin (it keeps 70% of its thin-line equivalent width) and no line
+disagrees, the column counts as measured even if the fitted line is
 saturated or narrow. A line with damping wings clear of the instrument profile (five times its FWHM) is also a
 measurement. In all other cases the fit is reported as a **lower limit**: the apparent column (Savage & Sembach 1991) of
-the line or of the weaker line, whichever is larger, minus 2σ. A fit that does not beat "no absorption" by the
+the line or of a weaker line, whichever is larger, minus 2σ. A fit that does not beat "no absorption" by the
 BIC rule of the deblender is **not detected**.
 
-A ray request with `run_voigt_fit` makes the weaker line itself. The app's fitted components use the weaker lines that
+A ray request with `run_voigt_fit` makes the weaker lines itself. The app's fitted components use the weaker lines that
 are shown: add Mg II 2803 beside Mg II 2796 in the line picker. Without one, deep lines count as not testable. Si III
 1207 and C III 977 have no weaker line in the list.
 
@@ -159,35 +160,49 @@ more than 0.3 dex (a factor of 2) is flagged. Real data have no such column.
 
 ### How well it works
 
-28 real rays (TNG50, AGORA-AREPO, TIGRESS, SILCC, FIRE-2; R = 20,000, S/N 30, lines above 20 mÅ), made with
-`scripts/validate_fit_columns.py`; every fit is in `benchmarks/results/fit_columns_28_rays.json`. "Flagged" counts the
-spectra's own verdict only, not the comparison with the gas. "Before" counts any warning of the fit. A false alarm is a
-flagged fit within 0.3 dex of the gas.
+28 real rays per set (TNG50, AGORA-AREPO, TIGRESS, SILCC, FIRE-2; R = 20,000, S/N 30, lines above 20 mÅ) at three
+azimuths, made with `scripts/validate_fit_columns.py`; every fit is in `benchmarks/results/fit_columns_28_rays.json`.
+Ray requests: three noise seeds at 0 km/s and two at 5 km/s, summed. The app's fitter: one seed. "Flagged" counts the
+spectra's own verdict only, not the comparison with the gas. "Before" counts any warning of the old fit. A false
+alarm is a flagged fit within 0.3 dex of the gas.
 
-| Fits | number | off by > 0.3 dex | flagged before | flagged now | off by > 1 dex | flagged before | flagged now | false alarms before | false alarms now |
-|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ray request, 0 km/s, seed 1 | 224 | 109 | 63 | 106 | 52 | 19 | 52 | 61 of 115 | 69 of 115 |
-| ray request, 0 km/s, seed 2 | 224 | 105 | 67 | 104 | 63 | 33 | 63 | 50 of 119 | 71 of 119 |
-| ray request, 0 km/s, seed 3 | 223 | 107 | 63 | 105 | 64 | 29 | 64 | 52 of 116 | 67 of 116 |
-| ray request, 5 km/s, seed 1 | 224 | 95 | 60 | 92 | 36 | 15 | 36 | 60 of 129 | 78 of 129 |
-| ray request, 5 km/s, seed 2 | 224 | 99 | 64 | 99 | 44 | 23 | 44 | 49 of 125 | 77 of 125 |
-| app, 0 km/s, seed 1 | 221 | 100 | 0 | 99 | 64 | 0 | 64 | 0 of 121 | 73 of 121 |
-| app, 5 km/s, seed 1 | 221 | 84 | 0 | 83 | 45 | 0 | 45 | 0 of 137 | 89 of 137 |
-| app, weaker lines shown, 0 km/s, seed 1 | 221 | 100 | 0 | 99 | 64 | 0 | 64 | 0 of 121 | 59 of 121 |
-| app, weaker lines shown, 5 km/s, seed 1 | 221 | 84 | 0 | 83 | 45 | 0 | 45 | 0 of 137 | 73 of 137 |
+| Rays | b_turb [km/s] | fits | off by > 0.3 dex | flagged before, now | off by > 1 dex | flagged before, now | false alarms before, now |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| ray request, set 1 | 0 | 671 | 321 | 193, 317 | 179 | 81, 179 | 163, 211 of 350 |
+| ray request, set 1 | 5 | 448 | 194 | 124, 191 | 80 | 38, 80 | 109, 156 of 254 |
+| ray request, set 2 | 0 | 699 | 333 | 191, 330 | 136 | 54, 135 | 187, 246 of 366 |
+| ray request, set 2 | 5 | 468 | 193 | 125, 192 | 70 | 32, 70 | 128, 182 of 275 |
+| ray request, set 3 | 0 | 709 | 315 | 170, 311 | 142 | 55, 142 | 177, 231 of 394 |
+| ray request, set 3 | 5 | 473 | 180 | 105, 177 | 75 | 34, 75 | 127, 179 of 293 |
+| app, weaker lines shown, set 1 | 0 | 221 | 100 | 0, 99 | 64 | 0, 64 | 0, 60 of 121 |
+| app, weaker lines shown, set 1 | 5 | 221 | 84 | 0, 83 | 45 | 0, 45 | 0, 72 of 137 |
+| app, weaker lines shown, set 2 | 0 | 233 | 108 | 0, 108 | 51 | 0, 51 | 0, 70 of 125 |
+| app, weaker lines shown, set 2 | 5 | 233 | 97 | 0, 97 | 48 | 0, 48 | 0, 74 of 136 |
+| app, weaker lines shown, set 3 | 0 | 234 | 93 | 0, 93 | 43 | 0, 43 | 0, 69 of 141 |
+| app, weaker lines shown, set 3 | 5 | 234 | 88 | 0, 88 | 40 | 0, 40 | 0, 69 of 146 |
+| app, strong line only, set 1 | 0 | 221 | 100 | 0, 99 | 64 | 0, 64 | 0, 73 of 121 |
+| app, strong line only, set 1 | 5 | 221 | 84 | 0, 83 | 45 | 0, 45 | 0, 89 of 137 |
+| app, strong line only, set 2 | 0 | 233 | 108 | 0, 107 | 51 | 0, 51 | 0, 86 of 125 |
+| app, strong line only, set 2 | 5 | 233 | 97 | 0, 97 | 48 | 0, 48 | 0, 95 of 136 |
+| app, strong line only, set 3 | 0 | 234 | 93 | 0, 92 | 43 | 0, 43 | 0, 85 of 141 |
+| app, strong line only, set 3 | 5 | 234 | 88 | 0, 88 | 40 | 0, 40 | 0, 88 of 146 |
 
-- Every fit that is off by more than 1 dex is flagged. The 9 unflagged fits beyond 0.3 dex among the 515 of ray requests
-  are all shallow lines, 0.30 to 0.47 dex low: noise, or structure too weak to see in the weaker line. The comparison
+- **Reach.** 681 of the 682 ray-request fits that are more than 1 dex off are flagged (294 before), and 1,518 of the
+  1,536 beyond 0.3 dex (908 before). So the spectra alone do not catch every fit beyond 0.3 dex.
+- **What is missed.** 18 fits, all too low. The large one is Si II 1260 on a TIGRESS ray, 2.4 dex low, with one noise
+  seed of three. The others are 0.30 to 0.69 dex low, and 15 of the 18 have a gas column below 10¹⁴ cm⁻². The comparison
   with the gas flags them, as it flags every fit beyond 0.3 dex by definition.
-- The price is a false alarm rate of 60% (it was 45% with the old warnings). These fits are not safe: 287 of the 362
-  are saturated lines, and with another noise seed 32 of the 69 at 0 km/s, seed 1, come out more than 0.3 dex off. The
-  median spread of the column over three seeds is 0.30 dex for them and 0.07 dex for the fits without a flag.
-- Of 805 lower limits, 1 lies above the gas column, by less than 0.05 dex. They are weak limits: the median lies about 0.8 dex
+- **False alarms.** 62% of the fits within 0.3 dex are flagged (46% with the old warnings), and 79% of all fits. These
+  fits are not safe: 1,009 of the 1,205 are saturated lines, and of the 220 at 0 km/s, seed 1, 106 come out more than
+  0.3 dex off with another noise seed. Their median spread over three seeds is 0.32 dex, against 0.07 dex for fits
+  without a flag.
+- **Limits.** Of 2,548 lower limits one lies above the gas column, by 0.01 dex. They are weak: the median lies 0.76 dex
   below the gas.
-- The thresholds are conventional values, set before the measurement except three: the weaker-line rule, the share of
-  0.7 and the wing rule were tightened after a first run on these rays. All five noise and turbulence runs were then
-  repeated, but no independent set of rays was tried.
-- Blends with lines of other ions are not modelled, so a real weaker line can be contaminated where this one is not.
+- **Independence.** The thresholds are conventional values, but the rules were adjusted after runs on set 1 and again
+  after set 2. Set 3 was first used with every rule in place; only the significance for several lines was raised after it.
+- **Cost.** With fits, 16 ions take 0.52 s on a TNG50 ray and 0.66 s on a TIGRESS ray, as before, and 0.95 s on a FIRE-2
+  ray, where it was 0.75 s (24 cores).
+- Blends with lines of other ions are not modelled, so on real data a weaker line can be contaminated where this one is not.
 
 ## References
 

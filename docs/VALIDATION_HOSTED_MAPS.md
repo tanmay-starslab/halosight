@@ -27,6 +27,10 @@ Run of 2026-12-22 on 12 hosted bundles from 9 simulation suites, 34 KiB to 350 M
 A server with the old 24 pixel cut put back fails 95 of 261 checks on `camels_simba_mw63` and 103 of 261 on
 `tng300_sub1379575`.
 
+Run again 2026-12-23 after maps took the cells' own hydrogen fraction: the same 12 bundles, 648 maps, every check passes.
+The harness asks for `smoothing_preset: "halosight"`, two cell radii. The recorded kernels of particle data, the default
+there, are checked against the sightlines instead ([SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md#against-the-2d-maps)).
+
 Not covered: `maxip` and `minip` maps, star maps, bricked packs, sky projections.
 
 Run it again, one Slurm task per bundle, 3 to 20 minutes each:
