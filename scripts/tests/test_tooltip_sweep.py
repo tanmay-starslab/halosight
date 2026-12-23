@@ -189,7 +189,7 @@ def test_sweep_state_on_mock_frames() -> None:
             return types.SimpleNamespace(as_element=lambda: _FakeHandle())
 
         def evaluate(self, expr, arg=None):
-            if "collect()" in expr:
+            if "collect(" in expr:
                 return ['button#a "Tip A"', 'button#b "Tip B"']
             if "neutral()" in expr:
                 return [2, 2]
