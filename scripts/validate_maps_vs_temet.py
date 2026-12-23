@@ -84,7 +84,8 @@ def diff_stats(a, b):
     if d.size:
         ad = np.abs(d)
         r.update(median=float(np.median(d)), abs_median=float(np.median(ad)), abs_p95=float(np.percentile(ad, 95)),
-                 abs_p99=float(np.percentile(ad, 99)), abs_max=float(ad.max()))  # fmt: skip
+                 abs_p99=float(np.percentile(ad, 99)), abs_max=float(ad.max()),
+                 over_1e_4=int((ad > 1e-4).sum()))  # fmt: skip
     return r
 
 

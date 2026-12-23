@@ -2427,6 +2427,9 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        stats.halo_cells = v
+            .get("halo_cells")
+            .and_then(|h| serde_json::from_value(h.clone()).ok());
         if stats.reader.is_some()
             || !stats.unit_warnings.is_empty()
             || stats.stride_factor.is_some()
@@ -3316,6 +3319,9 @@ mod tests {
              \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
              \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
              \"reader\": \"yt 4.4.0 (flash_hdf5)\", \
+             \"halo_cells\": {{\"group_id\": 2, \"subhalo_id\": 504, \"n_cells\": 10, \
+             \"fof\": {{\"range\": [0, 9], \"complete\": true}}, \
+             \"subhalo\": {{\"range\": [1, 7], \"complete\": false}}}}, \
              \"unit_warnings\": [\"{w}\", \"Gas Density not found\"], \"unit_notes\": []}}"
         );
         let want = vec![w.to_string(), "Gas Density not found".to_string()];
@@ -3324,10 +3330,19 @@ mod tests {
         assert_eq!(core.unit_warnings, want);
         assert_eq!(core.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         assert_eq!(core.cells_loaded, 10);
+        let halo = HaloCells {
+            group_id: 2,
+            subhalo_id: 504,
+            n_cells: 10,
+            fof: CellRange { range: [0, 9], complete: true },
+            subhalo: CellRange { range: [1, 7], complete: false },
+        };
+        assert_eq!(core.halo_cells.as_ref(), Some(&halo), "crops by radius go through this parser");
         // The server parses the same line with serde (routes_simulation.rs).
         let serde: StreamingLoadStats =
             serde_json::from_str(line.strip_prefix("CGS_STREAM_STATS:").unwrap()).unwrap();
         assert_eq!(serde.unit_warnings, want);
+        assert_eq!(serde.halo_cells, Some(halo));
         assert_eq!(serde.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         // And the fields reach the JSON load response; empty/None values stay out of it.
         let j = serde_json::to_value(&serde).unwrap();
