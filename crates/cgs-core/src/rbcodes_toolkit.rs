@@ -56,7 +56,7 @@ const MAX_CUSTOM_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
 const MAX_COMPONENTS: usize = 6;
 /// `import rb_spec` alone takes 3.5 s on a warm node, so 3 s made the upstream path unreachable.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_BRIDGE_PROCS: usize = 4;
 
@@ -2120,7 +2120,7 @@ print(json.dumps(out))
     let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
         payload_bytes,
-        Duration::from_secs(15),
+        Duration::from_secs(60),
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
     );

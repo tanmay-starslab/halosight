@@ -31,12 +31,13 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
 /// Bounded timeout for probing local Python / PyNeb availability. `import pyneb` alone took
-/// 3.1-3.6 s on a loaded node (89C, 2026-12-04), so 3 s made the upstream path unreachable.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 3.1-3.6 s on a loaded node (89C, 2026-12-04), so 3 s made the upstream path unreachable; with other
+/// labs running on the node it also passed 10 s, and Run fell back to the built-in solver.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// TTL for caching the local Python / PyNeb probe result.
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bounded timeout for executing a local PyNeb `getCrossTemDen` call.
-const RUN_TIMEOUT: Duration = Duration::from_secs(20);
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum stdout bytes buffered for toolkit probe and PyNeb JSON bridge responses (64 KiB).
 pub(crate) const TOOLKIT_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum concurrent local Python subprocesses to prevent fork exhaustion.

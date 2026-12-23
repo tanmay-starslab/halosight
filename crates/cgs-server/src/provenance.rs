@@ -332,7 +332,7 @@ pub fn unmet_upstream(body: &[u8]) -> Option<String> {
         format!(
             "Upstream was required for {} but did not run: {}. Choose the built-in model to get a preview.",
             p["toolkit"].as_str().unwrap_or("this lab"),
-            p["reason"].as_str().unwrap_or("no reason given")
+            p["reason"].as_str().unwrap_or("no reason given").trim_end_matches('.')
         )
     })
 }
