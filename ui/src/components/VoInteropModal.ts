@@ -1423,12 +1423,26 @@ export class VoInteropModal {
       b_turb_kms: finiteOr(st.spectraControls?.bTurbKms, DEFAULT_B_TURB_KMS),
     };
 
+    // Rows come from the spectra on screen: name what those were made with, not the current settings.
+    const describeShown = (): void => {
+      const shown = ctx.getActiveSpectra();
+      const same = <T>(values: T[]): T | undefined => (values.every((v) => v === values[0]) ? values[0] : undefined);
+      body.b_turb_kms = same(shown.map((s) => s.bTurbKms));
+      body.estimator = same(shown.map((s) => s.estimator));
+    };
+
     if (kind === 'components') {
       const comps = this.buildActiveVoigtPayload();
-      if (comps.length > 0) body.components = comps;
+      if (comps.length > 0) {
+        body.components = comps;
+        describeShown();
+      }
     } else if (kind === 'absorber_summary') {
       const summary = this.buildActiveAbsorberSummaryPayload();
-      if (summary.length > 0) body.absorber_summary = summary;
+      if (summary.length > 0) {
+        body.absorber_summary = summary;
+        describeShown();
+      }
     } else if (kind === 'catalog') {
       const rawRows = ctx.getCatalogRows();
       const rows = Array.isArray(rawRows) ? rawRows : [];
@@ -1822,6 +1836,7 @@ export class VoInteropModal {
         snr: Math.max(0, finiteOr(st.spectraControls?.snr, 0)),
         vel_window_kms: Math.max(0, finiteOr(st.spectraControls?.velWindow, 0)),
         b_turb_kms: finiteOr(st.spectraControls?.bTurbKms, DEFAULT_B_TURB_KMS),
+        estimator: st.spectraControls?.estimator ?? 'auto',
         cloudy_model: ctx.getCloudyModel?.() || 'c23-fg20',
         show_intrinsic: st.spectraControls.showIntrinsic,
         show_noise: st.spectraControls.showNoise,
@@ -2125,6 +2140,7 @@ export class VoInteropModal {
         snr: inst.snr,
         velWindow: inst.vel_window_kms,
         ...(inst.b_turb_kms !== undefined ? { bTurbKms: inst.b_turb_kms } : {}),
+        ...(inst.estimator !== undefined ? { estimator: inst.estimator } : {}),
         showIntrinsic: inst.show_intrinsic,
         showNoise: inst.show_noise,
         showVoigtFit: inst.show_voigt_fit,

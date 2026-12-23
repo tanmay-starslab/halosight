@@ -386,7 +386,7 @@ pub enum MacroStepKind {
         /// Turbulent broadening [km/s]; absent in a step recorded before it was stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         b_turb_kms: Option<f64>,
-        /// Sightline estimator, when it was not the default.
+        /// Sightline estimator asked for; absent in a step recorded before it was stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         estimator: Option<crate::kernel_ray::RayEstimator>,
     },
@@ -3040,7 +3040,8 @@ mod tests {
 
         let mut p = build_demo_cgm_pipeline();
         for s in &mut p.steps {
-            if let MacroStepKind::CastSightline { lsf, estimator, .. } = &mut s.kind {
+            if let MacroStepKind::CastSightline { lsf, estimator, b_turb_kms, .. } = &mut s.kind {
+                *b_turb_kms = Some(5.0);
                 *lsf = Some(crate::cos_lsf::CosLsf::CosG160mLp4);
                 *estimator = Some(crate::kernel_ray::RayEstimator::NearestCell);
             }
@@ -3050,7 +3051,8 @@ mod tests {
             py.python_script.contains("\"cos_g160m_lp4\" LSF"),
             "python export must name the LSF"
         );
-        assert!(py.python_script.contains("estimator=\"nearest_cell\","));
+        let args: Vec<&str> = py.python_script.lines().map(str::trim).collect();
+        assert!(args.windows(3).any(|w| w == ["b_turb_kms=5.0,", "estimator=\"nearest_cell\",", ")"]), "{}", py.python_script);
     }
 
     #[test]

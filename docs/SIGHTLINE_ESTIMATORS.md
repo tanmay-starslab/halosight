@@ -1,7 +1,7 @@
 # Sightline estimators
 
 How HaloSight turns gas elements into the path elements of a sightline, which estimator applies to which data, and what the choice costs.
-Code: `crates/cgs-core/src/kernel_ray.rs` (kernel integral) and `raycast.rs` (cells). Every response, export and survey table names the estimator it used.
+Code: `crates/cgs-core/src/kernel_ray.rs` (kernel integral) and `raycast.rs` (cells). Every response, export and survey table names the estimator it used, and those of spectra the turbulent broadening too ([LINE_WIDTHS.md](LINE_WIDTHS.md)).
 
 ## Which data uses which
 
@@ -234,7 +234,7 @@ One thread, AMD EPYC 7713, 100 rays through the inner half of m12i, all 16 ions,
 
 ### Equivalent widths before and after
 
-Median width in milliangstrom of 25 rays, nearest cell then kernel; in brackets the median ratio over rays above 1 mA before. Turbulent broadening 5 km/s in both.
+Median width in milliangstrom of 25 rays, nearest cell then kernel; in brackets the median ratio over rays above 1 mA before. No turbulent broadening in both, the default. The tables of widths here and above are written by `scripts/validate_sightline_estimator.py tables`.
 
 | Object | H I 1216 | C IV 1548 | O VI 1032 |
 |---|---|---|---|

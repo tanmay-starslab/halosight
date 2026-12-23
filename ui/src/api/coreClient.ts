@@ -4039,6 +4039,7 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
     rayEndpoints ?? null,
     model ?? null,
     params.controls.estimator ?? null,
+    synthesisPayload.b_turb_kms,
     synthesisPayload.v_min_kms,
     synthesisPayload.redshift,
     ion,
@@ -4222,6 +4223,7 @@ export async function fetchLineSpectra(
     const spec: IonSpectrum = {
       ...mapRustSpectraPayload([{ ...r, ion_id: l.id, label: l.label }])[0],
       atom: { lam0_A: Number(r.lambda_a), f: Number(r.f_osc), gamma_s: Number(r.gamma_s) },
+      ...(typeof json.estimator?.id === 'string' ? { estimator: json.estimator.id } : {}),
       line: {
         ionModel: String(r.ion_model ?? ''),
         atomicSource: String(r.atomic_source ?? ''),

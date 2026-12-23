@@ -297,7 +297,7 @@ export function buildReproducibleScriptsForContext(
     `        snr=${snr}.0,`,
     `        b_turb_kms=${bTurb},`,
     ...(ctx.model ? [`        model=${escapePythonString(ctx.model)},`] : []),
-    ...(ctx.estimator ? [`        estimator=${escapePythonString(ctx.estimator)},`] : []),
+    `        estimator=${escapePythonString(ctx.estimator ?? 'auto')},`,
     '    )',
     '    for spec in ray["spectra"]:',
     '        if spec["log10_n_cm2"] >= 12.5:',
@@ -319,7 +319,7 @@ export function buildReproducibleScriptsForContext(
       redshift: zVal,
     },
     ...(ctx.model ? { model: ctx.model } : {}),
-    ...(ctx.estimator ? { estimator: ctx.estimator } : {}),
+    estimator: ctx.estimator ?? 'auto',
     synthesis: {
       resolving_power: rPower,
       snr,

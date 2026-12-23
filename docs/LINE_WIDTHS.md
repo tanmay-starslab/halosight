@@ -40,6 +40,10 @@ set by the resolution of the simulation. The linear case is a test, not a better
 or in a shock the jump is real. HaloSight uses one velocity per cell, as Trident does. Columns do not depend on
 this. Compare the equivalent widths at 0 and at 5 km/s before you rest a conclusion on a saturated low-ion line.
 
+A ray through particle data has one velocity per particle its kernel integral meets, not per cell
+([SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md)). The FIRE-2 rays on this page were measured with the
+nearest cell, the only estimator at the time; `estimator: nearest_cell` gives those rays.
+
 ## When to turn it on
 
 Set `b_turb_kms` when you compare with observed line widths and want to test how much unresolved motion

@@ -7,8 +7,9 @@ use cgs_core::projections::ProjectionCamera;
 use cgs_core::raycast::{cast_compound_periodic_ray, RayCastResult, RaySpec};
 use cgs_core::snapshot::{GasSnapshot, HiModel, SimFormat};
 use cgs_core::sph_deposit::{Deposition, SphKernel};
+use cgs_core::voigt::{synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig, AMU_G, SQRT_PI_E2_OVER_MEC};
 use cgs_core::volume::VolumeField;
-use cgs_core::SpatialIndex;
+use cgs_core::{IonId, SpatialIndex};
 use std::f64::consts::PI;
 
 /// Deterministic uniform numbers in [0, 1): integer arithmetic only, so every platform agrees.
@@ -286,6 +287,57 @@ fn mean_column_over_a_ray_grid_equals_the_mass() {
     }
     let got = sum * da / KPC_CM;
     assert!(rel(got, mass_h(&s)) < 2e-3, "{got} vs {}", mass_h(&s));
+}
+
+/// Every particle a kernel ray meets is one line. With no turbulence those lines are far narrower than a
+/// pixel: the optical depth over the spectrum must still give the ion column of the ray, and the
+/// equivalent width that of the same lines summed on a grid that resolves them.
+#[test]
+fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
+    let ion = IonId::FeII;
+    let atom = ion.spec();
+    let lam = atom.lambda_a * 1e-8;
+    let s = particles(3000, 50.0, SmoothingKernel::CubicSpline, 11);
+    let index = SpatialIndex::build(&s);
+    for (r, spec) in rays(50.0, 3, 21).iter().enumerate() {
+        let rc = index.cast_ray(&s, spec);
+        assert!(rc.estimator.is_kernel() && rc.samples.len() > 30, "{}", rc.samples.len());
+        for b in [0.5, 1.7, 3.0, 5.0, 10.0] {
+            for log_n in [13.0, 15.5] {
+                // The path elements of the ray, with gas whose thermal width is b and whose Fe II column is given.
+                let mut gas = rc.samples.clone();
+                for g in &mut gas {
+                    g.temp_k = atom.mass_amu * AMU_G * (b * 1e5_f64).powi(2) / (2.0 * 1.380649e-16);
+                    g.ion_densities[ion.index()] = g.nh_cm3 / rc.total_nh_cm2 * 10f64.powf(log_n);
+                }
+                // Reference: every line on a grid of b / 8, summed here.
+                let (half, dv) = (260.0, b / 8.0);
+                let mut tau = vec![0.0; (2.0 * half / dv) as usize];
+                let v_of = |i: usize| -half + (i as f64 + 0.5) * dv;
+                let a = atom.gamma_s * lam / (4.0 * PI * b * 1e5);
+                for g in &gas {
+                    let tau0 = SQRT_PI_E2_OVER_MEC * atom.f_osc * lam * g.ion_densities[ion.index()] * g.dl_kpc * KPC_CM / (b * 1e5);
+                    let near = |v: f64| (((v + half) / dv).max(0.0) as usize).min(tau.len());
+                    for i in near(g.v_los_kms - 12.0 * b)..near(g.v_los_kms + 12.0 * b) {
+                        tau[i] += tau0 * voigt_profile_scalar((v_of(i) - g.v_los_kms) / b, a);
+                    }
+                }
+                let want = tau.iter().map(|t| -(-t).exp_m1()).sum::<f64>() * dv;
+                for (half, n) in [(600.0, 241), (600.0, 601), (1500.0, 241), (5000.0, 4096)] {
+                    let cfg = SynthesisConfig {
+                        v_min_kms: -half, v_max_kms: half, num_pixels: n, resolving_power: None, snr: None, ..SynthesisConfig::default()
+                    };
+                    let sp = synthesize_ion_spectrum(ion, &gas, &cfg);
+                    let at = format!("ray {r}, b = {b}, log N = {log_n}, {n} px over +-{half} km/s");
+                    let dv = 2.0 * half / (n - 1) as f64;
+                    let column = sp.tau.iter().sum::<f64>() * dv * 1e5 / (SQRT_PI_E2_OVER_MEC * PI.sqrt() * atom.f_osc * lam);
+                    assert!(rel(column, 10f64.powf(log_n)) < 1e-3, "{at}: log N {}", column.log10());
+                    let ew = sp.ew_angstrom * 299_792.458 / atom.lambda_a;
+                    assert!(rel(ew, want) < 2e-3, "{at}: EW {ew} against {want} km/s");
+                }
+            }
+        }
+    }
 }
 
 /// Periodic box: images across the faces contribute, whether or not the ray itself wraps, and the

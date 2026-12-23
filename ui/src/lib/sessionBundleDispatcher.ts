@@ -16,7 +16,7 @@ import type { Viewport3D, ViewportCameraPoseInput, ViewportCameraState } from '.
 import type { CgsProjectBundle } from '../components/ProjectBundleModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { SplitPane } from '../components/SplitPane';
-import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode, UiMode } from '../types';
+import type { CosmicObject, LayoutMode, ScaleId, SpectraControls, SpectraViewMode, ThemeMode, UiMode } from '../types';
 import {
   sanitizeLayersImport,
   sanitizeProjectBundleRay,
@@ -185,9 +185,11 @@ export async function handleImportSessionAction(
     }
   }
 
-  const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
-  // A session that stored no turbulence opens with the default, not with what is set now.
-  if (isPlainRecord(session.spectraControls)) safeSpectraControls.bTurbKms ??= DEFAULT_B_TURB_KMS;
+  // A session that stored no turbulence or estimator opens with the defaults, not with what is set now.
+  const safeSpectraControls: Partial<SpectraControls> = {
+    ...(isPlainRecord(session.spectraControls) ? { bTurbKms: DEFAULT_B_TURB_KMS, estimator: undefined } : {}),
+    ...sanitizeSpectraControlsImport(session.spectraControls),
+  };
   if (Object.keys(safeSpectraControls).length > 0) {
     store.updateSpectraControls(safeSpectraControls);
   }
@@ -777,7 +779,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
         ray: { ...cur.ray },
         selectedSightlineId: store.getSelectedSightlineId(),
         customRayActive: store.isCustomRayActive(),
-        spectraControls: { ...cur.spectraControls },
+        spectraControls: { ...cur.spectraControls, estimator: cur.spectraControls.estimator ?? 'auto' },
         layers: { ...cur.layers },
         transfer: { ...cur.transfer },
         activeField: cur.activeField,

@@ -50,6 +50,7 @@ Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell
 `auto` integrates the smoothing kernel of each particle when the data records one and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
+Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
 
 ### Lines beyond the 16 ions
 

@@ -8788,6 +8788,7 @@ fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_js
             );
             obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
             obj.insert("b_turb_kms".to_string(), serde_json::json!(response_b_turb_kms(&entry.response)));
+            obj.insert("estimator".to_string(), entry.response["estimator"]["id"].clone());
             obj.insert("status".to_string(), serde_json::json!(entry.status));
             obj.insert(
                 "http_status".to_string(),
@@ -9039,6 +9040,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
         "num_cells".to_string(),
         "total_ms".to_string(),
         "b_turb_kms".to_string(),
+        "estimator".to_string(),
     ]);
     for label in &ion_labels {
         let stem = csv_ion_column_stem(label);
@@ -9105,6 +9107,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
                 .unwrap_or_default(),
         );
         cols.push(response_b_turb_kms(&entry.response).map(|b| b.to_string()).unwrap_or_default());
+        cols.push(csv_escape_field(entry.response["estimator"]["id"].as_str().unwrap_or_default()));
         for label in &ion_labels {
             if let Some(ion) = entry.ions.iter().find(|i| &i.label == label) {
                 cols.push(
@@ -13310,6 +13313,7 @@ mod tests {
                 "num_cells_intersected": 48,
                 "total_nh_cm2": 1.0e20,
                 "total_ms": 4.25,
+                "estimator": { "id": "kernel_integral" },
                 "spectra": [
                     {
                         "label": "HI 1216",
@@ -13354,6 +13358,7 @@ mod tests {
         assert_eq!(arr[0]["status"], "ok");
         assert_eq!(arr[0]["provenance"], "hosted_option_b/disk_hit");
         assert_eq!(arr[0]["ions"][0]["label"], "HI 1216");
+        assert_eq!((&arr[0]["b_turb_kms"], &arr[0]["estimator"]), (&serde_json::json!(5.0), &serde_json::json!("kernel_integral")));
         assert_eq!(arr[0]["ions"][1]["ew_ma"], 185.6);
         assert_eq!(arr[1]["b_kpc"], 30.0);
         assert_eq!(arr[1]["status"], "unavailable");
@@ -13377,10 +13382,10 @@ mod tests {
         assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,18.4000,412.000,14.3200,185.600,"));
-        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,,"));
+        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,kernel_integral,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
 
         // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
@@ -13865,10 +13870,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,13.8000,240.000,"));
-        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,14.2500,495.500,"));
+        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"));
+        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"));
     }
 
     #[tokio::test]
@@ -14450,13 +14455,13 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
         assert!(lines[1].starts_with(
-            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,13.8000,240.000,"
+            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"
         ));
         assert!(lines[2].starts_with(
-            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,14.2500,495.500,"
+            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"
         ));
 
         // Summary JSON export: valid file + clear error for missing parent directory

@@ -8776,6 +8776,7 @@ export class IonZoomModal {
       'residual_norm_sigma',
       'tau_model',
       'b_turb_kms',
+      'estimator',
       ...compHeaders,
     ].join(',');
 
@@ -8801,6 +8802,7 @@ export class IonZoomModal {
           rNorm.toFixed(4),
           tau.toFixed(5),
           spec.bTurbKms ?? '',
+          spec.estimator ?? '',
           ...compVals,
         ].join(','),
       );

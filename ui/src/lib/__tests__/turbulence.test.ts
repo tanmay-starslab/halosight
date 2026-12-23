@@ -2,8 +2,15 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { exportSpectrumFile } from '../../api/client';
-import { buildHostedIonSpectra, lineCastKey, mapRustSpectraPayload, type DecodedTngs } from '../../api/coreClient';
+import {
+  buildHostedIonSpectra,
+  fetchCellAttribution,
+  lineCastKey,
+  mapRustSpectraPayload,
+  type DecodedTngs,
+} from '../../api/coreClient';
 import { buildReproducibleScriptsForContext } from '../../components/ExportModal';
+import { exportSpectraCsvDownload } from '../../components/spectra/caliperExportTools';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
 import { store } from '../../state/store';
 import { sanitizeSpectraControlsImport } from '../mainLifecycleGuards';
@@ -50,7 +57,7 @@ describe('turbulent broadening', () => {
   it('the exported script casts with it', () => {
     const base = { scale: 'CGM', galaxyLabel: 'g', suite: 's', bKpc: 50, rVirKpc: 200, redshift: 0, activeTab: 'spectra' };
     assert.match(buildReproducibleScriptsForContext({ ...base, bTurbKms: 5 }, 'http://x').python, /b_turb_kms=5,/);
-    assert.match(buildReproducibleScriptsForContext(base, 'http://x').cli, /"b_turb_kms":0/);
+    assert.match(buildReproducibleScriptsForContext(base, 'http://x').cli, /"estimator":"auto".*"b_turb_kms":0/);
   });
 
   it('the FITS and ASCII request carries it', async () => {
@@ -69,6 +76,51 @@ describe('turbulent broadening', () => {
     }
     assert.equal(bodies[0].b_turb_kms, 5);
     assert.ok(!('b_turb_kms' in bodies[1]));
+  });
+
+  it('the optical depth of a window is asked for again when the turbulence changes', async () => {
+    const st = store.get();
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return Response.json({ attribution: { v_lo_kms: -30, v_hi_kms: 30, tau_total: 1, cells: [] } });
+    }) as typeof fetch;
+    try {
+      const ask = (bTurbKms: number) =>
+        fetchCellAttribution({
+          object: st.activeObject, ray: st.ray, controls: { ...st.spectraControls, bTurbKms },
+          engineMode: 'rust-local', ion: 'OVI', vLoKms: -30, vHiKms: 30,
+        });
+      await ask(0);
+      await ask(0);
+      assert.equal(calls, 1);
+      await ask(5);
+      assert.equal(calls, 2);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('the spectra CSV names the turbulence and the estimator in matching columns', async () => {
+    let csv: Blob | null = null;
+    const realCreate = URL.createObjectURL;
+    URL.createObjectURL = ((b: Blob) => {
+      csv = b;
+      throw new Error('stop before the download');
+    }) as typeof URL.createObjectURL;
+    try {
+      const spec = {
+        ...mapRustSpectraPayload([{ name: 'OVI', velocity_kms: [0], flux_true: [1], flux_observed: [1], b_turb_kms: 5 }])[0],
+        estimator: 'kernel_integral',
+      };
+      assert.throws(() => exportSpectraCsvDownload(store.get(), [spec], () => ({}) as never), /stop before/);
+    } finally {
+      URL.createObjectURL = realCreate;
+    }
+    const [head, first] = (await csv!.text()).split('\n').map((l) => l.split(','));
+    assert.equal(first.length, head.length);
+    assert.deepEqual([first[head.indexOf('b_turb_kms')], first[head.indexOf('estimator')]], ['5', 'kernel_integral']);
   });
 
   it('a library line narrower than a drawn pixel keeps its equivalent width, and says it is thermal', () => {

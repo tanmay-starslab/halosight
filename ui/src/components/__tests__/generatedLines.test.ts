@@ -164,6 +164,7 @@ function lineReply(body: any): Response {
   return Response.json({
     source: 'hosted_option_b',
     synthetic: false,
+    estimator: { id: 'nearest_cell', reason: 'r' },
     spectra: [],
     line_spectra: body.lines.map((id: string) => {
       const row = API_LINES.lines.find((l: any) => l.id === id);
@@ -256,6 +257,8 @@ describe('SpectraPane lines on the fly', () => {
       assert.equal(spec.atom!.f, 0.0166);
       const latex = buildSpectraLatexTable(store.get(), inner.spectra, null, () => 10);
       assert.match(latex, /% SII 1259: on the fly, .*solar-scaled, Morton 2003/);
+      assert.equal(spec.estimator, 'nearest_cell');
+      assert.match(latex, /% Sightline estimator: nearest_cell/);
     });
   });
 

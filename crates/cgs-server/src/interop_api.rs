@@ -177,6 +177,7 @@ pub struct TridentLoadResponse {
     pub total_nh_cm2: f64,
     pub column_densities_cm2: [f64; 16],
     pub num_cells_intersected: usize,
+    pub estimator: cgs_core::kernel_ray::EstimatorRecord,
     pub samples: Vec<RayCellSample>,
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
@@ -321,6 +322,7 @@ pub async fn trident_load_lightray_handler(
             total_nh_cm2: rc.total_nh_cm2,
             column_densities_cm2: rc.column_densities_cm2,
             num_cells_intersected: rc.samples.len(),
+            estimator: rc.estimator,
             samples: if include_samples { rc.samples } else { Vec::new() },
             los_profile: rc.los_profile,
             spectra,
@@ -953,6 +955,7 @@ mod tests {
         assert_eq!(json["status"], "ok");
         assert_eq!(json["model"], "c23-fg20");
         assert_eq!(json["num_cells_intersected"], 5);
+        assert_eq!(json["estimator"]["id"], "imported_light_ray");
         assert_eq!(json["spectra"].as_array().unwrap().len(), 16);
         assert_eq!(json["los_profile"].as_array().unwrap().len(), 5);
         assert!(json["column_densities_cm2"][11].as_f64().unwrap() > 1e14);

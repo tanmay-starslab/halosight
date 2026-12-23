@@ -490,6 +490,8 @@ export function validateMacroStepKind(
         }
         lsf = kind.lsf;
       }
+      const bTurb = optFiniteNum(kind.b_turb_kms, 'cast_sightline', 'b_turb_kms');
+      if (!bTurb.ok) return bTurb;
       const estimator = kind.estimator ?? null;
       if (estimator !== null && estimator !== 'auto' && estimator !== 'kernel' && estimator !== 'nearest_cell') {
         return { ok: false, error: 'cast_sightline field "estimator" must be "auto", "kernel" or "nearest_cell"' };
@@ -508,6 +510,7 @@ export function validateMacroStepKind(
           redshift: redshift.value,
           cloudy_model: cloudyModel.value,
           lsf,
+          ...(bTurb.value != null ? { b_turb_kms: bTurb.value } : {}),
           ...(estimator ? { estimator } : {}),
         },
       };

@@ -803,10 +803,11 @@ mod tests {
     use crate::io::fits_loader::parse_fits_cube_from_bytes;
 
     #[test]
-    fn exports_record_the_turbulent_broadening_when_it_is_known() {
+    fn exports_record_the_turbulent_broadening_and_the_estimator_when_they_are_known() {
         let (v, f) = ([-10.0, 0.0, 10.0], [1.0, 0.5, 1.0]);
         let files = |b_turb_kms: Option<f64>| {
-            let meta = SpectrumExportMeta { b_turb_kms, ..SpectrumExportMeta::default() };
+            let estimator = b_turb_kms.map_or(String::new(), |_| "kernel_integral".into());
+            let meta = SpectrumExportMeta { b_turb_kms, estimator, ..SpectrumExportMeta::default() };
             let fits = write_spectrum_fits_1d(&v, &f, &[], &[], &meta).unwrap();
             assert_eq!(fits.len() % FITS_BLOCK_BYTES, 0);
             (String::from_utf8_lossy(&fits[..FITS_BLOCK_BYTES]).into_owned(), format_spectrum_ascii(&v, &f, &[], &[], &meta))
@@ -814,6 +815,8 @@ mod tests {
         let (fits, ascii) = files(Some(0.0));
         assert!(fits.contains("BTURB   =") && fits.contains("END"), "{fits}");
         assert!(ascii.contains("# BTURB_KMS: 0.000"), "{ascii}");
+        assert!(fits.contains("ESTIMATR= 'kernel_integral'"), "{fits}");
+        assert!(ascii.contains("# Sightline estimator: kernel_integral"), "{ascii}");
         assert!(files(Some(5.0)).1.contains("# BTURB_KMS: 5.000"));
         let (fits, ascii) = files(None);
         assert!(!fits.contains("BTURB") && !ascii.contains("BTURB"));
