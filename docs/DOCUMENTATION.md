@@ -23,6 +23,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/dataset_cards/](dataset_cards/README.md)** — Ready-to-upload Hugging Face dataset cards with each simulation's own data terms
 - **[docs/bricked-cells.md](bricked-cells.md)** — Real cells for objects too big for one bundle (bricked packs)
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields
+- **[docs/IONS_AND_LINES.md](IONS_AND_LINES.md)** — Why CLOUDY c23.01 / FG20, self-shielding, grid interpolation error, abundances, the line list, and the yt/Trident comparison on real sightlines
 - **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** — Closed-form THOR/SALSA absorption, Voigt &amp; curve-of-growth validation
 - **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** — Sightline-by-sightline comparison against published SALSA TNG50-1 spectra
 - **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** — Real-data validation suite on ASU Sol (`CGS_SOL_DATA_DIR`)
