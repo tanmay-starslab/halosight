@@ -15,6 +15,8 @@
    divided by 3. Landau-Zener rates are good to about a factor of 3 when large (Sterling & Stancil
    2011, arXiv 1108.3838). Rule, set before the numbers were seen: an ion whose column moves by
    more than MAX_SHIFT_DEX on any ray under that factor is refused.
+3. The same node and cells with the reverse of every fit CLOUDY stores without one, from detailed
+   balance between ground terms (the stored Cr, Mn and Fe pairs obey the same relation).
 
 Needs CLOUDY c23.01, Trident's table, and the text files --chianti (chianti.ioneq) and --mazzotta
 (VizieR J/A+AS/133/403/table2 as TSV: El, logT, LogX1 to LogX4). --cells is a JSON object, impact
@@ -38,6 +40,7 @@ import cloudy_c23_fg20_grid as grid
 import validate_ions_lines as vil
 
 OUT = vil.OUT / "ni2_ion_balance.json"
+NIST = vil.OUT / "nist_asd_ionization_energies.tsv"  # NIST ASD ionization energies form, 2026-12-23
 NODE = (0.0, 1.0, 0.0, 4.5)  # z, log nH, [Z], log T
 IONS = [("H", 1), ("Mg", 2), ("Al", 2), ("Ca", 2), ("Ti", 2), ("Cr", 2), ("Mn", 2), ("Fe", 2),
         ("Ni", 1), ("Ni", 2), ("Ni", 3), ("Ni", 4), ("Zn", 2)]
@@ -59,6 +62,27 @@ def deck(point, charge_exchange=True, slab_pc=None) -> str:
     return text
 
 
+def reverse_rates() -> str:
+    """ctiondata.dat with X+i + H+ -> X+i+1 + H for each endothermic row it lacks (i <= 2, all CLOUDY reads):
+    the recombination fit times g(X+i+1) g(H) / g(X+i), exp(-(I - 13.598 eV) / kT); NIST ASD terms and I."""
+    rec, ion = ((grid.CLOUDY_ROOT / "data" / f).read_text().split("\n") for f in ("ctrecombdata.dat", "ctiondata.dat"))
+    levels = {}
+    for r in (line.replace('"', "").split("\t") for line in NIST.read_text().splitlines()[1:]):
+        spin, orbital = re.match(r"(\d)([A-Z])", r[3]).groups()
+        levels[r[1].split()[0], int(r[2])] = int(spin) * (2 * "SPDFGHIK".index(orbital) + 1), float(r[6])
+    for el in [*TEN, "Fe"]:
+        for i in range(3):
+            k = 1 + 4 * ORDER.index(NAMES[el]) + i
+            fit, (g, ip), upper = [float(x) for x in rec[k].split()], levels[el, i], levels[el, i + 1][0]
+            de, ratio = ip - 13.598434, 2 * upper / g
+            stored = float(ion[k].split()[0])
+            if stored > 0.0 and fit[0] > 0.0 and not math.isclose(stored / fit[0], ratio, rel_tol=0.01):
+                raise SystemExit(f"{el} +{i}: the stored pair is not in detailed balance")
+            if stored == 0.0 and fit[0] > 0.0 and de > 0.0:
+                ion[k] = " ".join(f"{x:.5e}" for x in [fit[0] * ratio, *fit[1:6], de / 0.861733, -de])
+    return "\n".join(ion)
+
+
 def scaled_rates(name: str, factor: float) -> str:
     """CLOUDY's charge-exchange fit file with the rows of the ten elements and Fe times `factor`."""
     rows = (grid.CLOUDY_ROOT / "data" / name).read_text().split("\n")
@@ -70,14 +94,13 @@ def scaled_rates(name: str, factor: float) -> str:
     return "\n".join(rows)
 
 
-def run(job: tuple[str, float]) -> np.ndarray:
+def run(job: tuple[str, dict[str, str]]) -> np.ndarray:
     """log10 stage fractions [element, stage] of one CLOUDY run (mean over depth); `job` is the deck and
-    the factor on the charge-exchange fits. CLOUDY prefers a data file in its working directory."""
-    text, factor = job
+    the data files to replace. CLOUDY prefers a data file in its working directory."""
+    text, data = job
     with tempfile.TemporaryDirectory(prefix="ni2_") as d:
-        if factor != 1.0:
-            for name in ("ctrecombdata.dat", "ctiondata.dat"):
-                Path(d, name).write_text(scaled_rates(name, factor))
+        for name, body in data.items():
+            Path(d, name).write_text(body)
         Path(d, "m.in").write_text(text)
         subprocess.run([str(grid.CLOUDY_EXE), "-r", "m"], cwd=d, capture_output=True, timeout=3000)
         if "Cloudy exited OK" not in Path(d, "m.out").read_text(errors="replace"):
@@ -159,21 +182,23 @@ def main() -> None:
     points = [(0.0, math.log10(r[0]), math.log10(r[2]), math.log10(r[1])) for c in picked.values() for r in c]
     node_decks = {"c23.01": deck(NODE), "c23.01, no charge exchange": deck(NODE, False),
                   **{f"c23.01, {pc} pc slab": deck(NODE, slab_pc=pc) for pc in (1, 10, 100)}}
-    variants = {"direct": (True, 1.0), "no_charge_exchange": (False, 1.0),
-                "rates_times_3": (True, SCALE), "rates_over_3": (True, 1.0 / SCALE)}
-    jobs = [*((d, 1.0) for d in node_decks.values()),
-            *((deck(p, ce), f) for ce, f in variants.values() for p in points)]
+    scaled = [{n: scaled_rates(n, f) for n in ("ctrecombdata.dat", "ctiondata.dat")} for f in (SCALE, 1.0 / SCALE)]
+    reverse = {"ctiondata.dat": reverse_rates()}
+    variants = {"direct": (True, {}), "no_charge_exchange": (False, {}), "rates_times_3": (True, scaled[0]),
+                "rates_over_3": (True, scaled[1]), "with_reverse_rates": (True, reverse)}
+    jobs = [*((d, {}) for d in node_decks.values()), (deck(NODE), reverse),
+            *((deck(p, ce), data) for ce, data in variants.values() for p in points)]
     with ThreadPoolExecutor(a.jobs) as pool:
         res = list(pool.map(run, jobs))
         rates = dict(zip(node_decks, pool.map(ni2_ionization_rate, node_decks.values())))
-    node = {k: pick(r) for k, r in zip(node_decks, res)}
+    node = {k: pick(r) for k, r in zip([*node_decks, "c23.01, with reverse rates"], res)}
     node |= {"CHIANTI ioneq, collisional": chianti(a.chianti, NODE[3]),
              "Mazzotta et al. 1998, collisional": mazzotta(a.mazzotta, NODE[3]),
              "Trident hm2012_ss_hr": trident_node(a.trident_table),
              "shipped table": {f"{el} {vil.ROMAN[s - 1]}": round(math.log10(table.fraction(
                  el, s, [10.0**NODE[1]], [10.0**NODE[3]], [1.0], 0.0)[0]), 3) for el, s in IONS}}
-    by = dict(zip(variants, np.split(np.array(res[len(node_decks):]), len(variants))))
-    rays, at, worst = {}, 0, {}
+    by = dict(zip(variants, np.split(np.array(res[len(node_decks) + 1:]), len(variants))))
+    rays, at, worst, back = {}, 0, {}, {}
     for b, c in picked.items():
         part, ray = slice(at, at + len(c)), {}
         at += len(c)
@@ -185,14 +210,16 @@ def main() -> None:
             tab = float(np.sum(weight * solar[el] * table.fraction(el, st, c[:, 0], c[:, 1], c[:, 2], 0.0)))
             shift = max(abs(n[v] - n["direct"]) for v in ("rates_times_3", "rates_over_3"))
             worst[name] = max(worst.get(name, 0.0), shift)
+            back[name] = max(back.get(name, 0.0), abs(n["with_reverse_rates"] - n["direct"]))
             ray[name] = {"table": round(vil.log10(tab), 3), **{v: round(x, 3) for v, x in n.items()}}
         rays[b] = {"cells": len(c), "cells_total": len(cells[b]), "logN": ray}
     OUT.write_text(json.dumps({
         "node": {"redshift": NODE[0], "log_nh": NODE[1], "log_z": NODE[2], "log_t": NODE[3]},
         "log_fractions": node, "ni2_ionization_rate_s": rates, "rate_factor": SCALE, "max_shift_dex": MAX_SHIFT_DEX,
-        "largest_shift_dex": {k: round(v, 3) for k, v in worst.items()}, "rays": rays,
-        "sha256": {p.name: vil.sha256(p) for p in (a.chianti, a.mazzotta, a.trident_table)}}, indent=1) + "\n")
-    print(json.dumps(worst, indent=1))
+        "largest_shift_dex": {k: round(v, 3) for k, v in worst.items()},
+        "largest_shift_reverse_dex": {k: round(v, 3) for k, v in back.items()}, "rays": rays,
+        "sha256": {p.name: vil.sha256(p) for p in (a.chianti, a.mazzotta, a.trident_table, NIST)}}, indent=1) + "\n")
+    print(json.dumps({"factor 3": worst, "reverse": back}, indent=1))
 
 
 if __name__ == "__main__":
