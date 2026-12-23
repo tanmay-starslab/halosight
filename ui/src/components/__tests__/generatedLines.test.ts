@@ -143,6 +143,8 @@ type Inner = {
   syncControls(st: unknown): void;
   scheduleCast(): void;
   castUvLsf(st: unknown): string | undefined;
+  setStaleLoadingUi(active: boolean): void;
+  syncGeneratedLines(debounce?: boolean): void;
 };
 
 interface Mock {
@@ -302,6 +304,22 @@ describe('SpectraPane lines on the fly', () => {
       assert.equal(clear.textContent, 'Show all');
       assert.equal(pane.el.querySelector<HTMLElement>('[data-spectra-retry-bar]')!.hidden, true);
       assert.deepEqual(shown(inner), ['OVI_1032']);
+    });
+  });
+
+  it('keeps saying it is generating after the cast that asked for the line is drawn', async () => {
+    await withLibraryPane(async (pane, inner, mock) => {
+      mock.reply = (_b, signal) =>
+        new Promise((_res, rej) => signal!.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError'))));
+      box(pane, 'NII_1083').click();
+      await tick();
+      // The end of castRay.
+      inner.setStaleLoadingUi(false);
+      inner.syncGeneratedLines(false);
+      const pill = pane.el.querySelector<HTMLElement>('[data-slot="spectra-computing-pill"]')!;
+      assert.equal(pill.hidden, false);
+      assert.match(pill.textContent!, /Generating N II 1083/);
+      assert.equal(mock.casts.length, 1);
     });
   });
 

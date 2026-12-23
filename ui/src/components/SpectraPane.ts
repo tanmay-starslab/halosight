@@ -9116,7 +9116,11 @@ export class SpectraPane {
   private requestLines(cast: LineCastParams, key: string, missing: CatalogLine[], delayMs: number): Promise<void> {
     const lines = missing.slice(0, getLineCatalog()?.maxLinesPerRequest ?? 64);
     const sig = `${key}|${lines.map((l) => l.id).join(',')}`;
-    if (this.lineRequest?.sig === sig) return this.lineRequest.done;
+    if (this.lineRequest?.sig === sig) {
+      // The cast that started this request has been drawn and took the pill away.
+      this.setStaleLoadingUi(true);
+      return this.lineRequest.done;
+    }
     this.abortLineRequest();
     if (sig === this.lineFailedSig) return Promise.resolve();
     const names = lines.length === 1 ? spaceIonLabel(lines[0].label) : `${lines.length} lines`;
