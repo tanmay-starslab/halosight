@@ -67,6 +67,27 @@ def test_particle_codes_name_their_kernel(tmp_path, kwargs, kernel, radius):
     assert meta["gas_kernel"]["source"]
 
 
+OWLS = {**HSML, "ElementAbundance/Hydrogen": np.full(400, 0.75), "SmoothedElementAbundance/Hydrogen": np.full(400, 0.75)}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "code", "kernel", "assumed"),
+    [
+        # The field names of a GIZMO file without its name: Gadget-3 writes them too.
+        ({"fields": GIZMO}, "GIZMO or Gadget", "cubic_spline", True),
+        ({"fields": GIZMO, "header": {"ReadMe": "Feedback in Realistic Environments (FIRE) project"}}, "GIZMO/FIRE-2", "cubic_spline", True),
+        ({"fields": GIZMO, "header": {"Kernel_Function_ID": 3}}, "GIZMO/FIRE-2", "cubic_spline", False),
+        # Element tables alone are OWLS as much as EAGLE. OWLS densities follow the cubic spline.
+        ({"fields": OWLS}, "Gadget-3 (OWLS element tables)", "cubic_spline", True),
+        ({"fields": OWLS, "groups": {"RuntimePars": {}, "HashTable": {}}}, "EAGLE (Gadget-3, ANARCHY)", "wendland_c2", False),
+    ],
+)
+def test_a_record_names_only_the_code_the_file_names(tmp_path, kwargs, code, kernel, assumed):
+    meta, _, _, _ = _load(_snapshot(tmp_path / "s.hdf5", **kwargs))
+    k = meta["gas_kernel"]
+    assert (k["code"], k["kernel"], "assumed" in k["source"]) == (code, kernel, assumed)
+
+
 def test_swift_names_its_kernel(tmp_path):
     with h5py.File(tmp_path / "swift.hdf5", "w") as f:
         f.create_group("Header")
@@ -85,6 +106,7 @@ def test_swift_names_its_kernel(tmp_path):
         {"fields": {"GFM_Metallicity": np.full(400, 0.01), "ElectronAbundance": np.ones(400)}},  # AREPO
         {"fields": {**HSML, "GFM_Metallicity": np.full(400, 0.01)}},  # TNG schema, whatever else it holds
         {"fields": {}, "groups": {"Config": {"PMGRID": 128}}},  # no SmoothingLength
+        {"fields": HSML, "groups": {"Config": {"VORONOI": ""}}},  # AREPO that writes Gadget's field
     ],
 )
 def test_cells_and_unidentified_files_get_no_record(tmp_path, kwargs):

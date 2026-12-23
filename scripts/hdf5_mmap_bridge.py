@@ -283,6 +283,9 @@ def _gas_kernel_record(f, sim_code: str, code_type: int) -> Optional[dict]:
     SmoothingLength. `hsml_kpc` is the kernel support radius for every code listed here."""
     if "PartType0" not in f or _first_present(f["PartType0"], ("SmoothingLength", "SmoothingLengths")) is None:
         return None
+    # AREPO inherits Gadget's SmoothingLength field; its Config group says it is a mesh (yt's test too).
+    if "Config" in f and {"VORONOI", "AMR"} & set(f["Config"].attrs):
+        return None
 
     def record(code: str, kernel: Optional[str], source: str) -> dict:
         if kernel is None:
@@ -290,18 +293,24 @@ def _gas_kernel_record(f, sim_code: str, code_type: int) -> Optional[dict]:
         return {"code": code, "kernel": kernel, "radius": "stored", "source": source}
 
     header = f["Header"].attrs if "Header" in f else {}
+    names = " ".join(_attr_str(header, k, "") for k in ("SimulationName", "ReadMe", "RunLabel")).lower() + " " + _cutout_source(f)
+    assumed = "SmoothingLength of the snapshot; the file does not name its kernel, "
     if code_type in (2, 3):  # GIZMO (FIRE-2, STARFORGE, SIMBA)
-        code = "SIMBA (GIZMO MFM)" if code_type == 3 else sim_code
         number = _attr_float(header, "Kernel_Function_ID", None)
+        # The field names that mark GIZMO files also occur in Gadget-3 ones.
+        named = number is not None or "GIZMO_version" in header or "starforge" in names or FIRE_NAME_RE.search(names) or "feedback in realistic environments" in names
+        code = "SIMBA (GIZMO MFM)" if code_type == 3 else sim_code if named else "GIZMO or Gadget"
         if number is None:
-            return record(code, "cubic_spline", "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)")
+            return record(code, "cubic_spline", assumed + "cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)")
         return record(
             code,
             GIZMO_KERNEL_IDS.get(int(number)),
             f"SmoothingLength and Kernel_Function_ID = {int(number)} of the snapshot",
         )
-    if code_type == 4:  # EAGLE
-        return record("EAGLE (Gadget-3, ANARCHY)", "wendland_c2", "SmoothingLength of the snapshot; C2 kernel of Schaye et al. (2015), Appendix A")
+    if code_type == 4:  # EAGLE, and older Gadget-3 runs with the same element tables (OWLS, GIMIC)
+        if "eagle" in names or ("RuntimePars" in f and "HashTable" in f):
+            return record("EAGLE (Gadget-3, ANARCHY)", "wendland_c2", "SmoothingLength of the snapshot; C2 kernel of Schaye et al. (2015), Appendix A")
+        return record("Gadget-3 (OWLS element tables)", "cubic_spline", assumed + "cubic spline assumed: Gadget's default (Springel 2005)")
     if code_type == 13:  # SWIFT
         hs = f["HydroScheme"].attrs if "HydroScheme" in f else {}
         name = _attr_str(hs, "Kernel function", "")
@@ -311,7 +320,7 @@ def _gas_kernel_record(f, sim_code: str, code_type: int) -> Optional[dict]:
     if code_type == 1 and sim_code == "Gadget-4":
         config = {str(k).upper() for k in f["Config"].attrs} if "Config" in f else set()
         kernel = next((k.lower() for k in ("WENDLAND_C2", "WENDLAND_C4", "WENDLAND_C6") if f"{k}_KERNEL" in config), "cubic_spline")
-        return record("Gadget", kernel, "SmoothingLength of the snapshot; cubic spline unless Config names a Wendland kernel")
+        return record("Gadget", kernel, "SmoothingLength of the snapshot; cubic spline assumed unless Config names a Wendland kernel")
     return None
 
 
