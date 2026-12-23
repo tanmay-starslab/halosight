@@ -135,7 +135,7 @@ The exact-cubic map column at a 10 pc pixel equals the ray through its centre to
 | fire2_m11b_centre | 74,238 | 1.000000 |
 | fire2_m12i_centre | 133,235 | 0.999993 |
 
-1200 by 1200 rays over the whole patch. The nearest cell has no such property: the area-weighted mean of 25 rays is 1.1 to 2.4 times the reference on the FIRE-2 patches.
+1200 by 1200 rays over the whole patch. The mass is the sum of `n_H V`; it equals the hydrogen mass from particle masses and the mean hydrogen fraction to 0.1 percent. The nearest cell has no such property: the area-weighted mean of 25 rays is 1.1 to 2.4 times the reference on the FIRE-2 patches.
 
 ### Particle subsampling
 
