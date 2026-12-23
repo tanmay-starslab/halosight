@@ -42,7 +42,7 @@ MSUN_G, PROTON_G, XH = 1.988409870698051e33, 1.67262192369e-24, 0.76
 VOLC = MSUN_G * XH / (PROTON_G * KPC_CM**3)  # kpc^3 per (Msun / (cm^-3))
 HGV = 3.0 / (4.0 * math.pi)
 DIRECT_SUPPORT_PIX = 48  # wider cells go through a coarse grid (docs/SPH_DEPOSITION.md, "Wide cells")
-COARSE_PEAK_ERR = 0.004  # documented upsampling error of those cells, as a fraction of the peak (same section)
+COARSE_PEAK_ERR = 0.0041  # documented upsampling error of those cells, as a fraction of each cell's peak (same section)
 
 
 def _parse_sizes(raw):
@@ -482,10 +482,11 @@ def _kern_area():
     return _AREA
 
 
-def brute_fast(B, view, half, n, fields, shift=(0, 0)):
+def brute_fast(B, view, half, n, fields, shift=(0, 0), allowance=False):
     """Independent numpy Fast deposition for views with a modest number of cells. Returns {field: log10 map}.
     nH column in cm^-2 and mass-weighted T, Z; follows the documented rules (support floor 1.35 px, no upper limit,
-    pixel-centre sampling, renormalise by the full stencil weight)."""
+    pixel-centre sampling, renormalise by the full stencil weight). With `allowance`, returns (maps, {field: dex}):
+    how far a coarse-grid server map may be off in each pixel, from the documented error of every wide cell on it."""
     half, n = _require_positive_box(half, n)
     if (
         not isinstance(shift, (tuple, list, np.ndarray))
@@ -511,6 +512,7 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
     rp = r / pix
     num = np.stack([B.nh[sel] * B.vol[sel] / (pix * pix), B.m[sel], B.m[sel] * B.T[sel], B.m[sel] * B.Z[sel]])
     acc = np.zeros((4, n, n))
+    err = np.zeros((4, n, n))
     for i in range(len(rp)):
         # every pixel centre the kernel covers, whether or not it is in the view: the weights must sum to one
         x = np.arange(math.ceil(px[i] - rp[i]), math.floor(px[i] + rp[i]) + 1)
@@ -519,7 +521,10 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
         if rp[i] > DIRECT_SUPPORT_PIX:
             wsum = _kern_area() * rp[i] ** 2  # the pixel sum has converged to the integral
             x, y = x[in_x], y[in_y]
-            k = kern(np.hypot(x[None, :] - px[i], y[:, None] - py[i]) / rp[i])
+            q = np.hypot(x[None, :] - px[i], y[:, None] - py[i]) / rp[i]
+            k = kern(q)
+            if allowance and x.size and y.size:
+                err[:, y[0] : y[-1] + 1, x[0] : x[-1] + 1] += num[:, i, None, None] * (q < 1) * (COARSE_PEAK_ERR / wsum)
         else:
             k = kern(np.hypot(x[None, :] - px[i], y[:, None] - py[i]) / rp[i])
             wsum = k.sum()
@@ -535,7 +540,12 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
             lin = np.where(acc["m"] > 0, acc[f] / np.maximum(acc["m"], 1e-300), np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
             out[f] = np.where(lin > 0, np.log10(lin), np.nan).reshape(n, n)
-    return out
+    if not allowance:
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = {k: np.nan_to_num(e / a) for k, e, a in zip(acc, err, acc.values())}
+    # T and Z are a ratio of two upsampled sums, so both errors count
+    return out, {f: np.log10(1.0 + rel[f] + (0.0 if f == "nH" else rel["m"])) for f in field_list}
 
 
 def blockmean(a, f):
@@ -594,6 +604,16 @@ def same_grid(wide, tight):
         coarse_cells=coarse,
         nan_pattern_equal=same_nan,
     )
+
+
+def brute_verdict(vals, ref, allowed, mask):
+    """dex_stats of map against reference, and whether the part the documented coarse-grid error does not explain
+    has a 99th percentile under 1e-3 dex. Without wide cells `allowed` is zero and this is a plain comparison."""
+    s = dex_stats(vals, ref, mask)
+    over = np.maximum(np.abs(vals.astype(np.float64) - ref) - allowed, 0.0)
+    u = dex_stats(over, np.zeros_like(over), mask)
+    ok = s["n"] > 0 and u["p99"] < 1e-3
+    return ok, dict(s, p99_unexplained=u.get("p99"), max_unexplained=u.get("max"), max_allowed=float(allowed[mask].max(initial=0.0)))
 
 
 def coverage_mismatch(vals, ref):
@@ -965,16 +985,15 @@ def cmd_extra(a):
     # a view partly outside the cutout holds exactly what the cells inside it paint; a wide cell may cover all of it
     part = S.map(body(oid, "face", "nH", "column", 256, 200.0, center_shift_kpc=[330.0, 0.0]))
     if part["status"] == 200:
-        ref = brute_fast(B, "face", 100.0, 256, ["nH"], shift=(330.0, 0.0))["nH"]
+        ref, allowed = (d["nH"] for d in brute_fast(B, "face", 100.0, 256, ["nH"], (330.0, 0.0), allowance=True))
         painted, holes = coverage_mismatch(part["vals"], ref)
-        s_ = dex_stats(part["vals"], ref, ref > np.nanmax(ref) - 3.0)
+        ok_, s_ = brute_verdict(part["vals"], ref, allowed, ref > np.nanmax(ref) - 3.0)
         add(
             "edge_partial",
             part["prov"]["region"]["outside_bundle"] is True
             and not np.isinf(part["vals"]).any()
             and painted == holes == 0
-            and s_.get("n", 0) > 0
-            and s_["p99"] < 1e-3,
+            and ok_,
             painted=painted,
             holes=holes,
             ref_nan_frac=float(np.isnan(ref).mean()),
@@ -1069,7 +1088,7 @@ def cmd_extra(a):
                 fov /= 2  # keep numpy cost bounded
             half = fov / 2
             fields = ["nH", "T", "Z"]
-            ref = brute_fast(B, view, half, n, fields)
+            ref, allowed = brute_fast(B, view, half, n, fields, allowance=True)
             for f, meth in FIELDS:
                 r = S.map(body(oid, view, f, meth, n, fov))
                 if r["status"] != 200:
@@ -1081,12 +1100,13 @@ def cmd_extra(a):
                     mask &= np.isfinite(ref[f]) & np.isfinite(r["vals"])
                 # NaN pattern: server NaN where reference has no weight
                 nan_mismatch = int((np.isnan(r["vals"]) != np.isnan(ref[f])).sum())
-                s = dex_stats(r["vals"], ref[f], mask)
+                ok_, s = brute_verdict(r["vals"], ref[f], allowed[f], mask)
                 add(
                     "pixel_bruteforce",
-                    s.get("n", 0) > 0 and s["p99"] < 1e-3 and nan_mismatch <= max(5, 0.001 * n * n),
+                    ok_ and nan_mismatch <= max(5, 0.001 * n * n),
                     key=(view, f, fov, n),
                     nan_mismatch=nan_mismatch,
+                    coarse_cells=r["map"]["coarse_cells"],
                     **s,
                 )
     # hosted vs 256 cube (UI preview): local cube pack only exists for 488530

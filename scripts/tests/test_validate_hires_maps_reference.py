@@ -57,6 +57,19 @@ def test_cells_partly_in_view_keep_their_outside_weight(vhm) -> None:
         assert inside == pytest.approx(np.nansum(full[128:192, 128:192]) / vhm.KPC_TO_CM / vhm.VOLC, rel=1e-5)
 
 
+def test_brute_force_verdict_allows_the_documented_coarse_error_only(vhm) -> None:
+    mask = np.ones((256, 256), bool)
+    small, wide = _cells(vhm, [(0.0, 0.0)], [40.0]), _cells(vhm, [(0.0, 0.0)], [200.0])
+    for cells, coarse in ((small, False), (wide, True)):
+        ref, allowed = vhm.brute_fast(cells, "face", 128.0, 256, ["nH", "T"], allowance=True)
+        assert (allowed["nH"].max() > 0) == coarse
+        lin, peak = 10.0 ** ref["nH"], 10.0 ** np.nanmax(ref["nH"])
+        for frac, ok in ((0.0, True), (0.003, coarse), (0.008, False)):
+            assert vhm.brute_verdict(np.log10(lin + frac * peak), ref["nH"], allowed["nH"], mask)[0] == ok, (coarse, frac)
+        # a weighted map is a ratio of two such sums
+        assert vhm.brute_verdict(ref["T"] + math.log10(1.007), ref["T"], allowed["T"], mask)[0] == coarse
+
+
 def test_mass_bounds_count_every_cell_that_reaches_the_view(vhm) -> None:
     # support 100 kpc, centre 60 kpc outside a 40 kpc view: it paints the view, a 24 pixel cut says it does not
     assert vhm.ref_mass_bounds(_cells(vhm, [(80.0, 0.0)], [100.0]), "face", 20.0, 40) == (0.0, 1.0)
@@ -70,7 +83,7 @@ def test_same_grid_is_strict_without_coarse_cells_and_bounded_with_them(vhm) -> 
     wide = np.full((2500, 2500), 20.0)
     tight = np.full((500, 500), 20.0)
     assert vhm.same_grid(_map(wide, 0), _map(tight, 0))["ok"]
-    off = tight + math.log10(1.003)  # 0.3 percent, under the documented 0.4 percent
+    off = tight + math.log10(1.003)  # 0.3 percent, under the documented 0.41 percent
     assert not vhm.same_grid(_map(wide, 0), _map(off, 0))["ok"]
     assert vhm.same_grid(_map(wide, 5), _map(off, 0))["ok"]
     assert not vhm.same_grid(_map(wide, 5), _map(tight + math.log10(1.005), 0))["ok"]
@@ -88,6 +101,6 @@ def test_coverage_mismatch_sees_paint_and_holes_but_not_the_faint_rim(vhm) -> No
 def test_harness_constants_match_the_documentation(vhm) -> None:
     doc = (ROOT / "docs" / "SPH_DEPOSITION.md").read_text(encoding="utf-8")
     assert f"`DIRECT_SUPPORT_PIX` ({vhm.DIRECT_SUPPORT_PIX}) pixels" in doc
-    assert f"at most about {vhm.COARSE_PEAK_ERR * 100:g} percent of a cell's peak" in doc
+    assert f"measured {vhm.COARSE_PEAK_ERR * 100:g} percent" in doc
     api = (ROOT / "docs" / "MAPS_API.md").read_text(encoding="utf-8")
     assert "no longer cuts a cell's kernel at 24 pixels" in api

@@ -273,7 +273,8 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
     worst("mass", "rel_lo", lambda v: f"{v:+.2e}", flt=lambda c: not _is_truthy_ok(c))
     worst("convergence", "p50", lambda v: f"{v:.3f} dex")
     worst("zoom_cross_res", "p50", lambda v: f"{v:.3f} dex")
-    worst("pixel_bruteforce", "p99", lambda v: f"{v:.2e} dex")
+    for key in ("p99", "max", "p99_unexplained"):
+        worst("pixel_bruteforce", key, lambda v: f"{v:.2e} dex")
     worst("kernel_truncation", "support_capped_cells", lambda v: f"{v:.0f}", flt=lambda c: not _is_truthy_ok(c))
     for name in ("zoom_same_grid", "zoom_same_grid_coarse_TZ_informational"):
         worst(name, "max_frac_of_peak", lambda v: f"{v:.1e}", flt=lambda c: bool(c.get("coarse_cells")))
