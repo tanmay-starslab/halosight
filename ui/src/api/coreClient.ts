@@ -861,6 +861,15 @@ export interface StreamingLoadStats {
   cells_loaded: number;
   cropped_by_radius: boolean;
   strided_by_budget: boolean;
+  /** Cells in the selection per cell loaded, when the budget thinned the load. */
+  stride_factor?: number;
+  /** `full`, `stride` (every k-th cell) or `blocks` (contiguous blocks, patchy). */
+  sampling?: string;
+  /** True when mass, SFR and dust of each kept cell were multiplied by `stride_factor`. */
+  extensive_rescaled?: boolean;
+  star_stride_factor?: number;
+  /** How the stars were thinned: `stride` (mass and light rescaled) or `blocks` (not). */
+  star_sampling?: string;
   elapsed_ms: number;
   /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
   unit_warnings?: string[];

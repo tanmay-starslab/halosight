@@ -432,6 +432,12 @@ pub struct ProvenanceCapsule {
     pub redshift: Option<f64>,
     pub num_cells_intersected: usize,
     pub snapshot_format: String,
+    /// How the columns were integrated. `"nearest_cell"`: every point on the ray takes the values
+    /// of its nearest cell centre (Voronoi partition, exact chords; Nelson et al. 2025, App. A)
+    /// for every code, so SPH and MFM kernels are not integrated along the ray. Kernel-deposited
+    /// maps of particle data can therefore differ from the sightline column.
+    #[serde(default)]
+    pub column_estimator: String,
 }
 
 /// Automated physical & observational sightline anomaly taxonomy.
@@ -786,6 +792,7 @@ fn flag_anomalies_impl(
         },
         num_cells_intersected: n_cells,
         snapshot_format: format!("{:?}", snapshot.meta.format),
+        column_estimator: "nearest_cell".to_string(),
     };
 
     let mut anomalies: Vec<AnomalyFlag> = Vec::with_capacity(6);

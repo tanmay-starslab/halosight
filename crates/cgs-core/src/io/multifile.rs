@@ -12,7 +12,7 @@ use super::brick_index::{morton3_from_pos, BrickDirectory, ShardFingerprint, Spa
 use super::IoError;
 use crate::derived_cache::{DerivedCacheKey, DerivedDiskCache, Sha256Hasher};
 use crate::snapshot::{
-    find_hdf5_bridge_script, resolve_python_executable, ElementAbundances, GasSnapshot, SimFormat,
+    require_hdf5_bridge_script, resolve_python_executable, ElementAbundances, GasSnapshot, SimFormat,
     SnapshotError, SnapshotMeta, StarParticles,
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,23 @@ pub struct StreamingLoadStats {
     /// Sampling mode (`"full"`, `"stride"`, or `"blocks"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<String>,
+    /// True when the loader multiplied mass, SFR and dust of every kept cell by `stride_factor`,
+    /// so totals are those of the full set. Never true for `"blocks"` (patchy coverage).
+    #[serde(default)]
+    pub extensive_rescaled: bool,
+    /// Weight each kept star carries when stars were thinned by the budget (mass and light scaled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_stride_factor: Option<f64>,
+    /// How the stars were thinned: `"stride"` (mass and light rescaled) or `"blocks"` (not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_sampling: Option<String>,
+}
+
+/// Loud note for a stride-subsampled load; the open response and the UI show it.
+pub fn stride_rescale_warning(stride_factor: f64) -> String {
+    format!(
+        "Subsampled by max_cells budget (stride_factor={stride_factor:.2}x): mass, SFR and dust of each kept cell are multiplied by the stride, so totals are conserved; maps are noisier than a full load"
+    )
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -1061,12 +1078,7 @@ pub fn build_sidecar_index(
     let chunk_size = brick_cells.clamp(1, u32::MAX as usize);
     match shard_set.format {
         FileFormat::Hdf5 => {
-            let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
-                SnapshotError::Hdf5Bridge(
-                    "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var"
-                        .into(),
-                )
-            })?;
+            let bridge_script = require_hdf5_bridge_script()?;
             let target = canonical_sidecar_index_path(&shard_set);
             let seq = SIDECAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp = target.with_extension(format!("cgs-idx.tmp.{}.{}", std::process::id(), seq));
@@ -1795,7 +1807,14 @@ impl SubvolumeChunkAccumulator {
         } else {
             None
         };
+        // The kept cells are recentred on `shift_center`; record that frame as the bridge does, so
+        // `effective_center_kpc` takes the origin and not the crop centre in the parent frame.
+        if shift_center.is_some_and(|c| c != [0.0; 3]) {
+            meta.file_to_local_basis
+                .get_or_insert([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        }
 
+        let mut star_stride_factor = None;
         let filtered_stars = stars.and_then(|st| {
             let st_len = st.len();
             if st_len == 0
@@ -1887,6 +1906,9 @@ impl SubvolumeChunkAccumulator {
             if let Some(budget) = self.max_cells {
                 if sx.len() > budget {
                     let step = sx.len().div_ceil(budget).max(2);
+                    // Each kept star stands for `step` stars: its light and mass are scaled.
+                    let weight = step as f32;
+                    star_stride_factor = Some(step as f64);
                     let mut w = 0usize;
                     let mut r = 0usize;
                     while r < sx.len() && w < budget {
@@ -1894,14 +1916,14 @@ impl SubvolumeChunkAccumulator {
                         sy[w] = sy[r];
                         sz[w] = sz[r];
                         sh[w] = sh[r];
-                        slg[w] = slg[r];
-                        slr[w] = slr[r];
-                        sli[w] = sli[r];
+                        slg[w] = slg[r] * weight;
+                        slr[w] = slr[r] * weight;
+                        sli[w] = sli[r] * weight;
                         if has_kin {
                             svx[w] = svx[r];
                             svy[w] = svy[r];
                             svz[w] = svz[r];
-                            smass[w] = smass[r];
+                            smass[w] = smass[r] * weight;
                             sage[w] = sage[r];
                             smet[w] = smet[r];
                         }
@@ -2099,10 +2121,9 @@ impl SubvolumeChunkAccumulator {
             .to_string(),
         );
         let mut unit_warnings = Vec::new();
-        if let Some(sf) = stride_factor {
-            unit_warnings.push(format!(
-                "Subsampled by max_cells budget (stride_factor={sf:.2}x); extensive totals (mass, SFR, dust) reflect the loaded subset"
-            ));
+        let extensive_rescaled = stride_factor.is_some_and(|sf| snap.rescale_extensive(sf));
+        if let Some(sf) = stride_factor.filter(|_| extensive_rescaled) {
+            unit_warnings.push(stride_rescale_warning(sf));
         }
 
         let stats = StreamingLoadStats {
@@ -2118,6 +2139,9 @@ impl SubvolumeChunkAccumulator {
             reader: None,
             stride_factor,
             sampling,
+            extensive_rescaled,
+            star_stride_factor,
+            star_sampling: star_stride_factor.map(|_| "stride".to_string()),
         };
         (snap, stats)
     }
@@ -2403,6 +2427,13 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        stats.extensive_rescaled =
+            v.get("extensive_rescaled").and_then(|b| b.as_bool()).unwrap_or(false);
+        stats.star_stride_factor = v
+            .get("star_stride_factor")
+            .and_then(|f| f.as_f64())
+            .filter(|f| f.is_finite() && *f > 1.0);
+        stats.star_sampling = v.get("star_sampling").and_then(|r| r.as_str()).map(str::to_string);
         if stats.reader.is_some()
             || !stats.unit_warnings.is_empty()
             || stats.stride_factor.is_some()
@@ -2760,11 +2791,7 @@ pub fn compute_deferred_star_hsml(
     star_coords_npy: &Path,
     num_stars: usize,
 ) -> Result<Vec<f32>, SnapshotError> {
-    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
-        SnapshotError::Hdf5Bridge(
-            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
-        )
-    })?;
+    let bridge_script = require_hdf5_bridge_script()?;
     let python = resolve_python_executable();
     let output = Command::new(&python)
         .arg(&bridge_script)
@@ -2942,6 +2969,9 @@ fn load_hdf5_subvolume_impl(
                 reader: None,
                 stride_factor: None,
                 sampling: Some("full".to_string()),
+                extensive_rescaled: false,
+                star_stride_factor: None,
+                star_sampling: None,
             };
             return Ok((snap, stats, None));
         }
@@ -2949,11 +2979,7 @@ fn load_hdf5_subvolume_impl(
 
     let bridge_script = match bridge_script_override {
         Some(p) => p.to_path_buf(),
-        None => find_hdf5_bridge_script().ok_or_else(|| {
-            SnapshotError::Hdf5Bridge(
-                "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
-            )
-        })?,
+        None => require_hdf5_bridge_script()?,
     };
 
     let python = resolve_python_executable();
@@ -2992,6 +3018,9 @@ fn load_hdf5_subvolume_impl(
             reader: None,
             stride_factor: None,
             sampling: Some("full".to_string()),
+            extensive_rescaled: false,
+            star_stride_factor: None,
+            star_sampling: None,
         }
     });
     stats.shards_total = shards_total;
@@ -3060,6 +3089,9 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        extensive_rescaled: false,
+                        star_stride_factor: None,
+                        star_sampling: None,
                     };
                     return Ok((snap, stats));
                 }
@@ -3096,6 +3128,9 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        extensive_rescaled: false,
+                        star_stride_factor: None,
+                        star_sampling: None,
                     };
                     return Ok((snap, stats));
                 }
@@ -3892,6 +3927,26 @@ mod tests {
         }
     }
 
+    /// Native-load audit D1, Rust crop path: the crop centre is a parent-frame coordinate that can
+    /// fall inside the recentred cells, and was then returned as the view centre.
+    #[test]
+    fn an_off_centre_crop_is_viewed_at_its_own_centre() {
+        let snap = GasSnapshot::generate_synthetic_cgm(4_000, 99);
+        let filter = SubvolumeFilter {
+            center_kpc: Some([60.0, 0.0, 0.0]),
+            radius_kpc: Some(80.0),
+            max_cells: None,
+        };
+        let (cropped, _) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(!cropped.is_empty());
+        assert_eq!(cropped.meta.center_kpc, [60.0, 0.0, 0.0]);
+        assert_eq!(cropped.effective_center_kpc(), [0.0; 3]);
+        let bbox = Some([20.0, -40.0, -40.0, 100.0, 40.0, 40.0]);
+        let (boxed, _) = filter_snapshot_subvolume_with_bbox(&snap, &SubvolumeFilter::default(), bbox).unwrap();
+        assert!(!boxed.is_empty());
+        assert_eq!(boxed.effective_center_kpc(), [0.0; 3]);
+    }
+
     #[test]
     fn test_subvolume_periodic_box_edge_wrap() {
         let mut snap = GasSnapshot::generate_synthetic_cgm(4, 1);
@@ -4371,6 +4426,22 @@ mod tests {
         assert!(sf >= 5.0, "expected stride_factor >= 5.0, got {sf}");
         assert_eq!(stats.sampling.as_deref(), Some("stride"));
         assert!(stats.unit_warnings.iter().any(|w| w.contains("stride_factor")));
+
+        // Native-load audit D2: the kept cells and stars carry the stride, so totals are those
+        // of the full set (they were 1/stride of it).
+        assert!(stats.extensive_rescaled);
+        let total = |v: &[f32]| v.iter().map(|&m| f64::from(m)).sum::<f64>();
+        let gas_ratio = total(&out.mass_msun) / total(&snap.mass_msun);
+        assert!((gas_ratio - 1.0).abs() < 0.15, "gas mass ratio {gas_ratio} (stride {sf})");
+        let star_sf = stats.star_stride_factor.expect("star stride must be reported");
+        let star_ratio = total(&st.mass_msun) / total(&snap.stars.as_ref().unwrap().mass_msun);
+        assert!((star_ratio - 1.0).abs() < 0.05, "star mass ratio {star_ratio} (stride {star_sf})");
+        let light = total(&st.lum_r) / total(&snap.stars.as_ref().unwrap().lum_r);
+        assert!((light - 1.0).abs() < 0.05, "star light ratio {light}");
+        // A full load is not rescaled.
+        let (same, full) = filter_snapshot_subvolume(&snap, &SubvolumeFilter::default());
+        assert!(!full.extensive_rescaled && full.star_stride_factor.is_none());
+        assert_eq!(same.mass_msun, snap.mass_msun);
     }
 
     #[test]

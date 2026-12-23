@@ -31,6 +31,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { bindBackdropClickGuard, consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { loadSamplingLabel } from '../lib/loadSampling';
 interface FsEntry {
   name: string;
   path: string;
@@ -2676,7 +2677,7 @@ export class Hdf5Modal {
       details.push(`r <= ${filter.radius_kpc} kpc`);
     }
     if (stats.strided_by_budget) {
-      details.push('strided');
+      details.push(loadSamplingLabel(stats).toLowerCase() || 'subsampled');
     }
     if (typeof stats.reader === 'string' && stats.reader.trim()) {
       details.push(stats.reader.trim());

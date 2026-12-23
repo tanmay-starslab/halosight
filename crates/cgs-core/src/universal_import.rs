@@ -893,6 +893,9 @@ pub struct ImportDiagnostics {
     pub log_mass_hist: Histogram1D,
     pub warnings: Vec<String>,
     pub elapsed_ms: f64,
+    /// Loader record of a native snapshot read directly (`load_native_snapshot_direct`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_stats: Option<crate::io::StreamingLoadStats>,
 }
 
 /// Complete parsed raw dataset before user schema/unit conversion is applied.
@@ -5636,8 +5639,12 @@ pub fn convert_to_gas_snapshot(
             && (v[2] - target[2]).abs() < 1e-6
     };
     let is_unrotated = native_ref.is_none_or(|nat| {
-        nat.meta.file_to_local_basis.is_none()
-            && is_identity_axis(nat.meta.xhat, [1.0, 0.0, 0.0])
+        // An identity basis is a recentred frame in the file axes (yt reader, full HDF5 boxes).
+        nat.meta.file_to_local_basis.is_none_or(|b| {
+            is_identity_axis(b[0], [1.0, 0.0, 0.0])
+                && is_identity_axis(b[1], [0.0, 1.0, 0.0])
+                && is_identity_axis(b[2], [0.0, 0.0, 1.0])
+        }) && is_identity_axis(nat.meta.xhat, [1.0, 0.0, 0.0])
             && is_identity_axis(nat.meta.yhat, [0.0, 1.0, 0.0])
             && is_identity_axis(nat.meta.lhat, [0.0, 0.0, 1.0])
     });
@@ -5941,6 +5948,7 @@ pub fn convert_to_gas_snapshot(
         log_mass_hist,
         warnings,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        load_stats: None,
     };
 
     Ok((snapshot, diagnostics))
@@ -6316,13 +6324,14 @@ pub fn diagnostics_from_gas_snapshot(
         log_mass_hist,
         warnings,
         elapsed_ms,
+        load_stats: None,
     })
 }
 
 fn load_native_snapshot_capped(
     path: &Path,
     max_cells: Option<usize>,
-) -> Result<(GasSnapshot, Vec<String>), UniversalImportError> {
+) -> Result<(GasSnapshot, Vec<String>, crate::io::StreamingLoadStats), UniversalImportError> {
     let effective_cap = max_cells
         .unwrap_or(DEFAULT_NATIVE_IMPORT_MAX_CELLS)
         .clamp(1, MAX_NATIVE_IMPORT_CELLS);
@@ -6346,7 +6355,7 @@ fn load_native_snapshot_capped(
             UniversalImportError::InvalidFormat(format!("Native snapshot loader failed: {e}"))
         })?
     };
-    let mut warnings = stats.unit_warnings;
+    let mut warnings = stats.unit_warnings.clone();
     if stats.strided_by_budget || stats.raw_cells_scanned > snap.len() {
         warnings.push(format!(
             "Native snapshot capped to {} cells (max_cells = {}, scanned {} raw cells).",
@@ -6355,7 +6364,7 @@ fn load_native_snapshot_capped(
             stats.raw_cells_scanned
         ));
     }
-    Ok((snap, warnings))
+    Ok((snap, warnings, stats))
 }
 
 /// Fast-path native snapshot loader for `/api/import/load`: loads `.hdf5`, `.h5`, `.athdf`,
@@ -6375,7 +6384,7 @@ pub fn load_native_snapshot_direct(
         )));
     }
     let t0 = Instant::now();
-    let (mut snap, warnings) = load_native_snapshot_capped(path, max_cells)?;
+    let (mut snap, warnings, load_stats) = load_native_snapshot_capped(path, max_cells)?;
     if let Some(name) = dataset_name_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -6389,12 +6398,13 @@ pub fn load_native_snapshot_direct(
             .to_string();
     }
     let format = dataset_format_for_sim(snap.meta.format);
-    let diagnostics = diagnostics_from_gas_snapshot(
+    let mut diagnostics = diagnostics_from_gas_snapshot(
         &snap,
         format,
         warnings,
         t0.elapsed().as_secs_f64() * 1000.0,
     )?;
+    diagnostics.load_stats = Some(load_stats);
     Ok((snap, diagnostics))
 }
 
@@ -6449,7 +6459,7 @@ pub fn parse_dataset_path_with_options(
 
     // Native CGS1 / NPZ / HDF5 / Athena++ (.athdf) / snapdir_* direct path handling
     if is_native_snapshot_path(path) {
-        let (snap, warnings) = load_native_snapshot_capped(path, max_cells)?;
+        let (snap, warnings, _) = load_native_snapshot_capped(path, max_cells)?;
         return Ok(parsed_raw_from_snapshot(
             snap,
             filename.unwrap_or("Native Snapshot"),
