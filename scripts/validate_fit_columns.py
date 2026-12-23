@@ -8,7 +8,7 @@ Casts the same rays through published TNG50, AGORA-AREPO, TIGRESS, SILCC and FIR
 fit of a line above 20 mA with the column of the gas. Two fitters: `api` is the fit a ray request returns
 (`run_voigt_fit`), `app` the one the Spectra pane asks for (`/api/spectra/auto-deblend`), alone and with the ion's
 weaker lines. A fit is flagged by its spectra when `column.status` is not `measured`; a server without that field
-counts as flagged when it gives any warning. Rules: `docs/LINE_WIDTHS.md`.
+counts as flagged when it gives any warning or marks a component as saturated. Rules: `docs/LINE_WIDTHS.md`.
 """
 import argparse
 import json
@@ -47,7 +47,8 @@ def catalogue():
 
 def judge(components, warnings, column, gas):
     fit = math.log10(sum(10 ** c["log10_n_cm2"] for c in components))
-    flagged = column["status"] != "measured" if column else bool(warnings)
+    # before the verdict existed: any warning, or a component the deblender called saturated
+    flagged = column["status"] != "measured" if column else bool(warnings) or any(c.get("is_saturated") for c in components)
     return {"offset_dex": round(fit - gas, 3), "flagged": flagged, "status": (column or {}).get("status"),
             "limit_minus_gas_dex": round(column["log10_n_limit"] - gas, 3) if column and column.get("log10_n_limit") else None,
             "weaker_line": (column or {}).get("weaker_line"), "warnings": warnings}  # fmt: skip
@@ -55,15 +56,35 @@ def judge(components, warnings, column, gas):
 
 def summary(rows):
     """Counts of one fitter and one run. A false alarm is a flagged fit within 0.3 dex of the gas."""
-    off = lambda t: [r for r in rows if abs(r["offset_dex"]) > t]
+    off = {t: [r for r in rows if abs(r["offset_dex"]) > t] for t in (0.3, 1)}
     near = [r for r in rows if abs(r["offset_dex"]) <= 0.3]
     limits = [r["limit_minus_gas_dex"] for r in rows if r["limit_minus_gas_dex"] is not None]
-    count = lambda rs: sum(r["flagged"] for r in rs)
     return {"fits": len(rows), "flagged": count(rows),
-            "off_0.3_dex": len(off(0.3)), "off_0.3_dex_low": sum(r["offset_dex"] < 0 for r in off(0.3)), "off_0.3_dex_flagged": count(off(0.3)),
-            "off_1_dex": len(off(1)), "off_1_dex_low": sum(r["offset_dex"] < 0 for r in off(1)), "off_1_dex_flagged": count(off(1)),
+            "off_0.3_dex": len(off[0.3]), "off_0.3_dex_low": sum(r["offset_dex"] < 0 for r in off[0.3]), "off_0.3_dex_flagged": count(off[0.3]),
+            "off_1_dex": len(off[1]), "off_1_dex_low": sum(r["offset_dex"] < 0 for r in off[1]), "off_1_dex_flagged": count(off[1]),
             "within_0.3_dex": len(near), "false_alarms": count(near),
             "limits": len(limits), "limits_above_gas": sum(x > 0 for x in limits), "limits_above_gas_by_0.05": sum(x > 0.05 for x in limits)}  # fmt: skip
+
+
+def count(rows):
+    return sum(r["flagged"] for r in rows)
+
+
+def weaker_lines(same_ion, own):
+    """The lines the engine tests a fit with, at most the 16 the deblender takes."""
+
+    def strength(q):
+        return q[2] * q[1] / (own[2] * own[1])
+
+    def clear(q):
+        return all(o is q or abs(o[1] / q[1] - 1) * 299792.458 > 300 for o in same_ion)
+
+    return sorted((q for q in same_ion if 0.002 <= strength(q) < 0.8 and clear(q)), key=strength)[:16]
+
+
+def transition(q, z):
+    return {"line_id": q[0], "label": q[0].replace("_", " "), "lambda_rest_a": q[1], "f_osc": q[2], "gamma_s": q[3],
+            "vel_kms": z["velocity_kms"], "flux": z["flux_observed"], "flux_err": z["flux_err"], "resolving_power": R}  # fmt: skip
 
 
 def main():
@@ -93,11 +114,7 @@ def main():
                     if seed != 1:
                         continue
                     own = min(lines[ion], key=lambda q: abs(q[1] - lam))
-                    strength = lambda q: q[2] * q[1] / (own[2] * own[1])
-                    clear = lambda q: all(o is q or abs(o[1] / q[1] - 1) * 299792.458 > 300 for o in lines[ion])
-                    weaker = sorted((q for q in lines[ion] if 0.002 <= strength(q) < 0.8 and clear(q)), key=strength)[:16]
-                    transition = lambda q, z: {"line_id": q[0], "label": q[0].replace("_", " "), "lambda_rest_a": q[1], "f_osc": q[2], "gamma_s": q[3], "vel_kms": z["velocity_kms"],
-                                               "flux": z["flux_observed"], "flux_err": z["flux_err"], "resolving_power": R}  # fmt: skip
+                    weaker = weaker_lines(lines[ion], own)
                     base = {"line_ids": [], "transitions": [transition(own, s)], "v_window_kms": 600.0, "max_components": 6, "delta_bic_threshold": 6, "null_test": True}
                     extra = []
                     if weaker:

@@ -237,10 +237,7 @@ pub fn check_column(
     let own = Sums::over(line, |i| model[i] < 0.99);
     let mut limit = own.n_aod;
     let (mut tested, mut detected, mut confirmed) = (false, false, false);
-    let weaker: Vec<_> = weaker.into_iter().take_while(|_| !damped).collect();
-    // 3 sigma for one line; more lines raise it so that chance disagreements stay as rare as with one
-    let n_sigma = (9.0 + 2.0 * (weaker.len().max(1) as f64).ln()).sqrt();
-    for w in weaker {
+    for w in weaker.into_iter().take_while(|_| !damped) {
         // where the fitted line absorbs, on the pixels of this one
         let (span, expect) = (model_on(line, &w.vel_kms), model_on(&w, &w.vel_kms));
         let seen = Sums::over(&w, |i| span[i] < 0.99);
@@ -250,7 +247,7 @@ pub fn check_column(
         let err = seen.ew_err.hypot(own.ew_err * predicted / own.ew.max(own.ew_err));
         let name = w.label.clone().or_else(|| w.line_id.clone()).unwrap_or_else(|| "A weaker line".into());
         tested = true;
-        if (seen.ew - predicted).abs() > n_sigma * err {
+        if (seen.ew - predicted).abs() > 3.0 * err {
             reasons.push(if seen.ew > predicted {
                 format!("{name} is stronger than this fit predicts: hidden saturation.")
             } else {

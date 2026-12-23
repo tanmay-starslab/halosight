@@ -8193,7 +8193,7 @@ export class SpectraPane {
       lsf: cos,
       snr: c.snr,
       redshift: zObs,
-      weaker: weakerLinesOf(spec, this.spectra),
+      weaker: weakerLinesOf(spec, this.spectra, this.lastSource === 'hf-cloud'),
     };
   }
 

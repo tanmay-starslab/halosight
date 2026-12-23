@@ -208,6 +208,8 @@ describe('sightline fit flags and readout', () => {
       apart: 'Fit 2.70 dex below the gas',
       notes: raw.warnings[0],
     });
+    // no component is quoted as a value when the total is only a limit
+    assert.match(formatFitComponent(fit.components[0]), /log N > 13\.90/);
     const lines = fitsToCsv([fit], []).trim().split('\n');
     assert.ok(lines[lines.length - 1].endsWith(`,lower_limit,13.900,14.020,16.600,-2.700,1,${raw.warnings[0]}`), lines[lines.length - 1]);
     // agreement within 0.3 dex is not flagged, and an observed spectrum has no gas column to compare with
@@ -236,6 +238,10 @@ describe('sightline fit flags and readout', () => {
     assert.deepEqual(req.weaker_lines.map((t: any) => t.f_osc), [0.0313, 0.0691]);
     assert.equal('weaker_lines' in buildFitRequest(input(strong)), false);
     assert.notEqual(fitCacheKey(input(strong, { weaker })), fitCacheKey(input(strong)));
+    // a library ray holds the strong line of one ion model and generated lines of another
+    const generated = { ...all[1], line: { ionModel: 'c23-fg20', atomicSource: '', abundanceSource: '', notes: [] } };
+    assert.deepEqual(weakerLinesOf(strong, [strong, generated], true), []);
+    assert.deepEqual(weakerLinesOf(strong, [strong, generated]), [generated]);
   });
 
   it('buildFitRequest forwards observed redshift for COS LSF table gating', () => {

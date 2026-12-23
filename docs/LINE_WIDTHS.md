@@ -126,7 +126,7 @@ column is a **measurement** unless one of these holds:
 
 | Sign in the spectra | Rule |
 | :-- | :-- |
-| A weaker line of the same ion does not fit | its equivalent width differs from what the fit predicts by more than 3σ (up to 3.9σ when several lines are tested) |
+| A weaker line of the same ion does not fit | its equivalent width differs from what the fit predicts by more than 3σ |
 | Saturated | mean flux over one resolution element below 0.1, or below 3σ |
 | Not testable | no weaker line of the ion is available, and that flux is below 0.37 (apparent optical depth 1) |
 | Unresolved | a component with over 20% of the column and optical depth above 1 has b below the instrument's (FWHM / 1.665) |
@@ -143,7 +143,8 @@ the line or of a weaker line, whichever is larger, minus 2σ. A fit that does no
 BIC rule of the deblender is **not detected**.
 
 A ray request with `run_voigt_fit` makes the weaker lines itself. The app's fitted components use the weaker lines that
-are shown: add Mg II 2803 beside Mg II 2796 in the line picker. Without one, deep lines count as not testable. Si III
+are shown, if both come from the same ion model: add Mg II 2803 beside Mg II 2796 in the line picker, on a ray you
+cast. On a library ray the added line comes from another model than the library's and is not used. Without one, deep lines count as not testable. Si III
 1207 and C III 977 have no weaker line in the list.
 
 Separately, a synthetic spectrum has a known answer. The gas column stands beside the fitted one, and a difference of

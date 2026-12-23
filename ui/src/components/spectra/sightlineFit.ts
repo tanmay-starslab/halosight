@@ -114,8 +114,11 @@ function atomOf(spec: IonSpectrum): { lam0_A: number; f: number; gamma_s: number
   return { lam0_A: a.lambda0A, f: a.fOsc, gamma_s: a.gammaS };
 }
 
-/** The other lines of the same ion in `all` with 0.002 to 0.8 of the strength of `spec`, weakest first. */
-export function weakerLinesOf(spec: IonSpectrum, all: IonSpectrum[]): IonSpectrum[] {
+/**
+ * The other lines of the same ion in `all` with 0.002 to 0.8 of the strength of `spec`, weakest first. On a
+ * library ray, library and generated lines come from different ion models, so they do not test each other.
+ */
+export function weakerLinesOf(spec: IonSpectrum, all: IonSpectrum[], libraryRay = false): IonSpectrum[] {
   const ion = (s: IonSpectrum): string => s.ionId.split('_')[0];
   const strength = (s: IonSpectrum): number => {
     const a = atomOf(s);
@@ -124,6 +127,7 @@ export function weakerLinesOf(spec: IonSpectrum, all: IonSpectrum[]): IonSpectru
   const ratio = (s: IonSpectrum): number => strength(s) / strength(spec);
   return all
     .filter((s) => s !== spec && ion(s) === ion(spec) && s.noisy.length === s.velocity.length)
+    .filter((s) => !libraryRay || Boolean(s.line) === Boolean(spec.line))
     .filter((s) => ratio(s) >= 0.002 && ratio(s) < 0.8)
     .sort((a, b) => ratio(a) - ratio(b))
     .slice(0, 16);
@@ -240,7 +244,10 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
       b: c.b_kms,
       db: satNoErr ? null : finiteOrNull(c.b_err_kms),
       flags,
-      limit: Boolean(flags & FIT_FLAGS.NOERR) || (Boolean(flags & FIT_FLAGS.SAT) && !(flags & FIT_FLAGS.DAMPED)),
+      limit:
+        raw.column?.status === 'lower_limit' ||
+        Boolean(flags & FIT_FLAGS.NOERR) ||
+        (Boolean(flags & FIT_FLAGS.SAT) && !(flags & FIT_FLAGS.DAMPED)),
       logNLo: null as number | null,
     };
   });
