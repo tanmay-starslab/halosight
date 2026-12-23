@@ -65,7 +65,7 @@ fn a_comb_of_narrow_saturated_lines_is_a_lower_limit() {
 fn the_verdict_comes_from_the_spectrum_and_not_from_the_gas() {
     let seen = cell(IonId::OVI, 14.0, 25.0, 3.0);
     let hidden = cell(IonId::OVI, 16.0, 25.0, 3000.0);
-    let (a, b) = (observe(IonId::OVI, &[seen.clone()], 1), observe(IonId::OVI, &[seen, hidden], 1));
+    let (a, b) = (observe(IonId::OVI, std::slice::from_ref(&seen), 1), observe(IonId::OVI, &[seen, hidden], 1));
     let (a, b) = (a.voigt_fit.unwrap(), b.voigt_fit.unwrap());
     assert!(!a.gas.unwrap().disagrees);
     assert!(b.gas.unwrap().disagrees && b.gas.unwrap().offset_dex < -1.9, "{b:?}");
