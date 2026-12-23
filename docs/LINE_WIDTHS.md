@@ -70,9 +70,10 @@ tables, manifest and methods text. A session or survey file that names a value k
 The pre-computed library spectra carry thermal widths only. Trident has no turbulent term, and the THOR
 route computes b from the cell temperature alone. The catalogs do not record this, so the published spectra
 were checked too: a sum of Gaussians that all have b ≥ 5 km/s cannot have −d²ln τ/dv² above 2/25 anywhere,
-and the spectra exceed that in at least one object of each of the 14 CGM and ICM sources tested
-(narrowest line b ≤ 1.4 to 3.7 km/s). The DREAMS WDM set, the other CAMELS suites and the IGM library
-were not tested this way.
+and the spectra exceed that in at least one object of each of the 14 CGM and ICM sources tested first
+(narrowest line b ≤ 1.4 to 3.7 km/s). A second test, on 15 to 40 rays per object, found the same for all six IGM
+boxes, all DREAMS objects, all Auriga objects, AGORA-AREPO, and every CAMELS suite (narrowest line b ≤ 1.1 to 3.1 km/s
+per suite). 20 of the 28 CAMELS-GZ28 objects and one CAMELS-EAGLE object show no line narrow enough to decide.
 
 ## What it changes
 
