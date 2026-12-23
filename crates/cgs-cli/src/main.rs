@@ -13276,6 +13276,7 @@ mod tests {
                 "spectra": [
                     {
                         "label": "HI 1216",
+                        "b_turb_kms": 5.0,
                         "log10_n_cm2": 18.40,
                         "kinematics": { "ew_ma": 412.0, "v_centroid_kms": -5.0, "dv90_kms": 80.0 }
                     },
@@ -13339,10 +13340,10 @@ mod tests {
         assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
-        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
+        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
 
         // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
@@ -13827,10 +13828,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,13.8000,240.000,"));
-        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,14.2500,495.500,"));
+        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,13.8000,240.000,"));
+        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,14.2500,495.500,"));
     }
 
     #[tokio::test]
@@ -14412,13 +14413,13 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
         assert!(lines[1].starts_with(
-            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,13.8000,240.000,"
+            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,13.8000,240.000,"
         ));
         assert!(lines[2].starts_with(
-            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,14.2500,495.500,"
+            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,14.2500,495.500,"
         ));
 
         // Summary JSON export: valid file + clear error for missing parent directory
