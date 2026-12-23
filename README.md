@@ -134,7 +134,7 @@ One TOML file names the objects, the sightlines, the ions and the mock observati
 
 ### Use other astronomy codes
 
-The Labs menu holds 46 toolkits built around community codes. With the six managed Python environments installed, 23 ran the original package by default and one more ran it when asked. In eight of those 23 the window still draws the built-in model. The other 22 stayed on HaloSight's built-in version. Each result names the code that ran and the parts it did not compute. The full table is in [docs/TOOLKIT_ENGINE_STATUS.md](docs/TOOLKIT_ENGINE_STATUS.md), measured on 2026-12-23.
+The Labs menu holds 46 toolkits built around community codes. With the six managed Python environments installed, 23 ran the original package by default and one more ran it when asked. Their windows show the package's own numbers, and mark the few that stay built-in at the number itself. The other 22 stayed on HaloSight's built-in version. Each result names the code that ran and the parts it did not compute. The full table is in [docs/TOOLKIT_ENGINE_STATUS.md](docs/TOOLKIT_ENGINE_STATUS.md), measured on 2026-12-23.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/lab-lenstronomy-dark.jpg">

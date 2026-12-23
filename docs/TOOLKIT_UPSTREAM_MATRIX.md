@@ -80,7 +80,7 @@ installed and are not verified.
 | rascas | not installed | native Rust | rt rascas | builtin_preview |
 | rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |
 | rebound | rebound 5.2.3 | native Rust or upstream (`execution_mode="upstream"` in auto/upstream mode) | none | - |
-| rockstar | not installed | native Rust or upstream (`engine_used="upstream"` via `prefer_upstream=true` or `/upstream`) | none | - |
+| rockstar | not installed | native Rust or upstream (`upstream_pynbody (<ver>)` via `prefer_upstream=true` or `/upstream`) | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
 | swift | not installed | native Rust or upstream `swiftsimio` reader (when confined `snapshot_path` `*.hdf5`/`*.h5` is supplied via `/run` or `/upstream`) | mcmc-sim swift | analytical_preview |
@@ -135,7 +135,7 @@ Endpoint upstream conditions:
 - ramses: `upstream_osyris` / `upstream_yt (<ver>)` via `POST /api/toolkits/ramses/run` when a RAMSES/AMR `upload_ref` is supplied and backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/ramses_toolkit_api.rs`, `scripts/upstream_mcmc_sim_worker.py`)
 - rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
 - rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
-- rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
+- rockstar: `upstream_pynbody (<ver>)`, pynbody measuring the built-in finder's host halo, via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
 - swift: `upstream_swiftsimio (<ver>)` HDF5 snapshot reader (compiled SWIFT C/MPI binary is external/user-installed only) via `POST /api/toolkits/swift/upstream` or `POST /api/toolkits/swift/run` when confined `snapshot_path` (`*.hdf5`/`*.h5`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/swift_toolkit_api.rs`, `scripts/upstream_mcmc_sim_worker.py`)
 - trident-yt: `upstream_yt` / `upstream_yt+trident (<ver>)` via `POST /api/toolkits/trident-yt/upstream` or `POST /api/toolkits/trident-yt/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/trident_yt_api.rs`, `scripts/upstream_wave3d_worker.py`)
 - voigtfit: `upstream_voigtfit (<ver>)` via `POST /api/toolkits/voigtfit/upstream` or `POST /api/toolkits/voigtfit/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/voigtfit_toolkit_api.rs`)
