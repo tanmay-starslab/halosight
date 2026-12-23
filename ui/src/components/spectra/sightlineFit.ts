@@ -244,7 +244,8 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
       logNLo: null as number | null,
     };
   });
-  annotateLimits(components, aodLogN(inp, vel, model, atom));
+  // the components share the server's limit of the total, so they never add up to more than it
+  annotateLimits(components, raw.column?.log10_n_limit ?? aodLogN(inp, vel, model, atom));
   return {
     ionId: spec.ionId,
     label: spec.label,

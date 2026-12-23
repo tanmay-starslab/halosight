@@ -218,6 +218,14 @@ describe('sightline fit flags and readout', () => {
     assert.deepEqual([observed.gas, observed.apart], ['', '']);
   });
 
+  it('component limits add up to the limit of the total', () => {
+    const two = reply([[-40, 0.5, 15.2, 0.6, 6, 1], [40, 0.5, 15.8, 0.6, 6, 1]], 0.99);
+    const column = { status: 'lower_limit', log10_n_fit: 15.9, log10_n_limit: 14.3, reasons: [] };
+    const fit = parseFitResult({ ...two, column } as any, input());
+    const sum = Math.log10(fit.components.reduce((n, c) => n + 10 ** (c.logNLo ?? NaN), 0));
+    assert.ok(Math.abs(sum - 14.3) < 1e-6, `${sum}`);
+  });
+
   it('sends the weaker lines of the same ion that are shown, weakest first', () => {
     const line = (ionId: string, f: number, lam0_A: number) => spectrum({ ionId, atom: { lam0_A, f, gamma_s: 1e8 } });
     const strong = line('FeII_2600', 0.2394, 2600.17);

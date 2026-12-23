@@ -349,7 +349,7 @@ snr = 20
         assert_eq!(rec["ions"][0]["components"][0]["b_kms"], 20.0);
         let io = &rec["ions"][0];
         assert_eq!((io["fit_status"].as_str(), io["fit_log_n_limit"].as_f64(), io["fit_minus_gas_dex"].as_f64()), (Some("lower_limit"), Some(13.9), Some(-0.1)));
-        let table = super::super::collect::build_tables(&spec, &[rec.clone()]).rays.to_csv();
+        let table = super::super::collect::build_tables(&spec, std::slice::from_ref(&rec)).rays.to_csv();
         assert!(table.contains(",lower_limit,13.9,-0.1,\"Saturated, narrow.\","), "{table}");
         assert_eq!(rec["ions"][0]["flux_observed"].as_array().unwrap().len(), 4);
         assert_eq!(rec["velocity_kms"].as_array().unwrap().len(), 4);
