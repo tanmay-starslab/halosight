@@ -170,6 +170,13 @@ export function lineTags(line: LineProvenance): string[] {
   return [`on the fly, ${model}`, 'on the fly'];
 }
 
+/** Panel tags of a library line beside generated ones: the two can come from different ion models. */
+export function libraryTags(ionModel?: string): string[] {
+  // The name stops before its self-shielding terms, as in the pane's footer.
+  const model = ionModel?.split(' + ')[0];
+  return model ? [`library, ${model}`, 'library'] : ['library'];
+}
+
 /** The whole provenance of a generated line in one sentence. */
 export function lineProvenanceText(line: LineProvenance): string {
   return [

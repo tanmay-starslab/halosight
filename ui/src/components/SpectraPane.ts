@@ -219,6 +219,7 @@ import { IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   getLineCatalog,
   lineProvenanceText,
+  libraryTags,
   lineTags,
   withoutGeneratedLines,
   type CatalogLine,
@@ -10012,7 +10013,7 @@ export class SpectraPane {
       const tags = spec.line
         ? lineTags(spec.line)
         : this.lastSource === 'hf-cloud' && visible.some((s) => s.line)
-          ? ['library']
+          ? libraryTags(this.activeHosted?.ionModel)
           : [];
       if (tags.length > 0 && plotH >= (outOfBand ? 60 : 44)) {
         ctx.font = `500 10.5px ${UI_FONT}`;

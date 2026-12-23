@@ -9,7 +9,7 @@ import { afterEach, describe, it } from 'node:test';
 import { clearLineSpectrumCache } from '../../api/coreClient';
 import { CATALOG_OBJECTS, LIBRARY_SIIV_LINE, SPECTRA_LINE_CATALOG } from '../../data/catalog';
 import { getIonAtomicLine } from '../../lib/kinematics';
-import { findCatalogLine, lineProvenanceText, lineTags, parseLineCatalog, setLineCatalog } from '../../lib/lineCatalog';
+import { findCatalogLine, libraryTags, lineProvenanceText, lineTags, parseLineCatalog, setLineCatalog } from '../../lib/lineCatalog';
 import { buildPickerLines, presetLineIds } from '../../lib/lineSelection';
 import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from '../../lib/observatories';
 import { settingsStore } from '../../state/settingsStore';
@@ -98,6 +98,8 @@ describe('line catalog', () => {
     const line = { ionModel: 'c23-fg20', atomicSource: 'Morton 2003', abundanceSource: 'solar_scaled', notes: ['no_dust_depletion'] };
     assert.equal(lineProvenanceText(line), 'on the fly, CLOUDY c23.01 FG20, solar-scaled, Morton 2003, no dust depletion');
     assert.equal(lineTags({ ...line, abundanceSource: 'tracked' })[0], 'on the fly, CLOUDY c23.01 FG20');
+    assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11', 'library']);
+    assert.deepEqual(libraryTags(undefined), ['library']);
   });
 });
 
