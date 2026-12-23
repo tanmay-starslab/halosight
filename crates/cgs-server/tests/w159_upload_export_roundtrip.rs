@@ -17,7 +17,7 @@
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use cgs_core::io::fits_loader::{load_fits_cube, FitsCube3D, FITS_BLOCK_BYTES};
-use cgs_server::{build_router, AppState};
+use cgs_server::{backends_api::resolve_python_executable, build_router, AppState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -504,7 +504,9 @@ async fn toolkit_upload_rejects_malformed_json_fits_hdf5_empty_and_traversal() {
         assert_eq!(js["format"], "hdf5");
         assert_eq!(js["sha256"].as_str().unwrap().len(), 64);
 
-        let isolated_h5py_available = std::process::Command::new("python3")
+        // Ask the interpreter the server runs (CGS_PYTHON, VIRTUAL_ENV, CONDA_PREFIX, then PATH),
+        // which need not be the `python3` on PATH that wrote the fixture.
+        let isolated_h5py_available = std::process::Command::new(resolve_python_executable())
             .args(["-I", "-c", "import h5py"])
             .status()
             .is_ok_and(|s| s.success());
@@ -528,7 +530,15 @@ async fn toolkit_upload_rejects_malformed_json_fits_hdf5_empty_and_traversal() {
                 js["error"].as_str().unwrap().contains("Malformed or truncated HDF5"),
                 "js={js}"
             );
+        } else {
+            assert_eq!(js["inspection_engine"], "magic_header_only");
+            assert_eq!(js["h5py_available"], false);
         }
+    } else {
+        assert!(
+            std::env::var_os("CGS_REQUIRE_H5").is_none(),
+            "CGS_REQUIRE_H5 is set but python3 on PATH has no h5py"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

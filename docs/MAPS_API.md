@@ -189,4 +189,4 @@ deposited on a coarse grid and upsampled, so mass and shape are kept at any pixe
 reports `coarse_cells` (cells that took this path) and `support_capped_cells` (cells still cut at 24
 pixels: Fast `velsigma_los` maps with `weighted` or `slice` only). When pixels are finer than the cell support,
 the extra pixels show the smoothing kernel of the cells; they carry no new information. Details and
-accuracy in `docs/SPH_DEPOSITION.md`.
+accuracy in `docs/SPH_DEPOSITION.md`; checks on real bundles in `docs/VALIDATION_HOSTED_MAPS.md`.

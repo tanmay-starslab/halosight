@@ -167,11 +167,11 @@ def test_hires_report_full_sections_and_edge_cases(tmp_path: Path) -> None:
                     {
                         "name": "convergence",
                         "ok": True,
-                        "capped_mass_frac_fine": 0.005,
-                        "capped_mass_frac_coarse": 0.002,
+                        "coarse_mass_frac_fine": 0.005,
+                        "coarse_mass_frac_coarse": 0.002,
                         "p50": 0.01,
                     },
-                    {"name": "kernel_truncation", "ok": True, "key": ["v", "f", 400.0, 512], "capped_mass_frac": 0.02},
+                    {"name": "kernel_truncation", "ok": True, "key": ["v", "f", 400.0, 512], "coarse_mass_frac": 0.02},
                     {"name": "kernel_truncation", "ok": True, "key": ["short"]},
                     {"name": "cube_vs_cells", "ok": True, "key": "xy", "best_orientation": []},
                     "not-a-dict",
@@ -206,7 +206,7 @@ def test_hires_report_full_sections_and_edge_cases(tmp_path: Path) -> None:
                             "name": "zoom_cross_res",
                             "ok": True,
                             "key": ["face", "T" if i == 0 else "nH"],
-                            "capped_mass_frac_fine": 0.2,
+                            "coarse_mass_frac_fine": 0.2,
                             "p50": 0.03,
                         }
                     ],
