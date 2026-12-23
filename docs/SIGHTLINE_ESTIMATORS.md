@@ -202,14 +202,14 @@ The conserved mass is the same in both, so only the smoothing differs. With `hsm
 
 | Object | nearest cell | H I 1216 | C IV 1548 | O VI 1032 |
 |---|---|---|---|---|
-| `cgm-camels_astrid_mw26` | 1.08 (1.05 to 1.17) | 472, 728 | 54, 42 | 131, 152 |
-| `cgm-camels_astrid_mw63` | 1.08 (1.05 to 1.11) | 1035, 1777 | 190, 218 | 406, 557 |
-| `cgm-camels_astrid_mw46` | 1.07 (1.05 to 1.11) | 480, 618 | 30, 68 | 274, 348 |
-| `cgm-camels_astrid_mw35` | 1.05 (1.03 to 1.07) | 586, 854 | 58, 55 | 412, 432 |
+| `cgm-camels_astrid_mw26` | 1.08 (1.05 to 1.17) | 466, 723 | 54, 41 | 131, 151 |
+| `cgm-camels_astrid_mw63` | 1.08 (1.05 to 1.11) | 1028, 1775 | 187, 218 | 401, 554 |
+| `cgm-camels_astrid_mw46` | 1.07 (1.05 to 1.11) | 479, 612 | 30, 67 | 272, 347 |
+| `cgm-camels_astrid_mw35` | 1.05 (1.03 to 1.07) | 585, 851 | 57, 55 | 410, 430 |
 | `cgm-camels_eagle_mw27` | 1.28 (1.21 to 1.74) | 136, 76 | 0.6, 0.8 | 10.8, 6.3 |
 | `cgm-camels_eagle_mw67` | 1.41 (1.20 to 1.88) | 67, 55 | 0.2, 0.2 | 8.2, 8.3 |
 | `cgm-camels_eagle_mw56` | 1.57 (1.37 to 2.17) | 66, 44 | 0.7, 0.7 | 12.2, 9.9 |
-| `cgm-camels_eagle_mw35` | 1.27 (1.19 to 1.85) | 80, 81 | 0.5, 6.3 | 27.7, 19.5 |
+| `cgm-camels_eagle_mw35` | 1.27 (1.19 to 1.85) | 80, 81 | 0.5, 6.3 | 27.6, 19.5 |
 
 ### Particle subsampling
 
@@ -238,17 +238,17 @@ Median width in milliangstrom of 25 rays, nearest cell then kernel; in brackets 
 
 | Object | H I 1216 | C IV 1548 | O VI 1032 |
 |---|---|---|---|
-| `cgm-m11i` | 82.7 to 75.5 (x0.97, 25 rays) | 1.3 to 1.3 (x1.00, 15 rays) | 13.8 to 12.2 (x0.98, 25 rays) |
-| `cgm-m11e` | 181.7 to 177.9 (x0.99, 25 rays) | 2.9 to 3.7 (x1.06, 19 rays) | 23.5 to 23.8 (x0.98, 25 rays) |
-| `cgm-simba100_g723` | 95.0 to 162.5 (x1.00, 25 rays) | 0.7 to 51.7 (x1.18, 12 rays) | 42.6 to 43.4 (x1.35, 23 rays) |
-| `cgm-camels_simba_mw30` | 8.8 to 24.0 (x1.04, 24 rays) | 0.1 to 7.9 (x0.73, 12 rays) | 8.0 to 12.9 (x0.86, 15 rays) |
+| `cgm-m11i` | 82.5 to 75.4 (x0.97, 25 rays) | 1.3 to 1.3 (x1.00, 15 rays) | 13.6 to 12.2 (x0.99, 25 rays) |
+| `cgm-m11e` | 181.5 to 177.7 (x0.99, 25 rays) | 2.9 to 3.7 (x1.07, 19 rays) | 23.2 to 23.8 (x0.99, 25 rays) |
+| `cgm-simba100_g723` | 94.9 to 162.4 (x1.00, 25 rays) | 0.7 to 46.1 (x1.25, 12 rays) | 42.5 to 43.0 (x1.35, 23 rays) |
+| `cgm-camels_simba_mw30` | 8.8 to 23.7 (x1.04, 24 rays) | 0.1 to 7.7 (x0.77, 12 rays) | 8.0 to 10.4 (x0.86, 15 rays) |
 | `fire2_m11b_centre` | window filled | 3.2 to 3.3 (x0.57, 15 rays) | 0.0 to 0.1 (x0.46, 8 rays) |
-| `fire2_m12f_solar_circle` | window filled | 8.0 to 57.9 (x0.98, 23 rays) | 0.1 to 3.5 (x0.48, 9 rays) |
-| `fire2_m12i_centre` | window filled | 507.7 to 836.0 (x1.52, 25 rays) | 0.9 to 102.2 (x1.41, 12 rays) |
+| `fire2_m12f_solar_circle` | window filled | 8.0 to 56.9 (x0.98, 23 rays) | 0.1 to 3.5 (x0.48, 9 rays) |
+| `fire2_m12i_centre` | window filled | 490.4 to 801.7 (x1.52, 25 rays) | 0.9 to 101.8 (x1.44, 12 rays) |
 | `fire2_m12i_cr_solar_circle` | window filled | 0.7 to 0.6 (x0.54, 3 rays) | 0.0 to 0.0 (x0.31, 2 rays) |
-| `fire2_m12i_mhd_solar_circle` | window filled | 1.6 to 5.6 (x1.91, 25 rays) | 7.7 to 8.4 (x0.66, 15 rays) |
-| `fire2_m12i_solar_circle` | window filled | 24.3 to 36.5 (x1.08, 19 rays) | 6.7 to 15.1 (x0.57, 13 rays) |
-| `fire2_m12m_solar_circle` | window filled | 30.3 to 100.8 (x1.16, 25 rays) | 10.9 to 5.9 (x0.53, 17 rays) |
+| `fire2_m12i_mhd_solar_circle` | window filled | 1.6 to 5.6 (x1.98, 25 rays) | 7.7 to 8.4 (x0.67, 15 rays) |
+| `fire2_m12i_solar_circle` | window filled | 24.3 to 36.1 (x1.09, 19 rays) | 6.7 to 15.1 (x0.57, 13 rays) |
+| `fire2_m12m_solar_circle` | window filled | 29.6 to 98.4 (x1.16, 25 rays) | 10.9 to 5.9 (x0.53, 17 rays) |
 
 Medians and ratios can move apart: a kernel ray meets many more particles, so weak rays gain gas that the nearest cell missed. The STARFORGE clouds have no ray with C IV above 1 mA in six of seven objects.
 
@@ -258,6 +258,7 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
 - The 2D maps assume a hydrogen fraction of 0.76 for every cell volume. Where a snapshot records another value, `N_H` maps differ from rays by the factor `X_H / 0.76`.
 - At the edge of a cut-out, kernels of particles outside it are missing.
+- A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so a weak line can come out low: on 16 rays through FIRE-2 and STARFORGE gas by up to 10 percent at 0.1 milliangstrom and up to 0.16 percent above 5 milliangstrom (H I excluded).
 - A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.
 - A particle whose recorded neutral fraction is exactly 0 is treated as having none recorded, with either estimator.
 - Internal users of a ray that have no estimator option use `auto`: the beam integrals of the X-ray synthesis, the VOTable and SSA exports, the region spectra grid (all three name it) and the mock quasar of the blind line finder.
