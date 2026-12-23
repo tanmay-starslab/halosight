@@ -52,10 +52,10 @@ Sub-commands::
     pack-stages --h5 grid.hdf5 --dest crates/cgs-core/data  write every stored stage (u8, gzip) + meta JSON
     spot   --ids 1 2 3 --keep DIR --tsv FILE              direct single-model runs for the table tests
 
-``run`` and ``gather`` take ``--elements 10`` (default: the ten elements of the shipped tables) or
-``--elements 30`` (every element CLOUDY solves, H to Zn). The deck is the same for both: it has no
-``element off`` line, so CLOUDY always solves all 30 and ``--elements`` only chooses which rows of
-``ion.txt`` are kept.
+``run`` and ``gather`` take ``--elements 10`` (default: the ten elements ``pack`` needs) or
+``--elements 30`` (every element CLOUDY solves, H to Zn: the shipped all-stage table). The deck is
+the same for both: it has no ``element off`` line, so CLOUDY always solves all 30 and
+``--elements`` only chooses which rows of ``ion.txt`` are kept.
 """
 
 from __future__ import annotations

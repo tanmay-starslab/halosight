@@ -7,7 +7,7 @@
   "logf_min": -12.0,
   "logf_max": 0.0,
   "shape": [
-    113,
+    496,
     5,
     56,
     6,
@@ -44,6 +44,18 @@
       "stages": 3
     },
     {
+      "symbol": "Li",
+      "stages": 4
+    },
+    {
+      "symbol": "Be",
+      "stages": 5
+    },
+    {
+      "symbol": "B",
+      "stages": 6
+    },
+    {
       "symbol": "C",
       "stages": 7
     },
@@ -56,34 +68,102 @@
       "stages": 9
     },
     {
+      "symbol": "F",
+      "stages": 10
+    },
+    {
       "symbol": "Ne",
       "stages": 11
+    },
+    {
+      "symbol": "Na",
+      "stages": 12
     },
     {
       "symbol": "Mg",
       "stages": 13
     },
     {
+      "symbol": "Al",
+      "stages": 14
+    },
+    {
       "symbol": "Si",
       "stages": 15
+    },
+    {
+      "symbol": "P",
+      "stages": 16
     },
     {
       "symbol": "S",
       "stages": 17
     },
     {
+      "symbol": "Cl",
+      "stages": 18
+    },
+    {
+      "symbol": "Ar",
+      "stages": 19
+    },
+    {
+      "symbol": "K",
+      "stages": 20
+    },
+    {
+      "symbol": "Ca",
+      "stages": 21
+    },
+    {
+      "symbol": "Sc",
+      "stages": 22
+    },
+    {
+      "symbol": "Ti",
+      "stages": 23
+    },
+    {
+      "symbol": "V",
+      "stages": 24
+    },
+    {
+      "symbol": "Cr",
+      "stages": 25
+    },
+    {
+      "symbol": "Mn",
+      "stages": 26
+    },
+    {
       "symbol": "Fe",
       "stages": 27
+    },
+    {
+      "symbol": "Co",
+      "stages": 28
+    },
+    {
+      "symbol": "Ni",
+      "stages": 29
+    },
+    {
+      "symbol": "Cu",
+      "stages": 30
+    },
+    {
+      "symbol": "Zn",
+      "stages": 31
     }
   ],
-  "raw_sha256": "f764263cefe401c4f0a100a89dab2eef1f7783b8eab13e59ffd4e40f6d208cc1",
+  "raw_sha256": "6a5319dd1bc60de8efdfc2b7f7e21ca3b6449f62f34fd85f616a7b7cdd794504",
   "provenance": {
     "cloudy_version": "c23.01",
     "cloudy_exe_sha256": "6604ee9b2789d935014c8618ee4407390060cb2ca8461d62e1326e1e0fd8a394",
     "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)",
     "uvb_sha256": "d0c04468e1fe8543d682ac67da2534404b9a999ab92f302450ddaf86f0b2bafe",
     "deck_reference": "temet cosmo/cloudyGrid.py @ 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8",
-    "model_wall_hours": 453.97,
+    "model_wall_hours": 580.67,
     "cloudy_trim": "set trim -20",
     "self_shielding": "temet-fg09",
     "generator": "scripts/cloudy_c23_fg20_grid.py"

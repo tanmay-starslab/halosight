@@ -12,8 +12,8 @@
 #   python3 scripts/cloudy_c23_fg20_grid.py pack \
 #       --h5 "$OUT_DIR/grid_c23_fg20.hdf5" --dest crates/cgs-core/data
 #
-# ELEMENTS=30 keeps every element CLOUDY solves (H to Zn) instead of the ten of the shipped
-# tables; pass --elements 30 to gather as well, then pack-stages for the all-stage table.
+# ELEMENTS=30 keeps every element CLOUDY solves (H to Zn) instead of the ten `pack` needs; the
+# shipped all-stage table is made this way: pass --elements 30 to gather too, then pack-stages.
 # Resubmit only the unfinished tasks with sbatch --array=<indices>; a task resumes its shard.
 #
 #SBATCH --job-name=c23-fg20-grid

@@ -49,19 +49,43 @@ const SHIPPED: [(&str, &str, u8); 20] = [
     ("HII", "H", 2),
 ];
 
-const ELEMENTS: [(&str, u8); 11] = [
+const ELEMENTS: [(&str, u8); 31] = [
     ("H", 2),
     ("H2", 1),
     ("He", 3),
+    ("Li", 4),
+    ("Be", 5),
+    ("B", 6),
     ("C", 7),
     ("N", 8),
     ("O", 9),
+    ("F", 10),
     ("Ne", 11),
+    ("Na", 12),
     ("Mg", 13),
+    ("Al", 14),
     ("Si", 15),
+    ("P", 16),
     ("S", 17),
+    ("Cl", 18),
+    ("Ar", 19),
+    ("K", 20),
+    ("Ca", 21),
+    ("Sc", 22),
+    ("Ti", 23),
+    ("V", 24),
+    ("Cr", 25),
+    ("Mn", 26),
     ("Fe", 27),
+    ("Co", 28),
+    ("Ni", 29),
+    ("Cu", 30),
+    ("Zn", 31),
 ];
+
+/// The elements of the first all-stage table (113 rows with H2) and the sha256 of its bytes.
+const FIRST_TEN: [&str; 11] = ["H", "H2", "He", "C", "N", "O", "Ne", "Mg", "Si", "S", "Fe"];
+const FIRST_TEN_SHA256: &str = "f764263cefe401c4f0a100a89dab2eef1f7783b8eab13e59ffd4e40f6d208cc1";
 
 #[test]
 fn meta_describes_the_embedded_table() {
@@ -69,7 +93,7 @@ fn meta_describes_the_embedded_table() {
     let t = stage_table();
     assert_eq!(t.elements().collect::<Vec<_>>(), ELEMENTS);
     let rows: usize = ELEMENTS.iter().map(|e| e.1 as usize).sum();
-    assert_eq!(rows, 113);
+    assert_eq!(rows, 496);
 
     let shape: Vec<usize> = meta["shape"]
         .as_array()
@@ -112,9 +136,18 @@ fn meta_describes_the_embedded_table() {
     }
     assert_eq!(sha256_hex(&raw), meta["raw_sha256"].as_str().unwrap());
 
-    // Same runs as the 16-ion table, and the label a spectrum made from these rows carries.
-    let meta_16: serde_json::Value = serde_json::from_str(META_16).unwrap();
-    assert_eq!(meta["provenance"], meta_16["provenance"]);
+    // Same deck, executable and background as the 16-ion table (only the wall time of the second
+    // run differs), and the label a spectrum made from these rows carries.
+    let provenance = |json: &str| {
+        let mut p = serde_json::from_str::<serde_json::Value>(json).unwrap()["provenance"].take();
+        assert!(p
+            .as_object_mut()
+            .unwrap()
+            .remove("model_wall_hours")
+            .is_some());
+        p
+    };
+    assert_eq!(provenance(META), provenance(META_16));
     assert_eq!(meta["source"].as_str().unwrap(), CLOUDY_C23_FG20_PROVENANCE);
     assert_eq!(t.source(), CLOUDY_C23_FG20_PROVENANCE);
     assert_eq!(t.model(), IonizationModel::Cloudy23Fg20);
@@ -139,6 +172,20 @@ fn rows_the_app_already_ships_are_byte_identical() {
             "{name} differs from ({el}, {stage})"
         );
     }
+}
+
+/// Growing the table from 10 to 30 elements changed no stage of the ten.
+#[test]
+fn the_first_ten_elements_are_byte_identical_to_the_table_they_shipped_in() {
+    let t = stage_table();
+    let mut raw = Vec::new();
+    for (el, stages) in ELEMENTS.into_iter().filter(|e| FIRST_TEN.contains(&e.0)) {
+        for stage in 1..=stages {
+            raw.extend_from_slice(t.row_u8(t.row(el, stage).unwrap()));
+        }
+    }
+    assert_eq!(raw.len(), 113 * ROW_LEN);
+    assert_eq!(sha256_hex(&raw), FIRST_TEN_SHA256);
 }
 
 #[test]
@@ -207,10 +254,18 @@ fn stage_fractions_sum_to_one_outside_the_molecular_corner() {
     };
     // CLOUDY's own stage sums close to 1.2e-3 (0.0006 dex); each stage is rounded by at most half a step.
     let tol = HALF_STEP + 0.0006;
-    // Short sums inside the corner (log nH >= 1.2, log T <= 4.0): molecules hold the element.
-    let short_in_corner =
-        BTreeMap::from([("C", 597), ("N", 411), ("O", 347), ("Si", 84), ("S", 71)]);
-    let i_nh_corner = ((1.2 - NH_MIN) / (NH_MAX - NH_MIN) * (NH_LEN - 1) as f64).round() as usize;
+    // Short sums inside the corner (log nH >= 1.0, log T <= 4.0): molecules hold the element.
+    // Only fluorine (HF) is already short at log nH = 1.0, in 10 cells; the others start at 1.2.
+    let short_in_corner = BTreeMap::from([
+        ("C", 597),
+        ("N", 411),
+        ("O", 347),
+        ("F", 1382),
+        ("Si", 84),
+        ("S", 71),
+        ("Cl", 454),
+    ]);
+    let i_nh_corner = ((1.0 - NH_MIN) / (NH_MAX - NH_MIN) * (NH_LEN - 1) as f64).round() as usize;
     let i_t_corner = ((4.0 - T_MIN) / (T_MAX - T_MIN) * (T_LEN - 1) as f64).round() as usize;
     for (el, stages) in ELEMENTS {
         if el == "H2" {
@@ -319,5 +374,5 @@ fn the_table_reproduces_direct_single_model_cloudy_runs() {
             "{el}: new stages checked"
         );
     }
-    assert_eq!(new_stages, 113 - 20);
+    assert_eq!(new_stages, 496 - 20);
 }
