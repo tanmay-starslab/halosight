@@ -1,8 +1,8 @@
 {
   "schema": "cgs-paper-benchmark-summary-v1",
-  "generated_utc": "2026-12-10T02:30:58Z",
+  "generated_utc": "2026-12-23T10:53:33Z",
   "software_version": "0.9.4",
-  "git_sha": "7ccdda638d6527bb574dd0ca1b5d4430962096fe",
+  "git_sha": "acf3825493898a25af1c9ac34a783416329de7f7",
   "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
   "all_passed": true,
   "passed_count": 10,
@@ -22,7 +22,7 @@
     "bib_entries_count": 69,
     "unresolved_citations": [],
     "unused_bib_entries": [],
-    "word_count_approx": 2651,
+    "word_count_approx": 2737,
     "valid": true
   },
   "benchmarks": [
@@ -37,7 +37,7 @@
         "true_log_nh": -3.0,
         "true_log_z": -0.5
       },
-      "elapsed_ms": 89.178,
+      "elapsed_ms": 158.389,
       "id": "bayesian_mcmc_recovery",
       "measured_value": "0.001 dex, 0.018 dex",
       "metric_label": "|Delta log nH|, |Delta log Z| [dex]",
@@ -52,7 +52,7 @@
         "mw_final_oh_12": 8.820946127616217,
         "mw_max_conservation_rel_error": 1.072500713416444e-15
       },
-      "elapsed_ms": 31.425,
+      "elapsed_ms": 35.148,
       "id": "chem_evo_conservation",
       "measured_value": "1.07e-15 / 1.62e-9",
       "metric_label": "5-reservoir rel. err. / Closed-box err.",
@@ -70,7 +70,7 @@
         "ovi_cie_c17_c23_abs_diff": 0.0,
         "total_evals": 6720
       },
-      "elapsed_ms": 3.068,
+      "elapsed_ms": 4.882,
       "id": "cloudy_ionization_bounds",
       "measured_value": "6720 evals, f_HI=1.000, f_OVI=0.221",
       "metric_label": "Grid evals in [0,1], f_HI(cold), f_OVI(3e5 K)",
@@ -86,7 +86,7 @@
         "max_rel_err": 1.4860331155946293e-14,
         "n_shells": 64
       },
-      "elapsed_ms": 0.024,
+      "elapsed_ms": 0.031,
       "id": "cosmic_ray_diffusion",
       "measured_value": "1.49e-14",
       "metric_label": "Max |e_num - e_exact| / e_exact (64 shells)",
@@ -102,7 +102,7 @@
         "fd_linearity_err": 0.0,
         "macquart_pdf_norm_err": 2.155089776301189e-06
       },
-      "elapsed_ms": 0.203,
+      "elapsed_ms": 0.28,
       "id": "frb_macquart_z1",
       "measured_value": "921.95 pc cm^-3 (err 2.16e-6)",
       "metric_label": "<DM(z=1, f_d=0.85)> [pc cm^-3], PDF norm err.",
@@ -117,7 +117,7 @@
         "n_points": 1024,
         "parseval_rel_err": 1.7552933195654644e-16
       },
-      "elapsed_ms": 0.901,
+      "elapsed_ms": 1.33,
       "id": "igm_fft_parseval",
       "measured_value": "1.76e-16 / 8.16e-16",
       "metric_label": "Parseval rel. err. / Round-trip max err.",
@@ -133,7 +133,7 @@
         "dusty_delta_v_peak_kms": 70.0,
         "dusty_f_esc": 0.483
       },
-      "elapsed_ms": 10.788,
+      "elapsed_ms": 29.317,
       "id": "lya_mcrt_conservation",
       "measured_value": "1.000000 / 0.483",
       "metric_label": "f_esc(tau_d=0) / f_esc(tau_d=0.5)",
@@ -152,7 +152,7 @@
         "h0_kms_mpc": 67.36,
         "sigma_crit_z03_z10_msun_kpc2": 2745713326.220579
       },
-      "elapsed_ms": 0.058,
+      "elapsed_ms": 0.088,
       "id": "planck18_cosmology",
       "measured_value": "3402.69 Mpc (err 2.75e-12)",
       "metric_label": "D_M(z=1) [Mpc], quad. rel. err.",
@@ -166,14 +166,14 @@
         "bricks_hit": 8,
         "bricks_total": 512,
         "culled_pct": 98.4375,
-        "kdtree_128nn_us": 1894.974,
-        "kdtree_speedup_x": 16.465636467835445,
-        "linear_128nn_us": 31201.953,
+        "kdtree_128nn_us": 2489.365,
+        "kdtree_speedup_x": 12.367466402074426,
+        "linear_128nn_us": 30787.138,
         "raycast_cells_traversed": 50
       },
-      "elapsed_ms": 65.437,
+      "elapsed_ms": 78.444,
       "id": "spatial_morton_kdtree",
-      "measured_value": "98.4% culled / 16.5x speedup",
+      "measured_value": "98.4% culled / 12.4x speedup",
       "metric_label": "Brick culling / KD-tree speedup (10k cells)",
       "module": "cgs_core::{io::brick_index,raycast}",
       "name": "63-Bit Morton Brick Culling & KD-Tree Voronoi Raycast Speedup",
@@ -187,7 +187,7 @@
         "norm_rel_err": 3.1040667907937173e-08,
         "wing_rel_err_u100": 0.0001500275081285783
       },
-      "elapsed_ms": 3.065,
+      "elapsed_ms": 4.158,
       "id": "voigt_faddeeva",
       "measured_value": "0.00e0 / 3.10e-8",
       "metric_label": "Max |H_batch - H_scalar| / norm rel. err.",

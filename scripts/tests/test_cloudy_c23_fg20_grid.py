@@ -385,16 +385,18 @@ def test_shipped_stage_table_matches_meta_and_the_16_ion_table():
     meta = json.loads((data / g.STAGES_META).read_text())
     raw = gzip.decompress((data / meta["file"]).read_bytes())
     assert hashlib.sha256(raw).hexdigest() == meta["raw_sha256"]
-    assert meta["shape"] == [113, g.REDSHIFTS.size, g.DENS.size, g.METALS.size, g.TEMPS.size]
+    assert meta["shape"] == [496, g.REDSHIFTS.size, g.DENS.size, g.METALS.size, g.TEMPS.size]
     assert [(e["symbol"], e["stages"]) for e in meta["elements"]] == [
-        ("H", 2), ("H2", 1), ("He", 3), ("C", 7), ("N", 8), ("O", 9), ("Ne", 11), ("Mg", 13), ("Si", 15), ("S", 17), ("Fe", 27),
+        ("H", 2), ("H2", 1), ("He", 3), *((sym, z + 1) for z, sym in enumerate(g.SYMBOLS.values(), start=1) if z > 2),
     ]
     meta16 = json.loads((data / "cloudy_ions_c23_fg20_meta.json").read_text())
-    assert meta["provenance"] == meta16["provenance"] and meta["source"] == meta16["source"]  # same runs
-    lut = np.frombuffer(raw, np.uint8).reshape(113, -1)
+    # Same deck, executable and background; the 30-element run has its own wall time.
+    assert meta["provenance"].pop("model_wall_hours") > meta16["provenance"].pop("model_wall_hours") > 0
+    assert meta["provenance"] == meta16["provenance"] and meta["source"] == meta16["source"]
+    lut = np.frombuffer(raw, np.uint8).reshape(496, -1)
     ions16 = np.frombuffer((data / "cloudy_ions_16_c23_fg20.bin").read_bytes(), np.uint8).reshape(16, -1)
     extra = np.frombuffer((data / "cloudy_ions_extra_c23_fg20.bin").read_bytes(), np.uint8).reshape(5, -1)
-    offsets = dict(zip(g.ELEMENTS, np.cumsum([0] + list(g.ELEMENTS.values()))))
+    offsets = dict(zip(g.ELEMENTS_30, np.cumsum([0] + list(g.ELEMENTS_30.values()))))
     for k, (name, el, st) in enumerate(g.IONS_16 + g.IONS_EXTRA):
         np.testing.assert_array_equal(lut[offsets[el] + st], (ions16[k] if k < 16 else extra[k - 16]), err_msg=name)
 

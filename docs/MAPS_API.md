@@ -6,7 +6,7 @@
 |---|---|---|
 | `n_pix` | square side length, 16 up to the server limit | 256 |
 | `n_pix_x`, `n_pix_y` | rectangular output, both required together, override `n_pix`; pixels stay square, so `y` spans `n_pix_y / n_pix_x` of the width | square |
-| `method` | `column`, `weighted`, `slice`, `maxip`, `minip`, `histo` (nearest bin, temet `histo`), `voronoi_slice` | `column` |
+| `method` | `column`, `weighted`, `slice`, `maxip`, `minip`, `maxip_temet`, `minip_temet`, `histo` (nearest bin, temet `histo`), `histo_maxip`, `histo_minip`, `voronoi_slice` | `column` |
 | `weight` | `mass`, `volume`, `none` or any volume field name (weighted and slice maps) | `mass` |
 | `fov_width`, `fov_unit` | full field-of-view width in `rvir`, `kpc`, `pc`, `arcsec` or `arcmin`; wins over `box_rvir`, `half_extent_kpc`, `width_rvir`. Angles use the snapshot cosmology and need redshift above 0 | `width_rvir` 2 |
 | `depth_kpc` | LOS depth (or slice thickness) in kpc; wins over `depth_fac` | whole snapshot |
@@ -14,10 +14,63 @@
 | `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer. A periodic box wraps about the shifted centre | 0 |
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
+| `cell_set` | `all`, `fof` or `subhalo`, see [Cell sets](#cell-sets) | `all` |
 | `smooth_fwhm_kpc` | Gaussian post-smoothing FWHM in kpc (temet `smoothFWHM`), 0 is off | 0 |
 | `particle` | `gas`, `star` or `dm`; see Particle types below | `gas` |
 
 `histo` treats extensive fields (column density, SFR, X-ray) as a column and everything else as a weighted mean. `smooth_fwhm_kpc` works on column, weighted, slice and histo maps; it is refused (400) when sigma exceeds 256 pixels at the chosen resolution, and for maxip, minip and velocity dispersion.
+
+## Gas surface density
+
+`field: "sigma_gas"` (also `coldens_msunkpc2`, the default field of the TNG web tool) is the gas mass per area in
+`log10(Msun kpc^-2)`; `sigma_gas_cgs` is the same map in `log10(g cm^-2)`. `rho` with `method: "column"` gives
+`sigma_gas`. The `nH` column is this mass times a fixed hydrogen fraction of 0.76 over the proton mass.
+
+## Smoothing presets
+
+The support of a cell is `hsml_fac` times `max(2 r_cell, hsml)`, with `r_cell` the radius of a sphere of the cell's volume.
+
+| Preset | `hsml_fac` | Support of a gas cell |
+|---|---|---|
+| `halosight` | 1 | 2.0 cell radii |
+| `temet` | 1.25 | 2.5 cell radii, temet's gas default |
+
+Every map answer, `X-CGS-Map-Settings` and the FITS card `SMOOTHPR` say which one was used: `smoothing_preset` is
+`halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas; temet's own
+default for stars is a factor of 1.
+
+## Cell sets
+
+| `cell_set` | Cells | temet method |
+|---|---|---|
+| `all` | every loaded cell: the file, the crop, or all cells of a hosted object (a 400 kpc cutout for galaxies) | `sphMap_global`, within the loaded region |
+| `fof` | gas of the FoF halo that hosts the subhalo at the view centre | `sphMap`, `histo` |
+| `subhalo` | gas bound to that subhalo | `sphMap_subhalo` |
+
+`fof` and `subhalo` need a local snapshot in the TNG layout: group-ordered files with their `fof_subhalo_tab_NNN*.hdf5`
+in `groups_NNN` beside the snapshot or beside its `snapdir_NNN`, opened with a centre, radius or box crop. The subhalo is
+the one the centre of the crop sits deepest in (smallest distance over half-mass radius), and its id is in
+`cell_set_label` and the FITS card `CELLNAME`. "partly loaded" in that label means the crop or a cell budget left out some
+of the halo's cells. The sets are index ranges into the group-ordered file, as in temet. A catalogue of another
+redshift, with missing files or with another cell order is refused with a load warning.
+
+Everything else answers 422 `cell_set_unavailable` with "not available for this data" and the reason: hosted objects (their
+bundles store no halo membership), cutout files, whole boxes, star maps, snapshots without a catalogue, and
+snapshots loaded at start through `CGS_SNAPSHOT`. `GET /api/maps/limits` lists the sets in `cell_sets` with `available`,
+`count`, `halo_id`, `complete` and `reason` for the snapshot a render would use now. `vel_los` stays relative to the bulk velocity
+of all loaded gas whatever the set.
+
+## Maximum, minimum and nearest bin
+
+- `maxip`, `minip`: the largest or smallest value among the cells whose kernel covers the pixel, the true extremum.
+- `maxip_temet`, `minip_temet`: temet's `sphMap_maxIP` and `sphMap_minIP`. The pixel shows the value of the cell with the
+  largest (smallest) `kernel x mass x value`. The minimum is therefore often set by the edge of a kernel, not by the
+  coldest cell. Same work limit as the exact kernels. Where every score of a signed field (a velocity) is negative,
+  temet leaves the maximum empty, because its grid starts at 0; HaloSight shows the largest score.
+- `histo`: each cell goes to the one pixel that holds its centre. Extensive fields sum to a column, others are a weighted mean.
+  `histo_maxip` and `histo_minip` take the largest and smallest value. `depth_kpc` keeps the cells whose centre is
+  within half the depth, as temet does; the kernel methods also keep cells whose kernel reaches in. Pixels finer
+  than the cells stay empty.
 
 ## Particle types
 
@@ -55,7 +108,7 @@ A field is offered only when the star block carries it. Each star's smoothing su
 | `raster_width`, `raster_height` | PNG size in pixels, 16 up to the limit | the data size |
 | `resample` | `nearest` or `bilinear` when the PNG size differs from the data | `nearest` |
 
-The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FITS and `.npy` (shape `(n_pix_y, n_pix_x)`, float32, NaN where empty); the PNG is flipped so up is up, and empty pixels are transparent. The resolved settings travel with each file: FITS cards (`FIELD WEIGHT METHOD PROJ NPIXX NPIXY HALFX HALFY DEPTH HSMLFAC SMOOTH INCL AZIM SHIFT CLOUDY SNAP`, plus `DEPOSIT`, `MAPKIND`, `VIEW`, `REDSHIFT`), a PNG `tEXt` chunk `cgs-settings` (JSON with `vmin`, `vmax`, `raster_px`), and for every format the response header `X-CGS-Map-Settings` (JSON). `.npy` has no room for extra header keys, so its settings are only in that response header. `/api/maps/fits` is unchanged and carries no settings cards.
+The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FITS and `.npy` (shape `(n_pix_y, n_pix_x)`, float32, NaN where empty); the PNG is flipped so up is up, and empty pixels are transparent. The resolved settings travel with each file: FITS cards (`FIELD WEIGHT METHOD PROJ NPIXX NPIXY HALFX HALFY DEPTH HSMLFAC SMOOTH INCL AZIM SHIFT CLOUDY SNAP SMOOTHPR CELLSET CELLNAME`, plus `DEPOSIT`, `MAPKIND`, `VIEW`, `REDSHIFT`), a PNG `tEXt` chunk `cgs-settings` (JSON with `vmin`, `vmax`, `raster_px`), and for every format the response header `X-CGS-Map-Settings` (JSON). `.npy` has no room for extra header keys, so its settings are only in that response header. `/api/maps/fits` is unchanged and carries no settings cards.
 
 ## Errors, never a silent clamp
 
@@ -92,7 +145,7 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 | `CGS_MAP_JOBS_QUEUE` | 16 | queued plus running jobs before 429 |
 | `CGS_MAP_ASYNC_MPIX` | 4 | megapixels above which `async_recommended` is true |
 
-`GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload`) and short `notes`. A key that is missing means an older server: hide that control.
+`GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `cell_sets`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload histo_extremes temet_extremes gas_surface_density hsml_presets cell_sets`) and short `notes`. A key that is missing means an older server: hide that control.
 
 ## Real hosted cells (`source`)
 
@@ -180,9 +233,52 @@ Body `{"error": sentence, "code": ..., "detail": {...}}`.
 
 ## Parity and speed
 
-Checked in `crates/cgs-core/src/maps.rs` (`view_option_tests`): rectangular maps equal the central rows of the square map; the rectangular Gaussian blur matches scipy (`tests/fixtures/gauss_reflect_rect_9x5.json`); a whole-pixel centre shift translates the image; Voronoi slices equal a brute-force nearest-cell search; single cells land on the analytic pixel in every sky projection; equirectangular columns conserve flux; weighted maps agree with temet 0.9.2 `sphMap` on a 2016-cell cloud (`tests/fixtures/temet_sphmap_2016.json`) to a mean 0.004 dex and at most 0.04 dex in log T. Max-IP does not match temet (mean 0.2 dex): temet's support convention for it differs and is not reproduced. `scripts/bench_maps_vs_temet.py` times temet on the lattice used by the ignored Rust bench `bench_maps_vs_temet`.
+Checked in `crates/cgs-core/src/maps.rs` (`view_option_tests`): rectangular maps equal the central rows of the square map; the rectangular Gaussian blur matches scipy (`tests/fixtures/gauss_reflect_rect_9x5.json`); a whole-pixel centre shift translates the image; Voronoi slices equal a brute-force nearest-cell search; single cells land on the analytic pixel in every sky projection; equirectangular columns conserve flux; weighted maps agree with temet 0.9.2 `sphMap` on a 2016-cell cloud (`tests/fixtures/temet_sphmap_2016.json`) to a mean 0.004 dex and at most 0.04 dex in log T. `maxip` is not temet's maximum (mean 0.2 dex apart on that cloud): the definitions differ, see above. `maxip_temet` and `minip_temet` reproduce temet's rule. `scripts/bench_maps_vs_temet.py` times temet on the lattice used by the ignored Rust bench `bench_maps_vs_temet`.
 
 The live projection RPC, the panel grid and the stellar composite keep their 512 limit.
+
+### Agreement with temet
+
+`scripts/validate_maps_vs_temet.py` maps the same cells with this server and with temet 0.9.3. TNG50-1 subhalo 488530,
+619,251 cells in a 200 kpc view and depth, 256 pixels, HaloSight minus temet in dex
+(`benchmarks/results/maps_vs_temet_tng50_488530.json`, pinned by `scripts/tests/test_validate_maps_vs_temet.py`):
+
+| Map | median abs | 95 percent | 99 percent | worst pixel | total ratio |
+|---|---|---|---|---|---|
+| column, same support | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
+| column, both with the temet preset | 0.0010 | 0.0075 | 0.027 | 0.091 | 1.000001 |
+| column, each tool at its default | 0.010 | 0.032 | 0.043 | 0.133 | 0.997967 |
+| `sigma_gas` | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
+| mass-weighted T, same support | 0.0009 | 0.012 | 0.032 | 0.104 |  |
+| `histo` N_H and T, with a depth | 0 | 0 | 0 | 0 | 1.000000 |
+| `histo_maxip` and `histo_minip` T | 0 | 0 | 0 | 0 |  |
+| `maxip_temet` T | 0 | 0 | 0 | 0 |  |
+| `minip_temet` T | 0 | 0 | 0 | 1.713 |  |
+| `maxip` T against temet's maximum | 0.151 | 0.365 | 0.481 | 0.901 |  |
+| `minip` T against temet's minimum | 1.437 | 2.265 | 2.615 | 3.578 |  |
+
+`minip_temet` differs in 3 of 65,536 pixels: the lowest scores there come from the outer 0.3 percent of a kernel and
+swap order between float32 (temet) and float64 (HaloSight). Everywhere else both temet rules agree to rounding.
+
+HaloSight samples the kernel projected along the line of sight, temet the unprojected spline at the projected radius;
+that is what is left in the first rows. The run raised `CGS_MAP_EXACT_BUDGET` to 900 s; the temet
+rule also ran at 256, 1024 and 2048 pixels on this object with the default. `crates/cgs-core/src/maps.rs` (`temet_parity_tests`) pins the same comparison on a
+2016-cell cloud with committed temet grids, so it runs without temet.
+
+Cell sets on TNG50-4 snapshot 91 with its group catalogue (`benchmarks/results/maps_cell_sets_tng50_4.json`):
+
+| Set | Cells, catalogue | Cells, mapped | Map mass / catalogue mass | median abs [dex] | 95 percent | 99 percent | worst pixel | pixels only HaloSight fills |
+|---|---|---|---|---|---|---|---|---|
+| FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
+| Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
+| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0075 | 0.088 | 0 |
+| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.088 | 0 |
+| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 | 0.078 | 6.042 | 22 |
+| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 6.042 | 22 |
+
+The last halo ends inside the map. At its rim only the edge of one kernel is left, where temet samples the pixel centre of an
+unprojected spline: 945 of 65,421 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
+kernel gives the same picture (958 pixels, 14 filled only by HaloSight), so this is the kernel, not the choice of cells.
 
 ## Wide cells
 
@@ -191,4 +287,4 @@ deposited on a coarse grid and upsampled, so mass and shape are kept at any pixe
 reports `coarse_cells` (cells that took this path) and `support_capped_cells` (cells still cut at 24
 pixels: Fast `velsigma_los` maps with `weighted` or `slice` only). When pixels are finer than the cell support,
 the extra pixels show the smoothing kernel of the cells; they carry no new information. Details and
-accuracy in `docs/SPH_DEPOSITION.md`.
+accuracy in `docs/SPH_DEPOSITION.md`; checks on real bundles in `docs/VALIDATION_HOSTED_MAPS.md`.

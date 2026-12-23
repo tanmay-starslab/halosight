@@ -110,8 +110,6 @@ def test_architecture_counts_match_code() -> None:
     arch_svg = _read("assets/diagrams/architecture.svg")
     pipe_mmd = _read("assets/diagrams/physics-pipeline.mmd")
     pipe_svg = _read("assets/diagrams/physics-pipeline.svg")
-    assert "X-CGS-Cache: HIT (&lt; 1 ms)" in arch_mmd
-    assert "&lt; 2 ms" not in arch_mmd
     for label, text in (
         ("architecture.mmd", arch_mmd),
         ("architecture.svg", arch_svg),
@@ -121,11 +119,52 @@ def test_architecture_counts_match_code() -> None:
         assert "c23" in text, f"{label} omits CLOUDY c23.01"
     for svg_path in sorted((ROOT / "assets" / "diagrams").glob("*.svg")):
         ET.fromstring(svg_path.read_text(encoding="utf-8"))
-    # The diagram's per-scale object counts come from the app catalog.
+
+
+def test_architecture_diagram_sources_agree_and_counts_are_visible() -> None:
+    """Both SVGs and the .mmd say the same words, with the catalog's object counts in text a reader sees."""
+    svg_text = "{http://www.w3.org/2000/svg}text"
+
+    def visible(name: str) -> list[str]:
+        return sorted("".join(t.itertext()) for t in ET.fromstring(_read(f"assets/diagrams/{name}")).iter(svg_text))
+
+    dark = visible("architecture.svg")
+    assert visible("architecture-light.svg") == dark
+    mmd = _read("assets/diagrams/architecture.mmd")
+    labels = [part for label in re.findall(r'\["([^"]+)"\]', mmd) for part in label.split("<br/>")]
+    assert sorted(labels) == dark
+    # A cache time needs a source and a machine; the diagram gives neither.
+    assert not re.search(r"\d\s*ms\b", mmd)
+    assert " | " not in mmd
+
     per_scale = Counter(o["scale"] for o in json.loads(_read("ui/src/data/catalog_901.json")))
-    assert f"HF {sum(per_scale.values())}-Object Atlases" in arch_svg
+    footer = next(t for t in dark if t.startswith("HF "))
+    assert f"HF {sum(per_scale.values())}-Object Atlases" in footer
     for scale, n in per_scale.items():
-        assert f"{scale} ({n})" in arch_svg, f"architecture.svg has a stale {scale} count (catalog: {n})"
+        assert f"{scale} ({n})" in footer, f"architecture.svg has a stale {scale} count (catalog: {n})"
+
+
+def test_turbulent_broadening_docs_state_the_code_default() -> None:
+    """USEOFDATA.md once said no turbulence is added by default while the engine added 5 km/s."""
+
+    def number(path: str, pattern: str) -> float:
+        found = re.findall(pattern, _read(path), re.S)
+        assert len(found) == 1, f"{path}: {pattern} matched {len(found)} times"
+        return float(found[0])
+
+    default = number(
+        "crates/cgs-core/src/voigt.rs", r"impl Default for SynthesisConfig \{.*?\n\s+b_turb_kms: ([\d.]+),.*?\n\}"
+    )
+    assert number("crates/cgs-cli/src/survey_run/spec.rs", r"fn default_b_turb\(\) -> f64 \{\s*([\d.]+)\s*\}") == default
+    assert number("ui/src/api/coreClient.ts", r"const synthesisPayload = \{.*?b_turb_kms: ([\d.]+),") == default
+    client = {float(v) for v in re.findall(r"b_turb_kms: float = ([\d.]+)", _read("python/cgs_client/cgs_client/client.py"))}
+    assert client == {default}
+
+    stated = f"{default:g}"
+    assert f"of {stated} km/s is added in quadrature by default" in _read("USEOFDATA.md")
+    assert "not added artificially" not in _read("USEOFDATA.md")
+    assert f"adds {stated} km/s of turbulent broadening to every line by default" in _read("README.md")
+    assert f"| `b_turb_kms` | {stated} | Microturbulent broadening. |" in _read("docs/BATCH_SURVEY.md")
 
 
 def test_lazy_modal_count_ignores_block_and_trailing_comments() -> None:

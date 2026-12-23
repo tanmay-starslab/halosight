@@ -3,6 +3,7 @@ results and the numbers docs/IONS_AND_LINES.md quotes from them."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -33,7 +34,7 @@ def test_the_twenty_lines_are_ground_state_lines_of_nine_elements():
     for line_id in vil.LINES:
         assert float(cat[line_id]["e_lower_cm1"]) == 0.0, line_id
     assert {cat[i]["element"] for i in vil.LINES} == {"H", "C", "N", "O", "Ne", "Mg", "Si", "S", "Fe"}
-    # Helium is the table's tenth element; the list has no line of it. That every line has a
+    # Helium is in the table; the list has no line of it. That every line has a
     # Trident counterpart is checked on the saved results, which come from Trident's own list.
     assert ("He", 2) in vil.StageTable().rows
     assert not any(r["element"] == "He" for r in cat.values())
@@ -44,7 +45,7 @@ def test_the_twenty_lines_are_ground_state_lines_of_nine_elements():
 def test_stage_table_decode_returns_node_values_and_interpolates_in_log_f():
     t = vil.StageTable()
     m = t.meta
-    assert len(t.rows) == m["shape"][0] == 113
+    assert len(t.rows) == m["shape"][0] == 496
     row = t.rows[("O", 6)]
     # A z = 0 node whose temperature, metallicity and redshift neighbours all hold another value.
     a, q = t.logf(row), t.q[row]
@@ -194,7 +195,11 @@ def test_saved_results_hold_twenty_lines_on_three_rays_and_meet_the_asserted_tol
         assert mid["summary"][key]["values"] == len(err) > 400
         assert mid["summary"][key]["max_dex"] == pytest.approx(max(err), rel=1e-9)
     p = rep["provenance"]
-    assert p["stage_table_raw_sha256"] == vil.StageTable().meta["raw_sha256"]
+    # The rays read the shipped table, or the 10-element one whose rows it still holds byte for byte.
+    t = vil.StageTable()
+    ten = {"H", "H2", "He", "C", "N", "O", "Ne", "Mg", "Si", "S", "Fe"}
+    first = hashlib.sha256(t.q[[i for (el, _), i in t.rows.items() if el in ten]].tobytes()).hexdigest()
+    assert p["stage_table_raw_sha256"] in {t.meta["raw_sha256"], first}
     assert len(p["commit"]) == 40 and len(p["snapshot_sha256"]) == 64 and len(p["trident_table_sha256"]) == 64
 
 
@@ -323,6 +328,8 @@ def test_the_document_counts_the_line_list_as_it_is():
     by, kind = Counter(r["source"] for r in rows), Counter(r["kind"] for r in rows)
     excited = [r for r in rows if float(r["e_lower_cm1"]) > 0]
     table = {el for el, _ in vil.StageTable().rows}
+    assert {r["element"] for r in rows} <= table
+    abundance = {"H", *vil.TNG_METAL_COLUMN, *vil.LOG_ABUND_NO_ENGINE_ION}
     ground = [r for r in rows if float(r["e_lower_cm1"]) == 0]
     ions = json.loads((vil.DATA / "cloudy_ions_c23_fg20_meta.json").read_text())["ions"]
     c17 = [r for r in ground if r["element"] + vil.ROMAN[int(r["stage"]) - 1] in ions]
@@ -331,9 +338,9 @@ def test_the_document_counts_the_line_list_as_it_is():
         f"{len(rows)} lines of {len({(r['element'], r['stage']) for r in rows})} ions of "
         f"{len({r['element'] for r in rows})} elements, {min(lam):.2f} to {max(lam):.2f} A",
         f"Table 2 | {by['Morton2003']} |", f"Table 1 | {by['Verner1996']} |", f"Database 5.12 | {by['NIST_ASD']} |",
-        f"{sum(r['element'] in table for r in ground)} lines under `c23-fg20`, {len(c17)} under `c17-fg11`",
+        f"{sum(r['element'] in abundance for r in ground)} lines under `c23-fg20`, {len(c17)} under `c17-fg11`",
         f"{len(excited)} absorb from an excited level",
-        f"{sum(r['element'] not in table for r in ground)} belong to the ten elements",
+        f"{sum(r['element'] not in abundance for r in ground)} belong to ten elements",
         f"{Counter(r['gamma_kind'] for r in rows)['A_ki']} lines carry only", f"{kind['multiplet']} are unresolved",
         f"({sum(not line.startswith('#') for line in pinned) - 1} rows)",
     ):

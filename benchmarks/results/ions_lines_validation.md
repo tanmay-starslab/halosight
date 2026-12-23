@@ -100,14 +100,14 @@ Each interior node predicted from its two neighbours along one axis, every atomi
 
 | Axis | Nodes | Values | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: | --: | --: |
-| redshift | 5 | 1857906 | 0.000 | 0.518 | 0.776 | 1.694 |
-| log nH | 56 | 2987897 | 0.000 | 0.071 | 0.141 | 0.376 |
-| log Z | 6 | 2058403 | 0.000 | 0.024 | 0.047 | 0.847 |
-| log T | 61 | 3013564 | 0.024 | 0.235 | 0.376 | 1.176 |
+| redshift | 5 | 7227990 | 0.000 | 0.588 | 0.863 | 2.329 |
+| log nH | 56 | 11559983 | 0.000 | 0.094 | 0.188 | 0.424 |
+| log Z | 6 | 7984844 | 0.000 | 0.024 | 0.047 | 1.129 |
+| log T | 61 | 11709151 | 0.024 | 0.259 | 0.400 | 1.176 |
 
 ## Direct CLOUDY runs between nodes
 
-24 CLOUDY c23.01 models with the grid's deck, each halfway between nodes in log nH, [Z] and log T, against the interpolated table; stages above 0.1% of their element.
+24 CLOUDY c23.01 models with the grid's deck, each halfway between nodes in log nH, [Z] and log T, against the interpolated table; stages of H, He, C, N, O, Ne, Mg, Si, S and Fe above 0.1% of their element.
 
 | Models | Values | Median [dex] | 95% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: |

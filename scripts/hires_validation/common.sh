@@ -1,13 +1,14 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # variables are read by the sourcing sbatch scripts
 # Shared helpers for the hires-maps validation jobs. Source this; no output of tokens, no kill by name.
-V=/scratch/tsingh65/cgm_work/hires_validation
-REPO=${HV_REPO:-/scratch/tsingh65/cgm_work/hires_validation/repo}     # holds scripts/validate_hires_maps.py
+V=${HV_DIR:-/scratch/tsingh65/cgm_work/hires_validation}   # logs, caches and results go here
+REPO=${HV_REPO:-$V/repo}     # holds scripts/validate_hires_maps.py
 PY=${HV_PY:-$V/venv/bin/python}
 free_port() { python3 - "$1" <<'P'
 import socket,sys
 p=int(sys.argv[1])
 while True:
+    if p in (8790,8890): p+=1  # in use by long-running servers
     s=socket.socket()
     try: s.bind(("127.0.0.1",p)); s.close(); print(p); break
     except OSError: p+=1

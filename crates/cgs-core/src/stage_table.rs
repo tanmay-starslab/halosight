@@ -1,16 +1,17 @@
 //! Every ionisation stage of the CLOUDY c23.01 / FG20 grid, keyed by element and stage.
 //!
-//! The grid behind [`IonizationModel::Cloudy23Fg20`] stored every stage of H, He, C, N, O, Ne,
-//! Mg, Si, S and Fe; the 16-ion table and the O II, O III, N II, H II rows are 20 of its 113
-//! rows. This module ships the rest from the same runs: no second model, no new CLOUDY
-//! calculation, and the rows both tables hold are byte-identical (`tests/stage_table.rs`).
+//! Every stage of the 30 elements CLOUDY solves, H to Zn: 495 stages plus H2. The 16-ion table
+//! and the O II, O III, N II, H II rows of [`IonizationModel::Cloudy23Fg20`] are 20 of these 496
+//! rows. The grid was run again with the same deck to keep all 30 elements; the rows the tables
+//! share are byte-identical (`tests/stage_table.rs`).
 //!
 //! - Same axes and u8 encoding as the 16-ion tables (`cloudy_stages_c23_fg20_meta.json`).
 //! - Same interpolation: the 16-ion reader's own code evaluates a row here, so a shared row
 //!   returns the same bits as [`crate::ionization::log10_ion_fraction_with_model`].
 //! - The row layout is read from the meta JSON, so a table with more elements needs no code
 //!   change (`scripts/cloudy_c23_fg20_grid.py pack-stages`).
-//! - The 11.6 MB table is embedded gzipped (1.1 MB) and decompressed on first use.
+//! - The table is embedded gzipped (4.6 MB) and decompressed on first use; its 50.8 MB then stay
+//!   in memory for the life of the process.
 //!
 //! What a caller must respect:
 //!
@@ -20,9 +21,21 @@
 //!   (H I + H II + H2 sums to 1). It is not an ion stage and is never `("H", 3)`.
 //! - H I absorption follows the engine's own H I rule (the snapshot's neutral fraction), not
 //!   `("H", 1)` of this table.
-//! - Molecules other than H2 are not listed. Where they form (log nH >= 1.2 and log T <= 4.0)
-//!   the stages of C, N, O, Si and S sum to less than 1, down to 0.02 for carbon at
-//!   log nH = 4, log T = 3.5, ten times solar. The rows are atoms and ions only.
+//! - Molecules other than H2 are not listed. Where they form (log nH >= 1.0 and log T <= 4.0)
+//!   the stages of C, N, O, F, Si, S and Cl sum to less than 1, down to 0.02 for carbon (CO)
+//!   and below 0.001 for fluorine (HF) and chlorine (HCl) at log nH = 4, log T = 3.4 to 3.5.
+//!   The rows are atoms and ions only.
+//! - No dust depletion: the fractions are of the gas-phase element. Refractory elements (Ca, Al,
+//!   Fe, Ti) can be mostly in grains, so solar-scaled columns of their ions are upper limits.
+//! - The table gives fractions, not abundances. An element the simulation does not track per
+//!   cell has to be scaled from its solar ratio with the cell metallicity.
+//! - CLOUDY has no fitted dielectronic recombination rate for some low stages of Cl to Zn (one
+//!   for Cl, 13 for Zn) and uses a mean over elements at the same charge
+//!   (`ion_recomb_Badnell.cpp`, source `mean`; for five stages of Fe that mean plus Arnaud &
+//!   Raymond 1992, source `mean+`), so those fractions are less certain.
+//! - Ni II in warm collisional gas is uncertain: at log nH = 1, log T = 4.5, z = 0, solar, log f
+//!   is -0.33 here and -2.48 in Trident's HM2012 table. The cause is not known; it is not the
+//!   mean rate above (switched off at 10^0.2 solar, log f changes by 0.03).
 //! - A fraction at or below 1e-12 is stored as zero, and one u8 step is 0.047 dex.
 //! - The limits of the 16-ion table apply unchanged: linear interpolation between five
 //!   redshift nodes, and gas colder than 1e3 K evaluated at the grid edge

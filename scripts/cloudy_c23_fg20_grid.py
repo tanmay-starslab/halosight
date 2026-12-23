@@ -52,10 +52,10 @@ Sub-commands::
     pack-stages --h5 grid.hdf5 --dest crates/cgs-core/data  write every stored stage (u8, gzip) + meta JSON
     spot   --ids 1 2 3 --keep DIR --tsv FILE              direct single-model runs for the table tests
 
-``run`` and ``gather`` take ``--elements 10`` (default: the ten elements of the shipped tables) or
-``--elements 30`` (every element CLOUDY solves, H to Zn). The deck is the same for both: it has no
-``element off`` line, so CLOUDY always solves all 30 and ``--elements`` only chooses which rows of
-``ion.txt`` are kept.
+``run`` and ``gather`` take ``--elements 10`` (default: the ten elements ``pack`` needs) or
+``--elements 30`` (every element CLOUDY solves, H to Zn: the shipped all-stage table). The deck is
+the same for both: it has no ``element off`` line, so CLOUDY always solves all 30 and
+``--elements`` only chooses which rows of ``ion.txt`` are kept.
 """
 
 from __future__ import annotations
@@ -857,7 +857,8 @@ def cmd_spot(a: argparse.Namespace) -> None:
     kept = ELEMENT_SETS[a.elements]
     tmp = Path(tempfile.mkdtemp(prefix="c23spot_", dir=os.environ.get("TMPDIR", "/tmp")))
     rows = [
-        "# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot --ids "
+        "# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot "
+        f"--elements {a.elements} --ids "
         + " ".join(str(m) for m in a.ids),
         f"# cloudy.exe sha256 {sha256(CLOUDY_EXE)}; deck of the grid ({TRIM}, shielding {DEFAULT_SHIELDING});",
         "# ion.txt read by fixed 7-character columns. Stage 1 is the neutral atom; H2 is CLOUDY's third",

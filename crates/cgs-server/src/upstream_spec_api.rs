@@ -1157,7 +1157,9 @@ mod tests {
         // 6. ?refresh=true cache bypass on GET /api/upstream-spec/status
         {
             let mut guard = super::status_cache().lock().unwrap();
-            if let Some((_, _, ref mut val)) = *guard {
+            if let Some((ref mut stamp, _, ref mut val)) = *guard {
+                // Steps 2 to 5 start Python and can outlast STATUS_CACHE_TTL on a busy host.
+                *stamp = std::time::Instant::now();
                 val["_test_cache_marker"] = serde_json::json!(true);
             }
         }

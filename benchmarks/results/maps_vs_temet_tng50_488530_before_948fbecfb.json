@@ -1,0 +1,614 @@
+{
+ "server": "http://127.0.0.1:8851",
+ "bundle": "488530.gas.cgs1",
+ "cells": 2028706,
+ "fov_kpc": 200.0,
+ "depth_kpc": 200.0,
+ "n_pix": 256,
+ "object_id": "488530",
+ "cases": [
+  {
+   "case": "column N_H, same support",
+   "request": {
+    "field": "nH",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "headline: both tools on the stored support",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": -7.796240629787121e-05,
+   "abs_median": 0.0013794558279371927,
+   "abs_p95": 0.013147864861338121,
+   "abs_p99": 0.03346312343496443,
+   "abs_max": 0.10787984276770146,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 6.275,
+   "temet_s": 0.493,
+   "total_ratio": 1.0000009825373055
+  },
+  {
+   "case": "column N_H, temet preset",
+   "request": {
+    "field": "nH",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "hsml_fac": 1.25,
+    "depth_kpc": 200.0
+   },
+   "note": "hsml_fac 1.25 on both",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": -0.0001102839333455563,
+   "abs_median": 0.0009918725737438905,
+   "abs_p95": 0.007505542310520141,
+   "abs_p99": 0.0267551166383058,
+   "abs_max": 0.09130281157679576,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 0.128,
+   "temet_s": 0.373,
+   "total_ratio": 1.0000009894340116
+  },
+  {
+   "case": "column N_H, each at its default",
+   "request": {
+    "field": "nH",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "HaloSight 1.0 against temet 1.25",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": -0.003378859277063384,
+   "abs_median": 0.010175335318418632,
+   "abs_p95": 0.0316248074281269,
+   "abs_p99": 0.04322711799280975,
+   "abs_max": 0.13308883621470358,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 0.114,
+   "temet_s": 0.369,
+   "total_ratio": 0.9979673519759785
+  },
+  {
+   "case": "column N_H, exact cubic",
+   "request": {
+    "field": "nH",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "hsml_fac": 1.25,
+    "deposition": "exact_cubic",
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": 0.00023099253709268908,
+   "abs_median": 0.0007979325797062842,
+   "abs_p95": 0.011258388099823158,
+   "abs_p99": 0.024501557235441142,
+   "abs_max": 0.0944823617476942,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 0.397,
+   "temet_s": 0.322,
+   "total_ratio": 0.9999979711304846
+  },
+  {
+   "case": "gas surface density [Msun kpc^-2]",
+   "request": {
+    "field": "sigma_gas",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "status": 400,
+   "error": "{\"error\": \"Unsupported map field 'sigma_gas' for particle type 'gas'\"}"
+  },
+  {
+   "case": "gas surface density [g cm^-2]",
+   "request": {
+    "field": "sigma_gas_cgs",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "status": 400,
+   "error": "{\"error\": \"Unsupported map field 'sigma_gas_cgs' for particle type 'gas'\"}"
+  },
+  {
+   "case": "rho with method column",
+   "request": {
+    "field": "rho",
+    "method": "column",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "the request of the audit; 400 before",
+   "status": 400,
+   "error": "{\"error\": \"column needs a density field (nH, an ion, H2, SFR, Compton-y or SB_<line>), not 'rho'\"}"
+  },
+  {
+   "case": "weighted T, same support",
+   "request": {
+    "field": "T",
+    "method": "weighted",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "weight": "mass",
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": 0.0001113014595124362,
+   "abs_median": 0.0009024988567767345,
+   "abs_p95": 0.012381401287144822,
+   "abs_p99": 0.031684247240749856,
+   "abs_max": 0.1041486218867691,
+   "unit": "log10(K)",
+   "halosight_s": 0.09,
+   "temet_s": 0.25
+  },
+  {
+   "case": "weighted T, temet preset",
+   "request": {
+    "field": "T",
+    "method": "weighted",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "weight": "mass",
+    "hsml_fac": 1.25,
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": 0.00012917557124048074,
+   "abs_median": 0.0007495113210347348,
+   "abs_p95": 0.007168011951554476,
+   "abs_p99": 0.02504992133860249,
+   "abs_max": 0.09006637445666232,
+   "unit": "log10(K)",
+   "halosight_s": 0.123,
+   "temet_s": 0.315
+  },
+  {
+   "case": "histo N_H, whole line of sight",
+   "request": {
+    "field": "nH",
+    "method": "histo",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ]
+   },
+   "note": "",
+   "both": 64887,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": -2.4381918706239958e-09,
+   "abs_median": 4.74413599960144e-07,
+   "abs_p95": 9.061857976888631e-07,
+   "abs_p99": 9.440908385727198e-07,
+   "abs_max": 9.536400078502538e-07,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 0.043,
+   "temet_s": 0.471,
+   "total_ratio": 1.0000000005470688
+  },
+  {
+   "case": "histo N_H, depth cut",
+   "request": {
+    "field": "nH",
+    "method": "histo",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "259 extra pixels and +0.87 percent before",
+   "both": 61844,
+   "only_halosight": 259,
+   "only_temet": 0,
+   "median": 8.510734161859546e-08,
+   "abs_median": 5.203370356809955e-07,
+   "abs_p95": 0.07503653183590289,
+   "abs_p99": 0.23905427920112246,
+   "abs_max": 0.7111138799770096,
+   "unit": "log10(cm^-2)",
+   "halosight_s": 0.039,
+   "temet_s": 0.324,
+   "total_ratio": 1.0086941240392246
+  },
+  {
+   "case": "histo T, depth cut",
+   "request": {
+    "field": "T",
+    "method": "histo",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "weight": "mass",
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "both": 61844,
+   "only_halosight": 259,
+   "only_temet": 0,
+   "median": 3.739681897485525e-09,
+   "abs_median": 1.2989343112224105e-07,
+   "abs_p95": 0.035427022430681035,
+   "abs_p99": 0.16903407191110584,
+   "abs_max": 1.752934799890122,
+   "unit": "log10(K)",
+   "halosight_s": 0.043,
+   "temet_s": 0.609,
+   "total_ratio": 1.0067809682052231
+  },
+  {
+   "case": "histo maximum T, depth cut",
+   "request": {
+    "field": "T",
+    "method": "histo_maxip",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "status": 400,
+   "error": "{\"error\": \"Unsupported map method 'histo_maxip'\"}"
+  },
+  {
+   "case": "histo minimum T, depth cut",
+   "request": {
+    "field": "T",
+    "method": "histo_minip",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "status": 400,
+   "error": "{\"error\": \"Unsupported map method 'histo_minip'\"}"
+  },
+  {
+   "case": "maximum T",
+   "request": {
+    "field": "T",
+    "method": "maxip",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "hsml_fac": 1.25,
+    "depth_kpc": 200.0
+   },
+   "note": "different definition: true extremum against the cell with the largest kernel x mass x value",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": 0.1514521765651793,
+   "abs_median": 0.1514521765651793,
+   "abs_p95": 0.36453650381597935,
+   "abs_p99": 0.48077482780187886,
+   "abs_max": 0.9005282750068426,
+   "unit": "log10(K)",
+   "halosight_s": 0.093,
+   "temet_s": 0.294
+  },
+  {
+   "case": "minimum T",
+   "request": {
+    "field": "T",
+    "method": "minip",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "hsml_fac": 1.25,
+    "depth_kpc": 200.0
+   },
+   "note": "different definition",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": -1.4371331616462126,
+   "abs_median": 1.4371331616462126,
+   "abs_p95": 2.264531147069016,
+   "abs_p99": 2.6151192786325534,
+   "abs_max": 3.5779381016344782,
+   "unit": "log10(K)",
+   "halosight_s": 0.085,
+   "temet_s": 0.266
+  },
+  {
+   "case": "weighted v_z [km/s]",
+   "request": {
+    "field": "vz",
+    "method": "weighted",
+    "n_pix": 256,
+    "half_extent_kpc": 100.0,
+    "right": [
+     1,
+     0,
+     0
+    ],
+    "up": [
+     0,
+     1,
+     0
+    ],
+    "los": [
+     0,
+     0,
+     1
+    ],
+    "weight": "mass",
+    "hsml_fac": 1.25,
+    "depth_kpc": 200.0
+   },
+   "note": "",
+   "both": 65536,
+   "only_halosight": 0,
+   "only_temet": 0,
+   "median": 0.0009310670753670536,
+   "abs_median": 0.1028906010663686,
+   "abs_p95": 0.5263842218250652,
+   "abs_p99": 1.5922446295226846,
+   "abs_max": 12.533581172690077,
+   "unit": "km/s",
+   "halosight_s": 0.138,
+   "temet_s": 0.366
+  }
+ ],
+ "temet": "0.9.3",
+ "halosight": "0.9.4"
+}
