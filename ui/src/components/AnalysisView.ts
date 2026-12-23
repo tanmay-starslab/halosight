@@ -2356,7 +2356,7 @@ export class AnalysisView {
                 data-cloudy-ratio-toggle
                 aria-pressed="true"
                 data-tip-title="CLOUDY Ratio Bands"
-                data-tip="Toggle CLOUDY c17.03 FG11 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic."
+                data-tip="Toggle CLOUDY CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic."
               >
                 <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
                 <span>CLOUDY Ratio</span>

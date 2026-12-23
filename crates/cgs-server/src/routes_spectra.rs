@@ -3541,8 +3541,8 @@ mod ionization_model_tests {
     use super::*;
     use cgs_core::raycast::SpatialIndex;
 
-    /// Re-evaluating a ray under the other model (base.03/FG11; the cast itself uses the default,
-    /// other.01/FG20) keeps H I from the snapshot's own x_HI (the same
+    /// Re-evaluating a ray under the other model (c17.03/FG11; the cast itself uses the default,
+    /// c23.01/FG20) keeps H I from the snapshot's own x_HI (the same
     /// rule as maps and volumes) and still changes the metal ions.
     #[test]
     fn model_reevaluation_keeps_snapshot_hi() {

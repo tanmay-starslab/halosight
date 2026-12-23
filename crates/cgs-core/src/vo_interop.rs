@@ -2367,8 +2367,10 @@ fn default_snr() -> f64 {
 fn default_vel_window() -> f64 {
     600.0
 }
+/// Bundles without the field predate it and were made with c17.03 / FG11, whatever the default is
+/// today (the rule of `default_model_id` in `ionization.rs`).
 fn default_cloudy_model() -> String {
-    crate::ionization::IonizationModel::default().id().to_string()
+    crate::ionization::IonizationModel::Cloudy17Fg11.id().to_string()
 }
 fn default_true() -> bool {
     true
@@ -2725,7 +2727,7 @@ pub fn validate_session_bundle(raw: &Value) -> SessionValidationReport {
                 .and_then(|s| s.get("velWindow"))
                 .and_then(Value::as_f64)
                 .unwrap_or(600.0),
-            cloudy_model: crate::ionization::IonizationModel::default().id().to_string(),
+            cloudy_model: default_cloudy_model(),
             show_intrinsic: sc
                 .and_then(|s| s.get("showIntrinsic"))
                 .and_then(Value::as_bool)

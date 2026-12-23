@@ -2548,9 +2548,9 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
             'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via SALSA Voronoi stepping or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
         },
         {
-          label: '2. CLOUDY c17.03 Ionization Balance',
+          label: '2. CLOUDY Ionization Balance',
           detail:
-            'Each gas cell is mapped to ion number densities n_ion = nH * (Z/Z_sun) * A_elem * f_ion(nH, T, z) using CLOUDY c17.03 tables combining collisional ionization and UV background photoionization (FG11 / HM12).',
+            'Each gas cell is mapped to ion number densities n_ion = nH * (Z/Z_sun) * A_elem * f_ion(nH, T, z) using CLOUDY equilibrium tables (c23.01 / FG20 by default) combining collisional ionization and UV background photoionization.',
         },
         {
           label: '3. Velocity-Space Voigt Optical Depth',
@@ -2600,7 +2600,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Collisional (CIE) vs Photoionization (PIE) Equilibrium',
       paragraphs: [
-        'In HaloSight, ion fractions are evaluated from CLOUDY c17.03 equilibrium grids where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
+        'In HaloSight, ion fractions are evaluated from CLOUDY equilibrium grids (c23.01 / FG20 by default) where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
         contextHint,
       ],
       points: [
@@ -2612,7 +2612,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: 'PIE (Photoionization Equilibrium)',
           detail:
-            'High-energy UV/X-ray photons from the extragalactic UVB (HM12 or FG11) or local stars/AGN ionize cool T ~ 10^4 to 10^4.5 K gas. Controlled by the ionization parameter U = n_gamma / nH: lower density shifts gas to higher ions (C IV, and at nH < 10^-4.5 cm^-3 even O VI) without heating.',
+            'High-energy UV/X-ray photons from the extragalactic UVB or local stars/AGN ionize cool T ~ 10^4 to 10^4.5 K gas. Controlled by the ionization parameter U = n_gamma / nH: lower density shifts gas to higher ions (C IV, and at nH < 10^-4.5 cm^-3 even O VI) without heating.',
         },
         {
           label: 'Breaking the Degeneracy Observationally',
@@ -3054,7 +3054,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     heading: `HaloSight Assistant (${scale} Context)`,
     paragraphs: [
       `Currently viewing ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) at ${bStr} on the ${ctx.activeTab} tab. ${topSummary}`,
-      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
+      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
     ],
     actions: [
       {
