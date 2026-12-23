@@ -160,7 +160,7 @@ metal, copied by `scripts/build_solar_abundances.py` from `solar_GASS10.abn` of 
 file the grid's deck reads, and checked against the photospheric column of Asplund et al. (2009),
 Table 1. The values are the present-day photosphere, not meteorites: log X/H = -5.76 (Na), -5.55
 (Al), -6.59 (P), -5.60 (Ar), -5.66 (Ca), -7.05 (Ti), -6.36 (Cr), -6.57 (Mn), -5.78 (Ni), -7.44
-(Zn). Meteoritic values differ by 0.01 dex (Al: 0.02) to 0.07 dex (Zn). Argon has no photospheric
+(Zn). Meteoritic values differ by 0.00 dex (Cr) to 0.07 dex (Zn). Argon has no photospheric
 line; its value is indirect (0.13 dex uncertain). The Grevesse et al. (2010) table itself was not
 available to compare with.
 
@@ -171,12 +171,16 @@ kind of supernova) has other columns than these. No atom is put in dust: in cool
 Ti, Cr, Mn, Fe and Ni is in grains (Jenkins 2009 for Ti, Cr, Mn, Fe and Ni), so real columns can be
 much lower.
 
-**Why Ni II is refused.** Where hydrogen is partly neutral the Ni II balance is set by one rate,
-charge exchange Ni III + H to Ni II + H+ (Kingdon & Ferland 1996, as CLOUDY stores it, with no
-reverse rate). Landau-Zener rates of this size are good to about a factor of 3 (Sterling & Stancil
-2011). `scripts/trace_ni2_ion_balance.py` moved the charge-exchange rates of all ten elements by
-that factor in direct CLOUDY runs of the cells of the three validation rays. The rule, set before
-the result: refuse an ion whose column moves by more than 0.3 dex. Ni II moves by up to 0.56 dex
+**Why Ni II is refused.** CLOUDY c23.01 stores the charge exchange Ni III + H to Ni II + H+
+(Kingdon & Ferland 1996) but not its reverse, so the pair cannot reach detailed balance. The reverse
+costs 4.57 eV, but gas at 3e4 K holds hundreds of protons per hydrogen atom, so there it is the
+faster of the two. `scripts/trace_ni2_ion_balance.py` adds the missing reverse rates from
+detailed balance (the stored Cr, Mn and Fe pairs obey the same relation) and runs CLOUDY on the cells
+of the three validation rays. Ni II then falls by 0.95 dex at 150 kpc, 0.30 dex at 100 kpc and
+0.02 dex at 20 kpc; the other 20 ions move by at most 0.13 dex (Cr III). The forward rate is itself an
+estimate: Landau-Zener rates of this size are good to about a factor of 3 (Sterling & Stancil 2011).
+The rule, set before the result: refuse an ion whose column moves by more than 0.3 dex when all
+charge-exchange rates of the ten elements move by that factor. Ni II moves by up to 0.56 dex
 (150 kpc; 0.16 dex at 100 kpc, 0.00 dex at 20 kpc), and by 1.19 dex at 100 kpc with charge exchange
 off. The other 20 ions move by at most 0.15 dex (Cr III).
 
@@ -185,19 +189,21 @@ off. The other 20 ions move by at most 0.15 dex (Cr III).
 | Ni II, log f | Value |
 | :-- | --: |
 | Shipped table | -0.33 |
+| Same deck, reverse charge-exchange rate added | -2.50 |
 | Same deck, no charge exchange | -0.98 |
 | CHIANTI 10.1 collisional equilibrium (no charge exchange) | -0.97 |
 | Mazzotta et al. (1998) collisional equilibrium | -1.85 |
 | Same deck, slab 100 pc deep | -2.50 |
 | Trident `hm2012_ss_hr` | -2.48 |
 
-For a thin cell, charge exchange is the difference between CLOUDY and CHIANTI: without it they
-agree. The two published equilibria differ by 0.9 dex themselves. The Trident value has another
-cause. Its shielded table is a slab one Jeans length deep, at most 100 pc (Li et al. 2021), and the
-same deck run as such a slab reproduces it. Deep in the slab the Ni II ionization rate is 1.11e-8
-s^-1 against 1.82e-10 s^-1 in the thin cell, and H I drops as well (log f = -4.46 in Trident's table,
--2.54 here). The background only weakens with depth, so the added ionizing radiation is that of the
-slab's own warm gas. It is not the local balance of a thin cell. Other singly ionized species share part
+The high value is the missing reverse rate: with it, a thin cell gives -2.50. Without charge exchange
+CLOUDY agrees with CHIANTI, which has none either; the two published equilibria differ by 0.9 dex
+themselves. Trident's table lies as low for a second reason. Its shielded table is a slab one Jeans
+length deep, at most 100 pc (Li et al. 2021), and the same deck run as such a slab, still without the
+reverse rate, reproduces it. Deep in the slab the Ni II ionization rate is 1.11e-8 s^-1 against
+1.82e-10 s^-1 in the thin cell, and H I drops as well (log f = -4.46 in Trident's table, -2.54 here).
+The background only weakens with depth, so the added ionizing radiation is that of the slab's own
+warm gas. Other singly ionized species share part
 of that offset. Against CHIANTI at this node Ti II, Cr II and Zn II are 0.85, 2.21 and 0.74 dex lower
 here; only part of the Cr II difference is charge exchange, and the rest was not traced.
 
@@ -381,7 +387,7 @@ interpolation error along one axis (section 4) is of all 30 elements.
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
 | Molecules | At log nH >= 1.0 and log T <= 4.0 the stages of C, N, O, F, Si, S and Cl sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node; fluorine and chlorine below 0.001): the rest is in molecules the table does not list | `stage_table.rs` module comment |
 | Ti II, Cr II, Zn II in warm gas | Fractions 0.7 to 2.2 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced (section 5). On the validation rays gas above 2e4 K carries none of these columns at 20 kpc, at most 7% at 100 kpc and all of them at 150 kpc | this page |
-| Ni II rests on one estimated rate | 8 ground-state lines are refused (section 5) | 400 response with the reason |
+| Ni II charge exchange has no reverse rate in CLOUDY | 8 ground-state lines are refused (section 5) | 400 response with the reason |
 | Excited levels not modeled | 40 lines refused | 400 response with the reason |
 | One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
 | Self-shielding fit made for hydrogen, with FG09 coefficients | Section 3 | this page |

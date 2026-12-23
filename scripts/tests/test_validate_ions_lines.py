@@ -249,6 +249,9 @@ def test_the_document_quotes_the_solar_scaled_and_nickel_results():
                     for v in ("rates_times_3", "rates_over_3")) for b, r in rays.items()}
     ti, cr, zn = (node["CHIANTI ioneq, collisional"][k] - node["c23.01"][k] for k in ("Ti II", "Cr II", "Zn II"))
     ni2 = shift.pop("Ni II")
+    back, lower = dict(ni["largest_shift_reverse_dex"]), {b: r["logN"]["Ni II"]["direct"] - r["logN"]["Ni II"]["with_reverse_rates"]
+                                                          for b, r in rays.items()}
+    assert back.pop("Ni II") == pytest.approx(max(lower.values()), abs=0.002) and max(back.values()) < ni["max_shift_dex"]
     assert ni2 > ni["max_shift_dex"] > max(v for k, v in shift.items() if k != "Fe II")
     for quoted in (
         f"{s['arm_a_metal_comparisons']} comparisons with log N above 11: median |difference| "
@@ -262,6 +265,10 @@ def test_the_document_quotes_the_solar_scaled_and_nickel_results():
         f"moves by up to {ni2:.2f} dex (150 kpc; {moved['100.0']:.2f} dex at 100 kpc, {moved['20.0']:.2f} dex at 20 kpc)",
         f"and by {off:.2f} dex at 100 kpc with charge exchange off",
         f"The other {len(shift) - 1} ions move by at most {max(shift.values()):.2f} dex (Cr III)",
+        f"falls by {lower['150.0']:.2f} dex at 150 kpc, {lower['100.0']:.2f} dex at 100 kpc and {lower['20.0']:.2f} dex at 20 kpc; "
+        f"the other {len(back) - 1} ions move by at most {max(back.values()):.2f} dex (Cr III)",
+        f"rate added | {node['c23.01, with reverse rates']['Ni II']:.2f} |",
+        f"with it, a thin cell gives {node['c23.01, with reverse rates']['Ni II']:.2f}",
         f"| Shipped table | {node['shipped table']['Ni II']:.2f} |",
         f"no charge exchange | {node['c23.01, no charge exchange']['Ni II']:.2f} |",
         f"(no charge exchange) | {node['CHIANTI ioneq, collisional']['Ni II']:.2f} |",
