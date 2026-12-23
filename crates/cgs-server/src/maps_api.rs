@@ -17,6 +17,7 @@ use cgs_core::maps::{
 };
 use cgs_core::io::{CellRange, HaloCells};
 use cgs_core::maps_sky::Projection;
+use cgs_core::maps_support::SupportRule;
 use cgs_core::particle_maps::{particle_count, star_cells, star_fields, ParticleType, PartQty};
 use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
@@ -74,9 +75,13 @@ pub struct MapRenderRequest {
     /// `ortho` (default), `equirectangular`, `mollweide` or `azimuthal` (observer at the view centre).
     #[serde(default)]
     pub projection: Option<String>,
-    /// Multiplier on every cell's smoothing support (temet `hsmlFac`); default 1.
+    /// Multiplier on every cell's smoothing support (temet `hsmlFac`); default the preset's factor.
     #[serde(default)]
     pub hsml_fac: Option<f64>,
+    /// Which support radius `hsml_fac` multiplies: `kernel` (the recorded kernel of particle data,
+    /// the default there), `halosight` or `temet` (2 or 2.5 cell radii); see `docs/MAPS_API.md`.
+    #[serde(default)]
+    pub smoothing_preset: Option<String>,
     /// Gaussian post-smoothing FWHM [kpc] (temet `smoothFWHM`); default 0 = off.
     #[serde(default)]
     pub smooth_fwhm_kpc: Option<f64>,
@@ -262,14 +267,37 @@ fn cell_set_unavailable(fof: bool, why: &str) -> Box<Response> {
     )
 }
 
-/// Smoothing presets: the factor on each cell's support `max(2 r_cell, hsml)`. temet's gas default
-/// is 2.5 cell radii, which is `hsml_fac` 1.25 here.
+/// Cell smoothing presets: the factor on each cell's support `max(2 r_cell, hsml)`. temet's gas
+/// default is 2.5 cell radii, which is `hsml_fac` 1.25 here.
 const HSML_PRESETS: [(&str, f64); 2] = [("halosight", 1.0), ("temet", 1.25)];
+/// Preset of particle data with a kernel record: the support radius its sightlines use.
+const KERNEL_PRESET: &str = "kernel";
 
-/// `halosight`, `temet` or `custom` for a kernel method; `none` for histo and Voronoi slices.
-fn smoothing_preset(method: MapMethod, hsml_fac: f64) -> &'static str {
+/// The support rule and factor a request asks for, and whether the recorded kernel is used.
+fn resolve_smoothing(
+    preset: Option<&str>,
+    hsml_fac: Option<f64>,
+    recorded: bool,
+) -> Result<(SupportRule, f64, bool), String> {
+    let (rule, fac) = match preset.map(str::trim).filter(|p| !p.is_empty()) {
+        None => (SupportRule::Auto, 1.0),
+        Some(KERNEL_PRESET) if recorded => (SupportRule::Auto, 1.0),
+        Some(KERNEL_PRESET) => return Err("smoothing_preset kernel needs particle data with a recorded smoothing kernel".into()),
+        Some(p) => match HSML_PRESETS.iter().find(|(id, _)| *id == p) {
+            Some(&(_, f)) => (SupportRule::Cell, f),
+            None => return Err(format!("smoothing_preset must be kernel, halosight or temet, got '{p}'")),
+        },
+    };
+    Ok((rule, hsml_fac.unwrap_or(fac), recorded && rule == SupportRule::Auto))
+}
+
+/// `kernel`, `halosight`, `temet` or `custom` for a kernel method; `none` for histo and Voronoi slices.
+fn smoothing_preset(method: MapMethod, hsml_fac: f64, kernel: bool) -> &'static str {
     if matches!(method, MapMethod::Histo | MapMethod::HistoMaxIp | MapMethod::HistoMinIp | MapMethod::VoronoiSlice) {
         return "none";
+    }
+    if kernel {
+        return if (hsml_fac - 1.0).abs() < 1e-9 { KERNEL_PRESET } else { "custom" };
     }
     HSML_PRESETS.iter().find(|(_, f)| (f - hsml_fac).abs() < 1e-9).map_or("custom", |(id, _)| id)
 }
@@ -310,6 +338,7 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
         "capabilities": {
             "rectangular_pixels": true,
             "hsml_fac": true,
+            "smoothing_preset": true,
             "smooth_fwhm": true,
             "weight_field": true,
             "inclination_azimuth": true,
@@ -421,7 +450,8 @@ pub struct MapWithProvenance<'a> {
     #[serde(flatten)]
     pub map: &'a FieldMap,
     pub hsml_fac: f64,
-    /// `halosight` (`hsml_fac` 1), `temet` (1.25), `custom`, or `none` for a method with no kernel.
+    /// `kernel` (recorded kernel radius), `halosight` (2 cell radii), `temet` (2.5), `custom`, or
+    /// `none` for a method with no kernel.
     pub smoothing_preset: &'a str,
     /// Which cells were mapped (`all`), and what that covers for this data.
     pub cell_set: &'a str,
@@ -733,7 +763,11 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         }
         shift[..c.len()].copy_from_slice(c);
     }
-    let hsml_fac = req.hsml_fac.unwrap_or(1.0);
+    // a plan made before the download has no record yet; the render checks it again
+    let recorded = particle == ParticleType::Gas
+        && (unloaded || loaded.snapshot.meta.gas_kernel.as_ref().is_some_and(|g| g.is_usable()));
+    let (support_rule, hsml_fac, kernel_support) =
+        resolve_smoothing(req.smoothing_preset.as_deref(), req.hsml_fac, recorded).map_err(unprocessable)?;
     let smooth_fwhm_kpc = req.smooth_fwhm_kpc.unwrap_or(0.0);
     if !(hsml_fac.is_finite() && hsml_fac > 0.0) || !(smooth_fwhm_kpc.is_finite() && smooth_fwhm_kpc >= 0.0) {
         return Err(err_json(
@@ -816,6 +850,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             half_depth_kpc,
             pix_kpc: 2.0 * half / gx as f64,
             hsml_fac,
+            support: support_rule,
             sky: projection.is_sky(),
             voronoi_slice: matches!(method, MapMethod::VoronoiSlice),
         };
@@ -892,6 +927,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         let opts = MapOpts {
             max_pix,
             hsml_fac,
+            support: support_rule,
             smooth_fwhm_kpc,
             max_accumulators: Some(max_accumulators),
             n_pix_y: Some(n_pix_y),
@@ -918,6 +954,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 half_y_kpc: half * n_pix_y as f64 / n_pix as f64,
                 half_depth_kpc,
                 hsml_fac,
+                support: support_rule,
                 all_cells: projection.is_sky(),
             };
             cgs_core::maps_support::cell_support_stats(&loaded.snapshot, &view)
@@ -936,7 +973,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
-                "smoothing_preset": smoothing_preset(method, hsml_fac), "cell_set": cell_set,
+                "smoothing_preset": smoothing_preset(method, hsml_fac, kernel_support), "cell_set": cell_set,
                 "cell_set_label": cell_set_label,
             });
             let provenance = match (&sel, &bundle, support) {
@@ -1844,6 +1881,17 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "{body}: {j}");
             assert_eq!((j["unit"].as_str(), j["smoothing_preset"].as_str()), (Some(unit), Some(preset)), "{body}");
         }
+        // a preset by name is the factor by name; `kernel` needs data that records one
+        let by = |k: &str, v: serde_json::Value| {
+            let mut b = serde_json::json!({ "field": "nH", "demo_scale": "cgm", "n_pix": 32 });
+            b[k] = v;
+            render(b)
+        };
+        let ((st, a), (_, b)) = (by("smoothing_preset", "temet".into()).await, by("hsml_fac", 1.25.into()).await);
+        assert_eq!((st, a["smoothing_preset"].as_str(), &a["values"]), (StatusCode::OK, Some("temet"), &b["values"]));
+        for bad in ["kernel", "gadget"] {
+            assert_eq!(by("smoothing_preset", bad.into()).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        }
         // the demo halo has no group catalogue: the two halo cell sets say so plainly
         for set in ["fof", "subhalo"] {
             let (st, j) = render(serde_json::json!({ "field": "nH", "demo_scale": "cgm", "n_pix": 32, "cell_set": set })).await;
@@ -1883,6 +1931,24 @@ mod tests {
         let s = serde_json::json!({ "smoothing_preset": "temet", "cell_set": "all" });
         let cards = super::fits_cards_for(&s);
         assert!(cards.contains(&("SMOOTHPR".to_string(), "temet".to_string())) && cards.contains(&("CELLSET".to_string(), "all".to_string())));
+    }
+
+    /// Particle data with a kernel record: its own kernel by default, temet's 2.5 cell radii on request.
+    #[test]
+    fn smoothing_presets_on_particle_data_keep_their_meaning() {
+        use super::{resolve_smoothing, smoothing_preset, MapMethod, SupportRule};
+        let of = |preset, fac, recorded| {
+            let (rule, fac, kernel) = resolve_smoothing(preset, fac, recorded).unwrap();
+            (rule, fac, smoothing_preset(MapMethod::Column, fac, kernel))
+        };
+        assert_eq!(of(None, None, true), (SupportRule::Auto, 1.0, "kernel"));
+        assert_eq!(of(Some("kernel"), None, true), (SupportRule::Auto, 1.0, "kernel"));
+        assert_eq!(of(None, Some(1.25), true), (SupportRule::Auto, 1.25, "custom"));
+        assert_eq!(of(Some("temet"), None, true), (SupportRule::Cell, 1.25, "temet"));
+        assert_eq!(of(Some("temet"), Some(1.25), true), (SupportRule::Cell, 1.25, "temet"));
+        assert_eq!(of(Some("halosight"), None, true), (SupportRule::Cell, 1.0, "halosight"));
+        assert_eq!(of(None, None, false), (SupportRule::Auto, 1.0, "halosight"));
+        assert_eq!(of(None, Some(1.25), false).2, "temet");
     }
 
     /// A snapshot opened with a group catalogue: the halo sets map exactly their cells, name the halo, and

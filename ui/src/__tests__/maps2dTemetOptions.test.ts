@@ -106,6 +106,16 @@ describe('2D maps temet options: request body', () => {
     }
   });
 
+  it('temet smoothing is asked by name, because the factor alone scales the kernel of particle data', () => {
+    const l = parseMapsLimits({ ...LIMITS, capabilities: { ...LIMITS.capabilities, hsml_fac: true, smoothing_preset: true } });
+    const b = applyMapOptions(body(), P({ hsmlFac: 1.25 }), l);
+    assert.deepEqual([b.smoothing_preset, b.hsml_fac], ['temet', 1.25]);
+    assert.equal('smoothing_preset' in applyMapOptions(body(), P({ hsmlFac: 1 }), l), false);
+    assert.equal('smoothing_preset' in applyMapOptions(body(), P({ hsmlFac: 1.6 }), l), false);
+    const old = parseMapsLimits({ ...LIMITS, capabilities: { ...LIMITS.capabilities, hsml_fac: true } });
+    assert.equal('smoothing_preset' in applyMapOptions(body(), P({ hsmlFac: 1.25 }), old), false);
+  });
+
   it('over the work limit the temet rule does not offer Fast, which has no effect on it', () => {
     const e = hostedErrorInfo('exact_budget_exceeded', { suggestion: 'maxip_or_minip' });
     assert.equal(e?.action, null);

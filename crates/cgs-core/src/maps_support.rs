@@ -1,13 +1,71 @@
 //! Cell-size statistics of a map footprint: how fine the real cells are where a map looks.
 //!
 //! Used for the provenance of maps drawn from hosted cells. The support radius is the one the map
-//! kernels use (`h` of `volume::cell_volume_and_h_kpc`, times `hsml_fac`), and a cell counts as in
+//! kernels use ([`GasSupport`], times `hsml_fac`), and a cell counts as in
 //! view under the same overlap test as the exact-deposition work estimate in `maps.rs`: its
 //! support sphere meets the view box (width, height, and the depth window along the line of sight).
 
+use crate::kernel_ray::{GasKernel, SmoothingKernel};
 use crate::projections::ProjectionCamera;
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
+
+/// Which support radius a map spreads a gas element over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupportRule {
+    /// The recorded kernel support radius of particle data, the one its sightlines use
+    /// ([`GasKernel`]); [`Self::Cell`] for everything else.
+    #[default]
+    Auto,
+    /// Two cell radii, whatever the data. The stored `hsml` is used where it is larger, but not for
+    /// particle data with a kernel record, whose `hsml` may be the kernel support radius.
+    Cell,
+}
+
+/// Volume and support radius of the gas elements of a map. Particle data with a kernel record has
+/// the volume its sightlines use, so a map pixel and a ray through it hold the same column.
+pub(crate) struct GasSupport<'a> {
+    snap: &'a GasSnapshot,
+    record: Option<&'a GasKernel>,
+    rule: SupportRule,
+}
+
+impl<'a> GasSupport<'a> {
+    pub(crate) fn new(snap: &'a GasSnapshot, rule: SupportRule) -> Self {
+        let record = snap.meta.gas_kernel.as_ref().filter(|g| g.is_usable());
+        Self { snap, record, rule }
+    }
+
+    /// Volume [kpc^3] and support radius [kpc] of element `i`.
+    #[inline]
+    pub(crate) fn volume_and_h_kpc(&self, i: usize) -> (f64, f64) {
+        let s = self.snap;
+        match self.record.and_then(|g| g.radius_and_volume(s, i)) {
+            Some((h, v)) if self.rule == SupportRule::Auto => (v, h),
+            Some((_, v)) => (v, crate::clipmap::gas_kernel_kpc(v)),
+            None => crate::volume::cell_volume_and_h_kpc_xh(
+                s.mass_msun[i],
+                s.nh_cm3[i],
+                s.hsml_kpc[i],
+                s.cell_x_h(i),
+            ),
+        }
+    }
+
+    /// Projected kernel at `q = r / h`, 1 at the centre: the recorded shape with its own radius,
+    /// else the cubic spline.
+    pub(crate) fn projected_weight(&self) -> impl Fn(f64) -> f64 + Copy {
+        let shape = match self.record {
+            Some(g) if self.rule == SupportRule::Auto => g.kernel,
+            _ => SmoothingKernel::CubicSpline,
+        };
+        let inv_centre = 1.0 / shape.column(0.0);
+        move |q| match shape {
+            SmoothingKernel::CubicSpline => crate::sph_deposit::projected_cubic_spline_weight(q),
+            k => k.column(q) * inv_centre,
+        }
+    }
+}
 
 /// View box in the camera frame, as the map renderer resolves it.
 pub struct SupportView<'a> {
@@ -21,6 +79,7 @@ pub struct SupportView<'a> {
     /// Half depth window along the line of sight; `INFINITY` for the whole snapshot.
     pub half_depth_kpc: f64,
     pub hsml_fac: f64,
+    pub support: SupportRule,
     /// Sky projections look all around the observer; only the distance cutoff (`half_depth_kpc`) applies.
     pub all_cells: bool,
 }
@@ -78,6 +137,7 @@ pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option
     .into_iter()
     .min()
     .unwrap_or(0);
+    let support = GasSupport::new(snap, v.support);
     let mut h: Vec<f64> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
@@ -85,7 +145,7 @@ pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option
             if !pos.iter().all(|c| c.is_finite()) {
                 return None;
             }
-            let (_, h) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            let (_, h) = support.volume_and_h_kpc(i);
             let h = h * v.hsml_fac;
             if !h.is_finite() || h < 0.0 {
                 return None;
@@ -166,6 +226,23 @@ mod tests {
         (n, Some([q(10.0), q(50.0), q(90.0)]))
     }
 
+    /// Without a kernel record or a stored hydrogen fraction both rules are the old one, bit for bit.
+    #[test]
+    fn cells_without_records_keep_their_volume_and_support() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(500, 3);
+        assert!(snap.meta.gas_kernel.is_none() && !snap.has_cell_x_h(0));
+        snap.hsml_kpc[7] = 500.0;
+        snap.nh_cm3[8] = 0.0;
+        for rule in [SupportRule::Auto, SupportRule::Cell] {
+            let g = GasSupport::new(&snap, rule);
+            for i in 0..snap.len() {
+                let (v, h) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let (v1, h1) = g.volume_and_h_kpc(i);
+                assert_eq!((v.to_bits(), h.to_bits()), (v1.to_bits(), h1.to_bits()), "cell {i}");
+            }
+        }
+    }
+
     #[test]
     fn support_stats_match_brute_force() {
         let mut snap = GasSnapshot::generate_synthetic_cgm(3000, 11);
@@ -187,7 +264,7 @@ mod tests {
                 half_x_kpc: half,
                 half_y_kpc: half,
                 half_depth_kpc: depth,
-                hsml_fac: fac,
+                hsml_fac: fac, support: SupportRule::Auto,
                 all_cells: false,
             };
             let got = cell_support_stats(&snap, &v);
@@ -203,7 +280,7 @@ mod tests {
         let cam = ProjectionCamera::from_view_name(&snap, "face");
         let mut v = SupportView {
             camera: &cam, center_kpc: [1.0e6; 3], shift_kpc: [0.0; 3], half_x_kpc: 1.0, half_y_kpc: 1.0,
-            half_depth_kpc: f64::INFINITY, hsml_fac: 1.0, all_cells: false,
+            half_depth_kpc: f64::INFINITY, hsml_fac: 1.0, support: SupportRule::Auto, all_cells: false,
         };
         assert_eq!(cell_support_stats(&snap, &v), (0, None));
         v.all_cells = true;
@@ -218,7 +295,7 @@ mod tests {
         for (depth, fac, shift) in [(40.0, 1.0, [0.0; 3]), (15.0, 2.0, [3.0, -4.0, 2.0])] {
             let v = SupportView {
                 camera: &cam, center_kpc: [0.0; 3], shift_kpc: shift, half_x_kpc: 1.0, half_y_kpc: 1.0,
-                half_depth_kpc: depth, hsml_fac: fac, all_cells: true,
+                half_depth_kpc: depth, hsml_fac: fac, support: SupportRule::Auto, all_cells: true,
             };
             let s = [0, 1, 2].map(|k| shift[0] * cam.right[k] + shift[1] * cam.up[k] + shift[2] * cam.los[k]);
             let mut hs: Vec<f64> = (0..snap.len())
@@ -250,7 +327,7 @@ mod tests {
             half_x_kpc: 50.0,
             half_y_kpc: 50.0,
             half_depth_kpc: f64::INFINITY,
-            hsml_fac: 1.0,
+            hsml_fac: 1.0, support: SupportRule::Auto,
             all_cells: false,
         };
         assert_eq!(cell_support_stats(&snap, &SupportView { center_kpc: [f64::NAN, 0.0, 0.0], ..base }), (0, None));
@@ -260,9 +337,9 @@ mod tests {
         assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: f64::NAN, ..base }), (0, None));
         assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: -0.1, ..base }), (0, None));
         assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: f64::NEG_INFINITY, ..base }), (0, None));
-        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::NAN, ..base }), (0, None));
-        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: -1.0, ..base }), (0, None));
-        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::INFINITY, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::NAN, support: SupportRule::Auto, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: -1.0, support: SupportRule::Auto, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::INFINITY, support: SupportRule::Auto, ..base }), (0, None));
 
         let zero_cam = ProjectionCamera { right: [0.0; 3], up: [0.0; 3], los: [0.0; 3], view_label: "zero" };
         assert_eq!(cell_support_stats(&snap, &SupportView { camera: &zero_cam, ..base }), (0, None));
@@ -296,7 +373,7 @@ mod tests {
             half_x_kpc: 10.0,
             half_y_kpc: 10.0,
             half_depth_kpc: f64::INFINITY,
-            hsml_fac: 1.0,
+            hsml_fac: 1.0, support: SupportRule::Auto,
             all_cells: false,
         };
         let (n, pcts) = cell_support_stats(&snap, &v);
@@ -320,7 +397,7 @@ mod tests {
         assert_eq!(cell_support_stats(&snap, &far_sky_inf).0, 2);
 
         // Overflowing h * hsml_fac skips the cell rather than poisoning percentiles with Inf.
-        let huge_fac = SupportView { hsml_fac: 1.0e308, ..v };
+        let huge_fac = SupportView { hsml_fac: 1.0e308, support: SupportRule::Auto, ..v };
         assert_eq!(cell_support_stats(&snap, &huge_fac), (0, None));
     }
 
@@ -336,7 +413,7 @@ mod tests {
             half_x_kpc: 1.0e6,
             half_y_kpc: 1.0e6,
             half_depth_kpc: f64::INFINITY,
-            hsml_fac: 1.0,
+            hsml_fac: 1.0, support: SupportRule::Auto,
             all_cells: false,
         };
         snap.mass_msun.truncate(1);

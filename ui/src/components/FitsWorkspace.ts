@@ -629,7 +629,7 @@ interface BackendFieldMapResponse {
   hi_source?: string;
   /** Real-cell maps: what the server drew from (see `lib/hostedCells.ts`). */
   provenance?: unknown;
-  /** `halosight`, `temet`, `custom` or `none`, with the factor used. */
+  /** `kernel`, `halosight`, `temet`, `custom` or `none`, with the factor used. */
   smoothing_preset?: string;
   hsml_fac?: number;
   cell_set_label?: string;
@@ -2053,7 +2053,7 @@ export class FitsWorkspace {
               <option value="exact_cubic">Exact cubic</option>
               <option value="exact_wendland">Exact Wendland</option>
             </select>
-            <select class="cgs-fits-select" data-slot="hsml-preset-select" aria-label="Smoothing preset" data-tooltip="Cell size used for smoothing: HaloSight 2 cell radii, temet 2.5">
+            <select class="cgs-fits-select" data-slot="hsml-preset-select" aria-label="Smoothing preset" data-tooltip="Smoothing size: HaloSight uses the simulation kernel where known, else 2 cell radii; temet 2.5 cell radii">
               <option value="halosight">HaloSight smoothing</option>
               <option value="temet">temet smoothing</option>
               <option value="custom" disabled>Custom smoothing</option>
@@ -5967,7 +5967,7 @@ export class FitsWorkspace {
     val('kernel-select', p.deposition);
     gate('hsml-input', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Smoothing length factor, 1 keeps the stored sizes');
     val('hsml-input', String(p.hsmlFac));
-    gate('hsml-preset-select', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Cell size used for smoothing: HaloSight 2 cell radii, temet 2.5');
+    gate('hsml-preset-select', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Smoothing size: HaloSight uses the simulation kernel where known, else 2 cell radii; temet 2.5 cell radii');
     val('hsml-preset-select', hsmlPresetOf(p.hsmlFac));
     gate('smooth-input', ap.smooth ? legacyWhy('smooth_fwhm') : 'Sky maps cannot be smoothed', 'Gaussian smoothing FWHM in kpc, 0 for none');
     val('smooth-input', String(p.smoothFwhmKpc));

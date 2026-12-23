@@ -1,6 +1,6 @@
 """scripts/validate_maps_vs_temet.py: skips without temet, and the committed side-by-side results stay pinned.
 
-The results under benchmarks/results/ were made with temet 0.9.3 on the real cells of TNG50-1 subhalo 488530
+The results under benchmarks/results/ were made with temet 0.9.2 on the real cells of TNG50-1 subhalo 488530
 (619,251 cells in a 200 kpc view, 256 pixels); nothing here needs temet or a server.
 """
 

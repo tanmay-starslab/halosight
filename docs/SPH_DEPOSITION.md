@@ -42,6 +42,8 @@ Code: `crates/cgs-core/src/sph_deposit.rs`.
   GADGET/GIZMO/FIRE-2 `SmoothingLength` (where `H = 32^(1/3) r_cell = 3.175 r_cell` is the full
   compact support radius `W(r >= H) = 0`). The line-of-sight integral of an exact 3D cube matches
   the exact 2D column map pixel-for-pixel.
+  2D field maps (`/api/maps/render`, panel grids) of particle data are the exception: they take the radius and shape
+  of the recorded kernel, as the sightlines do ([MAPS_API.md](MAPS_API.md#smoothing-presets)).
 - FITS provenance: `/api/maps/fits` and `/api/projections/fits` write a `DEPOSIT` header card
   (`'exact_cubic'` or `'exact_wendland'`) only when exact deposition is used, keeping `fast` FITS
   output byte-identical.

@@ -39,6 +39,7 @@ export interface MapRenderBody {
   n_pix_y?: number;
   projection?: 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
   hsml_fac?: number;
+  smoothing_preset?: 'temet';
   smooth_fwhm_kpc?: number;
   fov_width?: number;
   fov_unit?: 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';

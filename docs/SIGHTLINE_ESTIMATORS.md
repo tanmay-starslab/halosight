@@ -174,18 +174,65 @@ Two larger values have a cause. `snap_N64L16_127` is periodic and this compariso
 
 ### Against the 2D maps
 
-The exact-cubic map column at a 10 pc pixel equals the ray through its centre to 2.3e-5 dex on 15 rays in three snapshots, once both use the same hydrogen fraction (see Limits). At 1 kpc pixels the difference reaches 0.14 dex.
+Maps of particle data take kernel, support radius and volume from the same record, so a small pixel holds the column of
+the ray through its centre. 10 pc pixels, 25 rays per object that run past every kernel of the bundle
+(`benchmarks/results/sightline_estimator_volume.json`):
 
-On bundles with a volume-equivalent size the two do not use the same support radius: the map takes `H = hsml`, the ray 1.59 times that for FIRE-2, 2 times for SIMBA, and with another kernel 2.47 times for CROCODILE, 2.42 for Astrid and 1.93 for Swift-EAGLE. Map minus ray, 25 rays, 10 pc pixel:
-
-| Object | map at its default | map with `hsml_fac` set to the ray's radius |
+| Object | map minus ray, default | map minus ray at two cell radii, the default before 2026-12-23 |
 |---|---|---|
-| `cgm-m11i` | median -0.0011 dex, largest 0.0135 | median +0.0000 dex, largest 0.0001 |
-| `cgm-m11e` | median +0.0024 dex, largest 0.0225 | median -0.0000 dex, largest 0.0002 |
-| `cgm-simba100_g723` | median -0.0048 dex, largest 0.3237 | median +0.0006 dex, largest 0.0178 |
-| `cgm-camels_simba_mw30` | median -0.0133 dex, largest 0.1582 | median +0.0041 dex, largest 0.0379 |
+| `cgm-m11i` | median +0.0000 dex, largest 0.0000 | median -0.0012 dex, largest 0.0138 |
+| `cgm-m11e` | median +0.0000 dex, largest 0.0000 | median +0.0025 dex, largest 0.0229 |
+| `cgm-simba25_g6` | median -0.0000 dex, largest 0.0003 | median -0.0033 dex, largest 0.1251 |
+| `cgm-simba100_g723` | median +0.0000 dex, largest 0.0009 | median -0.0038 dex, largest 0.3416 |
+| `cgm-camels_simba_mw30` | median +0.0001 dex, largest 0.0015 | median -0.0192 dex, largest 0.1753 |
+| `cgm-camels_crocodile_mw29` | median -0.0000 dex, largest 0.0001 | median -0.0076 dex, largest 0.1384 |
+| `cgm-camels_astrid_mw26` | median -0.0000 dex, largest 0.0001 | median +0.0032 dex, largest 0.0772 |
+| `cgm-camels_eagle_mw27` | median -0.0000 dex, largest 0.0003 | median -0.0136 dex, largest 0.1695 |
 
-The conserved mass is the same in both, so only the smoothing differs. With `hsml_fac` 1.587 (FIRE-2) or 2 (SIMBA) the map uses the simulation's own radius. The rest for SIMBA is probably the kernels that reach past the ends of the ray, which the map counts whole; this was not isolated.
+A ray that ends at the outermost particle leaves some kernels early, and the map counts them whole: on
+`cgm-camels_simba_mw30` that alone gives up to 0.013 dex. In three native snapshots with a stored radius the
+exact-cubic map at 10 pc equals the ray to 1.2e-5 dex on 15 rays. A pixel is a mean over its area: at 1 kpc pixels the
+difference reaches 0.14 dex.
+
+What this changed in the default maps, 256 by 256 pixels over two virial radii, along z
+(`benchmarks/results/map_change_kernel_and_hydrogen.json`, from `validate_sightline_estimator.py mapchange`):
+
+| Data | `N_H` per pixel, median change | 99th percentile | total `N_H` | total H I |
+|---|---|---|---|---|
+| `cgm-m11i` | 0.0092 dex | 0.0339 dex | x0.9699 | x0.9596 |
+| `cgm-m11e` | 0.0081 dex | 0.0281 dex | x0.9756 | x0.9638 |
+| `cgm-simba25_g6` | 0.0215 dex | 1.4953 dex | x0.9593 | x0.8954 |
+| `cgm-simba100_g723` | 0.0290 dex | 0.1352 dex | x0.9357 | x0.9006 |
+| `cgm-camels_simba_mw30` | 0.0563 dex | 0.2638 dex | x0.9103 | x0.8867 |
+| `cgm-camels_crocodile_mw29` | 0.0189 dex | 0.0766 dex | x0.9945 | x0.9385 |
+| `cgm-camels_astrid_mw26` | 0.0236 dex | 0.1050 dex | x0.9985 | x1.0000 |
+| `cgm-camels_eagle_mw27` | 0.0239 dex | 0.1371 dex | x0.9780 | x0.9230 |
+| `ism-fire2_m12i_solar_circle` | 0.0454 dex | 0.0634 dex | x0.8945 | x0.8943 |
+| `ism-starforge_m2e4_r10_s0600` | 0.0262 dex | 0.0262 dex | x0.9416 | x0.9415 |
+| `cgm-488530` | 0.0065 dex | 0.0136 dex | x0.9759 | x0.9686 |
+| `cgm-tng100_sub363736` | 0.0038 dex | 0.0195 dex | x0.9903 | x0.9808 |
+| `cgm-tng300_sub1338052` | 0.0022 dex | 0.0182 dex | x0.9833 | x0.9682 |
+| `cgm-illustris1_sub330938` | 0.0059 dex | 0.0307 dex | x0.9449 | x0.9422 |
+| `cgm-camels_tng_mw25` | 0.0020 dex | 0.0058 dex | x0.9934 | x0.9893 |
+| `cgm-agora_arepo_mw` | 0.0013 dex | 0.0037 dex | x0.9950 | x0.9885 |
+| `cgm-Au3` | 0.0067 dex | 0.0376 dex | x0.9480 | x0.9241 |
+| `cgm-camels_gz28_0` | 0.0077 dex | 0.0562 dex | x0.9771 | x0.9535 |
+| `ism-tigress_r8_4pc_s0240_midplane` | 0.0000 dex | 0.0000 dex | x1.0000 | x1.0000 |
+| `ism-silcc_s10_ks_rand_s0500` | 0.0000 dex | 0.0000 dex | x1.0000 | x1.0000 |
+| `snapshot_600.hdf5` | 0.0060 dex | 0.0129 dex | x0.9766 | x0.9677 |
+| `snap_N64L16_127.hdf5` | 0.0057 dex | 0.0059 dex | x0.9864 | x0.9801 |
+| `snapshot_200.hdf5` | 0.0074 dex | 0.0410 dex | x0.9604 | x0.9214 |
+| `eagle_0005.hdf5` | 0.0000 dex | 0.0000 dex | x1.0000 | x1.0000 |
+| `halo_59.hdf5` | 0.0017 dex | 0.0055 dex | x0.9944 | x0.9819 |
+| `snapshot_150.hdf5` | 0.0000 dex | 0.0000 dex | x1.0000 | x1.0000 |
+| `galaxy0030` | 0.0000 dex | 0.0000 dex | x1.0000 | x1.0000 |
+
+There are two causes. The kernel moves gas between pixels, on particle data only. The cell's own hydrogen fraction
+replaces 0.76 wherever the data store one, moving meshes included: it lowers `N_H` in helium-rich gas, and changes the
+radius of a mesh cell by its cube root. The gas mass per area (`sigma_gas`) sums to the same total within 0.5 percent
+on particle data, the part of the wider kernels that leaves the view, and within 1e-5 on meshes. Single pixels at the
+edge of the gas can change by more than 1 dex, because kernels now end elsewhere. Data without a kernel record and
+without a stored hydrogen fraction do not change at all.
 
 ### Conservation
 
@@ -256,7 +303,8 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 
 - SPICE absorbers are found from path elements ordered by closest approach. Kernels overlap, so neighbours in that order can have different velocities, and `s_start` and `s_end` are positions of closest approach widened by half an element. The same holds for SALSA on yt SPH rays.
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
-- The 2D maps assume a hydrogen fraction of 0.76 for every cell volume. Where a snapshot records another value, `N_H` maps differ from rays by the factor `X_H / 0.76`.
+- 3D cubes, spectral cubes, X-ray and Sunyaev-Zel'dovich maps, VO cutouts and the quick FITS projection still use two
+  cell radii and a hydrogen fraction of 0.76 in every cell. The 2D field maps and panel grids follow the kernel record.
 - At the edge of a cut-out, kernels of particles outside it are missing.
 - A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so the equivalent width of a very weak line can be lower than its column implies.
 - A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.

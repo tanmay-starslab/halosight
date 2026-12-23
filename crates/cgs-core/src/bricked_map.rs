@@ -3,7 +3,7 @@
 //! The map renderer (`maps::render_field_map_opts`) lets a cell touch the image only when its
 //! kernel support meets the view slab: along the line of sight `|d_los| - h <= half_depth`, and
 //! in the image plane `|u| - r <= half_x`, `|v| - r <= half_y`, with `h = H * hsml_fac`
-//! (`H` from `volume::cell_volume_and_h_kpc`) and `r` one of `min(max(h, 1.35 pix), 24 pix)`
+//! (`H` from `maps_support::GasSupport`) and `r` one of `min(max(h, 1.35 pix), 24 pix)`
 //! (fast deposition), `h` (exact) or 0 (histo). A brick is read when its seed bounding box,
 //! tested against the slab inflated by `max(h, 1.35 pix)` (its largest `h`) in the image plane
 //! and by `h` along the line of sight, can hold such a cell. That bound is the largest of the
@@ -13,6 +13,7 @@
 //! (Morton) order.
 
 use crate::bricked::{insert_fetched, BrickedPack, Fetch};
+use crate::maps_support::SupportRule;
 use crate::snapshot::GasSnapshot;
 use std::collections::BTreeMap;
 
@@ -36,6 +37,7 @@ pub struct MapFootprint {
     /// Output pixel size `2 half_x / n_pix_x`.
     pub pix_kpc: f64,
     pub hsml_fac: f64,
+    pub support: SupportRule,
     /// Sky projections cull by distance from the observer, not by the image box.
     pub sky: bool,
     /// `voronoi_slice` takes the nearest seed of every pixel from all cells.
@@ -109,6 +111,14 @@ impl BrickedPack {
         if !shift.iter().all(|v| v.is_finite()) || !c.iter().all(|v| v.is_finite()) {
             return Err(MapLoadError::BadFootprint("view center overflows finite range".into()));
         }
+        // The packed bound holds `max(2 r_cell, hsml)` at the default hydrogen fraction; a cell's own
+        // fraction, at most 1, widens it by the cube root. A recorded kernel reaches further.
+        let has_x_h = self.meta.columns.iter().any(|c| c == "h");
+        let cell_fac = if has_x_h { (1.0 / crate::ionization::X_H_DEFAULT).cbrt() } else { 1.0 };
+        let kernel_fac = match &self.meta.snapshot.gas_kernel {
+            Some(g) if fp.support == SupportRule::Auto && g.is_usable() => g.radius_per_hsml() * (1.0 + 1e-6),
+            _ => 0.0,
+        };
         let mut out = Vec::new();
         for (i, b) in self.dir.bricks.iter().enumerate() {
             if (0..3).any(|k| {
@@ -118,7 +128,9 @@ impl BrickedPack {
             }) {
                 return Err(MapLoadError::Fetch(format!("brick {i} has corrupt bounding box")));
             }
-            let h = self.meta.brick_max_map_h_kpc[i] as f64 * fp.hsml_fac;
+            let h = (self.meta.brick_max_map_h_kpc[i] as f64 * cell_fac)
+                .max(self.meta.brick_max_size_kpc.get(i).map_or(0.0, |&s| s as f64 * kernel_fac))
+                * fp.hsml_fac;
             let r = h.max(1.35 * fp.pix_kpc);
             // slab half sizes along right, up, los for this brick
             let a = [fp.half_x_kpc + r, fp.half_y_kpc + r, fp.half_depth_kpc + h];
@@ -359,6 +371,7 @@ mod tests {
             half_depth_kpc: half_depth,
             pix_kpc: 2.0 * half / n as f64,
             hsml_fac,
+            support: SupportRule::Auto,
             sky: false,
             voronoi_slice: false,
         };
@@ -377,13 +390,38 @@ mod tests {
     /// the same cells in the same order), over random frames, sizes, methods, fields, kernels.
     #[test]
     fn footprint_map_equals_full_map_bitwise() {
-        let snap = world(12_000);
-        let p = packed(&snap, 64, "eq");
+        footprint_equals_full(&world(12_000), "eq");
+    }
+
+    /// The packed bound knows neither the recorded kernel nor the cell's own hydrogen fraction.
+    #[test]
+    fn footprint_map_equals_full_map_for_particle_data_and_stored_x_h() {
+        let mut snap = world(12_000);
+        snap.meta.gas_kernel = Some(crate::kernel_ray::GasKernel {
+            code: "test".into(),
+            kernel: crate::kernel_ray::SmoothingKernel::WendlandC4,
+            radius: crate::kernel_ray::KernelRadius::FromVolume,
+            neighbour_number: Some(120.0),
+            sampling_factor: 1.0,
+            source: "test".into(),
+        });
+        footprint_equals_full(&snap, "kernel");
+        snap.meta.gas_kernel = None;
+        let zero = vec![0.0; snap.len()];
+        snap.element_abundances = Some(crate::snapshot::ElementAbundances {
+            c_frac: zero.clone(), n_frac: zero.clone(), o_frac: zero.clone(), ne_frac: zero.clone(),
+            mg_frac: zero.clone(), si_frac: zero.clone(), fe_frac: zero, h_frac: vec![0.99; snap.len()],
+        });
+        footprint_equals_full(&snap, "xh");
+    }
+
+    fn footprint_equals_full(snap: &GasSnapshot, tag: &str) {
+        let p = packed(snap, 64, tag);
         let full = all_cells(&p);
         let mut r = Rng(7);
         let (mut tested, mut dropped_cells) = (0, 0usize);
         for _ in 0..40 {
-            let v = random_view(&mut r, &snap);
+            let v = random_view(&mut r, snap);
             let log = std::cell::RefCell::new(Vec::new());
             let got = p.pack.resolve_map(&v.fp, u64::MAX, &mut fetcher(&p, &log)).unwrap();
             assert_eq!(got.bricks_used, log.borrow().len());
@@ -401,6 +439,7 @@ mod tests {
                 half_y_kpc: v.fp.half_y_kpc,
                 half_depth_kpc: v.fp.half_depth_kpc,
                 hsml_fac: v.fp.hsml_fac,
+                support: v.fp.support,
                 all_cells: false,
                 }
             }
@@ -466,6 +505,7 @@ mod tests {
             half_depth_kpc: f64::INFINITY,
             pix_kpc: 2.0 * half / 32.0,
             hsml_fac: 1.0,
+            support: SupportRule::Auto,
             sky: false,
             voronoi_slice: false,
         };
