@@ -27,8 +27,8 @@ use crate::cos_lsf::CosLsf;
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
 use crate::voigt::{
-    apply_photon_noise, build_padded_vel_grid, voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS,
-    SQRT_PI_E2_OVER_MEC,
+    apply_photon_noise, bin_subpixels, build_padded_vel_grid, subpixel_grid, subsample_factor,
+    voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -44,8 +44,13 @@ const AOD_FLUX_FLOOR: f64 = 0.005;
 pub const V_BOUND_MARGIN_KMS: f64 = 80.0;
 pub const LOG_N_MIN: f64 = 10.0;
 pub const LOG_N_MAX: f64 = 22.5;
-pub const B_KMS_MIN: f64 = 1.0;
+/// Below the thermal width of iron at 1000 K (b = 0.54 km/s), the narrowest line of the 16 ions in
+/// gas above that temperature. Colder gas can be narrower; such a fit stops here and says so.
+pub const B_KMS_MIN: f64 = 0.5;
 pub const B_KMS_MAX: f64 = 250.0;
+/// Most sub-pixel points a fit evaluates its model on per transition: at the 4096-pixel cap that is
+/// 7 per pixel, which bounds the cost of a fit.
+const MAX_FIT_FINE_PIXELS: usize = 32_768;
 pub const MAX_VOIGT_COMPONENTS: usize = 8;
 /// Maximum number of transitions allowed in a single [`fit_voigt_lm`] request.
 pub const MAX_VOIGT_FIT_TRANSITIONS: usize = 16;
@@ -1107,9 +1112,13 @@ struct ResolvedTransition {
     f_osc: f64,
     gamma_s: f64,
     vel_kms: Vec<f64>,
-    /// Padded velocity grid (`vel_kms.len() + 2 * lsf_plan.pad_radius()`) so optical depth
-    /// is evaluated beyond the window edges before LSF convolution.
+    /// Padded velocity grid (`vel_kms.len() + 2 * lsf_plan.pad_radius()` pixels) so optical depth
+    /// is evaluated beyond the window edges before LSF convolution, with `sub` points per pixel.
     vel_model: Vec<f64>,
+    /// Sub-pixel points per pixel of `vel_model` (odd). A spectrum's pixel holds the mean flux over
+    /// the pixel, so a line narrower than about 3 pixels needs more than its centre value.
+    sub: usize,
+    dv_kms: f64,
     flux: Vec<f64>,
     flux_err: Vec<f64>,
     lsf_plan: LsfPlan,
@@ -1239,6 +1248,29 @@ enum ParamSlot {
     B(usize),
 }
 
+impl ResolvedTransition {
+    /// Sub-pixel points per pixel that resolve a line of Doppler parameter `b_kms`.
+    fn sub_for(&self, b_kms: f64) -> usize {
+        subsample_factor(self.dv_kms, b_kms, self.vel_model.len() / self.sub, MAX_FIT_FINE_PIXELS)
+    }
+
+    /// Re-grid the model for lines down to `b_kms` wide.
+    fn resolve_b(&mut self, b_kms: f64) {
+        let sub = self.sub_for(b_kms);
+        if sub != self.sub {
+            let centres: Vec<f64> =
+                self.vel_model.iter().skip(self.sub / 2).step_by(self.sub).copied().collect();
+            self.vel_model = subpixel_grid(&centres, sub);
+            self.sub = sub;
+        }
+    }
+
+    /// Pixel means of a quantity on `vel_model`, then the LSF. `fine` is overwritten.
+    fn observe(&self, fine: &mut [f64], out: &mut [f64]) {
+        self.lsf_plan.convolve_padded_into(bin_subpixels(fine, self.sub), out);
+    }
+}
+
 fn resolve_transition(
     t: &TransitionSpectrumInput,
     global_r: Option<f64>,
@@ -1366,6 +1398,8 @@ fn resolve_transition(
         gamma_s,
         vel_kms,
         vel_model,
+        sub: 1,
+        dv_kms,
         flux,
         flux_err,
         lsf_plan,
@@ -1469,6 +1503,14 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     } else {
         (LsfPlan::None, vel_eval.to_vec())
     };
+    let b_min = components.iter().map(|c| c.2).filter(|b| b.is_finite()).fold(f64::INFINITY, f64::min);
+    let dv = if n >= 2 { (vel_eval[n - 1] - vel_eval[0]).abs() / ((n - 1) as f64) } else { 0.0 };
+    let sub = if vel_model.iter().all(|v| v.is_finite()) {
+        subsample_factor(dv, b_min.clamp(B_KMS_MIN, B_KMS_MAX), vel_model.len(), MAX_FIT_FINE_PIXELS)
+    } else {
+        1
+    };
+    let vel_model = subpixel_grid(&vel_model, sub);
     let n_m = vel_model.len();
     let lambda_cm = lambda_rest_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
@@ -1511,6 +1553,8 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
             (-t_safe).exp()
         })
         .collect();
+    let binned = bin_subpixels(&mut flux, sub).len();
+    flux.truncate(binned);
     if n >= 3 {
         let mut out = vec![0.0_f64; n];
         plan.convolve_padded_into(&flux, &mut out);
@@ -1597,7 +1641,7 @@ fn eval_transition_model_into(
     for i in 0..n_m {
         flux_buf[i] = (-tau_buf[i].min(500.0)).exp();
     }
-    tr.lsf_plan.convolve_padded_into(&flux_buf[..n_m], &mut out_buf[..n]);
+    tr.observe(&mut flux_buf[..n_m], &mut out_buf[..n]);
 }
 
 /// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
@@ -1922,10 +1966,62 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
 
 /// Run the Damped Levenberg-Marquardt Voigt Fitter with an optional cap on the number of
 /// auto-seeded or initial velocity components (`1..=MAX_VOIGT_COMPONENTS`).
+///
+/// The first pass evaluates the model at pixel centres, which biases b by less than 1% for lines
+/// wider than 3 pixels. If a fitted line is narrower, the fit continues from there with the model averaged over
+/// each pixel, on a grid that resolves that line.
 pub fn fit_voigt_lm_with_max_components(
     req: &VoigtLmRequest,
     max_components: Option<usize>,
 ) -> Result<VoigtLmResult, String> {
+    // A narrow guess (or a restart from an earlier fit) needs the finer grid from the start.
+    let guessed = req.initial_components.iter().map(|g| g.b_kms).filter(|b| b.is_finite());
+    let mut b_res = guessed.fold(f64::INFINITY, f64::min).max(B_KMS_MIN);
+    let (mut res, mut coarse) = fit_voigt_lm_on_grid(req, max_components, b_res)?;
+    // Each pass may narrow a line by about a factor 3 before the grid has to follow it.
+    for _ in 0..4 {
+        if !coarse {
+            break;
+        }
+        let mut next = req.clone();
+        next.initial_components = res
+            .components
+            .iter()
+            .enumerate()
+            .map(|(i, c)| VoigtComponentGuess {
+                v_center_kms: c.v_center_kms,
+                log10_n_cm2: c.log10_n_cm2,
+                b_kms: c.b_kms,
+                ..req.initial_components.get(i).cloned().unwrap_or(FREE_COMPONENT)
+            })
+            .collect();
+        b_res = res.components.iter().map(|c| c.b_kms).fold(b_res, f64::min);
+        let before = res.iterations;
+        (res, coarse) = fit_voigt_lm_on_grid(&next, max_components, b_res)?;
+        res.iterations += before;
+    }
+    Ok(res)
+}
+
+const FREE_COMPONENT: VoigtComponentGuess = VoigtComponentGuess {
+    v_center_kms: 0.0,
+    log10_n_cm2: 0.0,
+    b_kms: 0.0,
+    fixed: false,
+    fix_v: false,
+    fix_log_n: false,
+    fix_b: false,
+    tie_v_to: None,
+    tie_b_to: None,
+};
+
+/// One Levenberg-Marquardt run with the model grid resolving lines down to `b_res` km/s. The flag is
+/// true when a fitted line came out too narrow for that grid.
+fn fit_voigt_lm_on_grid(
+    req: &VoigtLmRequest,
+    max_components: Option<usize>,
+    b_res: f64,
+) -> Result<(VoigtLmResult, bool), String> {
     if req.transitions.is_empty() {
         return Err("At least one transition spectrum is required for Voigt fitting".into());
     }
@@ -1947,6 +2043,16 @@ pub fn fit_voigt_lm_with_max_components(
             req.v_fit_max_kms,
         )?);
     }
+    for t in &mut transitions {
+        t.resolve_b(b_res);
+    }
+    // A line narrower than the model grid's step can hide between its points; the next pass has a
+    // finer grid if the fit wants to go there.
+    let b_lo = transitions
+        .iter()
+        .map(|t| t.dv_kms / t.sub as f64)
+        .fold(0.0, f64::max)
+        .clamp(B_KMS_MIN, 1.0);
 
     let v_lo = transitions
         .iter()
@@ -2161,8 +2267,7 @@ pub fn fit_voigt_lm_with_max_components(
                                 0.0
                             };
                         }
-                        tr.lsf_plan
-                            .convolve_padded_into(&flux_diff[..n_m], &mut m_diff[..n_tr]);
+                        tr.observe(&mut flux_diff[..n_m], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
                         for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
@@ -2184,7 +2289,7 @@ pub fn fit_voigt_lm_with_max_components(
                             ParamSlot::B(_) => {
                                 let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
                                 c_p[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
-                                c_m[idx].b = (c_state[idx].b - h_step).max(B_KMS_MIN);
+                                c_m[idx].b = (c_state[idx].b - h_step).max(b_lo);
                                 apply_ties(c_p, &guesses);
                                 apply_ties(c_m, &guesses);
                                 c_p[idx].b - c_m[idx].b
@@ -2241,8 +2346,7 @@ pub fn fit_voigt_lm_with_max_components(
                             flux_diff[i] =
                                 (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
                         }
-                        tr.lsf_plan
-                            .convolve_padded_into(&flux_diff[..n_m], &mut m_diff[..n_tr]);
+                        tr.observe(&mut flux_diff[..n_m], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
                         for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
@@ -2346,7 +2450,7 @@ pub fn fit_voigt_lm_with_max_components(
                         }
                         ParamSlot::B(idx) => {
                             let step = d.clamp(-25.0, 25.0);
-                            cand_comps[idx].b = (cand_comps[idx].b + step).clamp(B_KMS_MIN, B_KMS_MAX);
+                            cand_comps[idx].b = (cand_comps[idx].b + step).clamp(b_lo, B_KMS_MAX);
                             max_rel_step = max_rel_step.max(step.abs() / 10.0);
                         }
                     }
@@ -2606,6 +2710,19 @@ pub fn fit_voigt_lm_with_max_components(
         ));
     }
 
+    for (i, c) in fitted_components.iter().enumerate() {
+        if !c.fixed_b && c.tie_b_to.is_none() && (c.b_kms <= b_lo + 1e-3 || c.b_err_kms > 0.5 * c.b_kms) {
+            warnings.push(format!(
+                "Component {} (v = {:.1} km/s): these data do not constrain b ({:.2} +/- {:.2} km/s). \
+                 The line is unresolved, so log N can be wrong by more than its quoted error if it is saturated.",
+                i + 1,
+                c.v_center_kms,
+                c.b_kms,
+                c.b_err_kms
+            ));
+        }
+    }
+
     let mut result = VoigtLmResult {
         converged,
         iterations,
@@ -2629,7 +2746,9 @@ pub fn fit_voigt_lm_with_max_components(
     };
     result.apj_latex = format_voigt_apj_latex(&result, obj_name);
     result.csv = format_voigt_csv(&result);
-    Ok(result)
+    let b_min = comps.iter().map(|c| c.b).fold(f64::INFINITY, f64::min);
+    let coarse = transitions.iter().any(|t| t.sub_for(b_min) > t.sub);
+    Ok((result, coarse))
 }
 
 // ============================================================================
@@ -3503,6 +3622,8 @@ fn finalize_parsed_spectrum(
         gamma_s,
         vel_kms: vel_kms.clone(),
         vel_model: vel_kms.clone(),
+        sub: 1,
+        dv_kms: 1.0,
         flux: flux_norm.clone(),
         flux_err: flux_err.clone(),
         lsf_plan: LsfPlan::None,
@@ -5244,6 +5365,7 @@ mod tests {
             redshift: 0.15,
             resolving_power: 18_000.0,
             snr: 30.0,
+            b_turb_kms: None,
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =
@@ -6588,6 +6710,8 @@ mod tests {
             label: "O VI 1032".to_string(),
             vel_kms: vel.clone(),
             vel_model,
+            sub: 1,
+            dv_kms: 1.0,
             flux: vec![1.0; n_pix],
             flux_err: vec![0.02; n_pix],
             mask: vec![true; n_pix],

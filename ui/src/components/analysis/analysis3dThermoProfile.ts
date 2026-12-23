@@ -1,3 +1,4 @@
+import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
 import { defaultRayLengthKpc, getPhysicalRayBounds, type HostedCatalog } from '../../api/client';
 import type { PhaseParcelPoint } from '../../types';
 import { normalizeLosProfileSamples } from './analysisStats';
@@ -168,7 +169,7 @@ export function buildRayCastRequestPayload(
       v_min_kms: -spectraControls.velWindow,
       v_max_kms: spectraControls.velWindow,
       num_pixels: 61,
-      b_turb_kms: 5.0,
+      b_turb_kms: spectraControls.bTurbKms ?? DEFAULT_B_TURB_KMS,
       resolving_power: spectraControls.rUV,
       snr: spectraControls.snr,
       noise_seed: 42,

@@ -169,7 +169,9 @@ export function buildSpectraLatexTable(
     rows,
   );
   const sources = list.flatMap((s) => (s.line ? [`% ${s.label}: ${lineProvenanceText(s.line)}`] : []));
-  return [table, ...sources].join('\n');
+  const widths = [...new Set(list.map((s) => s.bTurbKms))].filter((b) => b !== undefined);
+  const turb = widths.length > 0 ? [`% Turbulent broadening added to the thermal line widths: ${widths.join(', ')} km/s`] : [];
+  return [table, ...turb, ...sources].join('\n');
 }
 
 export async function buildAndCopySpectraLatexTable(
@@ -272,7 +274,7 @@ export function exportSpectraCsvDownload(
 ): void {
   if (visible.length === 0) return;
   const rows: string[] = [
-    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,generated_line_source',
+    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,b_turb_kms,generated_line_source',
   ];
   for (const s of visible) {
     if (!s.velocity || s.velocity.length === 0) continue;
@@ -290,7 +292,7 @@ export function exportSpectraCsvDownload(
       const fNoisy = Number.isFinite(s.noisy[i]) ? s.noisy[i].toFixed(5) : '1.00000';
       const fVoigt = Number.isFinite(s.voigtFit[i]) ? s.voigtFit[i].toFixed(5) : '1.00000';
       rows.push(
-        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen},${source}`,
+        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen},${s.bTurbKms ?? ''},${source}`,
       );
     }
   }

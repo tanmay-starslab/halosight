@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .client import (
     BINARY_MIME,
     CANONICAL_TOOLKIT_SLUGS,
+    DEFAULT_B_TURB_KMS,
     REAL_UPSTREAM_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
     _BINARY_ACCEPT,
@@ -1525,6 +1526,12 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "p0_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Start 3D point [x,y,z] in kpc."},
                 "p1_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "End 3D point [x,y,z] in kpc."},
                 "snr": {"type": "number", "minimum": 1.0, "maximum": 1000.0},
+                "b_turb_kms": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 500.0,
+                    "description": "Turbulent broadening added to the thermal line width [km/s] (default 0, none).",
+                },
                 "run_voigt_fit": {"type": "boolean"},
                 "include_samples": {"type": "boolean"},
                 "redshift": {"type": "number", "minimum": 0.0},
@@ -2878,11 +2885,24 @@ class CgsMcpServer:
                     )
                 else:
                     snr_val = float(raw_snr)
+            b_turb_val = arguments.get("b_turb_kms")
+            if b_turb_val is None:
+                b_turb_val = DEFAULT_B_TURB_KMS
+            elif (
+                isinstance(b_turb_val, bool)
+                or not isinstance(b_turb_val, (int, float))
+                or not 0.0 <= b_turb_val <= 500.0
+            ):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_raycast_two_point 'b_turb_kms' must be a number from 0 to 500",
+                )
             synth: Dict[str, Any] = {
                 "v_min_kms": -600.0,
                 "v_max_kms": 600.0,
                 "num_pixels": 601,
-                "b_turb_kms": 5.0,
+                "b_turb_kms": b_turb_val,
                 "resolving_power": 20000.0,
                 "snr": snr_val,
                 "noise_seed": 2026,

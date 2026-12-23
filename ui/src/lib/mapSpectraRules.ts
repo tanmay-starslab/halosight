@@ -125,6 +125,7 @@ export const LSF_OFF_REASON = 'LSF off in Settings';
 export const LSF_GAUSSIAN_REASON = 'Settings use a Gaussian LSF';
 export const HOSTED_COS_REASON = 'Tabulated COS LSF applies to live casts only';
 export const NOISE_OFF_REASON = 'Noise layer off';
+export const LIBRARY_TURB_REASON = 'Library spectra have thermal widths only; applies to new rays';
 export const FRAME_REST_ONLY_REASON = 'Observed frame needs z_obs > 0';
 
 export interface SpectraFacts {
@@ -133,6 +134,8 @@ export interface SpectraFacts {
   salsaFixed: boolean;
   /** Hosted THOR spectra are convolved in the client with a Gaussian of R(UV). */
   hosted: boolean;
+  /** A line generated on the fly is on screen (it uses the turbulence setting even beside library lines). */
+  generatedLines?: boolean;
   zObs: number;
   showNoise: boolean;
   /** Rest wavelengths [A] of the UV lines in view. */
@@ -174,6 +177,7 @@ export function spectraControlRules(f: SpectraFacts): ControlRules {
     rUV: salsa ?? lsfOff,
     rEUV: salsa ?? lsfOff,
     rXray: salsa ?? lsfOff,
+    bTurb: salsa ?? (f?.hosted && !f?.generatedLines ? LIBRARY_TURB_REASON : null),
     snr: salsa ?? (f?.showNoise ? null : NOISE_OFF_REASON),
     frame: safeZ > 0 ? null : FRAME_REST_ONLY_REASON,
   };

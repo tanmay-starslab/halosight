@@ -144,7 +144,7 @@ def main() -> int:
     ap.add_argument("--direction", default="0,0,1")
     ap.add_argument("--length", type=float, default=600.0)
     ap.add_argument("--redshift", type=float, default=0.0)
-    ap.add_argument("--b-turb", type=float, default=5.0)
+    ap.add_argument("--b-turb", type=float, default=0.0)
     ap.add_argument("--lines", default=",".join(DEFAULT_LINES))
     ap.add_argument("--label", default="ray")
     ap.add_argument("--out", required=True, type=Path)

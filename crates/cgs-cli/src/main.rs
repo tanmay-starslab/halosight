@@ -257,6 +257,9 @@ enum Commands {
         /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
         #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
         snr: f64,
+        /// Turbulent broadening in km/s, added in quadrature to every cell's thermal width (0 adds none).
+        #[arg(long = "b-turb", default_value_t = cgs_core::voigt::DEFAULT_B_TURB_KMS, allow_negative_numbers = true)]
+        b_turb_kms: f64,
         /// H I neutral-fraction source: 'snapshot' (use snapshot x_HI when present, CLOUDY fallback)
         /// 'cloudy' (force CLOUDY ionization table even when snapshot x_HI is present), or 'eeos'
         /// (snapshot x_HI, but atomic H I = SH03 cold fraction x (1 - f_H2 BR06) in eEOS star-forming cells).
@@ -1584,6 +1587,9 @@ struct HostedRaycastArgs {
     /// Optional continuum S/N per resolution element override.
     #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
+    /// Turbulent broadening in km/s, added in quadrature to every cell's thermal width (0 adds none).
+    #[arg(long = "b-turb", default_value_t = cgs_core::voigt::DEFAULT_B_TURB_KMS, allow_negative_numbers = true)]
+    b_turb_kms: f64,
     /// CLOUDY ionization model grid (`c17-fg11` or `c23-fg20`).
     #[arg(long)]
     model: Option<String>,
@@ -2132,6 +2138,14 @@ fn parse_vec3(s: &str) -> Result<[f64; 3], String> {
         return Err(format!("Vector components must be finite numbers, got '{s}'"));
     }
     Ok([x, y, z])
+}
+
+fn validate_b_turb(b_turb_kms: f64) -> Result<(), CliError> {
+    // The range the synthesis honours; it would clamp a larger value silently.
+    if (0.0..=500.0).contains(&b_turb_kms) {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!("--b-turb must be between 0 and 500 km/s, got {b_turb_kms}")))
 }
 
 fn validate_raycast_params(
@@ -2740,13 +2754,13 @@ fn format_raycast_csv(
 ) -> String {
     let mut lines = Vec::with_capacity(spectra.len() + 1);
     lines.push(
-        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components"
+        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,b_turb_kms"
             .to_string(),
     );
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -2761,7 +2775,8 @@ fn format_raycast_csv(
                 String::new()
             },
             kin.saturated,
-            n_fit
+            n_fit,
+            sp.b_turb_kms.map(|b| b.to_string()).unwrap_or_default()
         ));
     }
     lines.join("\n")
@@ -4112,6 +4127,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             hubble_flow,
             resolving_power,
             snr,
+            b_turb_kms,
             hi_model,
             fit,
             model,
@@ -4135,6 +4151,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } = resolve_raycast_geometry(&origin, &direction, length, p0.as_deref(), p1.as_deref())?;
             validate_raycast_params(dir, ray_length, step_kpc, resolving_power, snr)
                 .map_err(CliError::Usage)?;
+            validate_b_turb(b_turb_kms)?;
             let hi_model_enum = cgs_core::HiModel::from_name(&hi_model).ok_or_else(|| {
                 CliError::Usage(format!(
                     "Invalid --hi-model '{hi_model}': expected 'snapshot', 'cloudy' or 'eeos'"
@@ -4177,6 +4194,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let mut cfg = SynthesisConfig {
                 resolving_power: Some(resolving_power),
                 snr: Some(snr),
+                b_turb_kms,
                 run_voigt_fit: fit,
                 ..SynthesisConfig::default()
             };
@@ -4240,6 +4258,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .zip(kinematics.iter())
                     .map(|(sp, kin)| (sp.label.as_str(), sp.lambda_a, sp.log10_n_cm2, kin))
                     .collect();
+                println!("% Turbulent broadening added to the thermal line widths: {} km/s", cfg.sanitized().b_turb_kms);
                 println!("{}", format_kinematics_latex(&snap.meta.name, b_kpc, &rows));
             } else if csv {
                 print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics));
@@ -8318,6 +8337,10 @@ fn build_hosted_raycast_request_body_with_overrides(
     if let Some(snr) = args.snr {
         map.insert("snr".to_string(), serde_json::json!(snr));
     }
+    validate_b_turb(args.b_turb_kms)?;
+    if args.b_turb_kms != cgs_core::voigt::DEFAULT_B_TURB_KMS {
+        map.insert("b_turb_kms".to_string(), serde_json::json!(args.b_turb_kms));
+    }
     if let Some(ref model) = args.model {
         let trimmed = model.trim();
         if !trimmed.is_empty() {
@@ -8691,6 +8714,11 @@ fn build_hosted_raycast_sweep_entry(
     }
 }
 
+/// Turbulent broadening the server reports for its spectra [km/s].
+fn response_b_turb_kms(response: &serde_json::Value) -> Option<f64> {
+    response["spectra"].as_array()?.first()?["b_turb_kms"].as_f64()
+}
+
 fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_json::Value {
     let items: Vec<serde_json::Value> = entries
         .iter()
@@ -8723,6 +8751,7 @@ fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_js
                 serde_json::json!(entry.inclination_deg),
             );
             obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
+            obj.insert("b_turb_kms".to_string(), serde_json::json!(response_b_turb_kms(&entry.response)));
             obj.insert("status".to_string(), serde_json::json!(entry.status));
             obj.insert(
                 "http_status".to_string(),
@@ -8973,6 +9002,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
         "log10_total_nh_cm2".to_string(),
         "num_cells".to_string(),
         "total_ms".to_string(),
+        "b_turb_kms".to_string(),
     ]);
     for label in &ion_labels {
         let stem = csv_ion_column_stem(label);
@@ -9038,6 +9068,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
                 .map(|ms| format!("{ms:.3}"))
                 .unwrap_or_default(),
         );
+        cols.push(response_b_turb_kms(&entry.response).map(|b| b.to_string()).unwrap_or_default());
         for label in &ion_labels {
             if let Some(ion) = entry.ions.iter().find(|i| &i.label == label) {
                 cols.push(
@@ -9445,6 +9476,7 @@ async fn write_raycast_spectrum_output(
         "redshift": redshift,
         "resolving_power": resolving_power,
         "snr": snr,
+        "b_turb_kms": sp.b_turb_kms,
         "vel_kms": sp.velocity_kms,
         "flux": sp.flux_lsf,
         "tau": sp.tau,

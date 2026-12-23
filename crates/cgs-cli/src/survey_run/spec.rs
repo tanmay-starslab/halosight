@@ -268,6 +268,7 @@ pub struct ObservationSpec {
     pub velocity_window_kms: [f64; 2],
     #[serde(default = "default_pixels")]
     pub num_pixels: usize,
+    /// Turbulent broadening [km/s]; the engine default when absent.
     #[serde(default = "default_b_turb")]
     pub b_turb_kms: f64,
 }
@@ -282,7 +283,7 @@ fn default_pixels() -> usize {
     601
 }
 fn default_b_turb() -> f64 {
-    5.0
+    cgs_core::voigt::DEFAULT_B_TURB_KMS
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

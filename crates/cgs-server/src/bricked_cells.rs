@@ -759,6 +759,7 @@ mod tests {
             ions: None,
             instrument: None,
             snr: None,
+            b_turb_kms: None,
             synthesis: None,
             model: None,
             hi_model: None,

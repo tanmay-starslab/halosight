@@ -265,6 +265,7 @@ pub fn build_record(
         "inclination_deg": plan.inclination_deg,
         "length_kpc": spec.sightlines.length_kpc,
         "noise_seed": spec.ray_noise_seed(&plan.key),
+        "b_turb_kms": spec.observation.b_turb_kms,
         "provenance": prov,
         "data_provenance": dp,
         "server_source": s("source"),

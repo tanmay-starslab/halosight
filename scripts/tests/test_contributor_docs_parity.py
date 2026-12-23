@@ -144,27 +144,41 @@ def test_architecture_diagram_sources_agree_and_counts_are_visible() -> None:
         assert f"{scale} ({n})" in footer, f"architecture.svg has a stale {scale} count (catalog: {n})"
 
 
-def test_turbulent_broadening_docs_state_the_code_default() -> None:
-    """USEOFDATA.md once said no turbulence is added by default while the engine added 5 km/s."""
+def test_turbulent_broadening_has_one_default_and_the_docs_state_it() -> None:
+    """The engine, survey file, client, MCP tools, app and documents once disagreed on this number."""
 
     def number(path: str, pattern: str) -> float:
         found = re.findall(pattern, _read(path), re.S)
         assert len(found) == 1, f"{path}: {pattern} matched {len(found)} times"
         return float(found[0])
 
-    default = number(
-        "crates/cgs-core/src/voigt.rs", r"impl Default for SynthesisConfig \{.*?\n\s+b_turb_kms: ([\d.]+),.*?\n\}"
-    )
-    assert number("crates/cgs-cli/src/survey_run/spec.rs", r"fn default_b_turb\(\) -> f64 \{\s*([\d.]+)\s*\}") == default
-    assert number("ui/src/api/coreClient.ts", r"const synthesisPayload = \{.*?b_turb_kms: ([\d.]+),") == default
-    client = {float(v) for v in re.findall(r"b_turb_kms: float = ([\d.]+)", _read("python/cgs_client/cgs_client/client.py"))}
-    assert client == {default}
+    core = "crates/cgs-core/src/voigt.rs"
+    default = number(core, r"pub const DEFAULT_B_TURB_KMS: f64 = ([\d.]+);")
+    assert default == 0.0
+    assert number("python/cgs_client/cgs_client/client.py", r"\nDEFAULT_B_TURB_KMS = ([\d.]+)") == default
+    assert number("ui/src/data/catalog.ts", r"export const DEFAULT_B_TURB_KMS = ([\d.]+);") == default
+
+    # Every place that needs the default takes it from the constant of its language.
+    for path, use in {
+        core: "            b_turb_kms: DEFAULT_B_TURB_KMS,",
+        "crates/cgs-cli/src/survey_run/spec.rs": "fn default_b_turb() -> f64 {\n    cgs_core::voigt::DEFAULT_B_TURB_KMS\n}",
+        "crates/cgs-cli/src/main.rs": "default_value_t = cgs_core::voigt::DEFAULT_B_TURB_KMS",
+        "crates/cgs-server/src/vo_api.rs": "req.b_turb_kms.unwrap_or(DEFAULT_B_TURB_KMS)",
+        "python/cgs_client/cgs_client/client.py": "b_turb_kms: float = DEFAULT_B_TURB_KMS",
+        "python/cgs_client/cgs_client/mcp.py": "b_turb_val = DEFAULT_B_TURB_KMS",
+        "ui/src/api/coreClient.ts": "b_turb_kms: controls.bTurbKms ?? DEFAULT_B_TURB_KMS",
+        "ui/src/components/analysis/analysis3dThermoProfile.ts": "b_turb_kms: spectraControls.bTurbKms ?? DEFAULT_B_TURB_KMS",
+        "ui/src/state/store.ts": "bTurbKms: DEFAULT_B_TURB_KMS",
+    }.items():
+        assert use in _read(path), f"{path}: no longer takes the default from the constant"
+    client = _read("python/cgs_client/cgs_client/client.py") + _read("python/cgs_client/cgs_client/mcp.py")
+    assert not re.search(r"b_turb_kms\W+(?:float = )?\d", client)
 
     stated = f"{default:g}"
     assert f"of {stated} km/s is added in quadrature by default" in _read("USEOFDATA.md")
-    assert "not added artificially" not in _read("USEOFDATA.md")
-    assert f"adds {stated} km/s of turbulent broadening to every line by default" in _read("README.md")
-    assert f"| `b_turb_kms` | {stated} | Microturbulent broadening. |" in _read("docs/BATCH_SURVEY.md")
+    assert f"{stated} km/s of turbulent broadening is added by default" in _read("README.md")
+    assert f"| `b_turb_kms` | {stated} | Turbulent broadening" in _read("docs/BATCH_SURVEY.md")
+    assert f"The default is b_turb = {stated}." in _read("docs/LINE_WIDTHS.md")
 
 
 def test_lazy_modal_count_ignores_block_and_trailing_comments() -> None:

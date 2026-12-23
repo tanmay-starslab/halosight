@@ -302,6 +302,12 @@ export const LIBRARY_SIIV_LINE: IonTransition = {
   id: 'SiIV_1403', ion: 'SiIV', wavelengthA: 1402.7729, label: 'SiIV 1403', band: 'UV', logTpeak: 4.9, fOsc: 0.254, gamma: 8.63e8, defaultEnabled: true,
 };
 
+/** Turbulent broadening of a new spectrum unless the user sets one [km/s]; same as cgs-core's. */
+export const DEFAULT_B_TURB_KMS = 0;
+
+/** The sightline library's spectra carry thermal widths only: neither pipeline that made them (Trident, THOR) adds a turbulent term. */
+export const LIBRARY_B_TURB_KMS = 0;
+
 /** Every line the Spectra pane can name: the line picker reads labels and atomic data from here. */
 export const SPECTRA_LINE_CATALOG: IonTransition[] = [...IONS_16, ...ENGINE_ONLY_LINES];
 

@@ -383,6 +383,9 @@ pub enum MacroStepKind {
         /// Tabulated HST/COS LSF that replaced the Gaussian `resolving_power` for FUV lines.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lsf: Option<crate::cos_lsf::CosLsf>,
+        /// Turbulent broadening [km/s]; absent in a step recorded before it was stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        b_turb_kms: Option<f64>,
     },
     FitVoigtMultiplet {
         ion: String,
@@ -1181,8 +1184,10 @@ fn validate_step_numbers(step: &MacroStep, errors: &mut Vec<String>) {
             resolving_power,
             snr,
             redshift,
+            b_turb_kms,
             ..
         } => {
+            check_opt_f("b_turb_kms", *b_turb_kms, errors);
             check_f("impact_kpc", *impact_kpc, errors);
             check_f("azimuth_deg", *azimuth_deg, errors);
             check_f("inclination_deg", *inclination_deg, errors);
@@ -1696,6 +1701,7 @@ fn emit_step_code(
             redshift,
             cloudy_model,
             lsf,
+            b_turb_kms,
         } => {
             let oid = param_expr_opt_str(use_params, param_keys, "object_id", object_id.as_deref());
             let b_e = param_expr_float(use_params, param_keys, "impact_kpc", *impact_kpc);
@@ -1725,8 +1731,11 @@ fn emit_step_code(
             lines.push(
                 "direction = (float(np.sin(inc_rad)), 0.0, float(np.cos(inc_rad)))".to_string(),
             );
+            let turb = b_turb_kms
+                .map(|b| format!("\n    b_turb_kms={},", py_float_literal(b)))
+                .unwrap_or_default();
             lines.push(format!(
-                "{var} = client.cast_ray(\n    origin_kpc=origin_kpc,\n    direction=direction,\n    length_kpc=360.0,\n    object_id={oid},\n    redshift={z_e},\n    resolving_power={},\n    snr={},\n    model={cmod},\n)",
+                "{var} = client.cast_ray(\n    origin_kpc=origin_kpc,\n    direction=direction,\n    length_kpc=360.0,\n    object_id={oid},\n    redshift={z_e},\n    resolving_power={},\n    snr={},\n    model={cmod},{turb}\n)",
                 py_float_literal(*resolving_power),
                 py_float_literal(*snr)
             ));
@@ -2788,6 +2797,7 @@ pub fn build_demo_cgm_pipeline() -> MacroPipeline {
                     redshift: Some(0.20),
                     cloudy_model: Some("c23-fg20".into()),
                     lsf: None,
+                    b_turb_kms: None,
                 },
             },
             MacroStep {

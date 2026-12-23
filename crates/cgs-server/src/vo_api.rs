@@ -35,10 +35,10 @@ use cgs_core::{
         parse_xmlrpc_response, try_build_dynamic_catalog_votable, validate_dynamic_catalog_rows,
         validate_loopback_samp_url, validate_session_bundle, voigt_rows_from_spectra,
         write_votable_xml, AbsorberSummaryRow, CitationContext, SampLockfile, SessionStatePayload,
-        VoigtComponentRow, VotableDocument, VotableField, XmlRpcValue, MAX_VOTABLE_XML_BYTES,
+        VoigtComponentRow, VotableDatatype, VotableDocument, VotableField, VotableParam, XmlRpcValue, MAX_VOTABLE_XML_BYTES,
     },
     voigt::{
-        synthesize_all_16_ions, SynthesisConfig, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
+        synthesize_all_16_ions, SynthesisConfig, DEFAULT_B_TURB_KMS, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
         MAX_SYNTHESIS_SPAN_KMS,
     },
     ENGINE_VERSION,
@@ -269,6 +269,9 @@ pub struct VotableExportRequest {
     pub catalog_rows: Option<Vec<Map<String, Value>>>,
     #[serde(default)]
     pub table_name: Option<String>,
+    /// Turbulent broadening of spectra this route synthesizes [km/s]; the engine default when absent.
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
 }
 
 fn default_votable_kind() -> String {
@@ -369,7 +372,10 @@ fn build_votable_for_request(
                     redshift,
                 )
             };
-            let doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
+            let mut doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
+            if req.absorber_summary.as_ref().is_none_or(Vec::is_empty) {
+                doc.params.push(b_turb_param(req));
+            }
             Ok((doc, format!("cgs-{slug}-absorber-summary.vot")))
         }
         "radial_profiles" | "radial" | "profiles" => {
@@ -451,7 +457,10 @@ fn build_votable_for_request(
                 let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
                 synthesize_voigt_rows_from_snapshot(&loaded, req, &sightline_id, b_kpc, redshift)
             };
-            let doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
+            let mut doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
+            if req.components.as_ref().is_none_or(Vec::is_empty) {
+                doc.params.push(b_turb_param(req));
+            }
             Ok((doc, format!("cgs-{slug}-voigt-components.vot")))
         }
     }
@@ -496,6 +505,25 @@ fn redshift_space_window(samples: &[RayCellSample], cfg: SynthesisConfig) -> Syn
     }
 }
 
+fn votable_b_turb(req: &VotableExportRequest) -> f64 {
+    let b = req.b_turb_kms.unwrap_or(DEFAULT_B_TURB_KMS);
+    SynthesisConfig { b_turb_kms: b, ..SynthesisConfig::default() }.sanitized().b_turb_kms
+}
+
+/// `BTURB_KMS` for a table whose spectra this server synthesized; rows sent by the client carry
+/// their own settings.
+fn b_turb_param(req: &VotableExportRequest) -> VotableParam {
+    VotableParam {
+        name: "BTURB_KMS".into(),
+        value: votable_b_turb(req).to_string(),
+        datatype: VotableDatatype::Double,
+        ucd: Some("phys.veloc.dispersion".into()),
+        unit: Some("km/s".into()),
+        arraysize: None,
+        description: Some("Turbulent broadening added to the thermal line width".into()),
+    }
+}
+
 fn synthesize_voigt_rows_from_snapshot(
     loaded: &LoadedSnapshot,
     req: &VotableExportRequest,
@@ -511,6 +539,7 @@ fn synthesize_voigt_rows_from_snapshot(
         SynthesisConfig {
             resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
             snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            b_turb_kms: votable_b_turb(req),
             run_voigt_fit: true,
             ..SynthesisConfig::default()
         },
@@ -534,6 +563,7 @@ fn synthesize_absorber_summary_from_snapshot(
         SynthesisConfig {
             resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
             snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            b_turb_kms: votable_b_turb(req),
             run_voigt_fit: true,
             ..SynthesisConfig::default()
         },
@@ -1178,6 +1208,7 @@ pub async fn execute_samp_broadcast(
                             absorber_summary: None,
                             catalog_rows: req.catalog_rows.clone(),
                             table_name: Some(display_name.clone()),
+                            b_turb_kms: None,
                         };
                         let pre_resolved = if votable_needs_snapshot(&vot_req) {
                             Some(
@@ -1319,6 +1350,7 @@ pub async fn execute_samp_broadcast(
                             redshift,
                             resolving_power: 18_000.0,
                             snr: 25.0,
+                            b_turb_kms: sp.b_turb_kms,
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,

@@ -229,6 +229,12 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "maximum": 1000.0,
                             "description": "Continuum signal-to-noise ratio per resolution element."
                         },
+                        "b_turb_kms": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 500.0,
+                            "description": "Turbulent broadening added to the thermal line width in km/s (default 0, none)."
+                        },
                         "run_voigt_fit": {
                             "type": "boolean",
                             "description": "Whether to run automated multi-component Voigt fitting."
@@ -345,6 +351,12 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "type": "number",
                             "minimum": 0.0,
                             "description": "Optional continuum S/N shorthand override."
+                        },
+                        "b_turb_kms": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 500.0,
+                            "description": "Turbulent broadening added to the thermal line width in km/s (default 0, none)."
                         },
                         "synthesis": {
                             "type": "object",
@@ -5218,6 +5230,9 @@ fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastA
     }
     if let Some(snr) = args.get("snr").and_then(Value::as_f64) {
         synth.snr = Some(snr);
+    }
+    if let Some(b) = args.get("b_turb_kms").and_then(Value::as_f64) {
+        synth.b_turb_kms = b;
     }
     if let Some(run_fit) = args.get("run_voigt_fit").and_then(Value::as_bool) {
         synth.run_voigt_fit = run_fit;

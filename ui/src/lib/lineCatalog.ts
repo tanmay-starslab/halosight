@@ -156,9 +156,15 @@ const MODEL_TEXT: Record<string, string> = {
   'c17-fg11': 'CLOUDY c17.03 FG11',
 };
 
+/** ", 5 km/s turbulence" for a spectrum made with a turbulent term, nothing for thermal widths. */
+export function turbulenceText(bTurbKms?: number): string {
+  return bTurbKms ? `, ${bTurbKms} km/s turbulence` : '';
+}
+
 /** Panel tags, longest first; the panel draws the first that fits. */
-export function lineTags(line: LineProvenance): string[] {
-  const model = MODEL_TEXT[line.ionModel] ?? line.ionModel;
+export function lineTags(line: LineProvenance, bTurbKms?: number): string[] {
+  const turb = turbulenceText(bTurbKms);
+  const model = `${MODEL_TEXT[line.ionModel] ?? line.ionModel}${turb}`;
   if (line.coverage !== undefined) {
     const part = `cells on ${Math.round(100 * line.coverage)}% of the ray`;
     const scaled = line.abundanceSource === 'solar_scaled' ? ', solar-scaled' : '';
@@ -167,20 +173,20 @@ export function lineTags(line: LineProvenance): string[] {
   if (line.abundanceSource === 'solar_scaled') {
     return [`on the fly, ${model}, solar-scaled`, 'on the fly, solar-scaled', 'solar-scaled'];
   }
-  return [`on the fly, ${model}`, 'on the fly'];
+  return [`on the fly, ${model}`, ...(turb ? [`on the fly${turb}`] : []), 'on the fly'];
 }
 
-/** Panel tags of a library line beside generated ones: the two can come from different ion models. */
+/** Panel tags of a library line beside generated ones: ion model and line widths can both differ. */
 export function libraryTags(ionModel?: string): string[] {
   // The name stops before its self-shielding terms, as in the pane's footer.
   const model = ionModel?.split(' + ')[0];
-  return model ? [`library, ${model}`, 'library'] : ['library'];
+  return [...(model ? [`library, ${model}, thermal widths`] : []), 'library, thermal widths', 'library'];
 }
 
 /** The whole provenance of a generated line in one sentence. */
-export function lineProvenanceText(line: LineProvenance): string {
+export function lineProvenanceText(line: LineProvenance, bTurbKms?: number): string {
   return [
-    lineTags(line)[0],
+    lineTags(line, bTurbKms)[0],
     line.atomicSource,
     ...line.notes.map((n) => NOTE_TEXT[n] ?? n.replace(/_/g, ' ')),
   ]

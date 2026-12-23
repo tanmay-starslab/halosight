@@ -62,6 +62,7 @@ import {
 import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import {
+  DEFAULT_B_TURB_KMS,
   CATALOG_OBJECTS,
   RETIRED_PRESET_EVENT,
   ensureFullCatalogLoaded,
@@ -4107,6 +4108,7 @@ function bootstrap(): () => void {
         ion: primaryIon,
         resolving_power: state.spectraControls.rUV,
         snr: state.spectraControls.snr,
+        b_turb_kms: state.spectraControls.bTurbKms ?? DEFAULT_B_TURB_KMS,
         redshift: obj.redshift,
         ...(state.spectraControls.uvLsf ? { lsf: state.spectraControls.uvLsf } : {}),
       });

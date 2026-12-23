@@ -68,6 +68,7 @@ export type MacroStepKind =
       redshift?: number | null;
       cloudy_model?: string | null;
       lsf?: 'cos_g130m_lp4' | 'cos_g160m_lp4' | null;
+      b_turb_kms?: number;
     }
   | {
       type: 'fit_voigt_multiplet';

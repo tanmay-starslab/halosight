@@ -90,6 +90,9 @@ pub struct HostedRayCastRequest {
     /// Optional S/N shorthand override applied to `synthesis.snr`.
     #[serde(default)]
     pub snr: Option<f64>,
+    /// Optional turbulent broadening [km/s], a shorthand for `synthesis.b_turb_kms`.
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
     #[serde(default)]
     pub synthesis: Option<SynthesisConfig>,
     #[serde(default)]
@@ -1285,6 +1288,9 @@ pub(crate) async fn hosted_raycast_handler(
             return bad(format!("snr must be a finite non-negative number, got {snr}"));
         }
         synthesis.snr = Some(snr);
+    }
+    if let Some(b) = req.b_turb_kms {
+        synthesis.b_turb_kms = b;
     }
     apply_instrument_shorthand(&mut synthesis, req.instrument.as_deref(), synthesis_was_omitted);
     if let Err(msg) = validate_synthesis_config(&synthesis) {

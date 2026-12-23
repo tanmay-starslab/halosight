@@ -1967,6 +1967,7 @@ pub fn temet_payload_to_ion_spectra(payload: &TemetSingleSpectrumPayload) -> Vec
                 label: format!("{} ({})", ion_spec.label, line_name),
                 band,
                 lambda_a: lambda0_a,
+                b_turb_kms: None,
                 velocity_kms: velocity_kms.clone(),
                 tau: tau.clone(),
                 flux_true: flux_true.clone(),

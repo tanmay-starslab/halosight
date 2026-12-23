@@ -23,6 +23,7 @@ Find the right guide by what you want to do.
 | Real cells for objects too big for one bundle (bricked packs) | **[docs/bricked-cells.md](bricked-cells.md)** |
 | Review SALSA almanac catalog parity and TNG Web API subhalo search fields | **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |
+| See how line widths are set, and when to add turbulence | **[docs/LINE_WIDTHS.md](LINE_WIDTHS.md)** |
 | Compare HaloSight spectra with published SALSA spectra, sightline by sightline | **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** |
 | See how hosted 2D maps compare with the raw cells of 12 bundles | **[docs/VALIDATION_HOSTED_MAPS.md](VALIDATION_HOSTED_MAPS.md)** |
 | Run the `#[ignore]`d real-data validation suite on ASU Sol | **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** |

@@ -3,10 +3,12 @@ import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import {
   APP_VERSION,
+  DEFAULT_B_TURB_KMS,
   EMISSION_LINE_MAP,
   EMISSION_LINES_12,
   FIELD_MAP,
   IONS_16,
+  LIBRARY_B_TURB_KMS,
   LIBRARY_SIIV_LINE,
   SPECTRA_LINE_CATALOG,
 } from '../data/catalog';
@@ -3725,6 +3727,7 @@ export function buildHostedIonSpectra(
       components,
       fluxErr: new Float32Array(nPix).fill(sigmaNoise),
       ...(compsData.atomic[ionKey] ? { atom: compsData.atomic[ionKey] } : {}),
+      bTurbKms: LIBRARY_B_TURB_KMS,
     });
   }
 
@@ -3878,6 +3881,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as ArrayLike<number>) ?? []),
       noisy: new Float32Array(((s.flux_observed ?? s.noisy) as ArrayLike<number>) ?? []),
       ...(isNumericArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err) } : {}),
+      ...(typeof s.b_turb_kms === 'number' ? { bTurbKms: s.b_turb_kms } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(
@@ -4281,7 +4285,7 @@ function buildRayRequest(params: RayCastParams) {
     v_min_kms: -controls.velWindow,
     v_max_kms: controls.velWindow,
     num_pixels: 241,
-    b_turb_kms: 5.0,
+    b_turb_kms: controls.bTurbKms ?? DEFAULT_B_TURB_KMS,
     // null is the server's "no LSF"; it refuses 0.
     resolving_power: bypassLsf ? null : controls.rUV,
     resolving_power_euv: bypassLsf ? null : controls.rEUV,

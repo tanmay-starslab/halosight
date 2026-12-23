@@ -478,6 +478,7 @@ fn invariant_02_redshift_wavelength_scaling_and_optical_depth_invariance() {
                 redshift: z,
                 resolving_power: 30_000.0,
                 snr: 0.0,
+                b_turb_kms: None,
             };
             let ascii = format_spectrum_ascii(
                 &spec_z.velocity_kms,

@@ -1,3 +1,4 @@
+import { DEFAULT_B_TURB_KMS } from '../data/catalog';
 import { normalizeCloudyModelId } from '../components/analysis/analysisTypes';
 import type { CloudyModelId } from '../components/analysis/analysisTypes';
 import type { CameraPreset, CameraStepCommand, ProjectionMode } from '../components/Viewport3D';
@@ -424,9 +425,9 @@ export async function applyMacroCastSightline(
   if (snr !== undefined && snr > 0) {
     spectraPatch.snr = snr;
   }
-  if (Object.keys(spectraPatch).length > 0) {
-    deps.updateSpectraControls(spectraPatch);
-  }
+  // A step recorded without a value replays with the default.
+  spectraPatch.bTurbKms = ownFiniteNum(k, 'b_turb_kms') ?? DEFAULT_B_TURB_KMS;
+  deps.updateSpectraControls(spectraPatch);
 
   const cloudyModel = ownNonEmptyString(k, 'cloudy_model');
   if (cloudyModel) {

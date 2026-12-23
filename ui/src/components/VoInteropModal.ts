@@ -1,3 +1,4 @@
+import { DEFAULT_B_TURB_KMS } from '../data/catalog';
 import { API_BASE, unitToKpcFactor } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -1419,6 +1420,7 @@ export class VoInteropModal {
       impact_b_kpc: bKpc,
       resolving_power: Math.max(0, finiteOr(st.spectraControls?.rUV, 0)),
       snr: Math.max(0, finiteOr(st.spectraControls?.snr, 0)),
+      b_turb_kms: finiteOr(st.spectraControls?.bTurbKms, DEFAULT_B_TURB_KMS),
     };
 
     if (kind === 'components') {
@@ -1819,6 +1821,7 @@ export class VoInteropModal {
         r_xray: Math.max(0, finiteOr(st.spectraControls?.rXray, 0)),
         snr: Math.max(0, finiteOr(st.spectraControls?.snr, 0)),
         vel_window_kms: Math.max(0, finiteOr(st.spectraControls?.velWindow, 0)),
+        b_turb_kms: finiteOr(st.spectraControls?.bTurbKms, DEFAULT_B_TURB_KMS),
         cloudy_model: ctx.getCloudyModel?.() || 'c23-fg20',
         show_intrinsic: st.spectraControls.showIntrinsic,
         show_noise: st.spectraControls.showNoise,
@@ -2121,6 +2124,7 @@ export class VoInteropModal {
         rXray: inst.r_xray,
         snr: inst.snr,
         velWindow: inst.vel_window_kms,
+        ...(inst.b_turb_kms !== undefined ? { bTurbKms: inst.b_turb_kms } : {}),
         showIntrinsic: inst.show_intrinsic,
         showNoise: inst.show_noise,
         showVoigtFit: inst.show_voigt_fit,
