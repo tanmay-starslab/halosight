@@ -59,7 +59,7 @@ A load that keeps one particle in `k` multiplies the masses by `k`. `H` then gro
 
 At a point of the ray the kernel weights `V_j W_j` sum to 1 only on average. Dividing by that sum (Shepard 1968) makes the density at each point a weighted mean, which is closer to what MFM solves: its effective volumes partition space (Hopkins 2015, MNRAS 450, 53, Section 2). The kernel integral with fixed volumes is therefore an approximation for MFM as it is for SPH.
 
-The default is the unnormalised sum because it conserves mass: the mean column over the sky times the area is the gas mass, for any arrangement of particles, and it is what the 2D column maps deposit, so a ray and a map pixel agree. The normalised form does neither. The measured difference is in the results below.
+The default is the unnormalised sum because it conserves mass: the mean column over the sky times the area is the gas mass, for any arrangement of particles, and it is what the 2D column maps deposit, so a ray and a map pixel agree. The normalised form does neither. On the FIRE-2 patches it raises the median column by 14 to 72 percent, on the STARFORGE clouds by 1 to 3 percent.
 
 ## Nearest cell
 
@@ -80,7 +80,103 @@ The reply has `estimator: { id, reason, gas_kernel }`, with `id` `kernel_integra
 
 ## Results
 
-RESULTS
+Files: `benchmarks/results/sightline_estimator_*.json`. Scripts: `scripts/validate_sightline_estimator.py` and `crates/cgs-core/tests/ray_estimator_real.rs`. The reference is a separate numpy sum over the same particles. Ranges are the 16th to 84th percentile.
+
+### Columns against an independent kernel integral, 25 rays per object
+
+`N_H` divided by the reference. "Normalised" is the Shepard form, computed for comparison only.
+
+| Object | kernel (new) | nearest cell (old) | normalised |
+|---|---|---|---|
+| `fire2_m11b_centre` | 0.999 (0.996 to 1.001, extremes) | 1.29 (1.17 to 1.45) | 1.18 (1.06 to 1.26) |
+| `fire2_m12f_solar_circle` | 1.003 (0.984 to 1.021, extremes) | 2.17 (1.80 to 2.49) | 1.60 (1.34 to 1.82) |
+| `fire2_m12i_centre` | 0.991 (0.957 to 1.027, extremes) | 2.62 (1.95 to 3.89) | 1.72 (1.52 to 1.86) |
+| `fire2_m12i_cr_solar_circle` | 1.000 (0.989 to 1.015, extremes) | 1.37 (1.24 to 2.03) | 1.14 (1.09 to 1.47) |
+| `fire2_m12i_mhd_solar_circle` | 1.005 (0.996 to 1.040, extremes) | 2.24 (1.76 to 2.72) | 1.61 (1.38 to 1.89) |
+| `fire2_m12i_solar_circle` | 1.001 (0.980 to 1.019, extremes) | 2.16 (1.97 to 2.84) | 1.59 (1.47 to 1.69) |
+| `fire2_m12m_solar_circle` | 1.003 (0.975 to 1.017, extremes) | 2.00 (1.59 to 2.40) | 1.50 (1.37 to 1.69) |
+| `starforge_collision_m2e4_r10_s0221` | 1.000 (1.000 to 1.003, extremes) | 1.06 (1.01 to 1.09) | 1.01 (1.01 to 1.04) |
+| `starforge_m2e3_r3_s2060` | 1.000 (1.000 to 1.003, extremes) | 1.06 (1.01 to 1.23) | 1.03 (1.01 to 1.08) |
+| `starforge_m2e4_r10_s0600` | 1.000 (1.000 to 1.000, extremes) | 1.01 (1.01 to 1.08) | 1.01 (1.01 to 1.04) |
+| `starforge_m2e4_r10_s2570` | 1.000 (1.000 to 1.006, extremes) | 1.04 (1.01 to 1.11) | 1.02 (1.01 to 1.07) |
+| `starforge_m2e4_r10_s4570` | 1.000 (1.000 to 1.001, extremes) | 1.06 (1.02 to 1.14) | 1.02 (1.01 to 1.05) |
+| `starforge_m2e4_r10_z0p01_s1580` | 1.000 (1.000 to 1.000, extremes) | 1.04 (1.01 to 1.10) | 1.02 (1.01 to 1.04) |
+| `starforge_m2e4_r1_isrf1e4_s1200` | 1.000 (1.000 to 1.009, extremes) | 1.04 (1.01 to 1.14) | 1.02 (1.01 to 1.06) |
+| `cgm-m11i` | 1.000 (1.000 to 1.000, extremes) | 1.08 (1.04 to 1.12) | - |
+| `cgm-m11e` | 1.000 (1.000 to 1.000, extremes) | 1.03 (1.02 to 1.04) | - |
+| `cgm-simba100_g723` | 1.000 (1.000 to 1.000, extremes) | 1.21 (1.09 to 1.47) | - |
+| `cgm-camels_simba_mw30` | 1.000 (1.000 to 1.000, extremes) | 1.90 (1.33 to 4.68) | - |
+
+The spread of the kernel column on the FIRE-2 patches (up to 4 percent) comes from the reference: it takes one mass-weighted hydrogen fraction for the whole patch, the server takes each particle's volume from its radius.
+
+### Against yt 4.4.1, 15 rays per snapshot
+
+Difference in dex. The same particles are found on every ray.
+
+| Snapshot | particles | kernel minus yt's kernel table, largest | kernel minus yt's own ray, largest | nearest cell minus yt's table, median (largest) |
+|---|---|---|---|---|
+| snapshot_600.hdf5 | 753,678 | 8.8e-06 | 7.6e-06 | +0.017 (0.07) |
+| gizmo_mhd_mwdisk.hdf5 | 409,013 | 9.2e-06 | 8.5e-06 | +0.255 (0.49) |
+| snap_N64L16_127.hdf5 | 232,474 | 1.1e-03 | 7.3e-06 | +0.228 (2.58) |
+| snapshot_200.hdf5 | 4,334,546 | 8.9e-06 | 7.6e-06 | +0.098 (0.15) |
+| eagle_0005.hdf5 | 800,648 | 9.0e-06 | 3.7e-02 | +0.057 (0.19) |
+| galaxy.00300 | 76,962 | 1.0e-05 | 9.0e-06 | +0.580 (1.10) |
+
+Two larger values have a cause. `snap_N64L16_127` is periodic and this comparison has no images. `eagle_0005` is SWIFT: yt reads its smoothing length (a full width at half maximum) as the support radius, which is 1.83 times too small.
+
+### Against the 2D maps
+
+The exact-cubic map column at a 10 pc pixel equals the ray through its centre to 2.3e-5 dex on 15 rays in three snapshots, once both use the same hydrogen fraction (see Limits). At 1 kpc pixels the difference reaches 0.14 dex.
+
+### Conservation
+
+| Patch | particles | kernel: summed column times area over the mass | 
+|---|---|---|
+| fire2_m11b_centre | 74,238 | 1.000000 |
+| fire2_m12i_centre | 133,235 | 0.999993 |
+
+1200 by 1200 rays over the whole patch. The nearest cell has no such property: the area-weighted mean of 25 rays is 1.1 to 2.4 times the reference on the FIRE-2 patches.
+
+### Particle subsampling
+
+`N_H` with one particle in `k` over `N_H` with all, 200 rays, m12i.
+
+| k | kernel, 1M | nearest, 1M | kernel, 5M | nearest, 5M |
+|---|---|---|---|---|
+| 2 | 1.00 (0.95 to 1.05) | 1.18 (1.11 to 1.28) | 1.01 (0.97 to 1.04) | 1.15 (1.08 to 1.26) |
+| 4 | 0.99 (0.93 to 1.08) | 1.46 (1.34 to 1.74) | 1.01 (0.95 to 1.07) | 1.35 (1.19 to 1.66) |
+| 8 | 1.01 (0.91 to 1.11) | 1.89 (1.63 to 2.31) | 1.02 (0.93 to 1.10) | 1.66 (1.41 to 2.05) |
+| 16 | 1.00 (0.89 to 1.15) | 2.42 (1.89 to 3.03) | 1.01 (0.93 to 1.12) | 2.08 (1.67 to 2.92) |
+| 32 | 1.00 (0.88 to 1.15) | 3.14 (2.38 to 4.11) | 1.02 (0.92 to 1.15) | 2.81 (2.10 to 4.19) |
+
+### Cost
+
+One thread, AMD EPYC 7713, 100 rays through the inner half of m12i, all 16 ions, median.
+
+| Particles | nearest cell | kernel | path elements | index build, cells only | with the kernel tree |
+|---|---|---|---|---|---|
+| 1,000,000 | 2.56 ms | 1.77 ms | 304 and 1571 | 0.05 s | 0.13 s (16 threads) |
+| 5,000,000 | 2.78 ms | 4.78 ms | 488 and 3565 | 0.17 s | 0.53 s (16 threads) |
+
+### Equivalent widths before and after
+
+Median width in milliangstrom of 25 rays, nearest cell then kernel; in brackets the median ratio over rays above 1 mA before. Turbulent broadening 5 km/s in both.
+
+| Object | H I 1216 | C IV 1548 | O VI 1032 |
+|---|---|---|---|
+| `cgm-m11i` | 82.7 to 75.5 (x0.97, 25 rays) | 1.3 to 1.3 (x1.00, 15 rays) | 13.8 to 12.2 (x0.98, 25 rays) |
+| `cgm-m11e` | 181.7 to 177.9 (x0.99, 25 rays) | 2.9 to 3.7 (x1.06, 19 rays) | 23.5 to 23.8 (x0.98, 25 rays) |
+| `cgm-simba100_g723` | 95.0 to 162.5 (x1.00, 25 rays) | 0.7 to 51.7 (x1.18, 12 rays) | 42.6 to 43.4 (x1.35, 23 rays) |
+| `cgm-camels_simba_mw30` | 8.8 to 24.0 (x1.04, 24 rays) | 0.1 to 7.9 (x0.73, 12 rays) | 8.0 to 12.9 (x0.86, 15 rays) |
+| `fire2_m11b_centre` | window filled | 3.2 to 3.3 (x0.57, 15 rays) | 0.0 to 0.1 (x0.46, 8 rays) |
+| `fire2_m12f_solar_circle` | window filled | 8.0 to 57.9 (x0.98, 23 rays) | 0.1 to 3.5 (x0.48, 9 rays) |
+| `fire2_m12i_centre` | window filled | 507.7 to 836.0 (x1.52, 25 rays) | 0.9 to 102.2 (x1.41, 12 rays) |
+| `fire2_m12i_cr_solar_circle` | window filled | 0.7 to 0.6 (x0.54, 3 rays) | 0.0 to 0.0 (x0.31, 2 rays) |
+| `fire2_m12i_mhd_solar_circle` | window filled | 1.6 to 5.6 (x1.91, 25 rays) | 7.7 to 8.4 (x0.66, 15 rays) |
+| `fire2_m12i_solar_circle` | window filled | 24.3 to 36.5 (x1.08, 19 rays) | 6.7 to 15.1 (x0.57, 13 rays) |
+| `fire2_m12m_solar_circle` | window filled | 30.3 to 100.8 (x1.16, 25 rays) | 10.9 to 5.9 (x0.53, 17 rays) |
+
+Medians and ratios can move apart: a kernel ray meets many more particles, so weak rays gain gas that the nearest cell missed. The STARFORGE clouds have no ray with C IV above 1 mA in six of seven objects.
 
 ## Limits
 

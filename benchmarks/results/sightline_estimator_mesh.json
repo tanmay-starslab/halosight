@@ -1,0 +1,38 @@
+{
+ "halo_59.hdf5": {
+  "rays": 24,
+  "path_elements": 6716,
+  "identical": true,
+  "estimator": {
+   "id": "nearest_cell",
+   "reason": "no smoothing kernel is recorded for this data, so its gas elements are cells"
+  }
+ },
+ "snapshot_150.hdf5": {
+  "rays": 24,
+  "path_elements": 15207,
+  "identical": true,
+  "estimator": {
+   "id": "nearest_cell",
+   "reason": "no smoothing kernel is recorded for this data, so its gas elements are cells"
+  }
+ },
+ "galaxy0030": {
+  "rays": 24,
+  "path_elements": 5761,
+  "identical": true,
+  "estimator": {
+   "id": "nearest_cell",
+   "reason": "no smoothing kernel is recorded for this data, so its gas elements are cells"
+  }
+ },
+ "info_00080.txt": {
+  "rays": 24,
+  "path_elements": 4250,
+  "identical": true,
+  "estimator": {
+   "id": "nearest_cell",
+   "reason": "no smoothing kernel is recorded for this data, so its gas elements are cells"
+  }
+ }
+}
