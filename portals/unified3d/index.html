@@ -6374,7 +6374,7 @@ function renderPartTypeOverlay2D(force = false) {
     };
   }
 
-  const fontSans = "var(--sans)";
+  const fontSans = getComputedStyle(document.body).fontFamily; // a canvas font cannot read CSS variables
   const rightSafe = stageW - 12;
   const topSafe = 54;
   const bottomSafe = stageH - 132;
@@ -8721,12 +8721,15 @@ window.addEventListener("keydown", (e) => {
   if (e.isComposing) return;
   const target = e.target;
   const tag = target?.tagName;
+  // A chip or checkbox keeps the focus after a click but takes no text: letter shortcuts stay live on it.
+  const isChoice = tag === "INPUT" && (target.type === "radio" || target.type === "checkbox");
   const typing =
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    Boolean(target?.isContentEditable) ||
-    Boolean(target?.closest?.("input, textarea, select"));
+    !isChoice &&
+    (tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(target?.isContentEditable) ||
+      Boolean(target?.closest?.("input, textarea, select")));
 
   if (e.key === "Escape") {
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
@@ -8759,6 +8762,7 @@ window.addEventListener("keydown", (e) => {
       : key.toLowerCase();
   const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
   const isInteractiveSpaceControl =
+    (isChoice && !(target.type === "radio" && cmp3dMode === "blink")) ||
     tag === "BUTTON" ||
     tag === "A" ||
     tag === "SUMMARY" ||
@@ -8935,7 +8939,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
-  const isArrowWidgetTarget = Boolean(
+  const isArrowWidgetTarget = isChoice || Boolean(
     target &&
       typeof target.closest === "function" &&
       target.closest(
