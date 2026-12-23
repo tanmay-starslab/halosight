@@ -6,10 +6,11 @@ What you see in each state:
 
 | Pill | When | Popover |
 | --- | --- | --- |
-| Update available | A newer release exists and this build cannot install it (every 0.9.x build, or any build without the key) | Version, up to 5 lines of release notes, Download (the installer for your OS and CPU, or the Releases page), Skip this version. It says that automatic install is off for this build. |
+| Update available | A newer release exists and this build cannot install it (every 0.9.x build, or any build without the key) | Version, the start of the release notes, Download (the installer for your OS and CPU, or the Releases page), Release notes, Skip this version. It says that this build cannot install updates itself. |
 | Downloading 42% | Signed build with the key: the update downloads in the background and is checked against the key | Version, notes, progress |
-| Restart to update (blue) | The download is ready | Later, Restart to update. Nothing is installed until you press Restart to update; Later keeps the pill. |
+| Restart to update (blue) | The download is ready | Restart to update, Later, Release notes. Nothing is installed until you press Restart to update; Later keeps the pill. |
 | Restarting | After Restart to update | Buttons are locked |
+| Updated to 0.9.5 | Once, on the first launch after the version went up | The notes of that release, Release notes, Close |
 
 If a background download fails the pill returns to Update available with the reason. Skip this version hides the pill until a newer version appears. Escape closes the popover and returns focus to the pill. In windows up to 1360 pixels wide the pill is an icon with the same colours and tooltip, so the header never overlaps.
 

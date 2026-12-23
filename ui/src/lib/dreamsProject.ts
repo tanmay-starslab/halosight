@@ -2,8 +2,9 @@
  * The DREAMS Project catalog labels and a Globus transfer command checker.
  *
  * Collection endpoint ID and remote paths are NOT known to HaloSight: they come from the
- * DREAMS Globus collection documentation (access is granted per user, the datasets are
- * private) and are always user-supplied. Nothing here hosts or mirrors DREAMS data.
+ * DREAMS Globus collection documentation (access to the snapshots is granted per user)
+ * and are always user-supplied. Nothing here hosts or mirrors DREAMS snapshots; the
+ * derived products of the 12 DREAMS galaxies in the CGM tab are catalog objects (catalog_901.json).
  *
  * Data access docs: https://dreams-project.readthedocs.io/en/latest/data_access.html
  * Mass-Varied Suite: Garcia, Torrey et al. 2026 (arXiv:2612.02576)

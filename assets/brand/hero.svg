@@ -232,6 +232,6 @@
 
   <!-- Bottom-Left Status Strip -->
   <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#a1a1aa">
-    <text x="32" y="320">905 Real Simulated Objects  |  CLOUDY c17.03 (FG11 UVB, GASS10)  |  Native HDF5 / FITS / NPZ</text>
+    <text x="32" y="320">945 Real Simulated Objects  |  CLOUDY c17.03 (FG11 UVB, GASS10)  |  Native HDF5 / FITS / NPZ</text>
   </g>
 </svg>

@@ -24,6 +24,7 @@ import {
   probeWebGpuWithFallback,
   type AdaptiveQualityDirective,
 } from '../lib/adaptiveFpsGovernor.ts';
+import { webGpuText } from '../lib/gpuTierInfo.ts';
 
 const REPO_ROOT = resolve(process.cwd(), '..');
 
@@ -691,6 +692,17 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
         assert.equal(probed.hasWebGpu, true);
         assert.equal(probed.webGpuAdapterAvailable, true);
         assert.equal(probed.rendererString, 'Intel(R) Iris(R) Xe Graphics');
+
+        // A software adapter counts as none, whichever object carries the flag.
+        for (const adapter of [
+          { info: { vendor: 'google', isFallbackAdapter: true } },
+          { info: { vendor: 'google' }, isFallbackAdapter: true },
+        ]) {
+          (navigator as unknown as { gpu: object }).gpu = { requestAdapter: async () => adapter };
+          const res = await probeWebGpuAdapter();
+          assert.equal(res.hasWebGpu, true);
+          assert.equal(res.webGpuAdapterAvailable, false);
+        }
       } finally {
         if (originalNav) {
           Object.defineProperty(globalThis, 'navigator', originalNav);
@@ -930,6 +942,16 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
             const afterLoss = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
             assert.equal(afterLoss?.backend, 'webgl2');
             assert.equal(afterLoss?.fallbackFromWebGpu, true);
+
+            // The frame's own report reaches Copy Diagnostics, with the governor's choice of this moment.
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs:webgpu-state', api: true, secureContext: true, adapter: 'apple metal-3', fallback: false, overlay: 'lost' },
+              }),
+            );
+            assert.match(webGpuText() ?? '', /^api yes; adapter apple metal-3; fallback adapter no; overlay lost; governor [\w-]+\/webgl2$/);
 
             // 2. Explicit rendererPreference: 'webgpu' clears latch and re-probes WebGPU
             settingsStore.update({ rendererPreference: 'webgpu' });

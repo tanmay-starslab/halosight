@@ -145,7 +145,7 @@ The Labs menu holds 46 toolkits built around community codes. With the six manag
 
 ## Scales and data
 
-The catalog has 905 hosted objects in 31 datasets. They stream from Hugging Face when you open them.
+The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face when you open them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/scales-dark.jpg">
@@ -156,12 +156,13 @@ The catalog has 905 hosted objects in 31 datasets. They stream from Hugging Face
 
 | Scale | In the catalog |
 | :--- | :--- |
-| ISM | 10 volumes from published simulations, all CC BY 4.0: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II and Dhandha et al. (2024) |
-| CGM | 507 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS and AGORA |
+| ISM | 38 volumes from published simulations: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II, Dhandha et al. (2024), TIGRESS, STARFORGE, SILCC and FIRE-2 disc patches. Each shows its own licence; STARFORGE and SILCC state none |
+| CGM | 519 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS, AGORA and DREAMS |
 | ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA |
 | IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS |
 
 - Each CGM, ICM and IGM object comes with 120 to 700 precomputed sightlines. ISM volumes have none.
+- The 12 DREAMS halos have their precomputed sightlines and one 256³ gas cube. No cells are hosted for them, so there are no real-cell maps.
 - A new sightline through an ISM volume, a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
 - The hosted cells of a halo or a cluster reach about 400 kpc from its center. In a large cluster that is the central part only. Farther out there are no cells for a sightline or a map.
 - An IGM box has no hosted cells, so it has no map from gas cells. In the web atlas a new sightline through it runs on a 3D grid.

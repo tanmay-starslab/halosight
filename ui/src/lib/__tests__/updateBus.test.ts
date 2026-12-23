@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { requestUpdateCheck, setManualUpdateCheck } from '../updateBus';
+import { onUpdateStatus, publishUpdateStatus, requestUpdateCheck, setManualUpdateCheck } from '../updateBus';
 
 describe('updateBus', () => {
   beforeEach(() => {
@@ -142,5 +142,34 @@ describe('updateBus', () => {
 
     setManualUpdateCheck('not-a-fn' as unknown as (() => void));
     assert.doesNotThrow(() => requestUpdateCheck());
+  });
+
+  it('a queued check opens the popover if any caller asked for it', () => {
+    const got: boolean[] = [];
+    const flush = () => {
+      setManualUpdateCheck((quiet) => void got.push(quiet));
+      setManualUpdateCheck(null);
+    };
+    requestUpdateCheck(true);
+    flush();
+    requestUpdateCheck(true);
+    requestUpdateCheck();
+    requestUpdateCheck(true);
+    flush();
+    assert.deepEqual(got, [true, false]);
+  });
+
+  it('status: replays the current value, skips repeats, isolates a throwing listener, unsubscribes', () => {
+    const seen: string[] = [];
+    const offBad = onUpdateStatus(() => {
+      throw new Error('boom');
+    });
+    const off = onUpdateStatus((s) => void seen.push(s.label));
+    publishUpdateStatus({ label: 'Checking', version: null });
+    publishUpdateStatus({ label: 'Checking', version: null });
+    off();
+    publishUpdateStatus({ label: '', version: null });
+    offBad();
+    assert.deepEqual(seen, ['', 'Checking']);
   });
 });

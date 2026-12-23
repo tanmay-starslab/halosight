@@ -1242,6 +1242,16 @@ function menuOpenElsewhere(anchor) {
   }
   return false;
 }
+function coversClearPopover(tip, anchor, doc) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  for (const pop of Array.from(doc.querySelectorAll("[data-tip-clear]"))) {
+    if (pop.contains(anchor)) continue;
+    const a = tip.getBoundingClientRect();
+    const b = pop.getBoundingClientRect();
+    if (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) return true;
+  }
+  return false;
+}
 function findTooltipAnchor(target) {
   if (!isElementLike(target)) return null;
   if (typeof target.closest !== "function") return null;
@@ -2008,6 +2018,10 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.el.setAttribute("aria-hidden", "false");
     this.el.classList.add("visible");
     this.visible = true;
+    if (coversClearPopover(this.el, anchor, doc)) {
+      this.hide();
+      return;
+    }
     this.linkDescribedBy(anchor);
     this.broadcastHideToChildFrames();
   }
@@ -2087,6 +2101,7 @@ export {
   UnifiedTooltipController,
   anchorPopupOpen,
   applyStandaloneTooltipSettings,
+  coversClearPopover,
   installTooltipManager,
   installUnifiedTooltip,
   menuOpenElsewhere,

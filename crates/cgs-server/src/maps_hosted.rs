@@ -571,7 +571,8 @@ pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) ->
         && !object_id.starts_with("igm-")
         && !object_id.starts_with("ism-")
         && !hosted_raycast::is_icm_cells_live_raw_id(raw_id)
-        && !hosted_raycast::is_ism_the_well_live_raw_id(raw_id);
+        && !hosted_raycast::is_ism_the_well_live_raw_id(raw_id)
+        && !hosted_raycast::is_ism_catalog_raw_id(raw_id);
     if let (true, Some(entry)) = (is_cgm, state.registry.get(cgs_core::atlas::AtlasScale::Cgm)) {
         for repo in &entry.hf_shard_repos {
             let name = repo.rsplit('/').next().unwrap_or(repo);
