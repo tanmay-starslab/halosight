@@ -57,6 +57,35 @@ describe('3D page: rail and drawer markup', () => {
 });
 
 describe('3D page: drawer functions run from source', () => {
+  it('keeps the shortcuts live after a click on a chip: b toggles the ROI probe, Space flips the blink pair', async () => {
+    const handler = `${between('window.addEventListener("keydown", (e) => {\n  if (e.isComposing) return;', '\n}, true);\n')}\n}, true);`;
+    await withDom(({ document, window }) => {
+      document.body.innerHTML = markup;
+      const seen: string[] = [];
+      const rec = (name: string) => () => { seen.push(name); };
+      const run = new Function('window', 'document', 'mode', 'setRoiMode', 'render3dCompareOverlay', 'forwardKeyToParent', `
+        let cmp3dMode = mode, cmp3dBlinkSide = "A", roiDragState = null, roiMode = false, drawerOpen = true, viewer = null;
+        const cmpSwipeHandle = null, sfx = () => {}, setDrawerOpen = () => {}, triggerHandsFree = () => {}; ${handler}`);
+      run(window, document, 'blink', rec('roi'), rec('flip'), rec('forward'));
+      const press = (sel: string, key: string, code: string) => {
+        seen.length = 0;
+        document.querySelector(sel)!.dispatchEvent(new window.KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true }) as unknown as Event);
+        return seen.join();
+      };
+      assert.equal(press('[data-v3d-cmp-mode="blink"]', 'b', 'KeyB'), 'roi');
+      assert.equal(press('[data-v3d-cmp-mode="blink"]', ' ', 'Space'), 'flip');
+      assert.equal(press('#v3d-webgpu-toggle', ' ', 'Space'), '', 'Space still ticks a checkbox');
+      assert.equal(press('[data-v3d-cmp-mode="blink"]', 'ArrowRight', 'ArrowRight'), '', 'arrows still move in the group');
+      assert.equal(press('#v3d-cmp-split', 'b', 'KeyB'), '', 'other inputs keep their keys');
+    });
+  });
+
+  it('draws the marker labels in a font a canvas can read', () => {
+    const src = fn('renderPartTypeOverlay2D');
+    assert.match(src, /ctx\.font = /);
+    assert.doesNotMatch(src, /var\(--/, 'a canvas font ignores CSS variables and falls back to 10px sans-serif');
+  });
+
   it('moves between the tabs by click and by arrow, Home and End keys, one tab stop at a time', async () => {
     await withDom(({ document, window }) => {
       document.body.innerHTML = markup;
