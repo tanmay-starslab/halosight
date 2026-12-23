@@ -602,7 +602,8 @@ async fn cached_bytes_that_changed_on_disk_are_refused() {
     // (host mode at the reload, what happens to the file, the reason reported)
     let flip = |b: &mut Vec<u8>| *b.last_mut().unwrap() ^= 0x5a;
     let cut = |b: &mut Vec<u8>| b.truncate(b.len() * 6 / 10);
-    let cases: [(&str, Mode, &dyn Fn(&mut Vec<u8>), &str); 4] = [
+    type Case<'a> = (&'a str, Mode, &'a dyn Fn(&mut Vec<u8>), &'a str);
+    let cases: [Case; 4] = [
         ("910034", Mode::Xet, &flip, "sha256_mismatch"),
         // offline: the recorded hash alone catches it
         ("910035", Mode::Status(503), &flip, "sha256_mismatch"),
