@@ -4363,10 +4363,10 @@ export class FitsWorkspace {
         : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
-      // a budget-thinned local snapshot is labelled on the map itself
+      // first, so a narrow badge truncates the source and not the subsampling note
       const samplingTag = mapSamplingLabel(resp.provenance);
       const backendProvenance =
-        ionTag || samplingTag ? joinInlineParts([baseBadge, samplingTag, ionTag]) : hostedProv ? baseBadge : undefined;
+        ionTag || samplingTag ? joinInlineParts([samplingTag, baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
