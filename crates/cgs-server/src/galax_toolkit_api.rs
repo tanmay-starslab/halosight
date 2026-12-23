@@ -455,6 +455,11 @@ mod tests {
                 .body(Body::from(payload.to_string()))
                 .unwrap();
             let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
+            // Insisting on upstream is an error when galax is not there, never a quiet preview.
+            if payload.get("engine_mode").is_some() && pref_resp.status() != StatusCode::OK {
+                assert_eq!(pref_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            }
             assert_eq!(pref_resp.status(), StatusCode::OK);
             let pref_bytes = pref_resp.into_body().collect().await.unwrap().to_bytes();
             let pref_val: serde_json::Value = serde_json::from_slice(&pref_bytes).unwrap();

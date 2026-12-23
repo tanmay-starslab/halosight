@@ -25,7 +25,7 @@ import {
   type LabTable,
   type LabValue,
 } from '../lib/labClient';
-import { escapeHtml, formatInlineLatexHtml } from '../utils/mathFormat';
+import { escapeHtml, formatInlineLatexHtml, formatMathHtml } from '../utils/mathFormat';
 import { settingsStore } from '../state/settingsStore';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
@@ -349,7 +349,8 @@ export class LabView {
       this.manifest = manifest;
       this.engine = res?.engine ?? null;
       this.session.options = defaultOptions(manifest);
-      const saved = await labApi.getSession(sidAtLoad).catch(() => null);
+      // A new session exists only in this view until it is saved; asking for it logs a 404.
+      const saved = this.storedSessionId() === sidAtLoad ? await labApi.getSession(sidAtLoad).catch(() => null) : null;
       if (this.destroyed || seq !== this.loadSeq) return;
       if (saved && saved.toolkit === this.toolkit && this.sid === sidAtLoad) this.applySession(saved);
       const recent = await labApi.sessions(this.toolkit).catch(() => []);
@@ -525,6 +526,7 @@ export class LabView {
     const spec = m?.inputs.find((i) => i.id === slot);
     if (!m || !spec) return '';
     const cur = this.session.inputs[slot];
+    const folder = spec.input_kind === 'directory' && !spec.extensions?.length;
     const accept = (Array.isArray(spec.extensions) ? spec.extensions : []).join(',');
     const sel = resolveSelectedObjectForSlot(m, spec, this.selectedObject());
     const safeSlot = escapeHtml(slot);
@@ -536,9 +538,9 @@ export class LabView {
     const previewLines = Array.isArray(cur?.preview) ? cur.preview.filter((l): l is string => typeof l === 'string') : [];
     return `
       <div class="lab-field" data-lab-input="${safeSlot}">
-        <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required ? '' : ' (optional)'}</span>
+        <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required || /\(optional\b/i.test(spec.label) ? '' : ' (optional)'}</span>
         <div class="lab-file">
-          <button type="button" class="lab-btn" data-lab-pick>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${safeSlot}" hidden tabindex="-1" aria-hidden="true" />
+          <button type="button" class="lab-btn" data-lab-pick ${folder ? 'disabled data-tooltip="Reads a folder, not a single file"' : ''}>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${safeSlot}" hidden tabindex="-1" aria-hidden="true" />
           ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${safeSlot}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
           <button type="button" class="lab-btn" data-lab-use-selected="${safeSlot}" data-tooltip="${escapeHtml(sel.reason)}" aria-describedby="${noteId}" ${sel.supported ? '' : 'disabled'}>Use selected object</button>
         </div>
@@ -708,7 +710,13 @@ export class LabView {
       .join('');
     const rows = rowsData
       .filter((r): r is LabValue[] => Array.isArray(r))
-      .map((r) => `<tr>${r.map((v) => `<td>${escapeHtml(formatCell(v))}</td>`).join('')}</tr>`)
+      .map(
+        (r) =>
+          `<tr>${r
+            // Quantity names (first column) and units are written as plain math, "R_200m" or "M_sun/yr".
+            .map((v, i) => (typeof v === 'string' && (i === 0 || /^units?$/i.test(String(cols[i]?.id ?? ''))) ? `<td>${formatMathHtml(v)}</td>` : `<td>${escapeHtml(formatCell(v))}</td>`))
+            .join('')}</tr>`,
+      )
       .join('');
     return `<div class="lab-table-wrap"><table class="lab-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
   }

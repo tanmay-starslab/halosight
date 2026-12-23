@@ -33,6 +33,7 @@ import {
 } from '../lib/sedSpectraRealTools';
 import { setInlineParts } from '../lib/inlineParts';
 import { openPopoutWindow } from '../lib/popoutWindow';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -644,7 +645,7 @@ export class ProspectorToolkitModal {
       const data = (await resp.json()) as ProspectorRunResponse;
       if (reqGen !== this.runRequestGen || !this.openState) return;
       this.result = data;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
       this.updateBridgeBadge();
     } catch (err) {
       if (controller.signal.aborted || reqGen !== this.runRequestGen) return;

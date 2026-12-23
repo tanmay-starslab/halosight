@@ -216,9 +216,12 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
 
     try:
         seed = _parse_int_param(payload, "seed", 42, lo=0, hi=_MAX_SEED, clamp=False)
-        nlive = _parse_int_param(payload, "n_live", 64, lo=32, hi=128, clamp=True)
-        nwalkers = _parse_int_param(payload, "n_walkers", 16, lo=2 * expected_dim + 4, hi=32, clamp=True)
-        nsteps = _parse_int_param(payload, "n_steps", 120, lo=40, hi=250, clamp=True)
+        nlive = _parse_int_param(payload, "n_live", 64, lo=24, hi=160, clamp=True)
+        nwalkers = _parse_int_param(payload, "n_walkers", 16, lo=2 * expected_dim + 4, hi=64, clamp=True)
+        nsteps = _parse_int_param(payload, "n_steps", 120, lo=40, hi=1200, clamp=True)
+        # Same ranges as run_emcee_dynesty_toolkit, so a slider means the same thing in both engines.
+        burn_in_frac = min(0.6, max(0.1, _parse_finite_float(payload.get("burn_in_frac", 1.0 / 3.0), "burn_in_frac")))
+        stretch_a = min(4.0, max(1.2, _parse_finite_float(payload.get("stretch_a", 2.0), "stretch_a")))
     except (TypeError, ValueError, OverflowError) as exc:
         return _err(f"Invalid sampler payload: {exc}")
 
@@ -383,9 +386,13 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
             p0 = centers + 0.1 * scales * rng.standard_normal((nwalkers, expected_dim))
             p0 = np.clip(p0, lo + eps, hi - eps)
 
-            sampler = emcee.EnsembleSampler(nwalkers, expected_dim, log_prob)
+            sampler = emcee.EnsembleSampler(
+                nwalkers, expected_dim, log_prob, moves=emcee.moves.StretchMove(a=stretch_a)
+            )
+            # emcee draws from its own RandomState, so without this the same seed gave another posterior.
+            sampler.random_state = np.random.RandomState(seed).get_state()
             sampler.run_mcmc(p0, nsteps, progress=False)
-        burn = nsteps // 3
+        burn = round(nsteps * burn_in_frac)
         chain = np.asarray(sampler.get_chain(discard=burn, flat=True), dtype=np.float64)
         if chain.ndim != 2 or chain.shape[0] == 0 or chain.shape[1] < expected_dim:
             raise ValueError("emcee returned empty or malformed chain")

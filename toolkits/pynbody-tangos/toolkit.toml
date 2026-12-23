@@ -56,6 +56,7 @@ label = "Target halo ID"
 default = 1
 min = 0
 max = 10000000
+help = "Used for the synthetic halo and for snapshots with a halo catalog. A particle table has no halo numbers."
 
 [[options]]
 id = "log10_m200"

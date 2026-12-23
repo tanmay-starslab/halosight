@@ -404,7 +404,7 @@ pub async fn swift_toolkit_run_handler(
             }
         } else {
             let reason = swift_worker_error_reason(&worker_out);
-            if mode == BackendExecutionMode::Upstream && confined_snapshot.is_some() {
+            if mode == BackendExecutionMode::Upstream {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({

@@ -40,6 +40,7 @@ import {
   type UpstreamPackageProbe,
   type UpstreamRunResponse,
 } from './mcmcSimRealTools';
+import { onEngineRun, ranLabel } from './engineProvenanceLine';
 import { escapeHtml } from '../utils/mathFormat';
 
 export {
@@ -450,6 +451,9 @@ export class Wave3dRealToolsBar {
   private exportJsonBtn!: HTMLButtonElement;
   private exportCsvBtn!: HTMLButtonElement;
 
+  private ranWith: string | null = null;
+  private readonly stopListening: () => void;
+
   constructor(cfg: Wave3dRealToolsConfig) {
     this.cfg = cfg;
     ensureWave3dStylesInjected();
@@ -459,6 +463,17 @@ export class Wave3dRealToolsBar {
     this.buildDom();
     this.bindEvents();
     this.renderState();
+    // The lab's plain Run may use upstream too: the badge says so, and which package.
+    this.stopListening = onEngineRun(cfg.toolkit, (rec) => {
+      this.ranWith = ranLabel(rec);
+      this.engineMode = this.ranWith ? 'upstream' : 'analytical_preview';
+      this.renderState();
+    });
+  }
+
+  private engineLabel(envReady: boolean): string {
+    if (this.engineMode === 'upstream' && this.ranWith) return this.ranWith;
+    return formatEngineProvenanceLabel(this.engineMode, this.cfg.upstreamLabel, this.cfg.envGroup, envReady);
   }
 
   public getUpload(): UploadedDatasetInspection | null {
@@ -475,12 +490,7 @@ export class Wave3dRealToolsBar {
 
   public getProvenance(): Wave3dProvenanceMetadata {
     const envReady = this.envGroupState?.state === 'ready';
-    const label = formatEngineProvenanceLabel(
-      this.engineMode,
-      this.cfg.upstreamLabel,
-      this.cfg.envGroup,
-      envReady,
-    );
+    const label = this.engineLabel(envReady);
     return {
       toolkit: this.cfg.toolkit,
       engine_mode: this.engineMode,
@@ -530,6 +540,7 @@ export class Wave3dRealToolsBar {
 
   public dispose(): void {
     this.disposed = true;
+    this.stopListening();
     this.uploadGeneration += 1;
     this.upstreamGeneration += 1;
     this.abortController?.abort();
@@ -813,6 +824,7 @@ export class Wave3dRealToolsBar {
       if (this.disposed || gen !== this.upstreamGeneration) return;
       this.lastUpstream = res;
       this.engineMode = res.engine_mode;
+      this.ranWith = null;
       this.resultsCollapsed = false;
       this.cfg.onUpstreamResult?.(res);
       this.renderState();
@@ -857,12 +869,7 @@ export class Wave3dRealToolsBar {
 
   private renderState(): void {
     const envReady = this.envGroupState?.state === 'ready';
-    const label = formatEngineProvenanceLabel(
-      this.engineMode,
-      this.cfg.upstreamLabel,
-      this.cfg.envGroup,
-      envReady,
-    );
+    const label = this.engineLabel(envReady);
     this.badgeEl.textContent = label;
     this.badgeEl.className = `hs-rt-badge ${this.engineMode === 'upstream' ? 'is-upstream' : 'is-preview'}`;
 

@@ -743,7 +743,7 @@ export class AthenaToolkitModal {
               </div>
 
               <div class="athena-run-actions">
-                <button type="button" class="btn-primary athena-run-btn" data-cursor="pointer" data-action="run">Run Solver</button>
+                <button type="button" class="btn-primary athena-run-btn" data-cursor="pointer" data-action="run">Run</button>
               </div>
             </section>
           </aside>

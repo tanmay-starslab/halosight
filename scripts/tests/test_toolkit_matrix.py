@@ -27,7 +27,27 @@ def test_default_engine_flag_matches_measurement():
     flagged = set(re.findall(r'^\s*\("([a-z0-9-]+)", "[A-Za-z_0-9]+", true\),', src, re.M))
     meas = json.loads(g.MEAS.read_text())["toolkits"]
     ran = {s for s, r in meas.items() if g.is_upstream(r.get("default"))}
-    assert flagged <= ran, f"policy says default upstream but the measured default was not: {flagged - ran}"
+    # A lab whose model data was not installed on the measuring host says so in the snapshot's `needs`.
+    needs = {r["slug"] for r in json.loads(g.SNAP.read_text())["toolkits"] if r.get("needs")}
+    assert flagged - ran <= needs, f"policy says default upstream but the measured default was not: {flagged - ran - needs}"
+    assert not {s for s in ran if s not in flagged}, "measured default upstream but the policy says otherwise"
+
+
+def test_snapshot_never_promises_upstream_the_measurement_did_not_see():
+    meas = json.loads(g.MEAS.read_text())["toolkits"]
+    for r in json.loads(g.SNAP.read_text())["toolkits"]:
+        if r["default_engine"] == "upstream":
+            assert g.is_upstream(meas[r["slug"]]["default"]), r["slug"]
+        if r.get("needs"):
+            assert r["upstream_on_request"] == "unavailable", r["slug"]
+
+
+def test_a_partial_upstream_run_is_not_counted_as_upstream():
+    part = {"engine_used": "upstream_dsps (0.4.8)", "engine_provenance": {"kind": "preview", "reason": "SED is built-in"}}
+    assert not g.is_upstream(g.measured_engine(part))
+    assert g.measured_note(part) == "SED is built-in"
+    full = {"engine_used": "upstream_halox (2.1.1)", "engine_provenance": {"kind": "upstream", "reason": None, "note": None}}
+    assert g.measured_engine(full) == "upstream_halox (2.1.1)" and g.measured_note(full) == ""
 
 
 def test_docs_do_not_claim_35_ran_upstream():

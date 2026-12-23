@@ -1309,7 +1309,7 @@ export class VoigtfitToolkitModal {
                 <input id="vf-fit-temp" type="checkbox" data-cursor="pointer" checked />
                 <span>Joint thermal + turbulent b decomposition</span>
               </label>
-              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-cursor="pointer" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run VoigtFit</button>
+              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-cursor="pointer" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run</button>
               <button type="button" id="vf-run-upstream" class="vf-tk-btn" data-cursor="pointer" disabled data-tooltip="Run local Python VoigtFit on the same data and compare against the native Rust fit">Compare Upstream VoigtFit</button>
             </section>
             <section class="vf-tk-section">

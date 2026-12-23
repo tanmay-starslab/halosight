@@ -404,6 +404,7 @@ describe('R8 Track 6 — LabView hardening', () => {
             ? new Blob(['png'], { type: 'image/png' })
             : new Blob(['{"columns":"nope"}'], { type: 'application/json' });
 
+        localStorage.setItem('halosight.lab.test-lab.session', 'labs-corrupt-session');
         view = new LabView('test-lab');
         document.body.appendChild(view.el);
         await view.load();

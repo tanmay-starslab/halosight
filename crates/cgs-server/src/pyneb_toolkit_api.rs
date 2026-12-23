@@ -620,6 +620,7 @@ pub async fn pyneb_toolkit_run_handler(
                             }
                         };
                         ext_response.engine_used = "external_pyneb".to_string();
+                        ext_response.upstream_version = probe.status.pyneb_version.clone();
                         let ver = probe.status.pyneb_version.as_deref().unwrap_or("local");
                         ext_response.external_engine_note = Some(format!(
                             "Solved primary intersection via local PyNeb {ver} and recomputed dependent abundances (native Rust delta: dTe = {:+.0} K, dne = {:+.0} cm^-3).",
@@ -1035,14 +1036,16 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
             )
             .await
             .unwrap();
-        assert_eq!(resp_upstream.status(), StatusCode::OK);
+        // PyNeb is there: upstream. It is not: an error that names it, never a native answer.
+        let upstream_status = resp_upstream.status();
         let bytes_upstream = resp_upstream.into_body().collect().await.unwrap().to_bytes();
-        let parsed_upstream: cgs_core::pyneb_toolkit::PynebToolkitResponse =
-            serde_json::from_slice(&bytes_upstream).unwrap();
-        assert!(
-            parsed_upstream.external_engine_note.is_some(),
-            "Upstream mode must either execute local PyNeb or report explicit fallback note"
-        );
+        let up: serde_json::Value = serde_json::from_slice(&bytes_upstream).unwrap();
+        if upstream_status == StatusCode::OK {
+            assert_eq!(up["engine_provenance"]["kind"], "upstream", "{up}");
+        } else {
+            assert_eq!(upstream_status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(up["error"].as_str().unwrap().contains("pyneb"), "{up}");
+        }
 
         // 4. Reset to auto and verify prefer_upstream: true and engine_mode: "upstream" are accepted (never 422)
         let _ = app
@@ -1073,6 +1076,9 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
                 )
                 .await
                 .unwrap();
+            if body.contains("engine_mode") && r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                continue; // upstream insisted on and PyNeb is not installed here
+            }
             assert_eq!(r.status(), StatusCode::OK, "expected 200 for {body}");
             let bytes = r.into_body().collect().await.unwrap().to_bytes();
             let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =

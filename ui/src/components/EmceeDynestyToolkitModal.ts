@@ -586,7 +586,7 @@ export class EmceeDynestyToolkitModal {
           </div>
 
           <div class="control-actions">
-            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run Inference</button>
+            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run</button>
             <button type="button" class="btn-secondary" data-action="reseed" data-cursor="pointer">New Seed</button>
           </div>
         </aside>

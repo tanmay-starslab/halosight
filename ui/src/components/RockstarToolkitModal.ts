@@ -26,6 +26,7 @@ import {
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
 import { openPopoutWindow } from '../lib/popoutWindow';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -1127,7 +1128,7 @@ export class RockstarToolkitModal {
               </div>
             </div>
 
-            <button type="button" class="rockstar-tk-btn primary" data-action="run" data-cursor="pointer">Run 6D ROCKSTAR Finder</button>
+            <button type="button" class="rockstar-tk-btn primary" data-action="run" data-cursor="pointer">Run</button>
           </aside>
 
           <main class="rockstar-tk-main">
@@ -1893,7 +1894,7 @@ export class RockstarToolkitModal {
 
       this.result = data;
       this.params = { ...data.params };
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
       this.upstreamResult = null;
       this.upstreamVersion = null;
       this.renderEngineBadge();

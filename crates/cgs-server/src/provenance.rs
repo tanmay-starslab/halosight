@@ -5,6 +5,7 @@
 //! Labs whose `ENGINE_POLICY` row says default upstream try the real upstream package unless the request says
 //! otherwise; a failed attempt is reported as a preview with the worker's own reason.
 
+use crate::toolkit_guard::{missing_requirement, opt_in_reason, policy_for, EngineChoice};
 use serde_json::{json, Value};
 
 tokio::task_local! {
@@ -21,7 +22,7 @@ pub fn note_upstream_failure(msg: impl Into<String>) {
 /// Add `prefer_upstream: true` to the body of a verified lab unless the caller chose an engine.
 /// Returns `None` when the body is left as is.
 pub fn with_default_upstream(slug: &str, body: &[u8]) -> Option<Vec<u8>> {
-    if !crate::toolkit_guard::policy_for(slug).is_some_and(|p| p.2) {
+    if !policy_for(slug).is_some_and(|p| p.2) {
         return None;
     }
     // An empty body stays empty so the handler still answers it with its 4xx (toolkits_contract_tests).
@@ -34,7 +35,9 @@ pub fn with_default_upstream(slug: &str, body: &[u8]) -> Option<Vec<u8>> {
     if o.contains_key("prefer_upstream") || explicit_mode {
         return None;
     }
-    o.insert("prefer_upstream".into(), json!(true));
+    // rbcodes has its own switch for the same choice.
+    let on = o.get("prefer_python_bridge").and_then(Value::as_bool).unwrap_or(true);
+    o.insert("prefer_upstream".into(), json!(on));
     serde_json::to_vec(&v).ok()
 }
 
@@ -189,11 +192,27 @@ pub struct Extra {
     pub noted: Option<String>,
     /// The lab's managed env group exists and is not installed.
     pub env_missing: bool,
+    /// What the request and the saved backend mode asked for.
+    pub choice: EngineChoice,
+}
+
+/// Second sentence of the provenance line: results an upstream answer still takes from the built-in model.
+fn note(slug: &str, body: &Value) -> Option<&'static str> {
+    match slug {
+        "emcee-dynesty" if str_of(body, "sampler_used") == Some("dynesty") => {
+            Some("Built-in: MCMC values, chains and plots")
+        }
+        "emcee-dynesty" => Some("Built-in: nested sampling, chains and plots"),
+        "eazy-sextractor" => Some("Built-in: photometric redshifts"),
+        "pyneb" => Some("Built-in: abundances and diagnostic curves"),
+        "rbcodes" => Some("Built-in: continuum curve and profiles"),
+        _ => None,
+    }
 }
 
 /// Build the record. `body` is the handler's JSON object, `run_ms` the measured wall time.
 pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
-    let Extra { noted, env_missing } = extra;
+    let Extra { noted, env_missing, choice } = extra;
     let engine_used = str_of(body, "engine_used").unwrap_or("");
     let bridge = body.get("external_bridge");
     let exec_upstream = str_of(body, "execution_mode") == Some("upstream")
@@ -206,7 +225,14 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
     let partial_dsps = slug == "dsps" && str_of(body, "upstream_scope") != Some("sps");
     let partial_galapy =
         slug == "galapy" && str_of(body, "upstream_execution_path") != Some("galapy.Galaxy.GXY");
-    let partial = partial_dsps || partial_galapy;
+    // Without the FSPS tables prospector builds the model and its priors but no SED.
+    let partial_prospector = slug == "prospector"
+        && body
+            .pointer("/upstream_prospector/fsps_sps_executed")
+            .or_else(|| body.get("fsps_sps_executed"))
+            .and_then(Value::as_bool)
+            != Some(true);
+    let partial = partial_dsps || partial_galapy || partial_prospector;
     let upstream = (named_upstream || exec_upstream) && !partial;
     let call = if !engine_used.is_empty() && engine_used != crate::TOOLKIT_ENGINE_USED_BUILTIN {
         engine_used.to_string()
@@ -234,6 +260,7 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
             "kind": "upstream", "toolkit": slug, "package": pkg, "version": ver,
             "call": if call.is_empty() { format!("upstream_{pkg}") } else { call },
             "run_ms": run_ms_safe, "reason": null, "install_group": Value::Null,
+            "note": note(slug, body),
         });
     }
     let group = crate::envs::group_for_toolkit(slug);
@@ -241,7 +268,13 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
         .filter(|_| env_missing)
         .map(|g| format!("managed env '{g}' is not installed"));
     let worker = noted.as_deref().and_then(non_empty_short);
-    let reason = if partial_dsps && named_upstream {
+    let default_upstream = policy_for(slug).is_some_and(|p| p.2);
+    let needs = missing_requirement(slug);
+    let reason = if partial_prospector && named_upstream {
+        Some("prospector built the model and priors only (FSPS data not installed), the SED is the built-in model".to_string())
+    } else if choice == EngineChoice::Preview && default_upstream {
+        Some("the built-in model was selected for this run".to_string())
+    } else if partial_dsps && named_upstream {
         Some("dsps ran only the cosmology and dust curve upstream, the SED is the built-in model".to_string())
     } else if partial_galapy && named_upstream {
         Some("galapy ran only the cosmology and SFH upstream (full GXY SED skipped), the SED is the built-in model".to_string())
@@ -253,6 +286,14 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
             (None, None) => None,
         })
         .or_else(|| str_of(body, "fallback_reason").and_then(non_empty_short))
+        .or_else(|| str_of(body, "upstream_fallback_reason").and_then(non_empty_short))
+        .or_else(|| match (needs, opt_in_reason(slug)) {
+            (Some(n), Some(o)) => Some(format!("{o} and needs {n}")),
+            (Some(n), None) => Some(format!("upstream needs {n}")),
+            (None, Some(o)) if choice == EngineChoice::Preview => Some(o.to_string()),
+            _ => None,
+        })
+        .or_else(|| str_of(body, "external_engine_note").and_then(non_empty_short))
         .or_else(|| {
             body.get("warnings")
                 .and_then(Value::as_array)
@@ -268,8 +309,8 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
         .or_else(|| str_of(body, "provenance_note").and_then(non_empty_short))
     };
     let reason = reason.and_then(|r| non_empty_short(&r)).unwrap_or_else(|| {
-        if crate::toolkit_guard::policy_for(slug).is_some_and(|p| p.2) {
-            "the upstream worker ran but reported no reason".to_string()
+        if default_upstream {
+            "the upstream attempt gave no answer and no reason".to_string()
         } else {
             "this lab's Run uses the built-in model, no upstream call is wired to it".to_string()
         }
@@ -279,7 +320,142 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
         "call": "built-in preview", "run_ms": run_ms_safe,
         "reason": reason,
         "install_group": if env_missing { json!(group) } else { Value::Null },
+        "note": Value::Null,
     })
+}
+
+/// Error of a run that required upstream but was answered by the built-in model (`body` carries the record).
+pub fn unmet_upstream(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let p = v.get("engine_provenance")?;
+    (p["kind"] != "upstream").then(|| {
+        format!(
+            "Upstream was required for {} but did not run: {}. Choose the built-in model to get a preview.",
+            p["toolkit"].as_str().unwrap_or("this lab"),
+            p["reason"].as_str().unwrap_or("no reason given")
+        )
+    })
+}
+
+/// Routes behind the "Run Upstream" buttons, besides `/api/toolkits/<id>/run`.
+pub fn is_action_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/wave3d/upstream-run"
+            | "/api/mcmc-sim/upstream-run"
+            | "/api/upstream-sed/run"
+            | "/api/upstream-dynamics/run"
+            | "/api/upstream-spec/run-step"
+    ) || path.strip_prefix("/api/toolkits/").is_some_and(|p| p.ends_with("/upstream"))
+}
+
+/// Lab a "Run Upstream" button answer belongs to, for the routes other than `/run`.
+pub fn action_slug(path: &str, request: &Value) -> Option<String> {
+    if let Some(slug) = path.strip_prefix("/api/toolkits/").and_then(|p| p.strip_suffix("/upstream")) {
+        return policy_for(slug).map(|p| p.0.to_string());
+    }
+    let key = match path {
+        "/api/wave3d/upstream-run" | "/api/mcmc-sim/upstream-run" => "toolkit",
+        "/api/upstream-sed/run" | "/api/upstream-dynamics/run" => "engine",
+        "/api/upstream-spec/run-step" => {
+            return Some(
+                match str_of(request, "step")? {
+                    "aodm" => "rbcodes",
+                    "voigt_fit" => "voigtfit",
+                    _ => "linetools",
+                }
+                .to_string(),
+            )
+        }
+        _ => return None,
+    };
+    let id = str_of(request, key)?.to_ascii_lowercase();
+    policy_for(&id)
+        .map(|p| p.0)
+        .or_else(|| {
+            crate::toolkit_guard::MODE_ALIASES
+                .iter()
+                .find(|(_, a)| a.contains(&id.as_str()))
+                .map(|(s, _)| *s)
+        })
+        .map(str::to_string)
+}
+
+/// The record for a "Run Upstream" answer. Those routes say `engine_mode: "upstream"` only when the
+/// package ran, and name it in one of several fields.
+pub fn build_action(slug: &str, body: &Value, run_ms: u128) -> Value {
+    let ran = str_of(body, "engine_mode") == Some("upstream")
+        && body.get("ok").and_then(Value::as_bool) != Some(false)
+        && !(slug == "prospector" && body.get("fsps_sps_executed").and_then(Value::as_bool) == Some(false));
+    let run_ms = u64::try_from(run_ms).unwrap_or(u64::MAX);
+    if !ran {
+        let reason = ["fallback_reason", "error", "message"]
+            .iter()
+            .find_map(|k| str_of(body, k))
+            .or_else(|| body.pointer("/warnings/0").and_then(Value::as_str))
+            .and_then(non_empty_short)
+            .or_else(|| missing_requirement(slug).map(|n| format!("upstream needs {n}")))
+            .unwrap_or_else(|| "the upstream attempt gave no answer and no reason".to_string());
+        return json!({
+            "kind": "preview", "toolkit": slug, "package": null, "version": null,
+            "call": "built-in preview", "run_ms": run_ms, "reason": reason,
+            "install_group": null, "note": null,
+        });
+    }
+    // The sampler button runs emcee, dynesty or both; its result has one block per sampler that ran.
+    let samplers: Vec<&str> = ["emcee", "dynesty"]
+        .into_iter()
+        .filter(|s| slug == "emcee-dynesty" && body.pointer(&format!("/result/{s}")).is_some_and(Value::is_object))
+        .collect();
+    let samplers = samplers.join("+");
+    let named = ["package", "engine_package", "engine_used"]
+        .iter()
+        .find_map(|k| str_of(body, k))
+        .or_else(|| body.pointer("/result/engine").and_then(Value::as_str))
+        .or_else(|| str_of(body, "engine"))
+        .or_else(|| Some(samplers.as_str()).filter(|s| !s.is_empty()));
+    let (pkg, ver) = split_engine_used(named.unwrap_or_else(|| default_package(slug)));
+    let installed = |name: &str| {
+        body.get("packages")?.as_array()?.iter().find(|p| {
+            str_of(p, "name").is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }).and_then(|p| str_of(p, "version"))
+    };
+    let parts: Vec<&str> = pkg.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let ver = ver
+        .or_else(|| ["version", "engine_version", "upstream_version"].iter().find_map(|k| str_of(body, k)).map(str::to_string))
+        .or_else(|| match parts.as_slice() {
+            [one] => installed(one).map(str::to_string),
+            many => {
+                let v: Vec<String> = many.iter().filter_map(|p| installed(p).map(|v| format!("{p} {v}"))).collect();
+                (!v.is_empty()).then(|| v.join(", "))
+            }
+        });
+    json!({
+        "kind": "upstream", "toolkit": slug, "package": pkg, "version": ver,
+        "call": format!("upstream_{pkg}"), "run_ms": run_ms, "reason": null,
+        "install_group": null, "note": null,
+    })
+}
+
+/// Splice the record of a "Run Upstream" answer in as the first key of its JSON object.
+pub fn splice_action(body: &[u8], slug: &str, run_ms: u128) -> Option<Vec<u8>> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object()?;
+    splice_fields(body, obj.is_empty(), &format!("\"engine_provenance\":{}", build_action(slug, &v, run_ms)))
+}
+
+fn splice_fields(body: &[u8], empty: bool, fields: &str) -> Option<Vec<u8>> {
+    let open = body.iter().position(|b| !b.is_ascii_whitespace())?;
+    if body.get(open) != Some(&b'{') {
+        return None;
+    }
+    let sep = if empty { "" } else { "," };
+    let mut out = Vec::with_capacity(body.len() + fields.len() + 1);
+    out.extend_from_slice(&body[..=open]);
+    out.extend_from_slice(fields.as_bytes());
+    out.extend_from_slice(sep.as_bytes());
+    out.extend_from_slice(&body[open + 1..]);
+    Some(out)
 }
 
 /// Splice `"engine_provenance":{..}` (and a correct `engine_used` when the handler set none) in as
@@ -297,17 +473,7 @@ pub fn splice(body: &[u8], slug: &str, run_ms: u128, extra: Extra) -> Option<Vec
         };
         fields.push_str(&format!(",\"engine_used\":{}", Value::String(used)));
     }
-    let open = body.iter().position(|b| !b.is_ascii_whitespace())?;
-    if body.get(open) != Some(&b'{') {
-        return None;
-    }
-    let sep = if obj.is_empty() { "" } else { "," };
-    let mut out = Vec::with_capacity(body.len() + fields.len() + 1);
-    out.extend_from_slice(&body[..=open]);
-    out.extend_from_slice(fields.as_bytes());
-    out.extend_from_slice(sep.as_bytes());
-    out.extend_from_slice(&body[open + 1..]);
-    Some(out)
+    splice_fields(body, obj.is_empty(), &fields)
 }
 
 #[cfg(test)]
@@ -315,7 +481,7 @@ mod tests {
     use super::*;
 
     fn ex(noted: Option<String>) -> Extra {
-        Extra { noted, env_missing: false }
+        Extra { noted, env_missing: false, choice: EngineChoice::TryUpstream }
     }
 
     #[test]
@@ -327,6 +493,8 @@ mod tests {
         assert!(with_default_upstream("dsps", br#"{"prefer_upstream":false}"#).is_none());
         assert!(with_default_upstream("dsps", br#"{"engine_mode":"preview"}"#).is_none());
         assert!(with_default_upstream("dsps", br#"{"engine_mode":"auto"}"#).is_some());
+        let off = with_default_upstream("rbcodes", br#"{"prefer_python_bridge":false}"#).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&off).unwrap()["prefer_upstream"], false);
     }
 
     #[test]
@@ -359,6 +527,78 @@ mod tests {
         );
         let rb = build("rebound", &json!({"execution_mode":"upstream","external_bridge":{"rebound_version":"4.4.3"}}), 5, ex(None));
         assert_eq!(rb["kind"], "upstream");
+    }
+
+    #[test]
+    fn a_partial_run_is_a_preview_and_a_required_one_is_an_error() {
+        let body = |fsps: bool| json!({"engine_used":"upstream_prospector (1.4.1)","engine_mode":"upstream",
+            "upstream_prospector":{"fsps_sps_executed":fsps}});
+        let part = build("prospector", &body(false), 5, ex(None));
+        assert_eq!(part["kind"], "preview", "{part}");
+        assert!(part["reason"].as_str().unwrap().contains("FSPS"), "{part}");
+        assert_eq!(build("prospector", &body(true), 5, ex(None))["kind"], "upstream");
+
+        let quiet = splice(br#"{"engine_used":"builtin_rust","upstream_fallback_reason":"kernel does not support ufuncs"}"#,
+            "galfit", 5, ex(None)).unwrap();
+        let e = unmet_upstream(&quiet).expect("built-in answer to a required run");
+        assert!(e.contains("galfit") && e.contains("kernel does not support ufuncs"), "{e}");
+        let ran = splice(br#"{"engine_used":"upstream_statmorph (0.7.3)"}"#, "galfit", 5, ex(None)).unwrap();
+        assert!(unmet_upstream(&ran).is_none());
+    }
+
+    #[test]
+    fn the_reason_says_what_the_run_was_asked_to_do() {
+        let reason = |slug: &str, choice| {
+            let e = Extra { noted: None, env_missing: false, choice };
+            build(slug, &json!({"engine_used":"builtin_rust"}), 5, e)["reason"].as_str().unwrap().to_string()
+        };
+        assert_eq!(reason("radex", EngineChoice::Preview), "the built-in model was selected for this run");
+        assert!(reason("radex", EngineChoice::TryUpstream).contains("no reason"));
+        assert!(reason("pianistpy", EngineChoice::Preview).contains("3 minutes"));
+        assert!(reason("swift", EngineChoice::Preview).contains("uploaded SWIFT HDF5 snapshot"));
+        assert!(reason("thor", EngineChoice::Preview).contains("no upstream call is wired"));
+    }
+
+    #[test]
+    fn upstream_answers_name_the_parts_they_did_not_compute() {
+        let e = build("emcee-dynesty", &json!({"engine_used":"upstream_emcee (3.1.6)","sampler_used":"emcee"}), 5, ex(None));
+        assert_eq!(e["note"], "Built-in: nested sampling, chains and plots");
+        assert!(build("halox", &json!({"engine_used":"upstream_halox (2.1.1)"}), 5, ex(None))["note"].is_null());
+        let p = build("pyneb", &json!({"engine_used":"external_pyneb","upstream_version":"1.1.32"}), 5, ex(None));
+        assert_eq!((p["kind"].as_str(), p["package"].as_str(), p["version"].as_str()), (Some("upstream"), Some("pyneb"), Some("1.1.32")));
+        let r = build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","upstream_version":"3.1.0"}), 5, ex(None));
+        assert_eq!((r["package"].as_str(), r["version"].as_str()), (Some("rbcodes"), Some("3.1.0")));
+    }
+
+    #[test]
+    fn run_upstream_buttons_get_a_record_from_each_route_shape() {
+        let slug = |p: &str, r: Value| action_slug(p, &r);
+        assert_eq!(slug("/api/wave3d/upstream-run", json!({"toolkit":"pynbody"})).as_deref(), Some("pynbody-tangos"));
+        assert_eq!(slug("/api/mcmc-sim/upstream-run", json!({"toolkit":"galfit"})).as_deref(), Some("galfit"));
+        assert_eq!(slug("/api/upstream-dynamics/run", json!({"engine":"halox"})).as_deref(), Some("halox"));
+        assert_eq!(slug("/api/upstream-spec/run-step", json!({"step":"aodm"})).as_deref(), Some("rbcodes"));
+        assert_eq!(slug("/api/toolkits/colossus/upstream", json!({})).as_deref(), Some("colossus"));
+        assert!(slug("/api/toolkits/nope/upstream", json!({})).is_none());
+        assert!(is_action_path("/api/upstream-sed/run") && !is_action_path("/api/upstream-sed/status"));
+
+        let pv = |s: &str, b: Value| {
+            let r = build_action(s, &b, 9);
+            (r["kind"].as_str().unwrap().to_string(), r["package"].as_str().unwrap_or("").to_string(), r["version"].as_str().unwrap_or("").to_string())
+        };
+        let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let pk = json!([{"installed":true,"name":"yt","version":"4.4.4"},{"installed":true,"name":"trident","version":"1.4.2"}]);
+        assert_eq!(pv("trident-yt", json!({"engine_mode":"upstream","packages":pk,"result":{"engine":"yt+trident"}})), t("upstream", "yt+trident", "yt 4.4.4, trident 1.4.2"));
+        let sk = json!([{"name":"emcee","version":"3.1.6"},{"name":"dynesty","version":"3.2.0"}]);
+        assert_eq!(pv("emcee-dynesty", json!({"engine_mode":"upstream","packages":sk,"result":{"emcee":{},"dynesty":{}}})), t("upstream", "emcee+dynesty", "emcee 3.1.6, dynesty 3.2.0"));
+        assert_eq!(pv("emcee-dynesty", json!({"engine_mode":"upstream","packages":sk,"result":{"emcee":{},"dynesty":null}})), t("upstream", "emcee", "3.1.6"));
+        assert_eq!(pv("colossus", json!({"engine_mode":"upstream","ok":true,"package":"colossus","version":"1.4.0"})), t("upstream", "colossus", "1.4.0"));
+        assert_eq!(pv("rbcodes", json!({"engine_mode":"upstream","engine_package":"rbcodes","engine_version":"3.1.0"})), t("upstream", "rbcodes", "3.1.0"));
+        assert_eq!(pv("halox", json!({"engine_mode":"upstream","engine_used":"halox","upstream_version":"2.1.1"})), t("upstream", "halox", "2.1.1"));
+        assert_eq!(pv("vpfit", json!({"engine_mode":"builtin_preview","engine_package":"VoigtFit"})).0, "preview");
+        let sed = build_action("dsps", &json!({"engine_mode":"analytical_preview","fallback_reason":"no SSP template HDF5 file"}), 9);
+        assert_eq!((sed["kind"].as_str(), sed["reason"].as_str()), (Some("preview"), Some("no SSP template HDF5 file")));
+        let out = splice_action(br#"{"engine_mode":"upstream","x":0.10}"#, "galfit", 9).unwrap();
+        assert!(String::from_utf8(out).unwrap().starts_with(r#"{"engine_provenance":{"#));
     }
 
     #[test]
@@ -463,6 +703,7 @@ mod tests {
             &json!({"engine_used": "builtin_rust"}),
             1,
             Extra {
+                choice: EngineChoice::TryUpstream,
                 noted: Some("/home/alice/venv/bin/python".into()),
                 env_missing: true,
             },
@@ -492,7 +733,7 @@ mod tests {
         );
         assert_eq!(
             all_blank["reason"],
-            "the upstream worker ran but reported no reason"
+            "the upstream attempt gave no answer and no reason"
         );
     }
 

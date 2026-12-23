@@ -3541,6 +3541,10 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
 /// computes in `cgs-core` (docs/TOOLKIT_UPSTREAM_MATRIX.md).
 pub const TOOLKIT_ENGINE_USED_BUILTIN: &str = "builtin_rust";
 
+/// Request (and "Run Upstream" response) size buffered by `toolkit_engine_used_middleware`: above
+/// every route's own limit, so each route still answers an oversized body itself.
+const MAX_TOOLKIT_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum response body size buffered by `toolkit_engine_used_middleware` (16 MiB).
 pub const MAX_TOOLKIT_ENGINE_USED_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -3615,39 +3619,52 @@ async fn toolkit_engine_used_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let slug = (req.method() == axum::http::Method::POST)
+    let post = req.method() == axum::http::Method::POST;
+    let path = req.uri().path().to_string();
+    let run_slug = post
         .then(|| {
-            req.uri()
-                .path()
-                .strip_prefix("/api/")
+            path.strip_prefix("/api/")
                 .and_then(|rest| rest.strip_prefix("toolkits/"))
                 .and_then(|rest| rest.strip_suffix("/run"))
                 .filter(|slug| !slug.is_empty() && !slug.contains('/'))
                 .map(str::to_string)
         })
         .flatten();
-    let Some(slug) = slug else {
+    if run_slug.is_none() && !(post && provenance::is_action_path(&path)) {
         return next.run(req).await;
-    };
-    let mut req = req;
-    if toolkit_guard::policy_for(&slug).is_some_and(|p| p.2) {
-        let (parts, body) = req.into_parts();
-        let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(_) => {
-                return axum::response::IntoResponse::into_response((
-                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                    axum::Json(serde_json::json!({ "error": "Request body too large" })),
-                ))
-            }
-        };
-        let bytes = provenance::with_default_upstream(&slug, &bytes)
-            .map(axum::body::Bytes::from)
-            .unwrap_or(bytes);
-        let mut parts = parts;
-        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-        req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     }
+    let (mut parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_TOOLKIT_REQUEST_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(serde_json::json!({ "error": "Request body too large" })),
+            ))
+        }
+    };
+    let Some(slug) = run_slug else {
+        let request = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        let slug = provenance::action_slug(&path, &request);
+        let started = std::time::Instant::now();
+        let resp = next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await;
+        let Some(slug) = slug else { return resp };
+        let ms = started.elapsed().as_millis();
+        return splice_json_response(resp, MAX_TOOLKIT_REQUEST_BYTES, |b| provenance::splice_action(b, &slug, ms)).await;
+    };
+    let bytes = match provenance::with_default_upstream(&slug, &bytes) {
+        Some(b) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            axum::body::Bytes::from(b)
+        }
+        None => bytes,
+    };
+    let choice = toolkit_guard::choose_engine_for(
+        &slug,
+        toolkit_guard::backend_mode(&state, &slug),
+        &serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    );
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     let started = std::time::Instant::now();
     let (resp, noted) = provenance::UPSTREAM_REASON
         .scope(std::cell::RefCell::new(None), async {
@@ -3662,20 +3679,18 @@ async fn toolkit_engine_used_middleware(
         resp,
         &slug,
         ms,
-        provenance::Extra { noted, env_missing },
+        provenance::Extra { noted, env_missing, choice },
         MAX_TOOLKIT_ENGINE_USED_BODY_BYTES,
     )
     .await;
     apply_toolkit_engine_used_with_limit(resp, MAX_TOOLKIT_ENGINE_USED_BODY_BYTES).await
 }
 
-/// Splice the provenance record into a 2xx JSON object response (bounded read, like the splice above).
-async fn apply_provenance_with_limit(
+/// Rewrite the bytes of a 2xx JSON response (bounded read); `None` from `edit` leaves it as it was.
+async fn splice_json_response(
     resp: axum::response::Response,
-    slug: &str,
-    run_ms: u128,
-    extra: provenance::Extra,
     max_bytes: usize,
+    edit: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> axum::response::Response {
     let is_json = resp.status().is_success()
         && resp
@@ -3693,12 +3708,40 @@ async fn apply_provenance_with_limit(
             axum::Json(serde_json::json!({ "error": "Toolkit response too large" })),
         ));
     };
-    match provenance::splice(&bytes, slug, run_ms, extra) {
+    match edit(&bytes) {
         Some(b) => {
             parts.headers.remove(axum::http::header::CONTENT_LENGTH);
             axum::response::Response::from_parts(parts, axum::body::Body::from(b))
         }
         None => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
+/// Splice the provenance record into a 2xx JSON object response of `/run`.
+async fn apply_provenance_with_limit(
+    resp: axum::response::Response,
+    slug: &str,
+    run_ms: u128,
+    extra: provenance::Extra,
+    max_bytes: usize,
+) -> axum::response::Response {
+    let mut unmet = None;
+    let out = splice_json_response(resp, max_bytes, |b| {
+        let strict = extra.choice == toolkit_guard::EngineChoice::RequireUpstream;
+        let spliced = provenance::splice(b, slug, run_ms, extra)?;
+        if strict {
+            unmet = provenance::unmet_upstream(&spliced);
+        }
+        Some(spliced)
+    })
+    .await;
+    // Upstream was required and the built-in model answered: an error, never a quiet preview.
+    match unmet {
+        Some(error) => axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": error })),
+        )),
+        None => out,
     }
 }
 

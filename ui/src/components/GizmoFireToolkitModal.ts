@@ -803,7 +803,7 @@ export class GizmoFireToolkitModal {
           <div class="gizmo-fire-header-actions">
             <span class="gizmo-fire-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical FIRE-2 feedback preview; switches to Real Upstream when gizmo_analysis executes">Analytical Preview</span>
             <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
-            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-cursor="pointer" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
+            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-cursor="pointer" data-action="run" aria-label="Run GIZMO FIRE-2 model">Run</button>
             <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
           </div>
         </header>

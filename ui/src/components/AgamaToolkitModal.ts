@@ -1026,7 +1026,7 @@ export class AgamaToolkitModal {
               </div>
               <div data-slot="upload-status" style="font-size:11px;color:var(--text-secondary, #cbd5e1);white-space:normal;">No user dataset loaded</div>
             </div>
-            <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-cursor="pointer" data-action="run">Solve Self-Consistent Model</button>
+            <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-cursor="pointer" data-action="run">Run</button>
             <div class="hs-agama-error" data-slot="error" hidden role="alert" aria-live="assertive"></div>
           </aside>
           <section class="hs-agama-main">

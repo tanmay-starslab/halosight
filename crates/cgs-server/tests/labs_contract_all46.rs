@@ -1058,7 +1058,7 @@ entry = "adapter.py:run"
                 "inputs": { "lines": "example" },
                 "options": { "balmer_ratio": 99.0 }
             }),
-            "outside",
+            "it must be between",
         ),
         (
             "missing required input",

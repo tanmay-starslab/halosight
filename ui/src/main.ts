@@ -6823,15 +6823,26 @@ function bootstrap(): () => void {
   // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
   let routedPopoutToolkit = false;
+  // A popped-out lab window opens the lab itself; the companion page stays behind it.
+  const bootToolkitPopout = (toolkitId: string): void => {
+    activateToolkitPopout(toolkitId, { updateUrl: false });
+    void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
+      const spec = getToolkitById(toolkitId);
+      if (!spec) return;
+      document.title = `${spec.name}, HaloSight`;
+      const preset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+      if (spec.deepLinkLabId) openLabByDeepLinkId(spec.deepLinkLabId, preset);
+    });
+  };
   if (initialToolkit) {
-    activateToolkitPopout(initialToolkit, { updateUrl: false });
+    bootToolkitPopout(initialToolkit);
   } else if (initialPopoutMode) {
     const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
     if (initialPopoutWindow) {
       const route = resolvePopoutWindowRoute(initialPopoutWindow);
       if (route.kind === 'toolkit') {
         routedPopoutToolkit = true;
-        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+        bootToolkitPopout(route.toolkitId);
       } else if (route.kind === 'docs') {
         requestAnimationFrame(() => openDocsPortal());
       } else if (route.kind === 'terminal') {

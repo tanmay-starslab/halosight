@@ -12,11 +12,13 @@ import inspect
 def compute(inputs, opt, log=print, _plot_data=None):
     """Run bagpipes.fit (with observations) or bagpipes.model_galaxy (forward SPS)."""
     import contextlib
+    import functools
     import importlib.metadata as meta
     import io
     import math
     import os
     from pathlib import Path
+    import sys
     import tempfile
     import numpy as np
 
@@ -295,6 +297,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
         )
 
     np.random.seed(seed)
+    # bagpipes builds its Nautilus sampler without a seed, so the same job gave another posterior each time.
+    bp_fit = sys.modules.get("bagpipes.fitting.fit")
+    if getattr(bp_fit, "Sampler", None) is not None:
+        bp_fit.Sampler = functools.partial(bp_fit.Sampler, seed=seed)
     c_ang_s = 2.99792458e18
 
     def _build_dust(av_val):

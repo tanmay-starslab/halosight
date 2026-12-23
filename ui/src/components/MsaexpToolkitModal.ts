@@ -940,7 +940,7 @@ export class MsaexpToolkitModal {
                 </div>
                 <input id="msaexp-vel" type="range" min="20" max="350" step="5" value="85" data-cursor="pointer" data-field="velocity_disp_kms" />
               </div>
-              <button type="button" class="msaexp-btn msaexp-btn-primary" data-cursor="pointer" style="width:100%" data-action="run" data-tooltip="Extract 1D spectrum and fit redshift posterior">Run NIRSpec Fit</button>
+              <button type="button" class="msaexp-btn msaexp-btn-primary" data-cursor="pointer" style="width:100%" data-action="run" data-tooltip="Extract 1D spectrum and fit redshift posterior">Run</button>
               <div class="msaexp-status-msg" data-slot="status-msg" role="status" aria-live="polite"></div>
             </section>
             <section class="msaexp-card">

@@ -30,6 +30,7 @@ import {
   type SedPhotometryInputPoint,
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type BagpipesTabId = 'joint' | 'sfh' | 'script' | 'lab';
 export type BagpipesPresetId =
   | 'quiescent_z1'
@@ -1307,7 +1308,7 @@ export class BagpipesToolkitModal {
       const res = (await resp.json()) as BagpipesRunResult;
       if (seq !== this.reqSeq || !this.openFlag || controller.signal.aborted) return;
       this.data = res;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(res);
       this.renderEngineBadge();
       const clamped = res.clamped ?? [];
       this.statusEl.textContent = clamped.length ? `${res.summary.quenching_state}, inputs clamped` : res.summary.quenching_state;

@@ -1436,8 +1436,9 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
         try:
             from astropy.convolution import Gaussian2DKernel  # type: ignore
 
-            psf_kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
-            psf_kernel.normalize()
+            kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
+            kernel.normalize()
+            psf_kernel = np.asarray(kernel.array)  # statmorph does arithmetic on it; the kernel object cannot
         except Exception:
             psf_kernel = None
 

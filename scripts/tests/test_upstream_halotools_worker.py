@@ -190,6 +190,10 @@ def test_run_halotools_halomod_passes_cosmology_hmf_and_emits_curves(
     assert res["version"] == "2.2.3"
     assert len(captured) == 1
     kw = captured[0]
+    # The output k grid is 1e-3 to 30 h/Mpc. halomod's default starts at 1e-2, which left P(k) flat below it.
+    assert 10.0 ** kw["hm_logk_min"] <= res["power_spectrum"][0]["k_h_mpc"] * (1 + 1e-9)
+    assert 10.0 ** kw["hm_logk_max"] >= res["power_spectrum"][-1]["k_h_mpc"] * (1 - 1e-9)
+    assert kw["tracer_concentration_params"] == {"norm": 1.4}
     assert kw["hmf_model"] == expected_hmf
     assert kw["bias_model"] == expected_bias
     assert abs(kw["sigma_8"] - 0.825) < 1e-12
@@ -295,3 +299,14 @@ def test_run_halotools_missing_package_fails_honestly() -> None:
     assert payload["ok"] is False
     assert payload["engine_mode"] == "analytical_preview"
     assert "halotools" in payload["error"].lower()
+
+
+def test_real_halomod_large_scale_power_is_bias_squared_times_linear() -> None:
+    """On large scales P_gg = b^2 P_lin. It read 34100 instead of 5900 at k = 0.001 before hm_logk_min was set."""
+    pytest.importorskip("halomod")
+    res = _load_worker().run_halotools({"preset": "sdss_mr21"})
+    assert res["ok"] is True, res
+    b2 = res["summary"]["b_gal"] ** 2
+    for p in res["power_spectrum"]:
+        if p["k_h_mpc"] < 0.01:
+            assert abs(p["p_gg"] / (b2 * p["p_lin"]) - 1.0) < 0.05, p

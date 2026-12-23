@@ -938,7 +938,7 @@ export class GalfitToolkitModal {
               <option value="log">log</option>
               <option value="linear">linear</option>
             </select>
-            <button type="button" class="gf-btn gf-btn-primary" data-gf-run data-cursor="pointer">Fit 2D</button>
+            <button type="button" class="gf-btn gf-btn-primary" data-gf-run data-cursor="pointer">Run</button>
             <button type="button" class="gf-btn" data-gf-popout data-cursor="pointer" data-tooltip="Open full-window pop-out">Pop-out</button>
             <button type="button" class="gf-btn" data-gf-close data-cursor="pointer" aria-label="Close">Close</button>
           </div>

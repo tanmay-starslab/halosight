@@ -835,7 +835,7 @@ def solve(ctx, inputs, options):
         {"id": "t_ex_k", "label": "$T_{\\rm ex}$", "unit": "K"},
         {"id": "tau", "label": "$\\tau_{\\nu_0}$"},
         {"id": "t_r_k", "label": "$T_R$", "unit": "K"},
-        {"id": "integrated_intensity_k_kms", "label": "$\\int T_R dv$", "unit": "K km/s"},
+        {"id": "integrated_intensity_k_kms", "label": "Integrated T_R", "unit": "K km/s"},
         {"id": "surface_flux_cgs", "label": "Surface Flux", "unit": "erg/s/cm^2"},
     ]
     rel = ctx.write_json(

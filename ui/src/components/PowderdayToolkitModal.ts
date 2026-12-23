@@ -905,7 +905,7 @@ export class PowderdayToolkitModal {
               <input type="checkbox" data-cursor="pointer" data-pd-pah checked />
               <span>Include Draine &amp; Li PAH Bands</span>
             </label>
-            <button type="button" class="pd-btn pd-btn-primary" data-cursor="pointer" data-pd-run data-tooltip="Re-run 3D dust radiative transfer and Firefly inversion">Run Powderday / Firefly</button>
+            <button type="button" class="pd-btn pd-btn-primary" data-cursor="pointer" data-pd-run data-tooltip="Re-run 3D dust radiative transfer and Firefly inversion">Run</button>
             <div class="pd-field">
               <div class="pd-field-row"><label for="pd-upload-input">User SED / Snapshot (CSV / FITS / JSON / HDF5)</label></div>
               <input id="pd-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-pd-file style="display:none;" />

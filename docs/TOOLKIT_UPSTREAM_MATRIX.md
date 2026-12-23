@@ -19,6 +19,12 @@ through `/api/labs`. Still preview in every measured run: prospector (`SpecModel
 (cloudy, vpfit, xspec, skirt, mesa, rascas, thor, athena) and the dataset labs (ramses, arepo-sublink, gizmo-fire, swift,
 enzo-grackle, grizli). `dsps` reports upstream only when the SED itself ran upstream.
 
+Since 2026-12-23 the default Run also uses the package for `colossus`, `emcee-dynesty`, `halotools`, `pyigm`, `pyneb` and
+`rbcodes` (Legendre continua; other bases stay built in). `pianistpy` (about 3 minutes), `prospector` and `galapy` run
+upstream only when asked. The snapshot labs, `mesa`, `dsps`, `prospector` and `galapy` list in `needs`
+(`GET /api/toolkit-engines`) the file or model data a Run is missing, and their status says `builtin_rust` until it is there.
+A Run that requires upstream (`engine_mode="upstream"` or that backend mode) and cannot use it answers 503, never a preview.
+
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.

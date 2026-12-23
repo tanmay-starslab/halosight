@@ -1016,7 +1016,7 @@ export class GalpyToolkitModal {
               </div>
             </div>
 
-            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Integrate Orbit &amp; Actions</button>
+            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Run</button>
           </aside>
 
           <section class="galpy-tk-main" aria-label="Orbit integration diagnostics and visualizations">

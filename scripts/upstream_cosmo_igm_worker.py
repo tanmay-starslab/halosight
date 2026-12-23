@@ -905,6 +905,9 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
             "hmf_model": hmf_name,
             "bias_model": bias_name,
             "hod_model": "Zheng05",
+            # halomod's own k range starts at 0.01; interpolating below it repeated the k = 0.01 value.
+            "hm_logk_min": -3.0,
+            "hm_logk_max": 1.5,
             "hod_params": {
                 "M_min": log_m_min,
                 "sig_logm": sigma_log_m,
@@ -916,6 +919,10 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
         }
         if cosmo is not None:
             hm_kwargs["cosmo_model"] = cosmo
+        if abs(sat_conc_ratio - 1.0) > 1.0e-4:
+            hm_kwargs["tracer_profile_model"] = "NFW"
+            hm_kwargs["tracer_concentration_model"] = "Duffy08"
+            hm_kwargs["tracer_concentration_params"] = {"norm": sat_conc_ratio}
 
         model = TracerHaloModel(**hm_kwargs)
 

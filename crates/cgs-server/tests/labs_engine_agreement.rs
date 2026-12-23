@@ -53,16 +53,10 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
-/// "upstream" when the answer says the real package ran, else "builtin_rust".
+/// "upstream" when the provenance record says the real package produced the result, else "builtin_rust".
+/// `engine_used` is not enough: dsps names itself there after running only its cosmology.
 fn ran(answer: &Value) -> &'static str {
-    let used = answer["engine_used"].as_str().unwrap_or("").to_ascii_lowercase();
-    // camb-class and a few others say so in `engine_mode` / `execution_mode` and leave `engine_used` generic.
-    let says_upstream = ["engine_mode", "execution_mode"].iter().any(|k| answer[*k].as_str().is_some_and(|m| m.eq_ignore_ascii_case("upstream")));
-    if used.starts_with("upstream") || used.starts_with("external_") || used.starts_with("python_") || says_upstream {
-        "upstream"
-    } else {
-        "builtin_rust"
-    }
+    if answer["engine_provenance"]["kind"] == "upstream" { "upstream" } else { "builtin_rust" }
 }
 
 async fn set_mode(app: &Router, slug: &str, mode: &str) {
@@ -90,23 +84,11 @@ async fn predicted(app: &Router, slug: &str, request: &Value) -> String {
     row["default_engine"].as_str().unwrap().to_string()
 }
 
-/// Toolkits that answer an upstream-only Run with "upload your snapshot" before any engine is chosen.
-const NEEDS_UPLOAD_IN_UPSTREAM_MODE: &[&str] = &["arepo-sublink"];
-
 /// `None` when the answer agrees with the prediction, else why not. One rule:
 /// - predicted `upstream` or `builtin_rust`: a 200 whose engine is exactly that;
-/// - predicted `unavailable` (upstream insisted on, package missing): anything but an upstream answer
-///   (an error or a labelled preview);
-/// - an error is otherwise a disagreement, except `NEEDS_UPLOAD_IN_UPSTREAM_MODE` asking for its file.
+/// - predicted `unavailable` (upstream insisted on and not usable): an error, never a quiet preview.
 fn disagreement(slug: &str, label: &str, predicted: &str, status: StatusCode, answer: &Value) -> Option<String> {
-    let ok = if status == StatusCode::OK {
-        if predicted == "unavailable" { ran(answer) != "upstream" } else { ran(answer) == predicted }
-    } else {
-        predicted == "unavailable"
-            || (label.starts_with("upstream")
-                && NEEDS_UPLOAD_IN_UPSTREAM_MODE.contains(&slug)
-                && answer["error"].as_str().is_some_and(|e| e.contains("pload")))
-    };
+    let ok = if predicted == "unavailable" { !status.is_success() } else { status == StatusCode::OK && ran(answer) == predicted };
     (!ok).then(|| format!("{slug} [{label}]: status predicts {predicted}, Run answered {status} engine_used={} error={}", answer["engine_used"], answer["error"]))
 }
 
@@ -129,9 +111,14 @@ async fn every_toolkit_and_mode_agree_without_upstream_envs() {
             set_mode(&app, slug, mode).await;
         }
         for slug in &runnable {
-            let p = predicted(&app, slug, &json!({})).await;
-            let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;
-            findings.extend(disagreement(slug, mode, &p, st, &v));
+            for body in [json!({}), json!({"prefer_upstream": true}), json!({"engine_mode": "upstream"})] {
+                // grizli and mesa answer 422 or 400 to a field their request type does not know.
+                let p = predicted(&app, slug, &body).await;
+                let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(body.clone())).await;
+                if st != StatusCode::UNPROCESSABLE_ENTITY {
+                    findings.extend(disagreement(slug, &format!("{mode} {body}"), &p, st, &v));
+                }
+            }
         }
     }
     assert!(findings.is_empty(), "{} disagreements:\n{}", findings.len(), findings.join("\n"));
@@ -256,6 +243,58 @@ async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(ran(&v), "upstream");
     assert!(v["fallback_reason"].is_null() && v.get("retryable").is_none(), "{v}");
+}
+
+/// Labs whose upstream package only reads a file: with the package importable and no file, status must
+/// not promise upstream, and a Run that insists on it gets an error naming the file. swift answered 200
+/// with its analytic preview here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stub_env_snapshot_labs_never_promise_upstream_without_a_file() {
+    if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let tmp = scratch("stub-files");
+    let (fixture, mode_file) = (tmp.join("fixture.json"), tmp.join("worker_mode"));
+    std::fs::write(&fixture, r#"{"engine_mode":"analytical_preview","upstream_available":true,"warnings":["Upload a snapshot"],"result":null}"#).unwrap();
+    std::fs::write(&mode_file, "ok").unwrap();
+    let root = tmp.join("envs_root");
+    write_shim(&root, "cgm", r#"{"swiftsimio":"12.4.0","gizmo_analysis":"1.1","osyris":"3.2.1","illustris_python":"1.1.1"}"#, &fixture, &mode_file);
+    let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
+    let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs));
+    for slug in ["swift", "gizmo-fire", "ramses", "arepo-sublink"] {
+        let uri = format!("/api/toolkits/{slug}/run");
+        let row = call(&app, Method::GET, &format!("/api/toolkit-engines?slug={slug}"), None).await.1["toolkits"][0].clone();
+        assert_eq!((&row["upstream_importable"], &row["upstream_on_request"]), (&json!(true), &json!("unavailable")), "{row}");
+        assert!(row["needs"].as_str().unwrap().contains("uploaded"), "{row}");
+        assert_eq!(predicted(&app, slug, &json!({"prefer_upstream": true})).await, "builtin_rust", "{slug}");
+        let (st, v) = call(&app, Method::POST, &uri, Some(json!({"prefer_upstream": true}))).await;
+        assert_eq!((st, ran(&v)), (StatusCode::OK, "builtin_rust"), "{slug}: {v}");
+        for (mode, body) in [("auto", json!({"engine_mode": "upstream"})), ("upstream", json!({}))] {
+            set_mode(&app, slug, mode).await;
+            assert_eq!(predicted(&app, slug, &body).await, "unavailable", "{slug} {mode}");
+            let (st, v) = call(&app, Method::POST, &uri, Some(body.clone())).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{slug} {mode} {body}: {v}");
+            assert!(!v["error"].as_str().unwrap_or("").is_empty(), "{v}");
+        }
+    }
+}
+
+/// Numbers these three toolkits clamp without echoing them were accepted with 200 at any value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unechoed_out_of_range_numbers_are_400_with_the_field_name() {
+    let tmp = scratch("unechoed");
+    let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()));
+    for (slug, bad, good, field) in [
+        ("eazy-sextractor", json!({"eazy": {"z_min": -1e30}}), json!({"eazy": {"z_min": 0.1}}), "z_min"),
+        ("emcee-dynesty", json!({"burn_in_frac": -1e30}), json!({"burn_in_frac": 0.4}), "burn_in_frac"),
+        ("pynbody-tangos", json!({"align_radius_kpc": -1e30}), json!({"align_radius_kpc": 5.0}), "align_radius_kpc"),
+    ] {
+        let uri = format!("/api/toolkits/{slug}/run");
+        let (st, v) = call(&app, Method::POST, &uri, Some(bad)).await;
+        assert_eq!((st, &v["field"]), (StatusCode::BAD_REQUEST, &json!(field)), "{slug}: {v}");
+        let (st, v) = call(&app, Method::POST, &uri, Some(good)).await;
+        assert_eq!(st, StatusCode::OK, "{slug}: {v}");
+    }
 }
 
 /// A host or env with yt but no trident: trident-yt runs upstream with yt alone, so status must say so.

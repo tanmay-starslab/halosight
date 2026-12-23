@@ -1100,7 +1100,7 @@ export class TridentYtToolkitModal {
           </div>
           <div class="tyt-header-actions">
             <span class="tyt-engine-badge" data-role="engine-badge"${this.activeTab === 'lab' ? ' hidden' : ''}>Analytical Preview</span>
-            <button type="button" class="tyt-btn tyt-btn-primary" data-act="run" data-cursor="pointer">Run Preview</button>
+            <button type="button" class="tyt-btn tyt-btn-primary" data-act="run" data-cursor="pointer">Run</button>
             ${
               this.popoutMode
                 ? ''

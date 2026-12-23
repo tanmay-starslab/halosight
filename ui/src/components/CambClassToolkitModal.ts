@@ -311,8 +311,8 @@ function ensureStyles(): void {
 }
 .camb-modal-backdrop.is-popout .camb-modal-panel {
   width: 100vw;
-  height: calc(var(--vh, 1vh) * 100);
-  max-height: calc(var(--vh, 1vh) * 100);
+  height: var(--vh, 100vh);
+  max-height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
   box-shadow: none;

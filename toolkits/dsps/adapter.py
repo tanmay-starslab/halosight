@@ -587,8 +587,8 @@ def synthesize(ctx, inputs, options):
 
     att_cols = [
         {"id": "wave_um", "label": "Wavelength", "unit": "um"},
-        {"id": "k_lambda", "label": "k(lambda)"},
-        {"id": "atten_mag", "label": "A(lambda)", "unit": "mag"},
+        {"id": "k_lambda", "label": "$k(\\lambda)$"},
+        {"id": "atten_mag", "label": "$A(\\lambda)$", "unit": "mag"},
         {"id": "transmission", "label": "Transmission"},
     ]
     rel = ctx.write_json(

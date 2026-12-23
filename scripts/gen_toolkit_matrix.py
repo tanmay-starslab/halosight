@@ -169,7 +169,25 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def is_upstream(engine_used: str | None) -> bool:
-    return isinstance(engine_used, str) and engine_used.lower().startswith(("upstream", "external_"))
+    return isinstance(engine_used, str) and engine_used.lower().startswith(("upstream", "external_", "python_"))
+
+
+def measured_engine(answer: dict) -> str:
+    """`engine_used`, unless the server's provenance record says the result is not the upstream package's.
+
+    dsps, galapy and prospector name themselves in `engine_used` after running only part of the package."""
+    used = str(answer.get("engine_used"))
+    prov = answer.get("engine_provenance")
+    if is_upstream(used) and isinstance(prov, dict) and prov.get("kind") != "upstream":
+        return f"built-in result, {used} ran in part"
+    return used
+
+
+def measured_note(answer: dict) -> str:
+    """The server's own reason or scope note for the default Run."""
+    prov = answer.get("engine_provenance")
+    text = (prov.get("reason") or prov.get("note") or "") if isinstance(prov, dict) else ""
+    return str(text).replace("|", "/")
 
 
 def render(snap: dict, meas: dict) -> str:
@@ -220,7 +238,8 @@ def render(snap: dict, meas: dict) -> str:
         f"| Stayed on the built-in engine in both modes | {len(rows) - len(either)} |",
         "",
         "Default is what Run does with an empty body. Requested is a body with `prefer_upstream` true. "
-        "Engine columns come from the response `engine_used`. "
+        "Engine columns come from the response `engine_used`; an answer whose `engine_provenance` is a preview "
+        "is a built-in result even when part of the package ran. "
         "`Importable` is the server probe of the toolkit's Python module in the env its Run uses; "
         "`Default engine` is what the server derives from that probe and the backend mode, "
         "and it is the same function the status route reports.",
@@ -306,13 +325,15 @@ def main(argv: list[str] | None = None) -> int:
                         row = {}
                         modes = (
                             ("default", {}),
-                            ("requested", {"prefer_upstream": True, "engine_mode": "upstream"}),
+                            ("requested", {"prefer_upstream": True}),
                         )
                         for k, body in modes:
                             code, j = fetch(f"{base}/api/toolkits/{s_quoted}/run", body)
                             if code == 200 and not isinstance(j, dict):
                                 raise ValueError(f"invalid response payload for toolkit {s!r}")
-                            row[k] = str(j.get("engine_used")) if code == 200 else f"HTTP {code}"
+                            row[k] = measured_engine(j) if code == 200 else f"HTTP {code}"
+                            if k == "default" and code == 200 and measured_note(j):
+                                row["note"] = f"{args.date}: {measured_note(j)}"
                         tk[s] = row
                 # Re-read the snapshot warm: the first read can precede the env probe and say "not importable".
                 warm_code, warm_snap = fetch(base + "/api/toolkit-engines")
@@ -323,6 +344,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: invalid warm /api/toolkit-engines response (HTTP {warm_code})", file=sys.stderr)
                 return 1
             snap = warm_snap
+            # A hand-written note stays while the measurement it describes is unchanged.
+            try:
+                before = json.loads(MEAS.read_text(encoding="utf-8")).get("toolkits", {})
+            except (OSError, ValueError):
+                before = {}
+            for slug, row in tk.items():
+                old = before.get(slug) or {}
+                if old.get("note") and all(old.get(k) == row.get(k) for k in ("default", "requested")):
+                    row["note"] = old["note"]
             meas_out = {
                 "date": args.date,
                 "host": args.host,

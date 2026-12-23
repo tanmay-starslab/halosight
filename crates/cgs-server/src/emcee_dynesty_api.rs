@@ -221,7 +221,12 @@ pub async fn emcee_dynesty_run_handler(
         .to_string();
 
     let mut resp =
-        match tokio::task::spawn_blocking(move || run_emcee_dynesty_toolkit(&base_req)).await {
+        match tokio::task::spawn_blocking({
+            let req = base_req.clone();
+            move || run_emcee_dynesty_toolkit(&req)
+        })
+        .await
+        {
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => return bad_request(err),
             Err(join_err) => return internal_error(format!("emcee/dynesty worker failed: {join_err}")),
@@ -240,6 +245,9 @@ pub async fn emcee_dynesty_run_handler(
             "n_walkers": resp.n_walkers,
             "n_steps": resp.n_steps,
             "n_live": resp.n_live,
+            "seed": base_req.seed,
+            "burn_in_frac": base_req.burn_in_frac,
+            "stretch_a": base_req.stretch_a,
             "data": resp.data,
             "parameters": resp.parameters,
         });

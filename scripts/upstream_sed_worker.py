@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import functools
 import importlib
 import importlib.metadata
 import io
@@ -193,7 +194,7 @@ def probe_package(import_names: Sequence[str]) -> Tuple[bool, Optional[str]]:
                 except Exception:
                     version = "installed"
             return True, str(version)
-        except Exception:
+        except (Exception, SystemExit):  # pymultinest exits when libmultinest is missing
             continue
     return False, None
 
@@ -1893,7 +1894,16 @@ def run_bagpipes_upstream(
             }
 
             old_cwd = os.getcwd()
+            # bagpipes writes under the folder it was imported in, and builds its sampler without a seed.
+            bp_utils = getattr(pipes, "utils", None)
+            old_wd = getattr(bp_utils, "working_dir", None)
+            bp_fit = sys.modules.get("bagpipes.fitting.fit")
+            if getattr(bp_fit, "Sampler", None) is not None:
+                bp_fit.Sampler = functools.partial(bp_fit.Sampler, seed=seed)
+            np.random.seed(seed)
             try:
+                if old_wd is not None:
+                    bp_utils.working_dir = tmp
                 os.chdir(tmp)
                 with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
                     galaxy = pipes.galaxy(
@@ -1909,6 +1919,8 @@ def run_bagpipes_upstream(
             except Exception as exc:
                 raise UpstreamEngineUnavailableError(f"BAGPIPES fit execution failed: {exc}") from exc
             finally:
+                if old_wd is not None:
+                    bp_utils.working_dir = old_wd
                 os.chdir(old_cwd)
 
             post = fit.posterior.samples
@@ -1918,11 +1930,18 @@ def run_bagpipes_upstream(
             age_s = np.log10(np.maximum(np.asarray(post[f"{sfh_key}:age"], dtype=float), 1e-4))
             met_s = np.log10(np.maximum(np.asarray(post[f"{sfh_key}:metallicity"], dtype=float), 1e-4))
             samples_arr = np.column_stack([z_s, m_s, av_s, age_s, met_s])
-            logl_arr = np.asarray(post.get("chisq_phot", np.zeros(len(z_s))), dtype=float)
-            best_idx = int(np.argmin(logl_arr)) if len(logl_arr) == len(z_s) and np.any(logl_arr > 0) else len(z_s) // 2
-            best_theta = [float(np.median(samples_arr[:, i])) for i in range(5)]
-            if len(logl_arr) == len(z_s) and np.any(logl_arr > 0):
+            # Best model: the posterior draw of highest likelihood. Medians taken one parameter at a time
+            # are not a draw, and for correlated age, tau and mass they fit far worse.
+            lnlike = np.asarray(fit.results.get("lnlike", []), dtype=float)
+            indices = getattr(fit.posterior, "indices", None)
+            lnlike = lnlike[indices] if indices is not None and lnlike.size else lnlike
+            if lnlike.shape == z_s.shape:
+                best_idx = int(np.argmax(lnlike))
                 best_theta = samples_arr[best_idx].tolist()
+                pick = lambda key: float(np.asarray(post[key], dtype=float)[best_idx])  # noqa: E731
+            else:
+                best_theta = [float(np.median(samples_arr[:, i])) for i in range(5)]
+                pick = lambda key: float(np.median(np.asarray(post[key], dtype=float)))  # noqa: E731
             lnz_val = None
             try:
                 lnz_raw = fit.results.get("lnz")
@@ -1935,9 +1954,10 @@ def run_bagpipes_upstream(
             best_comp = {
                 "redshift": best_theta[0],
                 sfh_key: {
+                    # tau is fitted too, and best_theta[1] is the surviving mass, not the mass formed.
                     "age": 10.0 ** best_theta[3],
-                    "tau": 1.0,
-                    "massformed": best_theta[1],
+                    "tau": pick(f"{sfh_key}:tau"),
+                    "massformed": pick(f"{sfh_key}:massformed"),
                     "metallicity": 10.0 ** best_theta[4],
                 },
                 "dust": {"type": dust_type, "Av": best_theta[2]},

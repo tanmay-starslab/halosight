@@ -21,6 +21,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { LabView } from './LabView';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
 export type HaloxHmfModel = 'tinker08' | 'tinker10';
 export type HaloxConcModel = 'diemer19' | 'dutton14';
@@ -749,7 +750,7 @@ export class HaloxToolkitModal {
               </div>
               <span id="halox-upload-status" style="font-size:0.72rem;color:var(--text-secondary, #cbd5e1);">No user dataset loaded</span>
             </div>
-            <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-cursor="pointer" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run halox Solver</button>
+            <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-cursor="pointer" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run</button>
             <div class="halox-export-row">
               <button type="button" class="halox-btn" id="halox-csv-btn" data-cursor="pointer" data-tooltip="Download mass table as CSV">CSV</button>
               <button type="button" class="halox-btn" id="halox-json-btn" data-cursor="pointer" data-tooltip="Download full JSON result">JSON</button>
@@ -1466,7 +1467,7 @@ export class HaloxToolkitModal {
       this.clearColdSkeletons();
       this.upstreamResult = null;
       this.result = data as HaloxToolkitResult;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
       this.renderBridgeBadge();
       this.updateKpis();
       this.renderPlots();

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { uploadToBar } from '../../test/realToolsModal';
 import { labApi, type LabJobView, type LabManifest } from '../../lib/labClient';
 import { PynbodyToolkitModal } from '../PynbodyToolkitModal';
 import { DspsToolkitModal } from '../DspsToolkitModal';
@@ -363,6 +364,9 @@ describe('Wave-5 real-upstream LabView integration in existing modals (happy-dom
             ),
           );
         }
+        if (url.includes('/api/mcmc-sim/inspect-upload')) {
+          return new Response(JSON.stringify({ filename: 'data.csv', format: 'csv', warnings: [] }), { status: 200 });
+        }
         if (url.includes('/api/mcmc-sim/upstream-run')) {
           return new Promise<Response>((resolve) => {
             resolveUpstream = resolve;
@@ -398,6 +402,7 @@ describe('Wave-5 real-upstream LabView integration in existing modals (happy-dom
         assert.equal(banner.hidden, false);
 
         // Start an async upstream run, then switch to Your data before it completes
+        await uploadToBar(modal.el);
         modal.el.querySelector<HTMLButtonElement>('[data-rt-run-upstream]')!.click();
         labTab.click();
         await tick(10);

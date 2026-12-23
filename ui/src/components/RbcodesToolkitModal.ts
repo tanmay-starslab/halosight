@@ -185,7 +185,7 @@ export const RBCODES_PRESETS: readonly RbcodesPreset[] = [
         { v_offset_kms: -42, log_n: 14.15, b_kms: 28 },
         { v_offset_kms: 36, log_n: 13.95, b_kms: 22 },
       ],
-      prefer_python_bridge: false,
+      prefer_python_bridge: true,
     },
   },
   {
@@ -215,7 +215,7 @@ export const RBCODES_PRESETS: readonly RbcodesPreset[] = [
         { v_offset_kms: -18, log_n: 13.15, b_kms: 14.0 },
         { v_offset_kms: 34, log_n: 12.55, b_kms: 9.0 },
       ],
-      prefer_python_bridge: false,
+      prefer_python_bridge: true,
     },
   },
   {
@@ -245,7 +245,7 @@ export const RBCODES_PRESETS: readonly RbcodesPreset[] = [
         { v_offset_kms: 8, log_n: 13.85, b_kms: 18.0 },
         { v_offset_kms: 62, log_n: 13.3, b_kms: 12.5 },
       ],
-      prefer_python_bridge: false,
+      prefer_python_bridge: true,
     },
   },
   {
@@ -274,7 +274,7 @@ export const RBCODES_PRESETS: readonly RbcodesPreset[] = [
         { v_offset_kms: -165, log_n: 13.65, b_kms: 55.0 },
         { v_offset_kms: -25, log_n: 13.35, b_kms: 42.0 },
       ],
-      prefer_python_bridge: false,
+      prefer_python_bridge: true,
     },
   },
   {
@@ -303,7 +303,7 @@ export const RBCODES_PRESETS: readonly RbcodesPreset[] = [
         { v_offset_kms: -85, log_n: 14.1, b_kms: 48.0 },
         { v_offset_kms: 65, log_n: 13.8, b_kms: 38.0 },
       ],
-      prefer_python_bridge: false,
+      prefer_python_bridge: true,
     },
   },
 ] as const;
@@ -1072,7 +1072,7 @@ export class RbcodesToolkitModal {
             </div>
 
             <div class="rbc-tk-btn-row">
-              <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn" data-cursor="pointer">Run Spectroscopy Fit</button>
+              <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn" data-cursor="pointer">Run</button>
               <button type="button" class="rbc-tk-btn" id="rbc-csv-btn" data-cursor="pointer" data-tooltip="Download velocity profile CSV">Export CSV</button>
               <button type="button" class="rbc-tk-btn" id="rbc-json-btn" data-cursor="pointer" data-tooltip="Download full analysis JSON">Export JSON</button>
               <button type="button" class="rbc-tk-btn" id="rbc-py-btn" data-cursor="pointer" data-tooltip="Download reproducible run_rbcodes.py">Export Python</button>
@@ -1222,7 +1222,6 @@ export class RbcodesToolkitModal {
 
     this.q<HTMLButtonElement>('#rbc-run-btn')?.addEventListener('click', () => {
       this.readInputsIntoRequest();
-      this.request.prefer_python_bridge = false;
       this.activeEngineMode = 'analytical_preview';
       this.renderEngineBadge();
       void this.runAnalysis();
