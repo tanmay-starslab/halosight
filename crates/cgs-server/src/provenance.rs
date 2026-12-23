@@ -893,7 +893,7 @@ mod http_tests {
         for (slug, _, _) in crate::toolkit_guard::ENGINE_POLICY.iter().filter(|p| p.2) {
             let j = run(st.clone(), slug, json!({})).await;
             // dsps without its SSP templates is a preview by design, and the status says what is missing.
-            if j["engine_provenance"]["kind"] != "upstream" && missing_requirement(slug).is_none() {
+            if j["engine_provenance"]["kind"] != "upstream" && crate::toolkit_guard::missing_requirement(slug).is_none() {
                 bad.push(format!("{slug}: {}", j["engine_provenance"]));
             }
         }
