@@ -1014,6 +1014,12 @@ export class GalfitToolkitModal {
           psf_fwhm_px: this.psfFwhmPx,
           snr: this.snr,
           stretch: this.stretch,
+          // statmorph measures the image on screen; an uploaded file wins over it.
+          ...(this.lastResult && {
+            inline_image: this.lastResult.data_image,
+            width: this.lastResult.width,
+            height: this.lastResult.height,
+          }),
         }),
         getScriptExport: (upload) => {
           const script = this.buildStatmorphScript(upload);
