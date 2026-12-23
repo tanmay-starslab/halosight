@@ -4099,6 +4099,7 @@ mod r4_t4w2_hardening_tests {
                 scale: Some("CGM".to_string()),
                 suite: None,
                 box_size: None,
+                model: None,
             }),
         )
         .await;

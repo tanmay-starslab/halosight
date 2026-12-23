@@ -3510,6 +3510,14 @@ mod tests {
         assert_eq!(parsed, XmlRpcValue::Struct(reg));
     }
 
+    /// A bundle saved before the field existed was made with c17.03 / FG11, not today's default.
+    #[test]
+    fn session_without_a_model_is_read_as_c17_fg11() {
+        let old: SessionInstrumentState = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.cloudy_model, "c17-fg11");
+        assert_eq!(SessionInstrumentState::default().cloudy_model, "c17-fg11");
+    }
+
     #[test]
     fn session_bundle_round_trip_and_tamper_detection() {
         let state = SessionStatePayload {

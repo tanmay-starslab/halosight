@@ -7812,7 +7812,14 @@ export class SpectraPane {
         this.provenanceDetailEl.removeAttribute('data-tip-title');
         this.provenanceDetailEl.removeAttribute('data-tip');
       } else {
-        this.provenanceDetailEl.innerHTML = display.detailHtml;
+        // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
+        // and a new ray can come from different models. The name stops before its self-shielding terms.
+        const ionModel = salsaProv || this.lastSource === 'synthetic' ? '' : this.getShownIonModel().split(' + ')[0];
+        this.provenanceDetailEl.innerHTML =
+          display.detailHtml +
+          (ionModel
+            ? `<span class="v-sep" aria-hidden="true"></span><span data-slot="ion-model">${escapeHtml(ionModel)}</span>`
+            : '');
         if (display.detailTipTitle) {
           this.provenanceDetailEl.setAttribute('data-tip-title', display.detailTipTitle);
         }
