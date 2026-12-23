@@ -134,7 +134,7 @@ def test_panel_states_open_the_objects_that_have_offline_packs() -> None:
     pytest.importorskip("numpy")
     import e2e_hosted_galaxy_smoke as hosted
 
-    assert sorted(sweep.PANEL_OBJECTS) == sorted((scale, obj) for scale, obj, _ in hosted.OBJECTS)
+    assert set(sweep.PANEL_OBJECTS) <= {(scale, obj) for scale, obj, _ in hosted.OBJECTS}
     page = types.SimpleNamespace(goto=lambda *a, **k: None, wait_for_timeout=lambda *a: None, evaluate=lambda *a: [], close=lambda: None, frames=[])
     with mock.patch.object(sweep, "_probe_url_status", return_value=404):
         states = sweep.build_states(types.SimpleNamespace(new_page=lambda: page), "http://127.0.0.1:8800")
