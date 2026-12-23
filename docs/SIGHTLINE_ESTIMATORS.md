@@ -59,7 +59,7 @@ A load that keeps one particle in `k` multiplies the masses by `k`. `H` then gro
 
 At a point of the ray the kernel weights `V_j W_j` sum to 1 only on average. Dividing by that sum (Shepard 1968) makes the density at each point a weighted mean, which is closer to what MFM solves: its effective volumes partition space (Hopkins 2015, MNRAS 450, 53, Section 2). The kernel integral with fixed volumes is therefore an approximation for MFM as it is for SPH.
 
-The default is the unnormalised sum because it conserves mass: the mean column over the sky times the area is the gas mass, for any arrangement of particles, and it is what the 2D column maps deposit, so a ray and a map pixel agree. The normalised form does neither. On the FIRE-2 patches it raises the median column by 14 to 72 percent, on the STARFORGE clouds by 1 to 3 percent.
+The default is the unnormalised sum because it conserves mass: the mean column over the sky times the area is the gas mass, for any arrangement of particles, and it is what the 2D column maps deposit, so a ray and a map pixel agree when both use the same support radius (see Against the 2D maps). The normalised form does neither. On the FIRE-2 patches it raises the median column by 14 to 72 percent, on the STARFORGE clouds by 1 to 3 percent.
 
 ## Nearest cell
 
@@ -81,6 +81,8 @@ The reply has `estimator: { id, reason, gas_kernel }`, with `id` `kernel_integra
 ## Results
 
 Files: `benchmarks/results/sightline_estimator_*.json`. Scripts: `scripts/validate_sightline_estimator.py` and `crates/cgs-core/tests/ray_estimator_real.rs`. The reference is a separate numpy sum over the same particles. Ranges are the 16th to 84th percentile.
+
+The 25 rays per object form a 5 by 5 grid from face to face of the patch. They are not the rays the ingest lanes used, so the nearest-cell medians differ from the ones in their reports.
 
 ### Columns against an independent kernel integral, 25 rays per object
 
@@ -107,7 +109,15 @@ Files: `benchmarks/results/sightline_estimator_*.json`. Scripts: `scripts/valida
 | `cgm-simba100_g723` | 1.000 (1.000 to 1.000, extremes) | 1.21 (1.09 to 1.47) | - |
 | `cgm-camels_simba_mw30` | 1.000 (1.000 to 1.000, extremes) | 1.90 (1.33 to 4.68) | - |
 
+The last four rows test the integration, not the radius: the reference takes `H` from the same neighbour number as the server. What the radius rests on is measured separately, below.
+
 The spread of the kernel column on the FIRE-2 patches (up to 4 percent) comes from the reference: it takes one mass-weighted hydrogen fraction for the whole patch, the server takes each particle's volume from its radius.
+
+### Support radius of the bundles without one
+
+Two things must hold for `H = (hsml / 2) N_ngb^(1/3)`.
+- The stored size is twice the volume-equivalent radius. `(4 pi / 3)(hsml / 2)^3 n_H m_p / (X_H m)` is 1 to six digits in all 141 hosted objects with such a record (23 FIRE-2, 110 SIMBA of which 10 are packs, 4 CAMELS-SIMBA, 4 CAMELS-CROCODILE), on about 24,000 cells each.
+- The code keeps `N_ngb`. This is measured for GIZMO at 32 in the 14 raw snapshots. For SIMBA and CROCODILE it is the published number.
 
 ### Against yt 4.4.1, 15 rays per snapshot
 
@@ -127,6 +137,17 @@ Two larger values have a cause. `snap_N64L16_127` is periodic and this compariso
 ### Against the 2D maps
 
 The exact-cubic map column at a 10 pc pixel equals the ray through its centre to 2.3e-5 dex on 15 rays in three snapshots, once both use the same hydrogen fraction (see Limits). At 1 kpc pixels the difference reaches 0.14 dex.
+
+On bundles with a volume-equivalent size the two do not use the same support radius: the map takes `H = hsml`, the ray 1.59 times that for FIRE-2, 2 times for SIMBA, 2.47 times with another kernel for CROCODILE. Map minus ray, 25 rays, 10 pc pixel:
+
+| Object | map at its default | map with `hsml_fac` set to the ray's radius |
+|---|---|---|
+| `cgm-m11i` | median -0.0011 dex, largest 0.0135 | median +0.0000 dex, largest 0.0001 |
+| `cgm-m11e` | median +0.0024 dex, largest 0.0225 | median -0.0000 dex, largest 0.0002 |
+| `cgm-simba100_g723` | median -0.0048 dex, largest 0.3237 | median +0.0006 dex, largest 0.0178 |
+| `cgm-camels_simba_mw30` | median -0.0133 dex, largest 0.1582 | median +0.0041 dex, largest 0.0379 |
+
+The conserved mass is the same in both, so only the smoothing differs. With `hsml_fac` 1.587 (FIRE-2) or 2 (SIMBA) the map uses the simulation's own radius. The rest for SIMBA is probably the kernels that reach past the ends of the ray, which the map counts whole; this was not isolated.
 
 ### Conservation
 
@@ -155,8 +176,8 @@ One thread, AMD EPYC 7713, 100 rays through the inner half of m12i, all 16 ions,
 
 | Particles | nearest cell | kernel | path elements | index build, cells only | with the kernel tree |
 |---|---|---|---|---|---|
-| 1,000,000 | 2.56 ms | 1.77 ms | 304 and 1571 | 0.05 s | 0.13 s (16 threads) |
-| 5,000,000 | 2.78 ms | 4.78 ms | 488 and 3565 | 0.17 s | 0.53 s (16 threads) |
+| 1,000,000 | 1.97 ms | 1.37 ms | 304 and 1571 | 0.02 s | 0.07 s (16 threads) |
+| 5,000,000 | 2.31 ms | 3.24 ms | 488 and 3565 | 0.14 s | 0.37 s (16 threads) |
 
 ### Equivalent widths before and after
 
@@ -185,3 +206,4 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 - The 2D maps assume a hydrogen fraction of 0.76 for every cell volume. Where a snapshot records another value, `N_H` maps differ from rays by the factor `X_H / 0.76`.
 - At the edge of a cut-out, kernels of particles outside it are missing.
 - Hosted SIMBA and CAMELS-CROCODILE neighbour numbers are cited, not measured.
+- Internal users of a ray that have no estimator option use `auto`: the beam integrals of the X-ray synthesis, the VOTable and SSA exports (both name it) and the mock quasar of the blind line finder.

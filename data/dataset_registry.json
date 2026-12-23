@@ -3919,14 +3919,7 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ],
-   "gas_kernel": {
-    "code": "SIMBA (GIZMO MFM)",
-    "kernel": "cubic_spline",
-    "radius": "from_volume",
-    "neighbour_number": 64.0,
-    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
-   }
+   ]
   },
   {
    "id": "igm-camels-illustristng-l50n512",

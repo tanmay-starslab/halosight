@@ -68,6 +68,7 @@ export type MacroStepKind =
       redshift?: number | null;
       cloudy_model?: string | null;
       lsf?: 'cos_g130m_lp4' | 'cos_g160m_lp4' | null;
+      estimator?: 'auto' | 'kernel' | 'nearest_cell' | null;
     }
   | {
       type: 'fit_voigt_multiplet';
@@ -488,6 +489,10 @@ export function validateMacroStepKind(
         }
         lsf = kind.lsf;
       }
+      const estimator = kind.estimator ?? null;
+      if (estimator !== null && estimator !== 'auto' && estimator !== 'kernel' && estimator !== 'nearest_cell') {
+        return { ok: false, error: 'cast_sightline field "estimator" must be "auto", "kernel" or "nearest_cell"' };
+      }
       return {
         ok: true,
         value: {
@@ -502,6 +507,7 @@ export function validateMacroStepKind(
           redshift: redshift.value,
           cloudy_model: cloudyModel.value,
           lsf,
+          ...(estimator ? { estimator } : {}),
         },
       };
     }

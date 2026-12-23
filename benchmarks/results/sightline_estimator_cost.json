@@ -2,17 +2,17 @@
   "fire2_m11b_centre.cgs1": {
     "conservation": {
       "grid": 1200,
-      "kernel_over_mass": 1.0000000584319295,
-      "nearest_over_mass": 1.9539728886816403,
+      "kernel_over_mass": 1.000000058417666,
+      "nearest_over_mass": 1.9573969776860234,
       "ray_spacing_kpc": 0.009428010582923889
     },
     "cost": {
       "kernel": {
         "ms_per_ray_one_thread": {
-          "median": 0.862284,
+          "median": 0.66853,
           "n": 100,
-          "p16": 0.741818,
-          "p84": 0.9956260000000001
+          "p16": 0.5774779999999999,
+          "p84": 0.7904490000000001
         },
         "path_elements": {
           "median": 871.0,
@@ -23,10 +23,10 @@
       },
       "nearest_cell": {
         "ms_per_ray_one_thread": {
-          "median": 0.49489200000000005,
+          "median": 0.386599,
           "n": 100,
-          "p16": 0.406345,
-          "p84": 0.592526
+          "p16": 0.331154,
+          "p84": 0.459886
         },
         "path_elements": {
           "median": 117.0,
@@ -45,18 +45,18 @@
       "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
     },
     "index_build_s": {
-      "cells_only": 0.0044058,
+      "cells_only": 0.003116111,
       "threads": 16,
-      "with_kernel_tree": 0.00869481
+      "with_kernel_tree": 0.006932222
     },
     "particles": 74238,
     "subsampling_over_full": [
       {
         "kernel": {
-          "median": 0.9985110629566075,
+          "median": 0.9983482272747408,
           "n": 200,
-          "p16": 0.972675513659363,
-          "p84": 1.0283812019916079
+          "p16": 0.9726554927468272,
+          "p84": 1.0282453086161862
         },
         "nearest_cell": {
           "median": 1.016099260565776,
@@ -68,10 +68,10 @@
       },
       {
         "kernel": {
-          "median": 0.9946420190462203,
+          "median": 0.9947096759577146,
           "n": 200,
-          "p16": 0.9590769306476885,
-          "p84": 1.0420943713463044
+          "p16": 0.9586407251151671,
+          "p84": 1.0417705917204025
         },
         "nearest_cell": {
           "median": 1.048609277872455,
@@ -83,10 +83,10 @@
       },
       {
         "kernel": {
-          "median": 0.9837843037576253,
+          "median": 0.9838570945688947,
           "n": 200,
-          "p16": 0.9447593841266491,
-          "p84": 1.0534102340455338
+          "p16": 0.9445724436863959,
+          "p84": 1.0531858995648964
         },
         "nearest_cell": {
           "median": 0.9864814554782225,
@@ -98,10 +98,10 @@
       },
       {
         "kernel": {
-          "median": 0.9848313440929811,
+          "median": 0.9848453332573537,
           "n": 200,
-          "p16": 0.939333664220074,
-          "p84": 1.0567156286280086
+          "p16": 0.9389134082355836,
+          "p84": 1.056573173940785
         },
         "nearest_cell": {
           "median": 1.0045851867798412,
@@ -113,10 +113,10 @@
       },
       {
         "kernel": {
-          "median": 1.0007294847723833,
+          "median": 1.0002499136086347,
           "n": 200,
-          "p16": 0.9259111645863601,
-          "p84": 1.086992769877908
+          "p16": 0.9261381179290389,
+          "p84": 1.087281876481546
         },
         "nearest_cell": {
           "median": 1.0197235688066328,
@@ -131,17 +131,17 @@
   "fire2_m12i_centre.cgs1": {
     "conservation": {
       "grid": 1200,
-      "kernel_over_mass": 0.9999927449746916,
-      "nearest_over_mass": 13.3850250071598,
+      "kernel_over_mass": 0.9999927449746914,
+      "nearest_over_mass": 13.385025007159802,
       "ray_spacing_kpc": 0.007272748351097107
     },
     "cost": {
       "kernel": {
         "ms_per_ray_one_thread": {
-          "median": 0.7422289999999999,
+          "median": 0.669883,
           "n": 100,
-          "p16": 0.652579,
-          "p84": 0.8423769999999999
+          "p16": 0.598257,
+          "p84": 0.745434
         },
         "path_elements": {
           "median": 761.0,
@@ -152,10 +152,10 @@
       },
       "nearest_cell": {
         "ms_per_ray_one_thread": {
-          "median": 0.896258,
+          "median": 0.7933439999999999,
           "n": 100,
-          "p16": 0.7628170000000001,
-          "p84": 1.2824360000000001
+          "p16": 0.686102,
+          "p84": 0.930203
         },
         "path_elements": {
           "median": 148.0,
@@ -174,9 +174,9 @@
       "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
     },
     "index_build_s": {
-      "cells_only": 0.010671915,
+      "cells_only": 0.007445369,
       "threads": 16,
-      "with_kernel_tree": 0.02548463
+      "with_kernel_tree": 0.013599865
     },
     "particles": 133235,
     "subsampling_over_full": [
@@ -262,10 +262,10 @@
     "cost": {
       "kernel": {
         "ms_per_ray_one_thread": {
-          "median": 1.768311,
+          "median": 1.372767,
           "n": 100,
-          "p16": 1.501509,
-          "p84": 1.9211289999999999
+          "p16": 1.162641,
+          "p84": 1.5089730000000001
         },
         "path_elements": {
           "median": 1571.0,
@@ -276,10 +276,10 @@
       },
       "nearest_cell": {
         "ms_per_ray_one_thread": {
-          "median": 2.555183,
+          "median": 1.970954,
           "n": 100,
-          "p16": 1.932049,
-          "p84": 3.131169
+          "p16": 1.506719,
+          "p84": 2.2352309999999997
         },
         "path_elements": {
           "median": 304.0,
@@ -297,9 +297,9 @@
       "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
     },
     "index_build_s": {
-      "cells_only": 0.046978122,
+      "cells_only": 0.024973435,
       "threads": 16,
-      "with_kernel_tree": 0.126079331
+      "with_kernel_tree": 0.071729474
     },
     "particles": 1000000,
     "subsampling_over_full": [
@@ -385,10 +385,10 @@
     "cost": {
       "kernel": {
         "ms_per_ray_one_thread": {
-          "median": 4.783582,
+          "median": 3.2375809999999996,
           "n": 100,
-          "p16": 3.503521,
-          "p84": 5.928629
+          "p16": 2.7044360000000003,
+          "p84": 3.716684
         },
         "path_elements": {
           "median": 3565.0,
@@ -399,10 +399,10 @@
       },
       "nearest_cell": {
         "ms_per_ray_one_thread": {
-          "median": 2.782152,
+          "median": 2.31402,
           "n": 100,
-          "p16": 1.943842,
-          "p84": 5.545126
+          "p16": 1.6133,
+          "p84": 4.360386
         },
         "path_elements": {
           "median": 488.0,
@@ -420,9 +420,9 @@
       "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
     },
     "index_build_s": {
-      "cells_only": 0.171812228,
+      "cells_only": 0.137028311,
       "threads": 16,
-      "with_kernel_tree": 0.52537144
+      "with_kernel_tree": 0.371584856
     },
     "particles": 5000000,
     "subsampling_over_full": [

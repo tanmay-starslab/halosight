@@ -7,6 +7,7 @@ Every number comes from a running cgs-server and from an independent numpy sum o
   hosted   25 rays per hosted FIRE-2 / STARFORGE bundle: columns against the numpy kernel integral,
            the Shepard-normalised estimator, equivalent widths with both estimators
   volume   hosted FIRE-2 and SIMBA galaxies, whose support radius follows from the cell volume
+  sizes    whether the stored size of those bundles really is volume-equivalent, every hosted object
   yt       rays through public yt sample snapshots against yt's SPH ray, particle by particle
   map      a small map pixel against the ray through its centre
   mesh     moving-mesh and grid snapshots: this server against a server built before the change
@@ -23,6 +24,7 @@ import argparse
 import json
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -183,6 +185,72 @@ def hosted(a):
     return out
 
 
+def sizes(a):
+    """(4 pi / 3)(hsml / 2)^3 n_H m_p / (X_H m) of every hosted object with a `from_volume` record, on about 24,000 cells
+    each (range reads, slow on purpose: the host limits the request rate). It is 1 where hsml is the volume-equivalent size."""
+    repo = Path(__file__).resolve().parents[1]
+    records = {(d["scale"], d["suite"]): d.get("gas_kernel") or {} for d in json.loads((repo / "data/dataset_registry.json").read_text())["datasets"]}
+    head = struct.Struct("<4sIQddddddII")
+
+    def rng(url, lo, hi):
+        return np.frombuffer(urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={lo}-{hi - 1}"}), timeout=90).read(), np.uint8)
+
+    def bundle(base):
+        url = base + "/gas.cgs1"
+        h = head.unpack(rng(url, 0, head.size).tobytes())
+        n, flags = h[2], h[-1]
+        n_opt = 3 * (flags & 1) + (flags >> 1 & 1) + (flags >> 2 & 1) + (flags >> 3 & 1)
+        k = min(4000, n)
+        at = [int(f * (n - k)) for f in np.linspace(0, 1, 6)]
+
+        def col(c):
+            return np.concatenate([rng(url, head.size + 4 * (c * n + i), head.size + 4 * (c * n + i + k)).view("<f4").astype(float) for i in at])
+
+        return "bundle", col(9), col(6), col(10), col(12 + n_opt + 7) if flags >> 7 & 1 else 0.76
+
+    def pack(base):
+        meta = json.loads(urllib.request.urlopen(base + "/gas.cgsb.json", timeout=60).read())
+        cols, n, size = meta["columns"], meta["n_cells"], meta["record_bytes"]
+        k = min(4000, n)
+        rows = [rng(base + "/gas.cgsb", i * size, (i + k) * size).view("<f4").reshape(-1, len(cols)) for i in (int(f * (n - k)) for f in np.linspace(0, 1, 6))]
+        c = dict(zip(cols, np.concatenate(rows).astype(float).T))
+        return "pack", c["hsml"], c["nh"], c["mass"], c.get("h", 0.76)
+
+    out = {}
+    for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text()):
+        if records.get((o["scale"], o["suite"]), {}).get("radius") != "from_volume":
+            continue
+        bases = [(o.get(k) or "").rstrip("/") for k in ("cellsUrl", "baseUrl")] + [f"https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/{o['rawId']}"]
+        for base in (b for b in bases if b.startswith("http")):
+            for read in (bundle, pack):
+                time.sleep(1)
+                try:
+                    kind, hsml, nh, mass, x_h = read(base)
+                except (urllib.error.HTTPError, KeyError, struct.error):
+                    continue
+                q = np.percentile(4 / 3 * np.pi * (hsml / 2 * KPC) ** 3 * nh * M_P / (x_h * mass * MSUN), [0, 50, 100])
+                out[o["id"]] = {"suite": o["suite"], "file": kind, "min_median_max": [round(float(v), 6) for v in q]}
+                break
+            if o["id"] in out:
+                break
+        out.setdefault(o["id"], {"suite": o["suite"], "file": None})
+        print(o["id"], out[o["id"]], flush=True)
+    return out
+
+
+def map_minus_ray(a, oid, base_url, samples, x_h, y, z, n_ngb):
+    """Column of a small map pixel minus the ray through it [dex], at the map's default support radius and at the ray's.
+
+    The map takes X_H = 0.76 for every cell volume, so the ray is put on that footing first."""
+    ray = np.log10(sum(s["nh_cm3"] * s["dl_kpc"] * 0.76 / x_h[s["cell_index"]] for s in samples) * KPC)
+    body = {"source": "hosted_cells", "object_id": oid, "base_url": base_url, "field": "nH", "method": "column", "deposition": "exact_cubic",
+            "n_pix": 65, "half_extent_kpc": 65 * 0.01 / 2, "view": "yz", "center_shift_kpc": [y, z]}
+    out = {}
+    for name, fac in (("map_default_minus_ray", 1.0), ("map_scaled_minus_ray", 0.5 * n_ngb ** (1 / 3))):
+        out[name] = float(post(f"{a.server}/api/maps/render", body | {"hsml_fac": fac})["values"][65 * 32 + 32] - ray)
+    return out
+
+
 def volume(a):
     """Hosted bundles that store a volume-equivalent size: H and V rebuilt here from the registry record."""
     repo = Path(__file__).resolve().parents[1]
@@ -198,18 +266,26 @@ def volume(a):
         rec = records[(o_["scale"], o_["suite"])]
         h = 0.5 * c[9] * rec["neighbour_number"] ** (1 / 3)
         mass_h = c[6] * M_P * 4 / 3 * np.pi * (0.5 * c[9] * KPC) ** 3
+        flags = head.unpack_from(raw)[-1]
+        n_opt = 3 * (flags & 1) + (flags >> 1 & 1) + (flags >> 2 & 1) + (flags >> 3 & 1)  # B, n_e, SFR, dust
+        x_h = np.frombuffer(raw, "<f4", n, head.size + 4 * n * (12 + n_opt + 7)).astype(float) if flags >> 7 & 1 else np.full(n, 0.76)
+        volume_ratio = 4 / 3 * np.pi * (0.5 * c[9] * KPC) ** 3 * c[6] * M_P / (x_h * c[10] * MSUN)
         pos, rows = c[:3].T, []
         r50 = float(np.median(np.linalg.norm(pos, axis=1)))
         reach = float(np.abs(pos).max())
         for y, z in np.random.default_rng(4).uniform(-r50, r50, (25, 2)):
             o, d = np.array([-reach, y, z]), np.array([1.0, 0.0, 0.0])
-            body = {"object_id": oid, "scale": o_["scale"], "base_url": o_["baseUrl"], "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 2 * reach}, "synthesis": SYNTHESIS}
+            body = {"object_id": oid, "scale": o_["scale"], "base_url": o_["baseUrl"], "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 2 * reach}, "synthesis": SYNTHESIS, "include_samples": True}
             new, old = (post(f"{a.server}/api/hosted/raycast", body | e) for e in ({}, {"estimator": "nearest_cell"}))
             rows.append({"y_kpc": y, "z_kpc": z, "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"], "N_H_numpy": kernel_column(pos, h, mass_h, o, d, 2 * reach),
+                         **map_minus_ray(a, oid, o_["baseUrl"], new["samples"], x_h, float(y), float(z), rec["neighbour_number"]),
                          "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS}})
         k, near, ref = (np.array([r[f] for r in rows]) for f in ("N_H_kernel", "N_H_nearest", "N_H_numpy"))
-        out[oid] = {"particles": n, "record": new["estimator"]["gas_kernel"], "kernel_over_numpy": stats(k / ref), "nearest_over_numpy": stats(near / ref), "rays": rows} | ew_change(rows)
-        print(oid, out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], flush=True)
+        out[oid] = {"particles": n, "record": new["estimator"]["gas_kernel"], "kernel_over_numpy": stats(k / ref), "nearest_over_numpy": stats(near / ref),
+                    "volume_over_mass_over_density": dict(zip(("p1", "median", "p99"), np.percentile(volume_ratio, [1, 50, 99]).tolist())),
+                    **{k: {"median_dex": float(np.median([r[k] for r in rows])), "max_abs_dex": float(np.max(np.abs([r[k] for r in rows])))} for k in ("map_default_minus_ray", "map_scaled_minus_ray")},
+                    "rays": rows} | ew_change(rows)
+        print(oid, {k: out[oid][k] for k in ("volume_over_mass_over_density", "map_default_minus_ray", "map_scaled_minus_ray")}, out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], flush=True)
     return out
 
 
@@ -361,8 +437,8 @@ def radius(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["hosted", "volume", "yt", "map", "mesh", "radius"])
-    p.add_argument("paths", nargs="+", help="bundle folders (hosted), catalogue ids (volume) or snapshot files")
+    p.add_argument("what", choices=["hosted", "volume", "sizes", "yt", "map", "mesh", "radius"])
+    p.add_argument("paths", nargs="*", help="(sizes takes none) bundle folders (hosted), catalogue ids (volume) or snapshot files")
     p.add_argument("--server", default="http://127.0.0.1:8811")
     p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh)")
     p.add_argument("--yt-ray", action="store_true", help="also build yt's own ray object (slow on large files)")
@@ -370,7 +446,7 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     a.bundles = a.snapshots = a.paths
-    run = {"hosted": hosted, "volume": volume, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
+    run = {"hosted": hosted, "volume": volume, "sizes": sizes, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
     Path(a.out).write_text(json.dumps(run(a), indent=1) + "\n")
 
 

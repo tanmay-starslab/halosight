@@ -38,6 +38,8 @@ export interface ExportContext {
   ionModel?: string;
   /** Selected ionization model id, sent by the exported scripts so they cast what the app casts. */
   model?: string;
+  /** Sightline estimator, when it is not the default. */
+  estimator?: string;
   bKpc: number;
   rVirKpc: number;
   redshift: number;
@@ -228,7 +230,7 @@ export function buildReproducibleScriptsForContext(
     | 'scale'
     | 'objectId'
     | 'galaxyLabel'
-    | 'suite' | 'model'
+    | 'suite' | 'model' | 'estimator'
     | 'bKpc'
     | 'rVirKpc'
     | 'redshift'
@@ -290,6 +292,7 @@ export function buildReproducibleScriptsForContext(
     `        resolving_power=${rPower}.0,`,
     `        snr=${snr}.0,`,
     ...(ctx.model ? [`        model=${escapePythonString(ctx.model)},`] : []),
+    ...(ctx.estimator ? [`        estimator=${escapePythonString(ctx.estimator)},`] : []),
     '    )',
     '    for spec in ray["spectra"]:',
     '        if spec["log10_n_cm2"] >= 12.5:',
@@ -311,6 +314,7 @@ export function buildReproducibleScriptsForContext(
       redshift: zVal,
     },
     ...(ctx.model ? { model: ctx.model } : {}),
+    ...(ctx.estimator ? { estimator: ctx.estimator } : {}),
     synthesis: {
       resolving_power: rPower,
       snr,

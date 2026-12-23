@@ -123,6 +123,7 @@ describe('exportUtils — Python & shell script escaping', () => {
         rUV: 20000,
         snr: 30,
         model: 'c17-fg11',
+        estimator: 'nearest_cell',
         activeTab: 'radial',
       },
       'http://127.0.0.1:8790/path?q=\'$(id)"',
@@ -142,6 +143,8 @@ describe('exportUtils — Python & shell script escaping', () => {
 
     // The scripts name the selected model: the server's default may be another one
     assert.ok(python.includes('model="c17-fg11",'));
+    assert.ok(python.includes('estimator="nearest_cell",'));
+    assert.ok(cli.includes('"estimator":"nearest_cell"'));
     assert.ok(cli.includes('"model":"c17-fg11"'));
 
     // Shell command must single-quote both URL and payload with '\'' escaping
