@@ -239,12 +239,12 @@ largest 0.67 dex, 46 of 53 within 0.3 dex.
 - Offsets that are nearly the same on all three rays are mostly abundance. Sulfur is 0.18 to 0.21 dex
   lower in S VI, of which 0.145 dex is the solar ratio (Trident S/H = 1.84e-5, GASS10
   1.32e-5). N V is 0.36 to 0.38 dex lower, of which 0.31 dex is abundance, and Ne VII and
-  Ne VIII 0.13 to 0.16 dex higher, where abundance alone gives 0.17 to 0.18 dex: HaloSight uses
+  Ne VIII 0.13 to 0.16 dex higher, where abundance alone gives 0.17 dex: HaloSight uses
   the cell's own N/H and Ne/H, Trident a solar ratio (N/H = 8.51e-5 against GASS10 6.76e-5)
   times Z.
 - Offsets that change from ray to ray carry an ionization part as well. On the b = 20 kpc ray
   through log N_H = 21 gas: Si III -0.67, N II -0.58 and C III -0.42 dex, of which ionization
-  is -0.57, -0.28 and -0.24 dex. O I is +0.48 dex at 100 kpc, of which ionization is +0.44 dex.
+  is -0.57, -0.28 and -0.24 dex. O I +0.48 dex at 100 kpc, of which ionization is +0.44 dex.
   These are low and intermediate ions in partly shielded gas, where the background (FG20
   against HM2012) and the shielding recipe differ.
 - H I, table against table: log N = 20.86, 17.25, 15.71 from the FG20 table and 20.65, 16.90,

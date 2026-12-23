@@ -269,7 +269,7 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         f"Si III {near['SiIII_1206']['dlogN']:.2f}, N II {near['NII_1083']['dlogN']:.2f} and "
         f"C III {near['CIII_977']['dlogN']:.2f} dex", f"O I {rows[1]['OI_1302']['dlogN']:+.2f} dex at 100 kpc",
         f"of which {-np.mean(parts('NV_1238')):.2f} dex is abundance",
-        f"abundance alone gives {min(neon):.2f} to {max(neon):.2f} dex",
+        f"abundance alone gives {np.mean(neon):.2f} dex",
         "of which ionization is {:+.2f}, {:+.2f} and {:+.2f} dex".format(
             *(ionization(near[i]) for i in ("SiIII_1206", "NII_1083", "CIII_977"))),
         f"of which ionization is {ionization(rows[1]['OI_1302']):+.2f} dex",
@@ -291,6 +291,7 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         f"median of {s['c17_median_abs_dlogN']:.2f} dex and at most {s['c17_max_abs_dlogN']:.2f} dex (O I at 150 kpc)",
     ):
         assert quoted in doc, quoted
+    assert max(neon) - min(neon) < 0.01  # one number describes all six
     assert arm_b[-1] == lyb["ew_mA_halosight"] and arm_b[0] == rows[1]["SII_1259"]["ew_mA_halosight"]
     # Width beyond the window edge from the Lorentz wing of the column, tau = a / v^2.
     v = np.geomspace(vil.V_MAX_KMS, 1e6, 20001)
