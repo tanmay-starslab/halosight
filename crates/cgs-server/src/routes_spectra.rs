@@ -36,11 +36,14 @@ use cgs_core::{
     },
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
     roi::{
-        cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
+        cast_ion_bundle_from_snapshot_with_model, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
         RoiBox, RoiHistogramResult,
     },
     snapshot::GasSnapshot,
-    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+    voigt::{
+        resolve_lines, synthesize_all_16_ions, synthesize_lines, IonSpectrum, LineDensitySource,
+        LineSpectrum, SynthesisConfig,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,8 +138,50 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
     }
 }
 
+/// Lines of a ray request, resolved against the line list before any work is done.
+pub(crate) type ResolvedLines = Vec<(&'static cgs_core::LineSpec, LineDensitySource)>;
+
+/// Resolve the optional `lines` and `line_list` of a ray request under `model`.
+/// `None` when the request names no lines, so its response is what it was before the field
+/// existed. A line `model` cannot provide is a 400 with the reason: the model is never switched.
+pub(crate) fn resolve_requested_lines(
+    lines: Option<&[String]>,
+    line_list: Option<&str>,
+    model: IonizationModel,
+) -> Result<Option<ResolvedLines>, Box<Response>> {
+    match resolve_lines(lines.unwrap_or(&[]), line_list, model) {
+        Ok(resolved) => Ok(lines.map(|_| resolved)),
+        Err(msg) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response(),
+        )),
+    }
+}
+
+/// `line_spectra` of a ray response: every resolved line on the samples the 16 ions used.
+pub(crate) fn synthesize_requested_lines(
+    lines: Option<&ResolvedLines>,
+    model: IonizationModel,
+    samples: &[cgs_core::RayCellSample],
+    snapshot: &GasSnapshot,
+    redshift: f64,
+    synthesis: &SynthesisConfig,
+    (include_flux_true, include_flux_lsf): (bool, bool),
+) -> Option<Vec<LineSpectrum>> {
+    let mut spectra = synthesize_lines(lines?, model, samples, Some(snapshot), redshift, synthesis);
+    for s in &mut spectra {
+        if !include_flux_true {
+            s.flux_true.clear();
+        }
+        if !include_flux_lsf {
+            s.flux_lsf.clear();
+        }
+    }
+    Some(spectra)
+}
+
 /// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
-/// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
+/// [`RayCastResult`] when the requested [`IonizationModel`] is not the one the cast used
+/// ([`IonizationModel::default`]), e.g. `c17-fg11`.
 pub(crate) fn apply_ionization_model_to_raycast(
     rc: &mut RayCastResult,
     snapshot: &GasSnapshot,
@@ -144,7 +189,7 @@ pub(crate) fn apply_ionization_model_to_raycast(
     model: IonizationModel,
     hi_model: cgs_core::HiModel,
 ) {
-    if model == IonizationModel::Cloudy17Fg11 {
+    if model == IonizationModel::default() {
         return;
     }
     const KPC_TO_CM: f64 = 3.085677581491367e21;
@@ -360,7 +405,11 @@ pub(crate) struct CloudyEmissivitiesQuery {
 }
 
 pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
-    let model = match resolve_ionization_model(q.model.as_deref()) {
+    // Emission has its own default: the embedded CLOUDY c17.03 emissivity table, the one the
+    // SB_<line> maps and volumes evaluate. The ionization default (c23-fg20) is for ion fields.
+    let model = match resolve_ionization_model(
+        q.model.as_deref().or(Some(IonizationModel::Cloudy17Fg11.id())),
+    ) {
         Ok(m) => m,
         Err(resp) => return *resp,
     };
@@ -1641,12 +1690,18 @@ pub struct RayCastApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
-    /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
+    /// Optional CLOUDY ionization grid (`c23-fg20` default, or `c17-fg11`).
     #[serde(default)]
     pub model: Option<String>,
     /// Optional H I neutral-fraction mode (`snapshot` default, `cloudy` or `eeos`).
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
+    #[serde(default)]
+    pub lines: Option<Vec<String>>,
+    /// Optional line list the ids belong to (`halosight-v1`, the only one).
+    #[serde(default)]
+    pub line_list: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
@@ -1772,6 +1827,9 @@ pub struct RayCastApiResponse {
     pub spectra: Vec<IonSpectrumWithKinematics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<ProvenanceCapsule>,
+    /// Set when the snapshot was opened under a cell budget (subsampled cells).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_sampling: Option<crate::LoadSampling>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1782,6 +1840,9 @@ pub struct RayCastApiResponse {
     pub noise_seed: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub absorbers: Option<Vec<Absorber>>,
+    /// One spectrum per requested line, in request order; absent when `lines` was not sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_spectra: Option<Vec<LineSpectrum>>,
 }
 
 pub(crate) async fn resolve_snapshot_for_request(
@@ -1960,6 +2021,11 @@ pub(crate) async fn ray_cast_handler(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    let lines =
+        match resolve_requested_lines(req.lines.as_deref(), req.line_list.as_deref(), model) {
+            Ok(l) => l,
+            Err(resp) => return *resp,
+        };
     let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
@@ -1974,6 +2040,7 @@ pub(crate) async fn ray_cast_handler(
     };
 
     let counters = state.counters.clone();
+    let load_sampling = state.load_sampling_of(&loaded, false);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     #[cfg(test)]
@@ -2021,6 +2088,15 @@ pub(crate) async fn ray_cast_handler(
             synthesis.redshift = z_red;
         }
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let line_spectra = synthesize_requested_lines(
+            lines.as_ref(),
+            model,
+            &rc.samples,
+            &loaded.snapshot,
+            z_red,
+            &synthesis,
+            (req.include_flux_true, req.include_flux_lsf),
+        );
         let spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
@@ -2081,10 +2157,12 @@ pub(crate) async fn ray_cast_handler(
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
+            load_sampling,
             anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
             noise_seed: req.synthesis.noise_seed.to_string(),
+            line_spectra,
         })
     })
     .await;
@@ -2312,7 +2390,7 @@ pub(crate) async fn compound_ray_cast_handler(
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if model != IonizationModel::Cloudy17Fg11 || hi_model != cgs_core::HiModel::Snapshot {
+        if model != IonizationModel::default() || hi_model != cgs_core::HiModel::Snapshot {
             // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
             let mut cols = [0.0_f64; 16];
             for (sample, &z_cell) in compound
@@ -2641,6 +2719,9 @@ pub struct RayBundleApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional CLOUDY ionization grid (`c23-fg20` default, or `c17-fg11`).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 pub(crate) async fn ray_bundle_handler(
@@ -2659,6 +2740,10 @@ pub(crate) async fn ray_bundle_handler(
             })),
         )
             .into_response();
+    };
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
     };
     if let Err(msg) = validate_box_size(req.box_size) {
         return (
@@ -2730,7 +2815,7 @@ pub(crate) async fn ray_bundle_handler(
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot(
+        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot_with_model(
             &loaded.snapshot,
             &loaded.index,
             &roi,
@@ -2738,6 +2823,7 @@ pub(crate) async fn ray_bundle_handler(
             ion_id,
             log_n_thresh,
             &cfg,
+            model,
         );
         counters.add_raycasts((grid_n * grid_n) as u64);
         with_snapshot_provenance(bundle, &loaded)
@@ -3468,7 +3554,8 @@ mod ionization_model_tests {
     use super::*;
     use cgs_core::raycast::SpatialIndex;
 
-    /// Re-evaluating a ray under c23.01/FG20 keeps H I from the snapshot's own x_HI (the same
+    /// Re-evaluating a ray under the other model (c17.03/FG11; the cast itself uses the default,
+    /// c23.01/FG20) keeps H I from the snapshot's own x_HI (the same
     /// rule as maps and volumes) and still changes the metal ions.
     #[test]
     fn model_reevaluation_keeps_snapshot_hi() {
@@ -3487,22 +3574,43 @@ mod ionization_model_tests {
             redshift: Some(0.0),
             hubble_flow: false,
         };
-        let c17 = index.cast_ray(&snap, &spec);
-        let mut c23 = c17.clone();
+        let base = index.cast_ray(&snap, &spec);
+        let mut other = base.clone();
         apply_ionization_model_to_raycast(
-            &mut c23,
+            &mut other,
             &snap,
             0.0,
-            IonizationModel::Cloudy23Fg20,
+            IonizationModel::Cloudy17Fg11,
             cgs_core::HiModel::Snapshot,
         );
         let (hi, ovi) = (IonId::HI.index(), IonId::OVI.index());
-        let (n23, n17) = (c23.column_densities_cm2[hi], c17.column_densities_cm2[hi]);
-        assert!(n17 > 0.0 && ((n23 - n17) / n17).abs() < 1e-12, "{n23} vs {n17}");
-        assert_ne!(c23.column_densities_cm2[ovi], c17.column_densities_cm2[ovi]);
-        for (a, b) in c17.samples.iter().zip(&c23.samples) {
+        let (n_other, n_base) = (other.column_densities_cm2[hi], base.column_densities_cm2[hi]);
+        assert!(n_base > 0.0 && ((n_other - n_base) / n_base).abs() < 1e-12, "{n_other} vs {n_base}");
+        assert_ne!(other.column_densities_cm2[ovi], base.column_densities_cm2[ovi]);
+        for (a, b) in base.samples.iter().zip(&other.samples) {
             assert_eq!(a.ion_densities[hi], b.ion_densities[hi]);
         }
+        // The requested model decides the numbers: c17-fg11 is the c17 table, not the cast's.
+        for s in &other.samples {
+            let want = cgs_core::ionization::all_16_ion_densities_with_model(
+                s.nh_cm3,
+                s.temp_k,
+                s.z_zsun,
+                0.0,
+                IonizationModel::Cloudy17Fg11,
+            )[ovi];
+            assert_eq!(s.ion_densities[ovi].to_bits(), want.to_bits());
+        }
+        // Asking for the default model is a no-op on a fresh cast.
+        let mut same = base.clone();
+        apply_ionization_model_to_raycast(
+            &mut same,
+            &snap,
+            0.0,
+            IonizationModel::default(),
+            cgs_core::HiModel::Snapshot,
+        );
+        assert_eq!(same.column_densities_cm2, base.column_densities_cm2);
     }
 
     /// Re-evaluating a ray under c23.01/FG20 keeps the snapshot's tracked element fractions
@@ -3996,6 +4104,7 @@ mod r4_t4w2_hardening_tests {
                 scale: Some("CGM".to_string()),
                 suite: None,
                 box_size: None,
+                model: None,
             }),
         )
         .await;

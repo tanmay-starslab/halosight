@@ -288,7 +288,7 @@ fn default_b_turb() -> f64 {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
-    /// `c17-fg11` (server default) or `c23-fg20`.
+    /// `c23-fg20` (server default) or `c17-fg11`.
     #[serde(default)]
     pub ionization: Option<String>,
     /// `snapshot`, `cloudy` or `eeos`.

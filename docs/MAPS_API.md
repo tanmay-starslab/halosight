@@ -11,7 +11,7 @@
 | `fov_width`, `fov_unit` | full field-of-view width in `rvir`, `kpc`, `pc`, `arcsec` or `arcmin`; wins over `box_rvir`, `half_extent_kpc`, `width_rvir`. Angles use the snapshot cosmology and need redshift above 0 | `width_rvir` 2 |
 | `depth_kpc` | LOS depth (or slice thickness) in kpc; wins over `depth_fac` | whole snapshot |
 | `inclination_deg`, `azimuth_deg` | view direction relative to `view`: azimuth turns about the base line of sight, then inclination tilts away from it (`face` plus 90 is edge-on) | 0, 0 |
-| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer | 0 |
+| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer. A periodic box wraps about the shifted centre | 0 |
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
 | `cell_set` | `all`, `fof` or `subhalo`, see [Cell sets](#cell-sets) | `all` |
@@ -165,7 +165,7 @@ The bundle (`gas.cgs1`, median 54 MB, 84 bytes per cell, 400 kpc cutout) is fetc
 - Region: the cells reach 400 kpc from the halo centre. A view wholly outside answers 422 `out_of_region`; a view partly outside renders, leaves the empty pixels NaN and sets `provenance.region.outside_bundle`. Sky projections need the observer inside the cutout.
 - A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`, unless a bricked pack of the object exists (next section).
 - `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A stall of more than `download_timeout_s` (120 s with no new bytes) while downloading a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; steady progress resets the idle timer, and on a timeout the transfer (and any `.part` file) continues so the next request joins or resumes it.
-- A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and against the ETag kept with the cached file. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
+- A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and its SHA-256 is recorded beside the cached file (`sha256` in `.gas.cgs1.cgs-meta.json`). A bundle read again from disk, after it left memory or the server restarted, is checked against that record without a network request; a cached file without one (written by an older version, or by `/api/hosted/raycast`) is checked with the host once and used as it is when the host cannot be asked. The ETag kept in the same file is an HTTP validator and is never compared with a hash. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
 
 ### Bricked real cells (objects over 512 MiB, ICM, IGM)
 
@@ -182,6 +182,8 @@ When the bundle is over the in-memory limit, or the object has no `gas.cgs1` at 
 
 Present in the map answer, in a finished job's `result` and `settings`, and in export headers whenever the request carried `source`. For `cube` it is `{"source": "server_snapshot"}`.
 
+A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` to it, with or without `source`: `sampling` (`"stride"` or `"blocks"`), `stride_factor` (cells in the selection per cell loaded), and `extensive_rescaled`. It describes the particles the map is made of: stars are thinned on their own, so a star map can differ from a gas map. With `extensive_rescaled: true` every kept cell carries `stride_factor` times its mass, SFR and dust, so totals and mean columns are those of the full set and the map is noisier. With `false` (block samples of chunked files) the map covers patches only and its totals are those of the loaded subset.
+
 | Key | Meaning |
 |---|---|
 | `source`, `requested_source`, `object_id` | what was drawn, what was asked, the object |
@@ -196,7 +198,7 @@ Present in the map answer, in a finished job's `result` and `settings`, and in e
 | `cache` | `{hit, bundle_download_ms, parse_ms}`; on a hit both times are 0 |
 | `route`, `bricked` | only for a bricked pack: `"bricked"` and the bricks and bytes read, see above |
 
-Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL`, and `.npy` has the header only.
+Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL` (hosted cells) or `SAMPLING SUBSAMP RESCALED` (subsampled local snapshot), and `.npy` has the header only.
 
 ### `GET /api/maps/hosted/preflight?object_id=...`
 

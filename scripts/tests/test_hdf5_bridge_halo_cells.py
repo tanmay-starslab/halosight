@@ -63,8 +63,9 @@ def load(path, center, radius=300.0, **kw):
     _, arrays, _, stats = b.load_parttype0_multifile(
         str(path), center_kpc=tuple(c * TO_KPC for c in center), radius_kpc=radius and radius * TO_KPC, **kw
     )
-    # back to the tag: Msun = tag x 1e10 / h
-    return np.round(arrays["mass_msun"] / (1e10 / H)).astype(int), stats
+    # back to the tag: Msun = tag x 1e10 / h, times the stride when a cell budget thinned the load
+    weight = stats["stride_factor"] if stats["extensive_rescaled"] else 1.0
+    return np.round(arrays["mass_msun"] / (weight * 1e10 / H)).astype(int), stats
 
 
 def tags(mass, cells):

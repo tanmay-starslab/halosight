@@ -30,6 +30,8 @@ describe('3D page: rail and drawer markup', () => {
       assert.deepEqual(ids('#v3d-left-rail button'), ['pill-controls', 'pill-recenter', 'pill-roi-mode', 'pill-two-point', 'pill-handsfree']);
       const tabs = Array.from(document.querySelectorAll('#v3d-drawer-tabs [role="tab"]'));
       assert.deepEqual(tabs.map((t) => t.textContent), ['Field', 'Render', 'Layers', 'Camera', 'Rays']);
+      assert.deepEqual(tabs.map((t) => t.id), ['field', 'render', 'overlays', 'camera', 'rays'].map((k) => `v3d-tab-${k}`));
+      assert.deepEqual(tabs.map((t) => (t as HTMLElement).dataset.drawerTabBtn), ['field', 'render', 'overlays', 'camera', 'rays']);
       assert.deepEqual(tabs.map((t) => t.getAttribute('aria-selected')), ['true', 'false', 'false', 'false', 'false']);
       assert.equal(document.getElementById('v3d-controls-drawer')?.dataset.activeTab, 'field');
       for (const id of ['v3d-quality-card', 'v3d-res-toggle', 'v3d-gpu-engine-card', 'v3d-gpu-status-pill']) {
@@ -56,6 +58,33 @@ describe('3D page: rail and drawer markup', () => {
   });
 });
 
+describe('3D page: one control per setting', () => {
+  for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+    it(`${portal}: page and viewer cards share no id, no label and no choice`, async () => {
+      const viewer = readFileSync(resolve(process.cwd(), `../portals/${portal}/js/viewer3d.js`), 'utf8');
+      const a = viewer.indexOf('<div class="v3c-body">');
+      const b = viewer.indexOf('<div class="v3c-lod"', a);
+      assert.ok(a > 0 && b > a, 'control template not found');
+      await withDom(({ document }) => {
+        document.body.innerHTML = markup + viewer.slice(a, b);
+        const all = (sel: string) => Array.from(document.querySelectorAll(sel));
+        const twice = (xs: string[]) => xs.filter((x, i) => xs.indexOf(x) !== i);
+        assert.deepEqual(twice(all('[id]').map((e) => e.id)), []);
+        const labels = all('label[for], .lab, label:has(> input[type="checkbox"]), label:has(> input[type="radio"])')
+          .map((e) => e.textContent!.trim()).filter((t) => t && !t.includes('${'));
+        assert.ok(labels.length > 30, `found ${labels.length} labels`);
+        assert.deepEqual(twice(labels), []);
+        for (const attr of ['data-v3d-cmp-mode', 'data-v3d-render-mode', 'data-v3d-gpu-mode', 'data-v3d-proj', 'data-p']) {
+          const values = all(`[${attr}]`).map((e) => e.getAttribute(attr)!);
+          assert.ok(values.length > 0, attr);
+          assert.deepEqual(twice(values), [], attr);
+        }
+        assert.equal(document.querySelector('[data-v3d-local-res]'), null, 'the grid is chosen in Settings');
+      });
+    });
+  }
+});
+
 describe('3D page: drawer functions run from source', () => {
   it('keeps the shortcuts live after a click on a chip: b toggles the ROI probe, Space flips the blink pair', async () => {
     const handler = `${between('window.addEventListener("keydown", (e) => {\n  if (e.isComposing) return;', '\n}, true);\n')}\n}, true);`;
@@ -78,6 +107,18 @@ describe('3D page: drawer functions run from source', () => {
       assert.equal(press('[data-v3d-cmp-mode="blink"]', 'ArrowRight', 'ArrowRight'), '', 'arrows still move in the group');
       assert.equal(press('#v3d-cmp-split', 'b', 'KeyB'), '', 'other inputs keep their keys');
     });
+  });
+
+  it('reports a drawer change to the app even while the 3D view holds back its frames', async () => {
+    let ran = 0;
+    const schedule = new Function('applyView3dRules', 'requestAnimationFrame', `let view3dRulesTimer = 0; ${fn('scheduleView3dRules')} return scheduleView3dRules;`)(
+      () => { ran += 1; },
+      () => 1,
+    );
+    schedule();
+    schedule();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(ran, 1);
   });
 
   it('draws the marker labels in a font a canvas can read', () => {
@@ -122,6 +163,33 @@ describe('3D page: drawer functions run from source', () => {
     assert.deepEqual([p.get('mode'), p.get('n')], ['local', '128']);
     assert.deepEqual(reload('?mode=local&mode=emission&n=256', 128)!.getAll('mode'), ['local', 'emission']);
     assert.equal(reload('?n=256', 256), null, 'same grid, no reload');
+  });
+
+  it('stays local through 256, 128 and 256 while the viewer rewrites the address in between', () => {
+    const viewer = readFileSync(resolve(process.cwd(), '../portals/cgm/js/viewer3d.js'), 'utf8');
+    const isRenderMode = viewer.match(/const isRenderMode = .*;/)?.[0];
+    const tfUrl = viewer.match(/function tfUrl\(\) \{[\s\S]*?\/\* sandboxed \*\/ \} \}/)?.[0];
+    const readMode = page.match(/^const mode = qs\.get\("mode"\).*;$/m)?.[0];
+    assert.ok(isRenderMode && tfUrl && readMode);
+    const path = '/portals/unified3d/index.html';
+    const location = {
+      search: '?mode=local&n=256', pathname: path, hash: '',
+      get href() { return `http://127.0.0.1:8800${path}${this.search}`; },
+      replace(u: string) { this.search = new URL(u).search; },
+    };
+    const history = { state: null, replaceState: (_s: unknown, _t: string, u: string) => { location.search = new URL(u, location.href).search; } };
+    // One page life: read the address, let the viewer rewrite it, then ask for the other grid.
+    const life = new Function('location', 'history', 'renderMode', 'n', `const qs = new URLSearchParams(location.search); ${readMode}
+      const activeLocalGridN = Number(qs.get("n")), drawerOpen = true, viewer = null;
+      const app = { customRay: { impactB: 0.3, azimuthDeg: 10, inclinationDeg: 60 } }, document = { documentElement: { dataset: {} } };
+      const postToParent = () => {}, disposeStage = () => {};
+      { const mode = renderMode, species = "nH", emisLine = "a", CLOUDY_DEFAULT_LINE = "a", tfOk = () => true, isVel = () => false,
+          encodeTF = () => "x", tfState = () => 0, tfCtx = () => 0; ${isRenderMode} ${tfUrl} tfUrl(); }
+      ${fn('switchLocalResolution')} switchLocalResolution(n); return [mode, activeLocalGridN];`);
+    assert.deepEqual(life(location, history, 'emission', 128), ['local', 256]);
+    assert.deepEqual(life(location, history, 'emission', 256), ['local', 128]);
+    assert.deepEqual(life(location, history, 'integral', 256), ['local', 256]);
+    assert.equal(new URLSearchParams(location.search).get('mode'), 'local', 'a plain browser reload stays local too');
   });
 
   it('names the star source on the Stars checkbox and never guesses the grid', async () => {
@@ -176,6 +244,120 @@ describe('Viewport3D to the 3D page', () => {
         settingsStore.update({ gpuTier: 'low' });
         settingsStore.update({ gpuTier: 'high' });
         assert.deepEqual(sent.filter((m) => m.type === 'cgs:set-local-resolution').map((m) => m.n), [128, 256]);
+      } finally {
+        vp.dispose();
+        settingsStore.reset();
+      }
+    });
+  });
+
+  const mount = () => {
+    const vp = new Viewport3D();
+    document.body.appendChild(vp.el);
+    const sent: Array<Record<string, any>> = [];
+    const inner = vp as unknown as {
+      post(p: Record<string, unknown>): void;
+      iframeReady: boolean;
+      localVizN: number | null;
+      applyView3dRules(m: unknown): void;
+      syncLiveStateAfterReady(): void;
+      buildParams(s: unknown): Record<string, unknown>;
+    };
+    inner.post = (p) => void sent.push(p);
+    inner.iframeReady = true;
+    const of = (type: string) => sent.filter((m) => m.type === type);
+    return { vp, inner, sent, of };
+  };
+
+  it('a Studio control never sends a setting the 3D drawer owns, also when replayed to a reloaded frame', async () => {
+    await withDom(async () => {
+      const { vp, inner, sent, of } = mount();
+      try {
+        const panel = (await vp.ensureRenderStudioPanel(true))!;
+        const set = (id: string, v: string) => {
+          const el = panel.el.querySelector<HTMLInputElement>(`[data-rs-control="${id}"]`)!;
+          el.value = v;
+          el.dispatchEvent(new Event('input'));
+        };
+        // The user moved the drawer: another map, less opacity.
+        inner.applyView3dRules({ rules: {}, view: { cmap: 'magma', opacity: 0.3, starsOn: true, dustOn: true, dustLaw: 'pei' } });
+        sent.length = 0;
+        set('vol-gamma', '1.4');
+        set('stars-size', '2');
+        set('dust-strength', '1.5');
+        set('stars-crisp', '1.5');
+        const volume = of('cgs:renderStudio')[0].state.volume;
+        assert.equal(volume.gamma, 1.4);
+        assert.equal(volume.colormap, 'magma', 'the gamma curve is drawn on the map the drawer shows');
+        const owned = ['opacity', 'densityFloor', 'densityCeiling'];
+        for (const k of owned) assert.ok(!(k in volume), `${k} belongs to the drawer`);
+        assert.equal(of('cgs:renderStudio').length, 1, 'star edits must not send a whole star section');
+        assert.deepEqual(of('cgs:set-star-render'), [
+          { type: 'cgs:set-star-render', pointSize: 2 },
+          { type: 'cgs:set-star-render', dustStrength: 1.5 },
+          { type: 'cgs:set-star-render', crispness: 1.5, Q: 12 },
+        ]);
+
+        inner.applyView3dRules({ rules: {}, view: { cmap: 'viridis', opacity: 0.6 } });
+        sent.length = 0;
+        inner.syncLiveStateAfterReady();
+        const replay = of('cgs:renderStudio')[0].state;
+        assert.deepEqual([replay.volume.gamma, replay.volume.colormap, replay.stars], [1.4, 'viridis', undefined]);
+        for (const k of owned) assert.ok(!(k in replay.volume), `${k} must not be replayed`);
+        assert.ok(of('cgs:set-star-render').some((m) => m.pointSize === 2 && m.dustStrength === 1.5));
+      } finally {
+        vp.dispose();
+      }
+    });
+  });
+
+  it('a preset sets the whole look, and a look starred without one leaves the drawer settings alone', async () => {
+    await withDom(async () => {
+      const { vp, sent, of } = mount();
+      try {
+        const panel = (await vp.ensureRenderStudioPanel(true))!;
+        const plain = panel.starCurrentPreset('plain')!;
+        assert.equal(plain.studioOnly, true);
+        panel.applyProPreset('deep-cgm-halo');
+        const look = of('cgs:renderStudio').at(-1)!.state;
+        assert.deepEqual([look.volume.opacity, look.volume.densityFloor, look.stars.gasStarsBlend], [0.88, -5.4, 0.32]);
+        // Same look again after the user moved the drawer: it must be sent again.
+        sent.length = 0;
+        panel.applyProPreset('deep-cgm-halo');
+        assert.equal(of('cgs:renderStudio').at(-1)?.state.stars.gasStarsBlend, 0.32);
+        assert.equal(panel.starCurrentPreset('full')!.studioOnly, undefined);
+        sent.length = 0;
+        panel.restoreStarredPreset(plain.id);
+        for (const m of of('cgs:renderStudio')) {
+          assert.equal(m.state.stars, undefined);
+          assert.ok(!('densityFloor' in (m.state.volume ?? {})));
+        }
+        panel.restoreStarredPreset(panel.getStarredPresets().find((r) => r.name === 'full')!.id);
+        assert.equal(of('cgs:renderStudio').at(-1)?.state.stars.gasStarsBlend, 0.32);
+      } finally {
+        vp.dispose();
+      }
+    });
+  });
+
+  it('keeps local data through 256, 128 and 256, also when the tier changes while the frame loads', async () => {
+    await withDom(() => {
+      settingsStore.reset();
+      const { vp, inner, sent, of } = mount();
+      const local = { ...store.get(), activeObject: { ...store.get().activeObject, hdf5Path: '/data/snap.hdf5' } };
+      const grid = () => { const p = inner.buildParams(local); return [p.mode, p.n]; };
+      try {
+        assert.deepEqual(grid(), ['local', 256]);
+        settingsStore.update({ gpuTier: 'low' });
+        assert.deepEqual(grid(), ['local', 128]);
+        inner.iframeReady = false;
+        sent.length = 0;
+        settingsStore.update({ gpuTier: 'high' });
+        assert.equal(of('cgs:set-local-resolution').length, 0, 'the loading frame cannot listen yet');
+        inner.iframeReady = true;
+        inner.syncLiveStateAfterReady();
+        assert.deepEqual(of('cgs:set-local-resolution').map((m) => m.n), [256]);
+        assert.deepEqual(grid(), ['local', 256]);
       } finally {
         vp.dispose();
         settingsStore.reset();

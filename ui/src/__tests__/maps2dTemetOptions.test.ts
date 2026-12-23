@@ -119,7 +119,8 @@ describe('2D maps temet options: request body', () => {
   });
 
   it('the badge has room for the longest provenance line at laptop size', () => {
-    const longest = 'Live Backend Projection   temet smoothing   Subhalo 123456, partly loaded';
+    // the source comes last and may be cut; the tags may not
+    const longest = 'Subsampled 1 in 8   temet smoothing   Subhalo 123456, partly loaded';
     // the canvas at 1024 by 768, and 6 px per character of the 10 px monospace badge
     const { provenanceRect, mapRect } = computeFitsCanvasHudLayout(540, 547, 1);
     assert.ok(provenanceRect.w >= longest.length * 5.8 + 12, `${provenanceRect.w}`);

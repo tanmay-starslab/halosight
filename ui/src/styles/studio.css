@@ -2611,7 +2611,7 @@ input[type='range'].studio-range:focus-visible {
 
 .viewport-root .cgs-cam-preset-pill {
   position: absolute;
-  top: 374px;
+  top: 240px;
   left: 12px;
   z-index: 15;
   display: flex;
@@ -2752,7 +2752,7 @@ input[type='range'].studio-range:focus-visible {
 
 @media (max-width: 1180px) {
   .viewport-root .cgs-cam-preset-pill {
-    top: 374px;
+    top: 240px;
     left: 12px;
     padding: 5px 4px;
     gap: 3px;

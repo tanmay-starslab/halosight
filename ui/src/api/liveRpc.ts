@@ -664,12 +664,12 @@ export class LiveRpcClient {
       }
       if (state.projection === 'ortho' || state.projection === 'perspective') {
         const projMode = state.projection === 'ortho' ? 'ortho' : 'persp';
-        const fov = state.camera?.fov;
-        postTo3DStage({ type: 'cgs:set-projection', mode: projMode, fov });
+        // No FOV here: this echo follows every change made in the app, and the server only knows an FOV sent by set_camera.
+        postTo3DStage({ type: 'cgs:set-projection', mode: projMode });
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('cgs:set-projection', {
-              detail: { mode: projMode, fov },
+              detail: { mode: projMode },
             }),
           );
         }

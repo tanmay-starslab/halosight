@@ -1006,7 +1006,7 @@ pub fn build_reproducibility_card(
 
     let ions_clause = if normalized.sightline.enabled && !normalized.sightline.ions.is_empty() {
         format!(
-            " Synthetic absorption spectroscopy was extracted along a sightline at impact parameter b = {:.1} kpc (position angle {:.1} deg) targeting {} using CLOUDY c17.03 ionization equilibrium tables (Ferland et al. 2017).",
+            " Synthetic absorption spectroscopy was extracted along a sightline at impact parameter b = {:.1} kpc (position angle {:.1} deg) targeting {} using CLOUDY ionization equilibrium tables (c23.01 / FG20 unless c17.03 / FG11 was selected; Chatzikos et al. 2023; Ferland et al. 2017).",
             normalized.sightline.impact_kpc,
             normalized.sightline.angle_deg,
             normalized.sightline.ions.join(", ")
@@ -1083,6 +1083,15 @@ pub fn build_reproducibility_card(
   year    = 2017,
   volume  = {53},
   pages   = {385-438}
+}
+
+@article{Chatzikos2023_CLOUDY,
+  author  = {{Chatzikos}, M. and {Bianchi}, S. and {Camilloni}, F. and {Chakraborty}, P. and {Gunasekera}, C. M. and {Guzm{\'a}n}, F. and {Milby}, J. S. and {Sarkar}, A. and {Shaw}, G. and {van Hoof}, P. A. M. and {Ferland}, G. J.},
+  title   = "{The 2023 Release of Cloudy}",
+  journal = {\rmxaa},
+  year    = 2023,
+  volume  = {59},
+  pages   = {327-343}
 }"#
     } else {
         ""

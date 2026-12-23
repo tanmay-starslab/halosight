@@ -96,7 +96,7 @@ pub struct MapRenderRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
     /// Particle type: `gas` (default), `star` or `dm`. Star fields are `mass`, `age`,
@@ -865,6 +865,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         st.begin(2);
     }
 
+    // a map of a budget-thinned local snapshot says so (hosted bundles are never thinned here)
+    let load_sampling = if hosted { None } else { state.load_sampling_of(&loaded, particle == ParticleType::Star) };
     let res = tokio::task::spawn_blocking(move || {
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {
@@ -958,6 +960,14 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 _ if req.source.is_some() => Some(serde_json::json!({ "source": "server_snapshot" })),
                 _ => None,
             };
+            let provenance = match (provenance, load_sampling) {
+                (p, None) => p,
+                (p, Some(ls)) => {
+                    let mut p = p.unwrap_or_else(|| serde_json::json!({ "source": "server_snapshot" }));
+                    p["load_sampling"] = serde_json::json!(ls);
+                    Some(p)
+                }
+            };
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
@@ -1012,6 +1022,12 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
         })
         .collect();
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
+    let ls = &settings["provenance"]["load_sampling"];
+    if ls.is_object() {
+        cards.push(("SAMPLING".into(), ls["sampling"].as_str().unwrap_or("").into()));
+        cards.push(("SUBSAMP".into(), ls["stride_factor"].to_string()));
+        cards.push(("RESCALED".into(), if ls["extensive_rescaled"] == true { "T" } else { "F" }.into()));
+    }
     cards
 }
 
@@ -1213,7 +1229,7 @@ pub struct PanelGridApiRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }

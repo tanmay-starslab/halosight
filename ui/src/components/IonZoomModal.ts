@@ -10,7 +10,8 @@ import {
   type HostedComponentDetail,
   type HostedSightlineMeta,
 } from '../api/client';
-import { IONS_16 } from '../data/catalog';
+import { SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { findCatalogLine } from '../lib/lineCatalog';
 import { settingsStore } from '../state/settingsStore';
 import {
   computeSembachSavageKinematics,
@@ -568,10 +569,11 @@ const cogDatasetCache = new Map<string, CogDataset>();
 const cogInFlight = new Map<string, Promise<CogDataset>>();
 
 function getCanonicalIonKey(spec: IonSpectrum): string {
-  const exact = IONS_16.find((ion) => ion.id === spec.ionId);
+  const exact =
+    SPECTRA_LINE_CATALOG.find((ion) => ion.id === spec.ionId) ?? findCatalogLine(spec.ionId, spec.wavelengthA);
   if (exact) return exact.ion;
   const raw = (spec.label.split(/[\s_-]+/)[0] || spec.ionId.split(/[\s_-]+/)[0] || 'OVI').trim();
-  const byIon = IONS_16.find((ion) => ion.ion.toLowerCase() === raw.toLowerCase());
+  const byIon = SPECTRA_LINE_CATALOG.find((ion) => ion.ion.toLowerCase() === raw.toLowerCase());
   return byIon ? byIon.ion : raw || 'OVI';
 }
 
@@ -4387,9 +4389,10 @@ export class IonZoomModal {
     const ionKey = getCanonicalIonKey(spec);
     const atom = getAtomicParams(spec);
     // The server CoG has one line per species (Si IV is 1394); another member such as hosted Si IV 1403 uses the TS integrator.
-    const catalogRow = IONS_16.find((ion) => ion.ion === ionKey);
+    // A generated line is matched by id: O VIII 18.967 and 18.973 are 0.004 A from the blend the server has.
+    const catalogRow = SPECTRA_LINE_CATALOG.find((ion) => ion.ion === ionKey && (!spec.line || ion.id === spec.ionId));
     const serverLine = catalogRow !== undefined && Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5;
-    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(2)}`;
+    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(4)}`;
 
     const cached = cogDatasetCache.get(cacheKey);
     if (cached) {

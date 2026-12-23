@@ -33,8 +33,15 @@ import {
 import {
   API_BASE,
   castLocalSimulationSurvey,
+  cachedLineSpectrum,
   castSightlineRay,
+  clearLineSpectrumCache,
   fetchCellAttribution,
+  fetchLineCatalog,
+  fetchLineSpectra,
+  lineCastKey,
+  type CastSightlineResult,
+  type LineCastParams,
   type CellAttributionParams,
   computeVelocityXcorr,
   fetchHostedCatalog,
@@ -209,17 +216,26 @@ import type {
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import {
+  getLineCatalog,
+  lineProvenanceText,
+  libraryTags,
+  lineTags,
+  withoutGeneratedLines,
+  type CatalogLine,
+} from '../lib/lineCatalog';
 import { LinePicker } from './LinePicker';
 import {
   GRID_FIT_MAX_PANELS,
   buildPickerLines,
+  canonicalLineId,
   effectiveBandFilter,
   filterBySelection,
   gridCanvasHeight,
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
-import { formatHostedImpactKpc } from '../lib/hostedVizCube';
+import { formatHostedImpactKpc, libraryRayForCast, publishesGasCells } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
@@ -1363,7 +1379,7 @@ export function resolveSpectraProvenanceDisplay(
       detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
       detailText: null,
       detailTipTitle: 'Local HDF5 Synthesis',
-      detailTip: 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis.',
+      detailTip: 'Live Rust KD-tree SALSA + CLOUDY synthesis.',
       rayId,
     };
   }
@@ -1413,7 +1429,7 @@ export class SpectraPane {
   private spectraLayoutMode: SpectraLayoutMode = 'grid';
   private analysisView: AnalysisView | null = null;
   private analysisViewPromise: Promise<AnalysisView | null> | null = null;
-  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
+  private selectedCloudyModel: CloudyModelId = 'c23-fg20';
   private pendingAnalysisIonId: string | null = null;
   private pendingAnalysisLocalSurvey: {
     objectId: string;
@@ -1434,6 +1450,12 @@ export class SpectraPane {
   private linePickerAnchorEl!: HTMLElement;
   private linePickerBtn!: HTMLButtonElement;
   private linePicker!: LinePicker;
+  /** The request for lines generated on the fly that is in flight. */
+  private lineRequest: { sig: string; ids: string[]; ctrl: AbortController; done: Promise<void> } | null = null;
+  /** `lineCastKey` of the generated lines now in `spectra`. */
+  private lineKey = '';
+  /** Signature of the last failed request: not sent again until the ray, a setting or the picks change. */
+  private lineFailedSig = '';
   /** Panel count the canvas height was last sized for (grid scroll above 16 panels). */
   private gridSizedForPanels = 0;
   private spectraLayoutGroupEl!: HTMLElement;
@@ -1554,7 +1576,7 @@ export class SpectraPane {
   private localSurveyObjectId: string | null = null;
   private localSurveyEntries: HostedSightlineEntry[] = [];
   private localSurveyElapsedMs: number | null = null;
-  private localSurveyModel = 'c17-fg11';
+  private localSurveyModel = 'c23-fg20';
   private localSurveyBusy = false;
   private localSurveyMenuOpen = false;
   private localSurveySelectedCount: 36 | 64 | 100 = 64;
@@ -1809,6 +1831,8 @@ export class SpectraPane {
       this.syncDetectabilityIonRail();
       this.syncEmissionSbStrip(store.get());
       this.draw();
+      // The redshift decides where a tabulated COS LSF applies. A new object is cast anyway.
+      if (this.lastCastParams?.object.id === store.get().activeObject.id) this.syncGeneratedLines();
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
       if (this.destroyed) return;
@@ -1928,6 +1952,8 @@ export class SpectraPane {
       }
 
       if (changed.has('activeObject')) {
+        // Another file or crop can carry the same object id.
+        clearLineSpectrumCache();
         if (Number.isFinite(state.activeObject.redshift)) {
           setObservedRedshift(state.activeObject.redshift);
         }
@@ -2026,6 +2052,8 @@ export class SpectraPane {
         }
         this.draw();
       }
+      // A cast brings its own generated lines; picks, the model and the instrument do not cast.
+      if (!needsCast && (changed.has('spectraControls') || changed.has('cloudyModel'))) this.syncGeneratedLines();
     });
   }
 
@@ -2040,6 +2068,14 @@ export class SpectraPane {
       this.pendingInitialCast = false;
       void this.castRay();
     }
+  }
+
+  /** Ion model of the spectra on screen, for exported figures. */
+  getShownIonModel(): string {
+    if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload) return 'CLOUDY c17.03 / FG11';
+    if (this.lastSource === 'synthetic') return 'Offline preview';
+    if (this.lastSource === 'hf-cloud' && this.activeHosted?.ionModel) return this.activeHosted.ionModel;
+    return this.getSelectedCloudyModel() === 'c23-fg20' ? 'CLOUDY c23.01 / FG20' : 'CLOUDY c17.03 / FG11';
   }
 
   getSelectedCloudyModel(): CloudyModelId {
@@ -3591,7 +3627,7 @@ export class SpectraPane {
       hostedMeta: this.activeHosted,
       detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
       state: st,
-      sourceLabel: this.lastProvenance,
+      sourceLabel: spec.line ? lineProvenanceText(spec.line) : this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
       onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
@@ -3718,6 +3754,8 @@ export class SpectraPane {
     const c = st.spectraControls;
     const bypassLsf = settingsStore.get().lsfMode === 'none';
     this.spectra = this.spectra.map((sp, i) => {
+      // A generated line has its own noise seed on the server, which generates it again below.
+      if (sp.line) return sp;
       const idx = serverIonIndex(sp.ionId);
       const r = bypassLsf ? 0 : bandResolvingPower(sp.band, c);
       return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
@@ -3726,6 +3764,7 @@ export class SpectraPane {
     if (opts?.emit !== false) {
       this.emitSpectraCast(st.activeObject.id);
     }
+    if (opts?.emit !== false) this.syncGeneratedLines();
   }
 
   private emitSpectraCast(
@@ -3745,7 +3784,7 @@ export class SpectraPane {
       objectId,
       source: this.lastSource,
       procedural: this.lastServerSynthetic,
-      spectra: this.spectra,
+      spectra: withoutGeneratedLines(this.spectra),
       losProfile,
       hostedImpactKpc,
       error,
@@ -4879,6 +4918,7 @@ export class SpectraPane {
     this.linePickerBtn = this.el.querySelector('[data-slot="line-picker-btn"]')!;
     this.linePicker = new LinePicker({
       onChange: (ids) => this.applyLineSelection(ids),
+      onCancel: () => this.cancelLineGeneration(),
       onClose: () => {
         const hadFocus = this.linePicker.el.contains(document.activeElement);
         this.linePickerBtn.classList.remove('active');
@@ -4887,6 +4927,11 @@ export class SpectraPane {
       },
     });
     this.linePickerAnchorEl.appendChild(this.linePicker.el);
+    this.canvasWrap.addEventListener(
+      'scroll',
+      () => this.canvasWrap.style.setProperty('--grid-scroll-y', `${this.canvasWrap.scrollTop}px`),
+      { passive: true },
+    );
     this.linePicker.el.addEventListener('click', (e) => e.stopPropagation());
     this.linePickerBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -5919,6 +5964,10 @@ export class SpectraPane {
     ctx.font = `600 12px ${UI_SANS}`;
     let maxLabelW = 0;
     for (const s of ordered) {
+      const lw = ctx.measureText((s.line && lineTags(s.line).pop()) || '').width * (10.5 / 12);
+      if (lw > maxLabelW) maxLabelW = lw;
+    }
+    for (const s of ordered) {
       const lw = ctx.measureText(spaceIonLabel(s.label)).width;
       if (lw > maxLabelW) maxLabelW = lw;
     }
@@ -6218,6 +6267,7 @@ export class SpectraPane {
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
           <span style="color:${sigColor};font-weight:600;">${safeFixed(m.nSigma, 1)}σ</span>
         </span>
+        ${spec.line ? `<span class="inspector-line-source" data-slot="line-source">${escapeHtml(lineProvenanceText(spec.line))}</span>` : ''}
         ${compsHtml}
         ${fitHtml}
       </div>
@@ -7804,7 +7854,14 @@ export class SpectraPane {
         this.provenanceDetailEl.removeAttribute('data-tip-title');
         this.provenanceDetailEl.removeAttribute('data-tip');
       } else {
-        this.provenanceDetailEl.innerHTML = display.detailHtml;
+        // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
+        // and a new ray can come from different models. The name stops before its self-shielding terms.
+        const ionModel = salsaProv || this.lastSource === 'synthetic' ? '' : this.getShownIonModel().split(' + ')[0];
+        // First, because a narrow split view clips the end of the line.
+        this.provenanceDetailEl.innerHTML =
+          (ionModel
+            ? `<span data-slot="ion-model">${escapeHtml(ionModel)}</span><span class="v-sep" aria-hidden="true"></span>`
+            : '') + display.detailHtml;
         if (display.detailTipTitle) {
           this.provenanceDetailEl.setAttribute('data-tip-title', display.detailTipTitle);
         }
@@ -7815,8 +7872,10 @@ export class SpectraPane {
 
       const physSettings = settingsStore.get();
       const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
+      // A library ray keeps the ion model it was made with; the selected one is for new rays.
+      const libraryModel = isHostedActive ? this.activeHosted?.ionModel : undefined;
       const activeModel =
-        this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
+        libraryModel ?? this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
       const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
       const zCosmo = getObservatoryState().zObs || state.activeObject.redshift || 0;
       const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
@@ -7837,7 +7896,10 @@ export class SpectraPane {
       ];
       const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
       // One item per tooltip line (no separator glyphs).
-      const physSummary = [activeModel, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
+      const modelLines = libraryModel
+        ? `Library: ${libraryModel}\nNew rays: ${this.getSelectedCloudyModel()}`
+        : activeModel;
+      const physSummary = [modelLines, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
       this.provenanceDetailEl.setAttribute('data-tip', existingTip ? `${existingTip}\n${physSummary}` : physSummary);
     }
 
@@ -8525,7 +8587,7 @@ export class SpectraPane {
         hostedMeta: this.activeHosted,
         detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
         state,
-        sourceLabel: this.lastProvenance,
+        sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line) : this.lastProvenance,
         provenanceCapsule: this.lastProvenanceCapsule,
         anomalies: this.lastAnomalies,
         onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
@@ -8638,6 +8700,12 @@ export class SpectraPane {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
 
+    this.abortLineRequest();
+    this.lineFailedSig = '';
+    void fetchLineCatalog().then((catalog) => {
+      if (catalog && !this.abortCtrl) this.syncGeneratedLines(false);
+    });
+
     const st = store.get();
     const sentLsfKey = this.buildLsfKey(st);
     const isLocalObj =
@@ -8690,6 +8758,8 @@ export class SpectraPane {
         matchRayGeometry: store.shouldMatchNearestSightline(),
         signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
+      await this.generateLinesForCast(res, castArgs);
       if (this.destroyed || ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
@@ -8773,6 +8843,7 @@ export class SpectraPane {
       this.settleCustomRay(st.activeObject.id, selectedSid, res);
       this.emitSpectraCast(st.activeObject.id, res.error ?? null);
       this.syncCellView();
+      this.syncGeneratedLines(false);
     } catch (err) {
       if (this.destroyed || ctrl.signal.aborted) return;
       this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
@@ -8970,11 +9041,194 @@ export class SpectraPane {
     this.recordHistorySnapshot();
   }
 
+  /** The ray and settings a line is generated with, or why this ray cannot have one. */
+  private lineCastFor(
+    cast: Pick<CastSightlineResult, 'source' | 'serverSource' | 'hosted'>,
+    args: typeof this.lastCastParams,
+  ): LineCastParams | string {
+    if (!args || cast.source === 'synthetic' || this.lastRayIsCompound) {
+      return 'No ray through gas cells to generate a line on';
+    }
+    const st = store.get();
+    const isLocal =
+      args.engineMode === 'rust-local' || Boolean(args.object.hdf5Path) || args.object.id.startsWith('native-');
+    if (!isLocal && (!publishesGasCells(args.object) || (cast.source === 'rust-local' && cast.serverSource !== 'hosted_option_b'))) {
+      return 'No gas cells are published for this object';
+    }
+    let rayEndpoints = args.rayEndpoints;
+    if (cast.source === 'hf-cloud') {
+      // The pane's angles only approximate a library ray; its stored endpoints are the ray itself.
+      const entry = cast.hosted?.entries?.find((e) => e.id === cast.hosted?.sid);
+      if (!entry?.p0 || !entry.p1) return 'This library sightline has no stored endpoints';
+      rayEndpoints = { p0: entry.p0, p1: entry.p1 };
+    }
+    // Beside library panels a line has their Gaussian R, which is what the LSF label shows.
+    const uvLsf = cast.source === 'hf-cloud' ? undefined : this.castUvLsf(st);
+    return {
+      ...args,
+      rayEndpoints,
+      boxFrame: cast.source === 'hf-cloud',
+      controls: { ...st.spectraControls, uvLsf },
+      model: this.getSelectedCloudyModel(),
+      bypassLsf: settingsStore.get().lsfMode === 'none',
+      // Only a tabulated LSF depends on it (grating coverage); the ion table uses the snapshot's redshift.
+      zObs: uvLsf ? getObservatoryState().zObs : undefined,
+    };
+  }
+
+  private currentLineCast(): LineCastParams | string {
+    return this.lineCastFor(
+      {
+        source: this.lastSource,
+        serverSource: this.lastServerSource ?? undefined,
+        hosted: this.activeHosted ?? undefined,
+      },
+      this.externalSalsaMode === 'spectra_only' ? null : this.lastCastParams,
+    );
+  }
+
+  /** Picked lines the cast did not return and the chosen model can generate. */
+  private pickedLinesToGenerate(cast: readonly IonSpectrum[], model: string): CatalogLine[] {
+    const picked = new Set(store.get().spectraControls.selectedLineIds ?? []);
+    if (picked.size === 0) return [];
+    const have = new Set(withoutGeneratedLines(cast).map((s) => canonicalLineId(s.ionId, SPECTRA_LINE_CATALOG)));
+    return (getLineCatalog()?.lines ?? []).filter(
+      (l) => picked.has(l.id) && !have.has(l.id) && l.availability[model]?.available,
+    );
+  }
+
+  /** Puts the picked generated lines into `spectra` after the cast's own, and requests the missing ones. */
+  private syncGeneratedLines(debounce = true): void {
+    if (this.destroyed) return;
+    const cast = this.currentLineCast();
+    const wanted = typeof cast === 'string' ? [] : this.pickedLinesToGenerate(this.spectra, cast.model);
+    const key = typeof cast !== 'string' && wanted.length > 0 ? lineCastKey(cast) : '';
+    const drawn = new Map(this.spectra.filter((s) => s.line).map((s) => [s.ionId, s]));
+    // A refit panel is newer than the cached one.
+    const current = (l: CatalogLine) => (key === this.lineKey && drawn.get(l.id)) || cachedLineSpectrum(key, l.id);
+    const lines = wanted.map((l) => ({ l, spec: current(l) }));
+    const missing = lines.filter((x) => !x.spec).map((x) => x.l);
+    if (missing.length === 0) this.lineKey = key;
+    if (missing.length === 0 || typeof cast === 'string') this.abortLineRequest();
+    else void this.requestLines(cast, key, missing, debounce ? 80 : 0);
+    // After a settings change the old panel stays only while the new one is on its way.
+    const next = lines
+      .map(({ l, spec }) => spec ?? (this.lineRequest ? drawn.get(l.id) : null))
+      .filter((s): s is IonSpectrum => Boolean(s));
+
+    const before = [...drawn.values()];
+    if (next.length !== before.length || next.some((s, i) => s !== before[i])) {
+      this.spectra = [...withoutGeneratedLines(this.spectra), ...next];
+      const st = store.get();
+      this.syncControls(st);
+      this.syncInspector();
+      this.syncDetectabilityIonRail();
+      this.refreshZoomModal(st);
+      this.draw();
+    } else {
+      this.syncLinePicker(store.get());
+    }
+  }
+
+  private requestLines(cast: LineCastParams, key: string, missing: CatalogLine[], delayMs: number): Promise<void> {
+    const lines = missing.slice(0, getLineCatalog()?.maxLinesPerRequest ?? 64);
+    const sig = `${key}|${lines.map((l) => l.id).join(',')}`;
+    if (this.lineRequest?.sig === sig) {
+      // The cast that started this request has been drawn and took the pill away.
+      this.setStaleLoadingUi(true);
+      return this.lineRequest.done;
+    }
+    this.abortLineRequest();
+    if (sig === this.lineFailedSig) return Promise.resolve();
+    const names = lines.length === 1 ? spaceIonLabel(lines[0].label) : `${lines.length} lines`;
+    const ctrl = new AbortController();
+    const run = async (): Promise<void> => {
+      try {
+        // Sliders change the settings many times a second.
+        if (delayMs > 0) await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        if (ctrl.signal.aborted) return;
+        const { boxFrame, ...ray } = cast;
+        if (boxFrame && ray.rayEndpoints) {
+          ray.rayEndpoints = await libraryRayForCast(ray.object, ray.rayEndpoints, ctrl.signal);
+        }
+        await fetchLineSpectra({ ...ray, castKey: key, lines, signal: ctrl.signal });
+      } catch (err) {
+        if (this.destroyed || ctrl.signal.aborted) return;
+        this.lineFailedSig = sig;
+        const reason = sanitizeErrorMessage(err, 'the server gave no reason');
+        this.retryMsgEl.textContent = `${names} not generated: ${reason}`.slice(0, 240);
+        this.retryBarEl.hidden = false;
+      }
+      if (this.destroyed || ctrl.signal.aborted) return;
+      this.lineRequest = null;
+      // A cast in flight takes the lines from the cache itself.
+      if (this.abortCtrl) return;
+      this.setStaleLoadingUi(false);
+      this.syncGeneratedLines(false);
+    };
+    if (this.computingPillTextEl) this.computingPillTextEl.textContent = `Generating ${names}`;
+    this.setStaleLoadingUi(true);
+    this.lineRequest = { sig, ids: lines.map((l) => l.id), ctrl, done: Promise.resolve() };
+    this.lineRequest.done = run();
+    return this.lineRequest.done;
+  }
+
+  private abortLineRequest(): void {
+    if (!this.lineRequest) return;
+    this.lineRequest.ctrl.abort();
+    this.lineRequest = null;
+    if (!this.abortCtrl) this.setStaleLoadingUi(false);
+  }
+
+  /** Cancel in the picker: stop, and unpick what was being generated. */
+  private cancelLineGeneration(): void {
+    const stop = new Set(this.lineRequest?.ids ?? []);
+    this.abortLineRequest();
+    const left = (store.get().spectraControls.selectedLineIds ?? []).filter((id) => !stop.has(id));
+    this.applyLineSelection(left.length > 0 ? left : null);
+  }
+
+  /**
+   * Generated lines arrive with the cast they belong to, so the grid does not drop and regain
+   * panels on every ray. A first download of the gas cells can take minutes: after this wait the
+   * cast is drawn without them and they follow.
+   */
+  private async generateLinesForCast(res: CastSightlineResult, args: typeof this.lastCastParams): Promise<void> {
+    const cast = this.lineCastFor(res, args);
+    if (typeof cast === 'string') return;
+    const key = lineCastKey(cast);
+    const missing = this.pickedLinesToGenerate(res.spectra, cast.model).filter((l) => !cachedLineSpectrum(key, l.id));
+    if (missing.length === 0) return;
+    await Promise.race([
+      this.requestLines(cast, key, missing, 0),
+      new Promise((resolve) => window.setTimeout(resolve, 600)),
+    ]);
+  }
+
   private syncLinePicker(state: StudioState): void {
     if (!this.linePicker) return;
     const ids = state.spectraControls.selectedLineIds ?? null;
-    this.linePicker.setLines(buildPickerLines(this.spectra, SPECTRA_LINE_CATALOG), getObservatoryState().zObs);
+    const catalog = getLineCatalog();
+    const cast = catalog ? this.currentLineCast() : '';
+    this.linePicker.setLines(
+      buildPickerLines(
+        withoutGeneratedLines(this.spectra),
+        SPECTRA_LINE_CATALOG,
+        catalog && {
+          catalog,
+          model: this.getSelectedCloudyModel(),
+          blocked: typeof cast === 'string' ? cast : null,
+          fromLibrary: this.lastSource === 'hf-cloud',
+        },
+      ),
+      getObservatoryState().zObs,
+    );
     this.linePicker.setSelection(ids);
+    const drawnIds = new Set(this.spectra.map((s) => canonicalLineId(s.ionId, SPECTRA_LINE_CATALOG)));
+    this.linePicker.setMissing(
+      this.lineRequest?.ids ?? (ids ?? []).filter((id) => !drawnIds.has(id)),
+      this.lineRequest !== null,
+    );
     const picked = this.getPickedSpectra();
     const filtered = ids !== null && picked.length < this.spectra.length;
     const label = filtered ? `${picked.length} ${picked.length === 1 ? 'line' : 'lines'}` : 'Lines';
@@ -9754,6 +10008,23 @@ export class SpectraPane {
         ctx.fill();
       }
 
+      // Where the panel comes from, once generated lines stand beside the cast's own.
+      const tags = spec.line
+        ? lineTags(spec.line)
+        : this.lastSource === 'hf-cloud' && visible.some((s) => s.line)
+          ? libraryTags(this.activeHosted?.ionModel)
+          : [];
+      if (tags.length > 0 && plotH >= (outOfBand ? 60 : 44)) {
+        ctx.font = `500 10.5px ${UI_FONT}`;
+        const tag = tags.find((t) => ctx.measureText(t).width <= plotW - 4);
+        if (tag) {
+          ctx.fillStyle = pal.textMuted;
+          ctx.textAlign = 'left';
+          // Above the "outside HST/COS" chip when the panel has one.
+          ctx.fillText(tag, plotX + 2, plotY + plotH - (outOfBand ? 22 : 3));
+        }
+      }
+
       const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
       const fullLogN = `log₁₀ N ${spec.logNTotal.toFixed(1)}`;
@@ -10051,6 +10322,7 @@ export class SpectraPane {
     this.analysisView?.destroy();
     this.analysisView = null;
     this.analysisViewPromise = null;
+    this.lineRequest?.ctrl.abort();
     this.linePicker?.destroy();
   }
 }

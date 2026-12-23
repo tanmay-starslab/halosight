@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { store } from '../../state/store';
 import { BayesianAbsorberModal } from '../BayesianAbsorberModal';
+import { SpectraPane } from '../SpectraPane';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -57,6 +59,41 @@ it('BayesianAbsorberModal renders the c23-fg20 option and the Ready status pill'
       modal.destroy();
     } finally {
       globalThis.fetch = realFetch;
+    }
+  });
+});
+
+// Mounted: tooltip bodies are off by default, so the footer line itself must name the ion model.
+it('SpectraPane footer names the ion model of a library ray and of a new ray', async () => {
+  await withDom(async ({ document }) => {
+    const pane = new SpectraPane({ deferInitialCast: true });
+    document.body.appendChild(pane.el);
+    const p = pane as unknown as Record<string, unknown> & {
+      syncProvenance: (s: ReturnType<typeof store.get>) => void;
+      setSelectedCloudyModel: (m: string) => boolean;
+    };
+    const shown = () => {
+      p.syncProvenance(store.get());
+      return pane.el.querySelector('[data-slot="ion-model"]')?.textContent;
+    };
+    try {
+      p.spectra = [{ ionId: 'HI_1216', label: 'H I 1216', band: 'UV', wavelengthA: 1215.67, velocities: [], fluxTrue: [], fluxLsf: [], fluxObserved: [], tau: [], log10N: 14, ewA: 0.1 }];
+      p.lastSource = 'hf-cloud';
+      const ray = { sid: 'r1', bKpc: 50, azimuthDeg: 0, inclinationDeg: 0, orientation: 'random', vSys: 0, totalComponents: 3, catalogSize: 1, sightlineIndex: 0, entryIds: ['r1'], provenanceLabel: '', cacheStatus: 'HIT', componentsByIonId: {} };
+      p.activeHosted = { ...ray, ionModel: 'Trident HM2012' };
+      assert.equal(shown(), 'Trident HM2012');
+      p.activeHosted = { ...ray, ionModel: 'CLOUDY FG11 + Rahmati13 (THOR)' };
+      assert.equal(shown(), 'CLOUDY FG11');
+      p.activeHosted = null;
+      p.lastSource = 'rust-local';
+      assert.equal(shown(), 'CLOUDY c23.01 / FG20');
+      p.setSelectedCloudyModel('c17-fg11');
+      assert.equal(shown(), 'CLOUDY c17.03 / FG11');
+      p.lastSource = 'synthetic';
+      assert.equal(shown(), undefined, 'an offline preview has no ion table');
+    } finally {
+      p.setSelectedCloudyModel('c23-fg20');
+      pane.destroy();
     }
   });
 });

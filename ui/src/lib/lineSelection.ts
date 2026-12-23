@@ -2,16 +2,16 @@
  * Line selection for the Spectra pane: which lines are shown, search, grouping, presets,
  * favorites, persistence and the grid rule above 16 panels. DOM-free.
  *
- * Interface for on-the-fly lines (lane U2)
+ * Lines generated on the fly
  * ----------------------------------------
- * The picker (`components/LinePicker.ts`) only ever sees `PickerLine[]` and emits line ids. To
- * offer a line that is not in the current spectra, add a `PickerLine` with
- * `availability: 'on-the-fly'` (the row stays selectable) or `'unavailable'` (the row is
- * disabled) and an optional `tag` such as `solar-scaled`. Nothing else in the picker changes.
+ * The picker (`components/LinePicker.ts`) only ever sees `PickerLine[]` and emits line ids. A line
+ * of the server's list that is not in the current spectra is `'on-the-fly'` (selectable) when the
+ * chosen ionization model can give it on this ray, else `'unavailable'` (disabled, with the reason).
  * A stored selection is never pruned against the lines of the current object: ids that are not
  * available are kept and simply draw no panel, so a selection survives object and scale changes.
  */
 import type { IonSpectrum, IonTransition, SpectralBand } from '../types';
+import type { LineCatalog } from './lineCatalog';
 
 export type LineAvailability = 'available' | 'on-the-fly' | 'unavailable';
 
@@ -30,6 +30,18 @@ export interface PickerLine {
   availability: LineAvailability;
   /** Short provenance tag shown in the row. */
   tag?: string;
+  /** Why the line cannot be picked. */
+  reason?: string;
+}
+
+/** What the server can generate on the current ray. */
+export interface OnTheFlyLines {
+  catalog: LineCatalog;
+  model: string;
+  /** Why no line can be generated on this ray, or null. */
+  blocked: string | null;
+  /** The current spectra come from the pre-computed library. */
+  fromLibrary: boolean;
 }
 
 export const LINE_SELECTION_STORAGE_KEY = 'cgs.spectra.lines.v1';
@@ -113,10 +125,14 @@ function spacedLabel(label: string, ion: string): string {
 
 type SpectrumLike = Pick<IonSpectrum, 'ionId' | 'label' | 'band' | 'wavelengthA'>;
 
-/** Picker rows: the lines of the current spectra first, then catalog lines this data does not have. */
+/**
+ * Picker rows: the lines of the current spectra first, then the server's list, then catalog lines
+ * this data does not have. Without a server list the rows are the built-in catalog alone.
+ */
 export function buildPickerLines(
   spectra: readonly SpectrumLike[],
   catalog: readonly IonTransition[],
+  onTheFly?: OnTheFlyLines | null,
 ): PickerLine[] {
   const out: PickerLine[] = [];
   const seen = new Set<string>();
@@ -134,13 +150,37 @@ export function buildPickerLines(
       band,
       ...(meta ? { fOsc: meta.fOsc } : {}),
       availability,
-      ...(availability === 'unavailable' ? { tag: 'not in this data' } : {}),
+      ...(availability === 'unavailable'
+        ? { tag: 'not in this data' }
+        : onTheFly?.fromLibrary
+          ? { tag: 'library' }
+          : {}),
     });
   };
   for (const s of spectra) {
     const id = canonicalLineId(s.ionId, catalog);
     const meta = catalog.find((t) => t.id === id);
     push(id, meta?.label ?? s.label, s.wavelengthA, s.band, 'available');
+  }
+  for (const l of onTheFly?.catalog.lines ?? []) {
+    if (seen.has(l.id)) continue;
+    seen.add(l.id);
+    const { blocked, model } = onTheFly!;
+    const entry = l.availability[model];
+    const ok = !blocked && entry?.available === true;
+    const otherModel = Object.values(l.availability).some((a) => a.available);
+    out.push({
+      id: l.id,
+      ion: l.ion,
+      element: l.element,
+      label: spacedLabel(l.label, l.ion),
+      wavelengthA: l.wavelengthA,
+      band: l.band,
+      fOsc: l.fOsc,
+      availability: ok ? 'on-the-fly' : 'unavailable',
+      tag: ok ? 'on the fly' : blocked ? 'not on this ray' : otherModel ? 'not in this model' : 'not available',
+      ...(ok ? {} : { reason: blocked ?? entry?.reason ?? 'The server cannot generate this line' }),
+    });
   }
   for (const t of catalog) push(t.id, t.label, t.wavelengthA, t.band, 'unavailable');
   return out;
@@ -245,7 +285,11 @@ export function linePresetHint(id: LinePresetId, z: number): string {
   return 'Your starred lines';
 }
 
-/** Ids a preset selects among the lines that can be drawn, computed from wavelength and redshift. */
+/**
+ * Ids a preset selects, computed from wavelength and redshift. Presets pick among the lines the
+ * data holds; only Favorites also picks starred lines that have to be generated, because a
+ * wavelength window over the whole list would start hundreds of them.
+ */
 export function presetLineIds(
   id: LinePresetId,
   lines: readonly PickerLine[],
@@ -264,7 +308,9 @@ export function presetLineIds(
     if (id === 'library') return LIBRARY_ION_KEYS.includes(l.ion);
     return favorites.includes(l.id);
   };
-  return lines.filter((l) => l.availability !== 'unavailable' && test(l)).map((l) => l.id);
+  return lines
+    .filter((l) => (l.availability === 'available' || (id === 'favorites' && l.availability === 'on-the-fly')) && test(l))
+    .map((l) => l.id);
 }
 
 /**

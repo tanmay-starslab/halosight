@@ -1,7 +1,8 @@
 import '../styles/voigt-lab-modal.css';
 import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
-import { IONS_16 } from '../data/catalog';
+import { SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { findCatalogLine } from '../lib/lineCatalog';
 import { ION_ATOMIC_TABLE, snrPerPixel } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { isPtyShellTarget } from '../lib/shortcutKeys';
@@ -67,7 +68,7 @@ const FALLBACK_OVI_ATOMIC = { fOsc: 0.1325, gamma: 4.149e8 } as const;
 
 /**
  * Look up oscillator strength `fOsc` and radiative damping constant `gamma` [s^-1]
- * from `IONS_16` by `ionId`, falling back to the nearest catalog rest wavelength.
+ * from the line catalog by `ionId`, falling back to the nearest catalog rest wavelength.
  */
 export function resolveIonAtomicConstants(
   ionId: string,
@@ -75,11 +76,13 @@ export function resolveIonAtomicConstants(
 ): { fOsc: number; gamma: number } {
   const trimmed = typeof ionId === 'string' ? ionId.trim() : '';
   if (trimmed) {
-    const exact = IONS_16.find((m) => m.id === trimmed);
+    const exact = SPECTRA_LINE_CATALOG.find((m) => m.id === trimmed);
     if (exact) return { fOsc: exact.fOsc, gamma: exact.gamma };
     const lower = trimmed.toLowerCase();
-    const ci = IONS_16.find((m) => m.id.toLowerCase() === lower);
+    const ci = SPECTRA_LINE_CATALOG.find((m) => m.id.toLowerCase() === lower);
     if (ci) return { fOsc: ci.fOsc, gamma: ci.gamma };
+    const listed = findCatalogLine(trimmed, wavelengthA);
+    if (listed) return { fOsc: listed.fOsc, gamma: listed.gamma };
   }
   // Nearest line in the full atomic table, which also holds doublet partners such as Si IV 1403.
   if (Number.isFinite(wavelengthA) && wavelengthA > 0 && ION_ATOMIC_TABLE.length > 0) {

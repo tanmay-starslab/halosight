@@ -473,9 +473,9 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       // User configures custom volume/stars/postfx settings and turns auto-orbit ON while overlays remain OFF
       const orbitToggle = root.querySelector('[data-rs-toggle-ctrl="cam-orbit"]')!;
       orbitToggle.click();
-      const opacitySlider = root.querySelector('[data-rs-control="vol-opacity"]')!;
-      opacitySlider.value = '0.52';
-      opacitySlider.dispatchEvent({ type: 'input' });
+      const gammaSlider = root.querySelector('[data-rs-control="vol-gamma"]')!;
+      gammaSlider.value = '0.52';
+      gammaSlider.dispatchEvent({ type: 'input' });
       const dustSlider = root.querySelector('[data-rs-control="dust-strength"]')!;
       dustSlider.value = '1.45';
       dustSlider.dispatchEvent({ type: 'input' });
@@ -487,7 +487,7 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       assert.equal(beforeState.overlays.showTriad, false);
       assert.equal(beforeState.overlays.showImpactRings, false);
       assert.equal(beforeState.overlays.showVelocityVectors, false);
-      assert.equal(beforeState.volume.opacity, 0.52);
+      assert.equal(beforeState.volume.gamma, 0.52);
       assert.equal(beforeState.stars.dustStrength, 1.45);
 
       const renderStudioCallCountBefore = mock.renderStudioCalls.length;
@@ -516,7 +516,7 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
         'Switching render engine mode must never turn on velocity vectors',
       );
       // User settings must remain untouched
-      assert.equal(afterState.volume.opacity, 0.52);
+      assert.equal(afterState.volume.gamma, 0.52);
       assert.equal(afterState.stars.dustStrength, 1.45);
       // No spurious overlay/camera/postfx/clip side-effect calls
       assert.equal(mock.renderStudioCalls.length, renderStudioCallCountBefore);

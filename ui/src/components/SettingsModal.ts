@@ -1736,7 +1736,7 @@ export class SettingsModal {
                   <div class="segmented settings-seg" role="group" aria-label="Ionization table">
                     ${IONIZATION_TABLE_OPTIONS.map(
                       (o) =>
-                        `<button type="button" class="segmented-btn${o.value === 'fg11' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
+                        `<button type="button" class="segmented-btn${o.value === 'fg20' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
                     ).join('')}
                   </div>
                 </div>

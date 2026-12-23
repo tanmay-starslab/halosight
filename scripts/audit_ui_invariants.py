@@ -13,12 +13,13 @@ Pure-stdlib Python 3 static quality guard verifying five repository invariants:
   5. `git ls-files ui/node_modules` is strictly empty.
   6. Owner UI rules (ui/src, ui/index.html, portals/unified3d/index.html, portals/shared):
      no raw ASCII math (log10, T_dust, Lsun) in canvas fillText(), no emoji, no gradient
-     text, no count badges, no ' | ' separators in UI string literals (shrink-only
-     per-file baseline in scripts/ui_pipe_separator_baseline.json), interactive controls
+     text, no count badges, no ' | ' separators in UI string literals of ui/src and
+     VIEW3D_FILES (shrink-only per-file baseline in scripts/ui_pipe_separator_baseline.json), interactive controls
      >= 24x24 px (WCAG 2.2 SC 2.5.8), and white text on a hardcoded hex background
      >= 4.5:1 (WCAG AA).
   7. One tooltip system: no CSS attr() pseudo-tooltips, SVG <title>, or raw native title=
-     (iframe titles and document.title excepted).
+     (iframe titles and document.title excepted). The 3D page and its viewer files (VIEW3D_FILES)
+     use data-tooltip only (no data-tip), and print no fixed grid size or frame rate.
   8. Plain names (owner rule, no buzzwords): no 'Instant', 'Flagship', 'Pro', 'Turbo' or
      'zero-friction' in ui/src string literals, and no title or label ending in 'Studio'
      ('Render Studio' and the Studio tab excepted).
@@ -1106,11 +1107,63 @@ def _js_string_parts(text: str):
 
 
 PIPE_SEPARATOR = " | "
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 # The tooltip card (ui/src/lib/unifiedTooltip.ts tipLinesHtml) renders `a | b` as two lines.
 TOOLTIP_ATTR_RE = re.compile(r"""data-(?:tip|tooltip)[\w-]*\s*=\s*(?:"[^"]*"|'[^']*')""")
 # A shell pipeline inside a copyable command (`curl ... | python3 -m json.tool`) is code, not a separator.
 SHELL_PIPE_RE = re.compile(r"\| (?:python3?|jq|head|grep|tee)\b")
 PIPE_BASELINE_FILE = Path(__file__).resolve().parent / "ui_pipe_separator_baseline.json"
+
+
+# The 3D panel: the page that holds the rail and drawer, and the files that inject cards into it.
+# The other portal files (app.js, galaxies.js, chat.js ...) still use data-tip and are not listed.
+VIEW3D_FILES = (
+    "portals/unified3d/index.html",
+    "portals/cgm/js/viewer3d.js",
+    "portals/icm/js/viewer3d.js",
+    "portals/igm/js/viewer3d.js",
+    "portals/ism/js/viewer3d.js",
+    "portals/cgm/js/tfeditor.js",
+    "portals/shared/js/tfeditor.js",
+    "portals/shared/js/picker.js",
+)
+SCRIPT_BODY_RE = re.compile(r"(<script\b[^>]*>)(.*?)(</script>)", re.DOTALL | re.IGNORECASE)
+NON_TEXT_HTML_RE = re.compile(r"<!--.*?-->|<style\b.*?</style>|<script\b.*?</script>", re.DOTALL | re.IGNORECASE)
+DATA_TIP_RE = re.compile(r"\bdata-tip(?:-title|-physics|-shortcut)?(?![\w-])|\bdataset\.tip(?:Title|Physics|Shortcut)?\b")
+# A number typed into the text; `${n}³` read from the manifest passes.
+FIXED_GRID_OR_FPS_RE = re.compile(r"\b\d+\s*(?:³|\^3\b|<sup>3)|\b\d+\s*fps\b", re.IGNORECASE)
+
+
+def _keep_newlines(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def _html_scripts_and_markup(text: str) -> Tuple[str, str]:
+    """Split a page into its inline scripts and its markup; both keep the page's line numbers."""
+    scripts, pos = [], 0
+    for m in SCRIPT_BODY_RE.finditer(text):
+        scripts += [_keep_newlines(text[pos : m.start(2)]), m.group(2)]
+        pos = m.end(2)
+    scripts.append(_keep_newlines(text[pos:]))
+    return "".join(scripts), NON_TEXT_HTML_RE.sub(lambda m: _keep_newlines(m.group(0)), text)
+
+
+def check_view3d_tips_and_fixed_numbers(root: Path) -> Tuple[int, List[str]]:
+    files = [root / rel for rel in VIEW3D_FILES if (root / rel).is_file()]
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for m in DATA_TIP_RE.finditer(text):
+            violations.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}: {m.group(0)}; use data-tooltip")
+        script, markup = _html_scripts_and_markup(text) if path.suffix == ".html" else (text, "")
+        for line, part in [(1, markup), *((n, p) for n, p, _ in _js_string_parts(script))]:
+            part = CSS_COMMENT_RE.sub(lambda m: _keep_newlines(m.group(0)), part)
+            for m in FIXED_GRID_OR_FPS_RE.finditer(part):
+                violations.append(
+                    f"{rel}:{line + part.count(chr(10), 0, m.start())}: '{m.group(0)}' is typed in, not read from the manifest or measured"
+                )
+    return len(files), violations
 
 
 def count_pipe_separators(text: str) -> List[Tuple[int, str]]:
@@ -1123,6 +1176,7 @@ def count_pipe_separators(text: str) -> List[Tuple[int, str]]:
     for line, part, is_table in _js_string_parts(text):
         if is_table or PIPE_SEPARATOR not in part:
             continue
+        part = CSS_COMMENT_RE.sub(lambda m: _keep_newlines(m.group(0)), part)  # style sheets in template literals
         part = TOOLTIP_ATTR_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), part)
         for m in re.finditer(re.escape(PIPE_SEPARATOR), part):
             if SHELL_PIPE_RE.match(part, m.start() + 1):
@@ -1135,7 +1189,7 @@ def check_no_pipe_separators(root: Path, baseline: dict | None = None) -> Tuple[
     """` | ` used as a visual separator between UI items (owner rule: no dot separators).
 
     Files listed in scripts/ui_pipe_separator_baseline.json may keep at most their
-    recorded count (shrink-only); every other UI source must have none.
+    recorded count (shrink-only); every other UI source and 3D panel file must have none.
     """
     import json
 
@@ -1143,10 +1197,17 @@ def check_no_pipe_separators(root: Path, baseline: dict | None = None) -> Tuple[
         baseline = json.loads(PIPE_BASELINE_FILE.read_text(encoding="utf-8")) if PIPE_BASELINE_FILE.is_file() else {}
     ui_src = root / "ui" / "src"
     files = [p for p in _walk(ui_src, (".ts", ".tsx", ".js", ".jsx")) if ".test." not in p.name] if ui_src.is_dir() else []
+    files += [root / rel for rel in VIEW3D_FILES if (root / rel).is_file()]
     violations: List[str] = []
     for path in files:
         rel = path.relative_to(root).as_posix()
-        hits = count_pipe_separators(path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix == ".html":
+            text, markup = _html_scripts_and_markup(text)
+            hits = [(n, ln.strip()[:80]) for n, ln in enumerate(markup.splitlines(), 1) if PIPE_SEPARATOR in ln]
+            hits += count_pipe_separators(text)
+        else:
+            hits = count_pipe_separators(text)
         allowed = int(baseline.get(rel, 0))
         if len(hits) > allowed:
             line, snippet = hits[0] if not allowed else hits[-1]
@@ -1314,6 +1375,7 @@ def main() -> int:
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
         ("One tooltip system: no CSS attr() pseudo-tooltips or SVG <title>", check_single_tooltip_system),
         ("No raw native title= / .title (data-tooltip only)", check_no_raw_title),
+        ("3D panel: data-tooltip only, no typed-in grid size or frame rate", check_view3d_tips_and_fixed_numbers),
         ("Vendored portal ES module imports & exports resolve", check_portal_exports_invariant),
         ("Grep-only UI tests are allowlisted with a reason", check_source_only_tests),
     ]
