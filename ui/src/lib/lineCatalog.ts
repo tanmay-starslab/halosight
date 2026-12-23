@@ -136,8 +136,10 @@ export function findCatalogLine(idOrLabel: string, wavelengthA?: number): Catalo
   if (!current || typeof idOrLabel !== 'string') return null;
   const id = idOrLabel.trim().replace(/\s+/g, '_');
   const exact = current.lines.find((l) => l.id === id);
-  if (exact) return exact;
-  if (typeof wavelengthA !== 'number' || !(wavelengthA > 0)) return null;
+  const byWave = typeof wavelengthA === 'number' && wavelengthA > 0;
+  // An id with the wavelength of another multiplet member (hosted Si IV is 1403, not 1394) is that member.
+  if (exact && !(byWave && Math.abs(exact.wavelengthA - wavelengthA) > 0.5)) return exact;
+  if (!byWave) return null;
   return nearest(current.lines, id.split('_')[0], wavelengthA, SAME_LINE_A);
 }
 

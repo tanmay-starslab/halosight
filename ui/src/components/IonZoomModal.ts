@@ -4390,8 +4390,11 @@ export class IonZoomModal {
     const atom = getAtomicParams(spec);
     // The server CoG has one line per species (Si IV is 1394); another member such as hosted Si IV 1403 uses the TS integrator.
     const catalogRow = SPECTRA_LINE_CATALOG.find((ion) => ion.ion === ionKey);
-    const serverLine = catalogRow !== undefined && Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5;
-    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(2)}`;
+    // A generated line is matched by id: O VIII 18.967 and 18.973 are 0.004 A from the blend the server has.
+    const serverLine =
+      catalogRow !== undefined &&
+      (spec.line ? catalogRow.id === spec.ionId : Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5);
+    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(4)}`;
 
     const cached = cogDatasetCache.get(cacheKey);
     if (cached) {
