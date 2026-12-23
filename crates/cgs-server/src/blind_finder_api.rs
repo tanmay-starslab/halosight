@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(resp_active.status(), StatusCode::OK);
         let j_active: serde_json::Value =
             serde_json::from_slice(&resp_active.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!((&j_active["estimator"]["id"], &j_active["b_turb_kms"]), (&json!("nearest_cell"), &json!(0.0)));
+        assert_eq!((&j_active["estimator"]["id"], &j_active["b_turb_kms"]), (&serde_json::json!("nearest_cell"), &serde_json::json!(0.0)));
 
         // 3. POST /api/spectra/auto-deblend
         let resp_deb = app
