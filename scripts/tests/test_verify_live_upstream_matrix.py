@@ -492,7 +492,7 @@ class VerifyLiveUpstreamMatrixTests(unittest.TestCase):
 
     def test_status_cache_miss_hit_speedup_and_refresh_bypass(self) -> None:
         # Cold delay ensures measurable speedup ratio (> 1.0x) on warm HIT pass.
-        _, base_url = self._start_server(cold_delay_s=0.015)
+        _, base_url = self._start_server(cold_delay_s=0.5)
         report = mod.run_verification(
             base_url,
             toolkits=("trident-yt", "cloudy", "agama"),

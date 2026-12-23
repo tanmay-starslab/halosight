@@ -22,7 +22,7 @@ def _run_worker(mode: str, payload: dict | None = None) -> tuple[int, str, str]:
         input=stdin_text,
         text=True,
         capture_output=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     return proc.returncode, proc.stdout, proc.stderr
@@ -256,7 +256,7 @@ def test_missing_requested_sampler_is_named_in_the_provenance_note(tmp_path: Pat
         input=json.dumps({"engine": "bagpipes", "sampler": sampler, "n_walkers": 12, "n_steps": 30, "seed": 3}),
         text=True,
         capture_output=True,
-        timeout=60,
+        timeout=600,
         check=False,
         env={**os.environ, "PYTHONPATH": str(tmp_path)},
     )

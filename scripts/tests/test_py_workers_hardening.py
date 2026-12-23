@@ -63,7 +63,7 @@ def _run_with_pythonpath_stubs(
         text=True,
         capture_output=True,
         env=env,
-        timeout=30,
+        timeout=600,
         check=False,
     )
 

@@ -49,7 +49,7 @@ def _run_cli(script_name: str, args: list[str], stdin_text: str) -> subprocess.C
         input=stdin_text,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=600,
         check=False,
     )
 

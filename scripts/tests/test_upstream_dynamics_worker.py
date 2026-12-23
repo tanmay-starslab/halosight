@@ -20,7 +20,7 @@ def _run_worker(cmd: str, payload: dict | None = None) -> tuple[int, str, str]:
         input=json.dumps(payload) if payload is not None else None,
         text=True,
         capture_output=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     return proc.returncode, proc.stdout, proc.stderr

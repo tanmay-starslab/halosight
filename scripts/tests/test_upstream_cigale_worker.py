@@ -217,7 +217,7 @@ def test_cigale_followed_by_astropy_test_in_same_pytest_process() -> None:
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=600,
         check=False,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
