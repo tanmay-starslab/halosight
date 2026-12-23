@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { it } from 'node:test';
-import { IONS_16 } from '../catalog';
+import { SPECTRA_LINE_CATALOG } from '../catalog';
 import { ION_ATOMIC_TABLE } from '../../lib/kinematics';
 
 // The backend synthesizes with ION_SPECS; the UI and portal WASM tables must carry the same lambda / f / Gamma.
@@ -42,7 +42,8 @@ it('UI atomic tables match the Rust ION_SPECS (Morton 2003)', () => {
   assert.equal(rust.get('SiIII')?.gamma, 2.48e9);
   assert.equal(rust.get('CIII')?.gamma, 1.76e9);
   let checked = 0;
-  for (const t of IONS_16) {
+  // The 16 plus O I and Fe II (the picker prints their wavelength and f): every engine ion is covered.
+  for (const t of SPECTRA_LINE_CATALOG) {
     const r = rust.get(t.ion);
     if (!r) continue;
     assert.deepEqual([t.wavelengthA, t.fOsc, t.gamma], [r.lambda, r.f, r.gamma], t.id);
@@ -50,11 +51,16 @@ it('UI atomic tables match the Rust ION_SPECS (Morton 2003)', () => {
   }
   for (const t of ION_ATOMIC_TABLE) {
     const r = rust.get(t.ion);
-    if (!r || !IONS_16.some((i) => i.id === t.id)) continue;
+    if (!r || !SPECTRA_LINE_CATALOG.some((i) => i.id === t.id)) continue;
     assert.deepEqual([t.lambda0A, t.fOsc, t.gammaS], [r.lambda, r.f, r.gamma], t.id);
     checked++;
   }
-  assert.equal(checked, 28);
+  assert.equal(checked, 32);
+  assert.deepEqual(
+    SPECTRA_LINE_CATALOG.filter((t) => !rust.has(t.ion)).map((t) => t.id),
+    ['MgX_610', 'NeIX_13.45'],
+    'only the two UI-only lines lack an engine ion',
+  );
 });
 
 it('portals/shared/js/fast_viz_wasm.js DEFAULT_ATOMS matches Rust ION_SPECS (Morton 2003 / Verner+ 1996)', () => {

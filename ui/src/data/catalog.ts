@@ -288,6 +288,18 @@ export const IONS_16: IonTransition[] = [
   { id: 'FeXVII_15.01', ion: 'FeXVII', wavelengthA: 15.014, label: 'FeXVII 15.01', band: 'X-ray', logTpeak: 6.75, fOsc: 2.31, gamma: 2.28e13, defaultEnabled: true },
 ];
 
+/**
+ * The two engine ions (`ION_SPECS` in crates/cgs-core/src/ionization.rs) that `IONS_16` lacks.
+ * Kept out of `IONS_16` so the map fields and the offline preview built from it stay at 16.
+ */
+export const ENGINE_ONLY_LINES: IonTransition[] = [
+  { id: 'OI_1302', ion: 'OI', wavelengthA: 1302.1685, label: 'OI 1302', band: 'UV', logTpeak: 3.7, fOsc: 0.0480, gamma: 5.65e8, defaultEnabled: true },
+  { id: 'FeII_2600', ion: 'FeII', wavelengthA: 2600.1729, label: 'FeII 2600', band: 'UV', logTpeak: 4.12, fOsc: 0.2394, gamma: 2.70e8, defaultEnabled: true },
+];
+
+/** Every line the Spectra pane can name: the line picker reads labels and atomic data from here. */
+export const SPECTRA_LINE_CATALOG: IonTransition[] = [...IONS_16, ...ENGINE_ONLY_LINES];
+
 interface RawCatalogEntry {
   id: string;
   rawId?: string;
