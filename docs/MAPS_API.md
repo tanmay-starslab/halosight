@@ -129,7 +129,7 @@ When the bundle is over the in-memory limit, or the object has no `gas.cgs1` at 
 
 Present in the map answer, in a finished job's `result` and `settings`, and in export headers whenever the request carried `source`. For `cube` it is `{"source": "server_snapshot"}`.
 
-A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` to it, with or without `source`: `sampling` (`"stride"` or `"blocks"`), `stride_factor` (cells in the selection per cell loaded), `extensive_rescaled` and, when stars were thinned, `star_stride_factor`. With `extensive_rescaled: true` every kept cell carries `stride_factor` times its mass, SFR and dust, so totals and mean columns are those of the full set and the map is noisier. With `false` (block samples of chunked files) the map covers patches only and its totals are those of the loaded subset.
+A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` to it, with or without `source`: `sampling` (`"stride"` or `"blocks"`), `stride_factor` (cells in the selection per cell loaded), and `extensive_rescaled`. It describes the particles the map is made of: stars are thinned on their own, so a star map can differ from a gas map. With `extensive_rescaled: true` every kept cell carries `stride_factor` times its mass, SFR and dust, so totals and mean columns are those of the full set and the map is noisier. With `false` (block samples of chunked files) the map covers patches only and its totals are those of the loaded subset.
 
 | Key | Meaning |
 |---|---|

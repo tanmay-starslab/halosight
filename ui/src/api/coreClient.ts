@@ -859,6 +859,8 @@ export interface StreamingLoadStats {
   /** True when mass, SFR and dust of each kept cell were multiplied by `stride_factor`. */
   extensive_rescaled?: boolean;
   star_stride_factor?: number;
+  /** How the stars were thinned: `stride` (mass and light rescaled) or `blocks` (not). */
+  star_sampling?: string;
   elapsed_ms: number;
   /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
   unit_warnings?: string[];

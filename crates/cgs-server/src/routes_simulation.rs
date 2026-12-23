@@ -1024,6 +1024,7 @@ fn load_hdf5_via_bridge_generalized(
         sampling: None,
         extensive_rescaled: false,
         star_stride_factor: None,
+        star_sampling: None,
     });
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
@@ -2162,6 +2163,7 @@ fn open_simulation_blocking_with_roots(
                     sampling: Some("full".to_string()),
                     extensive_rescaled: false,
                     star_stride_factor: None,
+                    star_sampling: None,
                 },
             )
         };
@@ -2239,6 +2241,7 @@ fn open_simulation_blocking_with_roots(
                         // A strided voxel is given the strided voxel's volume (`dx_eff` above).
                         extensive_rescaled: strided,
                         star_stride_factor: None,
+                        star_sampling: None,
                     },
                 )
             };

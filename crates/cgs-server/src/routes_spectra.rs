@@ -1977,7 +1977,7 @@ pub(crate) async fn ray_cast_handler(
     };
 
     let counters = state.counters.clone();
-    let load_sampling = state.load_sampling_of(&loaded);
+    let load_sampling = state.load_sampling_of(&loaded, false);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     #[cfg(test)]

@@ -90,6 +90,9 @@ pub struct StreamingLoadStats {
     /// Weight each kept star carries when stars were thinned by the budget (mass and light scaled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub star_stride_factor: Option<f64>,
+    /// How the stars were thinned: `"stride"` (mass and light rescaled) or `"blocks"` (not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_sampling: Option<String>,
 }
 
 /// Loud note for a stride-subsampled load; the open response and the UI show it.
@@ -2138,6 +2141,7 @@ impl SubvolumeChunkAccumulator {
             sampling,
             extensive_rescaled,
             star_stride_factor,
+            star_sampling: star_stride_factor.map(|_| "stride".to_string()),
         };
         (snap, stats)
     }
@@ -2429,6 +2433,7 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .get("star_stride_factor")
             .and_then(|f| f.as_f64())
             .filter(|f| f.is_finite() && *f > 1.0);
+        stats.star_sampling = v.get("star_sampling").and_then(|r| r.as_str()).map(str::to_string);
         if stats.reader.is_some()
             || !stats.unit_warnings.is_empty()
             || stats.stride_factor.is_some()
@@ -2966,6 +2971,7 @@ fn load_hdf5_subvolume_impl(
                 sampling: Some("full".to_string()),
                 extensive_rescaled: false,
                 star_stride_factor: None,
+                star_sampling: None,
             };
             return Ok((snap, stats, None));
         }
@@ -3014,6 +3020,7 @@ fn load_hdf5_subvolume_impl(
             sampling: Some("full".to_string()),
             extensive_rescaled: false,
             star_stride_factor: None,
+            star_sampling: None,
         }
     });
     stats.shards_total = shards_total;
@@ -3084,6 +3091,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         sampling: Some("full".to_string()),
                         extensive_rescaled: false,
                         star_stride_factor: None,
+                        star_sampling: None,
                     };
                     return Ok((snap, stats));
                 }
@@ -3122,6 +3130,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         sampling: Some("full".to_string()),
                         extensive_rescaled: false,
                         star_stride_factor: None,
+                        star_sampling: None,
                     };
                     return Ok((snap, stats));
                 }

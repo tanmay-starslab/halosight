@@ -3144,10 +3144,10 @@ def _load_stars_multifile(
     has_star_kinematics = False
     has_explicit_hsml = False
     retained_stars = 0
-    # Budget thinning: each kept star stands for `w` stars, so its mass and luminosities are
-    # multiplied by `w` at every thinning stage (pre-filter stride, compaction, final stride).
+    # Budget thinning: each kept star stands for `w` stars. Weights grow at every thinning stage
+    # and multiply mass and luminosities at the end, unless any shard was read in blocks.
+    w_chunks = []
     star_blocks = False
-    accepted_equiv = 0.0
 
     rows_before = 0
     for idx, n_sh in zip(indices, shard_counts):
@@ -3172,7 +3172,7 @@ def _load_stars_multifile(
                 phase=0 if has_spatial_filter else phase,
             )
             if target_sh is not None and step > 16 and pt4["Coordinates"].chunks is not None:
-                star_blocks = True  # patchy block sample: a global factor would be wrong, see gas
+                star_blocks = True
             sft_key = _first_present(pt4, ("GFM_StellarFormationTime", "StellarFormationTime", "BirthScaleFactors"))
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
@@ -3300,15 +3300,14 @@ def _load_stars_multifile(
                     lum_r = mass_sel * (10.0 ** (-0.4 * 4.65))
                     lum_i = mass_sel * (10.0 ** (-0.4 * 4.53))
 
-                w0 = 1.0 if (has_spatial_filter or star_blocks) else float(step)
-                accepted_equiv += ns * (1.0 if has_spatial_filter else float(step))
+                w_chunks.append(np.full(ns, 1.0 if has_spatial_filter else float(step)))
                 coords_chunks.append(c_sel)
                 hsml_chunks.append(hsml_sel)
-                lg_chunks.append(lum_g * w0)
-                lr_chunks.append(lum_r * w0)
-                li_chunks.append(lum_i * w0)
+                lg_chunks.append(lum_g)
+                lr_chunks.append(lum_r)
+                li_chunks.append(lum_i)
                 vels_chunks.append(vel_sel)
-                mass_chunks.append(mass_sel * w0)
+                mass_chunks.append(mass_sel)
                 age_chunks.append(age_sel)
                 met_chunks.append(met_sel)
                 retained_stars += ns
@@ -3316,11 +3315,11 @@ def _load_stars_multifile(
                 if max_stars is not None and retained_stars >= max_stars * 2:
                     coords_all = np.concatenate(coords_chunks, axis=0)[::2]
                     hsml_all = np.concatenate(hsml_chunks, axis=0)[::2]
-                    lg_all = np.concatenate(lg_chunks, axis=0)[::2] * 2.0
-                    lr_all = np.concatenate(lr_chunks, axis=0)[::2] * 2.0
-                    li_all = np.concatenate(li_chunks, axis=0)[::2] * 2.0
+                    lg_all = np.concatenate(lg_chunks, axis=0)[::2]
+                    lr_all = np.concatenate(lr_chunks, axis=0)[::2]
+                    li_all = np.concatenate(li_chunks, axis=0)[::2]
                     vels_all = np.concatenate(vels_chunks, axis=0)[::2]
-                    mass_all = np.concatenate(mass_chunks, axis=0)[::2] * 2.0
+                    mass_all = np.concatenate(mass_chunks, axis=0)[::2]
                     age_all = np.concatenate(age_chunks, axis=0)[::2]
                     met_all = np.concatenate(met_chunks, axis=0)[::2]
                     coords_chunks = [coords_all]
@@ -3330,6 +3329,7 @@ def _load_stars_multifile(
                     li_chunks = [li_all]
                     vels_chunks = [vels_all]
                     mass_chunks = [mass_all]
+                    w_chunks = [np.concatenate(w_chunks)[::2] * 2.0]
                     age_chunks = [age_all]
                     met_chunks = [met_all]
                     retained_stars = coords_all.shape[0]
@@ -3344,6 +3344,7 @@ def _load_stars_multifile(
     li_all = np.concatenate(li_chunks, axis=0)
     vels_all = np.concatenate(vels_chunks, axis=0)
     mass_all = np.concatenate(mass_chunks, axis=0)
+    w_all = np.concatenate(w_chunks)
     age_all = np.concatenate(age_chunks, axis=0)
     met_all = np.concatenate(met_chunks, axis=0)
 
@@ -3351,14 +3352,17 @@ def _load_stars_multifile(
         sub = max(1, (coords_all.shape[0] + max_stars - 1) // max_stars)
         coords_all = coords_all[::sub]
         hsml_all = hsml_all[::sub]
-        w_sub = 1.0 if star_blocks else float(sub)
-        lg_all = lg_all[::sub] * w_sub
-        lr_all = lr_all[::sub] * w_sub
-        li_all = li_all[::sub] * w_sub
+        w_all = w_all[::sub] * float(sub)
+        lg_all = lg_all[::sub]
+        lr_all = lr_all[::sub]
+        li_all = li_all[::sub]
         vels_all = vels_all[::sub]
-        mass_all = mass_all[::sub] * w_sub
+        mass_all = mass_all[::sub]
         age_all = age_all[::sub]
         met_all = met_all[::sub]
+
+    if not star_blocks:  # blocks cover patches: a global factor would be wrong, as for gas
+        mass_all, lg_all, lr_all, li_all = (a * w_all for a in (mass_all, lg_all, lr_all, li_all))
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
     hsml_deferred = False
@@ -3384,8 +3388,10 @@ def _load_stars_multifile(
         "hsml_deferred": hsml_deferred,
     }
     kept = int(coords_rot.shape[0])
+    accepted_equiv = float(np.sum(w_all))
     if kept > 0 and accepted_equiv > kept:
         out["stride_factor"] = accepted_equiv / kept
+        out["sampling"] = "blocks" if star_blocks else "stride"
         if star_blocks:
             warn(
                 f"NOT RESCALED: stars read as contiguous blocks (1 in {accepted_equiv / kept:.2f}); "
@@ -4622,7 +4628,9 @@ def load_parttype0_multifile(
         "sampling": "blocks" if block_sampled else ("stride" if strided_by_budget else "full"),
         # True when mass, SFR and dust were multiplied by stride_factor (never for "blocks").
         "extensive_rescaled": extensive_rescaled,
+        # Stars are thinned on their own: "stride" (mass and light rescaled) or "blocks" (not).
         "star_stride_factor": None if stars is None else stars.get("stride_factor"),
+        "star_sampling": None if stars is None else stars.get("sampling"),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
         # Header cosmology for z(s), dX and the Hubble flow (also encoded in the CGS1 v4 trailer).

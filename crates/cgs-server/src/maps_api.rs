@@ -745,7 +745,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     }
 
     // a map of a budget-thinned local snapshot says so (hosted bundles are never thinned here)
-    let load_sampling = if hosted { None } else { state.load_sampling_of(&loaded) };
+    let load_sampling = if hosted { None } else { state.load_sampling_of(&loaded, particle == ParticleType::Star) };
     let res = tokio::task::spawn_blocking(move || {
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {

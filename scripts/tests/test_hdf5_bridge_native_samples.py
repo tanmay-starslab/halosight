@@ -23,7 +23,7 @@ def br():
     return mod
 
 
-def _write(path: Path, n: int, box: float, *, comoving: int = 0, chunks=None, n_stars: int = 0, seed: int = 7):
+def _write(path, n, box, *, comoving=0, chunks=None, n_stars=0, seed=7, star_chunks=None):
     """kpc / 1e10 Msun / km/s, z = 0, h = 1. Masses, SFR and star masses vary from row to row."""
     rng = np.random.default_rng(seed)
     gas_m = rng.uniform(0.5e-5, 1.5e-5, n)
@@ -61,7 +61,8 @@ def _write(path: Path, n: int, box: float, *, comoving: int = 0, chunks=None, n_
         g.create_dataset("Velocities", data=rng.normal(0.0, 50.0, (n, 3)))
         if n_stars:
             s = f.create_group("PartType4")
-            s.create_dataset("Coordinates", data=rng.uniform(0.0, box, (n_stars, 3)))
+            star_kw = {"chunks": (star_chunks, 3), "compression": "gzip"} if star_chunks else {}
+            s.create_dataset("Coordinates", data=rng.uniform(0.0, box, (n_stars, 3)), **star_kw)
             s.create_dataset("Velocities", data=rng.normal(0.0, 50.0, (n_stars, 3)))
             s.create_dataset("Masses", data=star_m)
     return gas_m.sum() * MSUN_PER_UNIT, sfr.sum(), star_m.sum() * MSUN_PER_UNIT
@@ -113,13 +114,27 @@ def test_star_stride_conserves_stellar_mass_and_light(br, tmp_path: Path) -> Non
     _, _, full_stars, full_stats = br.load_parttype0_multifile(str(path))
     _, _, stars, stats = br.load_parttype0_multifile(str(path), max_cells=budget)
 
-    assert full_stats["star_stride_factor"] is None
+    assert full_stats["star_stride_factor"] is None and full_stats["star_sampling"] is None
+    assert stats["star_sampling"] == "stride"
     assert _total(full_stars["mass_msun"]) == pytest.approx(mstar_true, rel=1e-4)
     assert stats["star_stride_factor"] == pytest.approx(7.0)  # the weight each kept star carries
     assert stars["x_kpc"].size == pytest.approx(n_stars / 7.0, rel=1e-3)
     assert _total(stars["mass_msun"]) == pytest.approx(mstar_true, rel=0.01)
     for band in ("lum_g", "lum_r", "lum_i"):
         assert _total(stars[band]) == pytest.approx(_total(full_stars[band]), rel=0.01)
+
+
+def test_block_sampled_stars_are_not_rescaled_whatever_the_gas_does(br, tmp_path: Path) -> None:
+    # The gas fits the budget; the stars are 100x over it in a gzip-chunked file.
+    path = tmp_path / "starblocks.hdf5"
+    _write(path, 2_000, 800.0, n_stars=200_000, star_chunks=4096)
+    _, _, stars, stats = br.load_parttype0_multifile(str(path), max_cells=2_000)
+
+    assert stats["sampling"] == "full" and stats["stride_factor"] is None
+    assert stats["star_sampling"] == "blocks" and stats["star_stride_factor"] > 16.0
+    # Kept stars carry their own mass: the fixture's largest is 1.5e-6 units.
+    assert float(stars["mass_msun"].max()) <= 1.5e-6 * MSUN_PER_UNIT * 1.001
+    assert any(w.startswith("NOT RESCALED: stars") for w in stats["unit_warnings"]), stats["unit_warnings"]
 
 
 def test_uncropped_cosmological_box_is_periodic_in_the_file_axes(br, tmp_path: Path) -> None:

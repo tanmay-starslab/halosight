@@ -5741,6 +5741,30 @@ with h5py.File(path, "w") as f:
         assert_eq!(ray["load_sampling"]["stride_factor"], 8.0);
         assert_eq!(ray["provenance"]["column_estimator"], "nearest_cell");
 
+        // Stars are thinned on their own: a star map carries their record, not the gas one.
+        let mut stats = cgs_core::io::StreamingLoadStats {
+            stride_factor: Some(8.0),
+            extensive_rescaled: true,
+            star_stride_factor: Some(24.0),
+            star_sampling: Some("blocks".into()),
+            ..Default::default()
+        };
+        let star_map = serde_json::json!({ "particle": "star", "field": "mass", "method": "column", "n_pix": 16 });
+        state.note_load_sampling(&loaded.source, loaded.snapshot.len(), Some(&stats));
+        let (status, map) = post("/api/maps/render", star_map.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{map}");
+        let want = serde_json::json!({ "sampling": "blocks", "stride_factor": 24.0, "extensive_rescaled": false });
+        assert_eq!(map["provenance"]["load_sampling"], want);
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
+        assert_eq!(map["provenance"]["load_sampling"]["extensive_rescaled"], true);
+        // Only the stars were over the budget: the gas map has no record, the star map keeps its own.
+        (stats.stride_factor, stats.extensive_rescaled) = (None, false);
+        state.note_load_sampling(&loaded.source, loaded.snapshot.len(), Some(&stats));
+        let (_, map) = post("/api/maps/render", star_map).await;
+        assert_eq!(map["provenance"]["load_sampling"], want);
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
+        assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
+
         // The same file opened in full carries no sampling record.
         let (status, full) =
             post("/api/simulation/open", serde_json::json!({ "path": path.to_string_lossy() })).await;
