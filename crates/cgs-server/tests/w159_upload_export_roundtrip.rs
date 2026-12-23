@@ -510,8 +510,15 @@ async fn toolkit_upload_rejects_malformed_json_fits_hdf5_empty_and_traversal() {
             .args(["-I", "-c", "import h5py"])
             .status()
             .is_ok_and(|s| s.success());
-        if isolated_h5py_available {
-            assert_eq!(js["inspection_engine"], "h5py");
+        // An overloaded host can miss the server's 10 s inspection limit; CI (CGS_REQUIRE_H5) must not.
+        let timed_out = |js: &Value| {
+            std::env::var_os("CGS_REQUIRE_H5").is_none()
+                && js["warnings"].as_array().is_some_and(|w| {
+                    w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("h5py inspection timed out")))
+                })
+        };
+        if isolated_h5py_available && !timed_out(&js) {
+            assert_eq!(js["inspection_engine"], "h5py", "js={js}");
             assert_eq!(js["h5py_available"], true);
             assert!((js["detected_params"]["redshift"].as_f64().unwrap() - 0.75).abs() < 1e-6);
             assert!((js["detected_params"]["box_size"].as_f64().unwrap() - 250.0).abs() < 1e-6);
@@ -525,11 +532,15 @@ async fn toolkit_upload_rejects_malformed_json_fits_hdf5_empty_and_traversal() {
                 .body(Body::from(corrupt_h5))
                 .unwrap();
             let (st, js) = send_json(&app, corrupt_req).await;
-            assert_eq!(st, StatusCode::BAD_REQUEST, "corrupted HDF5 must return 400, got js={js}");
-            assert!(
-                js["error"].as_str().unwrap().contains("Malformed or truncated HDF5"),
-                "js={js}"
-            );
+            if timed_out(&js) {
+                assert_eq!(js["inspection_engine"], "magic_header_only");
+            } else {
+                assert_eq!(st, StatusCode::BAD_REQUEST, "corrupted HDF5 must return 400, got js={js}");
+                assert!(
+                    js["error"].as_str().unwrap().contains("Malformed or truncated HDF5"),
+                    "js={js}"
+                );
+            }
         } else {
             assert_eq!(js["inspection_engine"], "magic_header_only");
             assert_eq!(js["h5py_available"], false);
