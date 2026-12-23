@@ -5953,6 +5953,10 @@ export class SpectraPane {
     ctx.font = `600 12px ${UI_SANS}`;
     let maxLabelW = 0;
     for (const s of ordered) {
+      const lw = ctx.measureText((s.line && lineTags(s.line).pop()) || '').width * (10.5 / 12);
+      if (lw > maxLabelW) maxLabelW = lw;
+    }
+    for (const s of ordered) {
       const lw = ctx.measureText(spaceIonLabel(s.label)).width;
       if (lw > maxLabelW) maxLabelW = lw;
     }

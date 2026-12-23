@@ -160,7 +160,7 @@ export function lineTags(line: LineProvenance): string[] {
   if (line.coverage !== undefined) {
     const part = `cells on ${Math.round(100 * line.coverage)}% of the ray`;
     const scaled = line.abundanceSource === 'solar_scaled' ? ', solar-scaled' : '';
-    return [`on the fly, ${model}${scaled}, ${part}`, `on the fly, ${part}`, part];
+    return [`on the fly, ${model}${scaled}, ${part}`, `on the fly, ${part}`, `${Math.round(100 * line.coverage)}% of the ray`];
   }
   if (line.abundanceSource === 'solar_scaled') {
     return [`on the fly, ${model}, solar-scaled`, 'on the fly, solar-scaled', 'solar-scaled'];
