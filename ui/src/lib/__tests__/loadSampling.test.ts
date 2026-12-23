@@ -18,10 +18,10 @@ describe('loadSamplingLabel', () => {
   it('says so when totals could not be rescaled', () => {
     assert.equal(
       loadSamplingLabel({ stride_factor: 24, sampling: 'blocks', extensive_rescaled: false }),
-      'Subsampled 1 in 24 in blocks, totals not rescaled',
+      'Not rescaled, 1 in 24 blocks',
     );
     // an older server sends no flag: never claim a rescale it did not report
-    assert.equal(loadSamplingLabel({ stride_factor: 8, sampling: 'stride' }), 'Subsampled 1 in 8, totals not rescaled');
+    assert.equal(loadSamplingLabel({ stride_factor: 8, sampling: 'stride' }), 'Not rescaled, 1 in 8');
   });
 
   it('reads the map provenance block', () => {

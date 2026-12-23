@@ -897,6 +897,12 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
         })
         .collect();
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
+    let ls = &settings["provenance"]["load_sampling"];
+    if ls.is_object() {
+        cards.push(("SAMPLING".into(), ls["sampling"].as_str().unwrap_or("").into()));
+        cards.push(("SUBSAMP".into(), ls["stride_factor"].to_string()));
+        cards.push(("RESCALED".into(), if ls["extensive_rescaled"] == true { "T" } else { "F" }.into()));
+    }
     cards
 }
 
