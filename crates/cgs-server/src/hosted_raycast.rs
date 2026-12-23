@@ -2386,15 +2386,19 @@ mod tests {
             cgs_core::bricked::INDEX_FILE,
             cgs_core::bricked::META_FILE,
         ] {
+            for id in ["111", "m11i"] {
+                files.insert(
+                    format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/{f}"),
+                    Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+                );
+            }
+        }
+        for id in ["222", "m11e"] {
             files.insert(
-                format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/111/{f}"),
-                Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+                format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/gas.cgs1"),
+                Arc::new(snap.to_cgs1_bytes().unwrap()),
             );
         }
-        files.insert(
-            "/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/222/gas.cgs1".into(),
-            Arc::new(snap.to_cgs1_bytes().unwrap()),
-        );
         let files = Arc::new(files);
         let range_bytes = Arc::new(AtomicUsize::new(0));
         let (f2, rb2) = (Arc::clone(&files), Arc::clone(&range_bytes));
@@ -2460,6 +2464,19 @@ mod tests {
         let (_, again) = post_json(&app, "/api/hosted/raycast", ask("111")).await;
         assert_eq!(again["bricked"]["bytes_downloaded"], 0);
         assert_eq!(range_bytes.load(Ordering::SeqCst), before);
+        assert_eq!(full["estimator"]["id"], "nearest_cell");
+
+        // Under the id of a FIRE-2 object the same files take its kernel record from the registry.
+        let (_, full) = post_json(&app, "/api/hosted/raycast", ask("m11e")).await;
+        let (_, pack) = post_json(&app, "/api/hosted/raycast", ask("m11i")).await;
+        assert_eq!(pack["cache_status"], "BRICKED", "{pack}");
+        for reply in [&full, &pack] {
+            assert_eq!(reply["estimator"]["id"], "kernel_integral", "{reply}");
+            assert_eq!(reply["provenance"]["column_estimator"], "kernel_integral");
+        }
+        assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
+        let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
+        assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");
         srv.abort();
     }
 
