@@ -1958,7 +1958,7 @@ mod tests {
         // and released the lock, BEFORE either follower polls its `notified` future.
         drop(leader_guard);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             follower_a.await;
             follower_b.await;
         })

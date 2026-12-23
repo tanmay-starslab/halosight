@@ -30,7 +30,9 @@ use tokio::sync::Semaphore;
 
 use crate::AppState;
 
-const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limit for one worker call and for its wait in the queue. A cold import from a network
+/// filesystem takes over 60 s, and so did the `yt` imports on a busy shared node.
+const WORKER_TIMEOUT_SECS: u64 = 180;
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_SPECTRUM_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const MAX_SPECTRUM_PIXELS: usize = 32_768;
@@ -259,7 +261,8 @@ async fn invoke_worker(
         )
     })?;
 
-    let _permit = tokio::time::timeout(WORKER_TIMEOUT, worker_semaphore().acquire())
+    let limit = crate::toolkit_guard::worker_timeout(WORKER_TIMEOUT_SECS);
+    let _permit = tokio::time::timeout(limit, worker_semaphore().acquire())
         .await
         .map_err(|_| {
             (
@@ -344,7 +347,7 @@ async fn invoke_worker(
     };
 
     let (status, stdout, stdout_truncated, stderr_bytes) =
-        match tokio::time::timeout(WORKER_TIMEOUT, io_future).await {
+        match tokio::time::timeout(limit, io_future).await {
             Ok(Ok(res)) => {
                 pg_guard.disarm();
                 res
@@ -363,7 +366,7 @@ async fn invoke_worker(
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    "Upstream spectroscopy worker timed out".to_string(),
+                    format!("Upstream spectroscopy worker timed out after {}s", limit.as_secs()),
                 ));
             }
         };

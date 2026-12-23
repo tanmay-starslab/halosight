@@ -38,6 +38,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Default and maximum per-cell execution timeout in seconds.
 pub const DEFAULT_CELL_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CELL_TIMEOUT_SECS: u64 = 15;
+/// Limit for Python and the harness imports (matplotlib) to reach the first line of the cell.
+const CELL_STARTUP_TIMEOUT_SECS: u64 = 180;
 /// Maximum wall-clock duration allowed for probing the local Python environment.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of concurrent Python cell executions allowed on one server instance.
@@ -1063,6 +1065,8 @@ _ns = {
 }
 
 _exit_code = 0
+# The server counts the cell's time limit from here.
+open(cell_path + ".started", "w").close()
 try:
     _compiled = compile(_source, "cgs_notebook_cell.py", "exec")
     exec(_compiled, _ns, _ns)
@@ -1640,19 +1644,33 @@ pub async fn notebook_execute_handler(
         stderr_task.abort_handle(),
     );
 
-    let mut timed_out = false;
-    let exit_code = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
-    {
-        Ok(Ok(status)) => status.code(),
-        Ok(Err(_)) => None,
-        Err(_) => {
-            timed_out = true;
+    // The limit counts from the first line of the cell: on a busy host or a network filesystem the
+    // imports before it can take longer than the limit itself.
+    let started_marker = run_dir.join("user_cell.py.started");
+    let limit = async {
+        let started = async {
+            while !tokio::fs::try_exists(&started_marker).await.unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(CELL_STARTUP_TIMEOUT_SECS), started).await.is_err() {
+            return format!("Python did not start the cell within {CELL_STARTUP_TIMEOUT_SECS}s and was terminated.");
+        }
+        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+        format!("Cell execution exceeded {timeout_secs}s limit and was terminated.")
+    };
+    let mut timeout_reason = None;
+    let exit_code = tokio::select! {
+        res = child.wait() => res.ok().and_then(|status| status.code()),
+        reason = limit => {
+            timeout_reason = Some(reason);
             proc_guard.kill_group();
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             None
         }
     };
+    let timed_out = timeout_reason.is_some();
 
     // Bound pipe draining so a grandchild process holding stdout/stderr open cannot hang
     // the handler past the C5 timeout; partial output already accumulated is preserved.
@@ -1703,13 +1721,11 @@ pub async fn notebook_execute_handler(
     if stderr_trunc {
         stderr.push_str("\n[stderr truncated at 256 KB limit]\n");
     }
-    if timed_out {
+    if let Some(reason) = timeout_reason {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
-        stderr.push_str(&format!(
-            "TimeoutError: Cell execution exceeded {timeout_secs}s limit and was terminated."
-        ));
+        stderr.push_str(&format!("TimeoutError: {reason}"));
     }
 
     let images = if timed_out {
@@ -1758,8 +1774,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
-        let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!("cgs-nb-test-{seq}"));
+        let tmp = crate::test_temp::unique_test_dir("cgs-nb-test");
         AppState::new(&tmp, &tmp)
     }
 
@@ -2128,48 +2143,6 @@ mod tests {
 
         let app = build_router(state);
 
-        // Warm up Python + harness imports (including matplotlib on NFS) and measure
-        // actual startup latency so the timeout budget adapts cleanly without slowing
-        // down fast local SSD runs.
-        let warmup_started = Instant::now();
-        let warmup_payload = serde_json::json!({
-            "code": "pass\n",
-            "timeout_secs": MAX_CELL_TIMEOUT_SECS
-        });
-        let warmup_resp = tokio::time::timeout(
-            Duration::from_secs(MAX_CELL_TIMEOUT_SECS + 8),
-            app.clone().oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/notebook/execute")
-                    .header("content-type", "application/json")
-                    .body(Body::from(warmup_payload.to_string()))
-                    .unwrap(),
-            ),
-        )
-        .await
-        .expect("warmup python cell should complete within timeout")
-        .unwrap();
-        assert_eq!(warmup_resp.status(), StatusCode::OK);
-        let warmup_bytes = warmup_resp.into_body().collect().await.unwrap().to_bytes();
-        let warmup_exec: NotebookExecuteResponse = serde_json::from_slice(&warmup_bytes).unwrap();
-        assert!(
-            warmup_exec.ok,
-            "warmup python cell failed: stderr={}",
-            warmup_exec.stderr
-        );
-        let warmup_secs = warmup_started.elapsed().as_secs_f64();
-
-        // Give Python + harness startup at least 2x measured warm-up plus a 2s margin
-        // so the grandchild reliably spawns and atomically publishes its PID file before
-        // timeout, while keeping fast SSD runs at ~3s.
-        let initial_timeout_secs =
-            ((warmup_secs * 2.0).ceil() as u64 + 2).clamp(3, MAX_CELL_TIMEOUT_SECS);
-        let mut timeout_attempts = vec![initial_timeout_secs];
-        if initial_timeout_secs < MAX_CELL_TIMEOUT_SECS {
-            timeout_attempts.push(MAX_CELL_TIMEOUT_SECS);
-        }
-
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2181,7 +2154,7 @@ mod tests {
         let pid_file_tmp_str = pid_file_tmp.display().to_string();
         let code = format!(
             "import os, subprocess, sys, time\n\
-             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n\
              tmp = {pid_file_tmp_str:?}\n\
              f = open(tmp, 'w')\n\
              f.write(str(p.pid))\n\
@@ -2191,61 +2164,35 @@ mod tests {
              time.sleep(60)\n"
         );
 
-        let mut observed_pid: Option<i32> = None;
-        let mut last_stderr = String::new();
-        for timeout_secs in timeout_attempts {
-            let _ = std::fs::remove_file(&pid_file);
-            let _ = std::fs::remove_file(&pid_file_tmp);
+        let payload = serde_json::json!({ "code": code, "timeout_secs": 10 });
+        // The grandchild sleeps 600 s with the pipe open: returning well before that proves the
+        // handler did not wait on it (a tight wall-clock bound here flaked on loaded machines, #2776).
+        let resp = tokio::time::timeout(
+            Duration::from_secs(300),
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("handler must not hang waiting on grandchild pipe write ends")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.timed_out, "expected timed_out=true, stderr={}", exec.stderr);
+        assert!(!exec.ok);
 
-            let payload = serde_json::json!({
-                "code": code,
-                "timeout_secs": timeout_secs
-            });
-            // The grandchild sleeps 60 s with the pipe open: returning well before that proves the
-            // handler did not wait on it (a tight wall-clock bound here flaked on loaded machines, #2776).
-            let resp = tokio::time::timeout(
-                Duration::from_secs(50),
-                app.clone().oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/notebook/execute")
-                        .header("content-type", "application/json")
-                        .body(Body::from(payload.to_string()))
-                        .unwrap(),
-                ),
-            )
-            .await
-            .expect("handler must not hang waiting on grandchild pipe write ends")
-            .unwrap();
-
-            assert_eq!(resp.status(), StatusCode::OK);
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
-            assert!(
-                exec.timed_out,
-                "expected timed_out=true, stderr={}",
-                exec.stderr
-            );
-            assert!(!exec.ok);
-            last_stderr = exec.stderr;
-
-            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
-                let bg_pid: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
-                observed_pid = Some(bg_pid);
-                break;
-            }
-        }
-
+        let raw_pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_else(|e| panic!("grandchild pid file missing ({e}), stderr={}", exec.stderr));
         let _ = std::fs::remove_file(&pid_file);
-        let _ = std::fs::remove_file(&pid_file_tmp);
+        let bg_pid: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
 
-        let bg_pid = observed_pid.unwrap_or_else(|| {
-            panic!(
-                "grandchild pid file should have been written before timeout (warmup={warmup_secs:.2}s, stderr={last_stderr})"
-            )
-        });
-
-        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        let reap_deadline = Instant::now() + Duration::from_secs(60);
         while pid_is_alive(bg_pid) && Instant::now() < reap_deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -2533,6 +2480,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn the_cell_limit_does_not_count_the_time_python_takes_to_start() {
+        let dir = crate::test_temp::unique_test_dir("cgs-slow-python");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Starts for 4 s, as an interpreter on a busy host does, then the cell runs until killed.
+        let text = dir.join("slow_python.txt");
+        let slow_python = dir.join("slow_python");
+        std::fs::write(
+            &text,
+            "#!/bin/sh\n[ \"$1\" = -c ] && exit 0\nsleep 4\n: > \"$CGS_CELL_FILE.started\"\necho CELL_RAN\nexec sleep 600\n",
+        )
+        .unwrap();
+        // `install` writes the executable in a child, so no fork of this process holds it open (ETXTBSY).
+        let copied = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&text, &slow_python])
+            .status()
+            .unwrap();
+        assert!(copied.success());
+
+        let mut state = test_state();
+        state.notebook = NotebookBridgeState::new()
+            .with_allow_override(true)
+            .with_extra_base_env(vec![("CGS_PYTHON".to_string(), slow_python.display().to_string())]);
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"code":"pass","timeout_secs":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.timed_out);
+        assert_eq!(exec.stdout, "CELL_RAN\n");
+        assert!(exec.stderr.contains("Cell execution exceeded 2s limit"), "{}", exec.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn test_partial_stdout_preserved_when_timed_out_cell_keeps_pipe_open() {
         let state = test_state();
         let probe = state.notebook.probe_environment().await;
@@ -2543,7 +2535,6 @@ mod tests {
         // Print immediately and flush, then spawn a detached-ish child (same pgrp) and sleep past timeout.
         let payload = serde_json::json!({
             "code": "import sys, time\nprint('PARTIAL_BEFORE_TIMEOUT_MARKER', flush=True)\ntime.sleep(60)\n",
-            // 1 s raced the Python harness start-up (import cost) and lost on loaded or NFS-backed hosts.
             "timeout_secs": 5
         });
         let resp = app

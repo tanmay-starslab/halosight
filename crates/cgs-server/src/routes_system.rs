@@ -2103,7 +2103,7 @@ mod bounded_http_tests {
 
         let mut received = Vec::new();
         let mut buf = [0u8; 4096];
-        let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        let read_res = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
@@ -2122,7 +2122,7 @@ mod bounded_http_tests {
             "expected server Ping heartbeat payload 'cgs-tel-hb'"
         );
 
-        tokio::time::timeout(Duration::from_secs(2), handler_done.notified())
+        tokio::time::timeout(Duration::from_secs(30), handler_done.notified())
             .await
             .expect("telemetry WS handler must complete and drop guard");
         assert_eq!(

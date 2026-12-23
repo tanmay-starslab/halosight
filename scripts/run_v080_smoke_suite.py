@@ -76,6 +76,8 @@ def resolve_release_metadata(root: Path) -> Tuple[str, str]:
 RELEASE_TAG, SCHEMA_VERSION = resolve_release_metadata(Path(__file__).resolve().parents[1])
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
+# Hang guard only: the audit takes 36 s of one free core and over 60 s on a busy host.
+AUDIT_TIMEOUT_SECONDS = 600.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
 MOMENT_CONSERVATION_F64_TOL = 1.0e-12
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
@@ -461,7 +463,7 @@ def _strip_python_comments_keep_strings(text: str) -> str:
         return "\n".join(lines_out)
 
 
-def check_ui_invariants(root: Path, timeout_s: float = 60.0) -> SmokeCheckResult:
+def check_ui_invariants(root: Path, timeout_s: float = AUDIT_TIMEOUT_SECONDS) -> SmokeCheckResult:
     """Run `scripts/audit_ui_invariants.py --root <root>` and verify exit 0."""
     t0 = time.perf_counter()
     try:

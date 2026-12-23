@@ -1211,7 +1211,8 @@ async fn fuzz_call(app: &Router, method: Method, uri: &str, body: Option<String>
         .body(Body::from(body.unwrap_or_default()))
         .unwrap();
     let fut = app.clone().oneshot(req);
-    match tokio::time::timeout(Duration::from_secs(40), fut).await {
+    // Hang guard: the engines route probes 46 toolkits and took over 40 s with 4 busy processes per core.
+    match tokio::time::timeout(Duration::from_secs(600), fut).await {
         Err(_) => (StatusCode::GATEWAY_TIMEOUT, json!({"error": "fuzz timeout"})),
         Ok(resp) => {
             let resp = resp.unwrap();

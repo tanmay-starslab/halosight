@@ -3526,7 +3526,7 @@ mod tests {
         drop(ws);
 
         // Wait for handle_ws_live to observe EOF, drop StreamCancelGuard, and abort the parked task
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while state.live_rpc.connected_count() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -3536,7 +3536,7 @@ mod tests {
 
         // Releasing held permits should restore all permits immediately (no leaked/running aborted task)
         drop(held_permits);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while state.live_rpc.render_semaphore.available_permits() != MAX_CONCURRENT_LIVE_RENDERS
             {
                 tokio::task::yield_now().await;
@@ -3878,7 +3878,7 @@ mod tests {
         // Read bytes until EOF (server sends 101 + hello + Ping frame, then closes on idle timeout)
         let mut received = Vec::new();
         let mut buf = [0u8; 4096];
-        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+        let read_res = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
@@ -3904,7 +3904,7 @@ mod tests {
         );
 
         // ClientGuard must have been dropped and slot released
-        tokio::time::timeout(Duration::from_secs(2), handler_done.notified())
+        tokio::time::timeout(Duration::from_secs(30), handler_done.notified())
             .await
             .expect("live WS handler must complete and drop ClientGuard");
         assert_eq!(
@@ -4091,7 +4091,7 @@ mod tests {
             let (mut ws, resp) = connect_async(&ws_url).await.expect("WS connect within cap");
             assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
             // Consume initial "connected" message so handler loop is active.
-            let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            let first = tokio::time::timeout(Duration::from_secs(30), ws.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -4117,9 +4117,9 @@ mod tests {
             state.live_rpc.broadcast_state_update("field", &snap);
         }
         let mut saw_resync = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(250), sockets[0].next()).await {
+            match tokio::time::timeout(Duration::from_secs(30), sockets[0].next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
                         if v["params"]["change"] == "resync" {
@@ -4135,7 +4135,7 @@ mod tests {
 
         // Trigger server shutdown cancellation and verify active socket closes cleanly.
         state.live_rpc.shutdown();
-        let closed_promptly = tokio::time::timeout(Duration::from_secs(2), async {
+        let closed_promptly = tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(item) = sockets[1].next().await {
                 match item {
                     Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => return true,

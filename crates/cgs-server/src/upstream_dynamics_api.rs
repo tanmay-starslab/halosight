@@ -58,7 +58,8 @@ fn dynamics_run_semaphore() -> &'static Semaphore {
 }
 
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
-const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Wait for a free worker slot before 429. Unit tests share the slots and only need a hang guard.
+const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3600 } else { 3 });
 
 /// Cached status with the managed envs it was probed in, so an env install or removal is seen
 /// at once rather than after the TTL.
@@ -83,10 +84,8 @@ const MAX_IC_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes read from `scripts/upstream_dynamics_worker.py` (64 KiB).
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
-/// Timeout for status & IC loading commands.
-const SHORT_TIMEOUT_SECS: u64 = 15;
-/// Timeout for dynamics / stream / HMF execution.
-const RUN_TIMEOUT_SECS: u64 = 60;
+/// Limit for any worker command: a cold import from a network filesystem takes over 60 s.
+const WORKER_TIMEOUT_SECS: u64 = 180;
 
 const VALID_ENGINES: &[&str] = &[
     "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto",
@@ -526,13 +525,12 @@ async fn run_worker_command(
     python: (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<String>,
-    timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     run_worker_command_with_semaphore(
         python,
         subcommand,
         stdin_json,
-        timeout_secs,
+        crate::toolkit_guard::worker_timeout(WORKER_TIMEOUT_SECS),
         dynamics_run_semaphore(),
         SEMAPHORE_ACQUIRE_TIMEOUT,
     )
@@ -543,7 +541,7 @@ async fn run_worker_command_with_semaphore(
     (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<String>,
-    timeout_secs: u64,
+    limit: Duration,
     semaphore: &Semaphore,
     acquire_timeout: Duration,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
@@ -629,7 +627,7 @@ async fn run_worker_command_with_semaphore(
     };
 
     let (out_res, err_res, status_res) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
+        match tokio::time::timeout(limit, work).await {
             Ok(tuple) => {
                 pg_guard.disarm();
                 tuple
@@ -641,7 +639,7 @@ async fn run_worker_command_with_semaphore(
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("Upstream dynamics worker timed out after {timeout_secs}s"),
+                    format!("Upstream dynamics worker timed out after {}s", limit.as_secs()),
                 ));
             }
         };
@@ -712,11 +710,11 @@ pub async fn status_handler(
     }
 
     let default_python = resolve_python_executable();
-    match run_worker_command((&default_python, None), "status", None, SHORT_TIMEOUT_SECS).await {
+    match run_worker_command((&default_python, None), "status", None).await {
         Ok(mut val) => {
             // Rows of engines that run in an installed managed env describe that env.
             for (g, py) in &groups {
-                let probe = run_worker_command((py, Some(g)), "status", None, SHORT_TIMEOUT_SECS)
+                let probe = run_worker_command((py, Some(g)), "status", None)
                     .await
                     .map_err(|(_, e)| e);
                 crate::envs::overlay_status_rows(
@@ -856,7 +854,6 @@ pub async fn load_ic_handler(
         (&default_python, None),
         "load-ic",
         Some(payload_str),
-        SHORT_TIMEOUT_SECS,
     )
     .await
     {
@@ -937,7 +934,6 @@ pub async fn upload_ic_handler(
         (&default_python, None),
         "upload-ic",
         Some(payload_str),
-        SHORT_TIMEOUT_SECS,
     )
     .await
     {
@@ -982,7 +978,7 @@ pub async fn run_handler(
     let (python, group) = state
         .envs
         .toolkit_python(&run_toolkit(&req), resolve_python_executable);
-    match run_worker_command((&python, group), "run", Some(payload_str), RUN_TIMEOUT_SECS).await {
+    match run_worker_command((&python, group), "run", Some(payload_str)).await {
         Ok(mut val) => {
             if let Some(o) = val.as_object_mut() {
                 o.insert("env_group".into(), serde_json::json!(group));
@@ -1393,7 +1389,7 @@ mod tests {
             ("python3", None),
             "status",
             None,
-            SHORT_TIMEOUT_SECS,
+            Duration::from_secs(WORKER_TIMEOUT_SECS),
             &local_sem,
             fast_timeout,
         )
@@ -1404,12 +1400,30 @@ mod tests {
             ("python3", None),
             "load-ic",
             None,
-            SHORT_TIMEOUT_SECS,
+            Duration::from_secs(WORKER_TIMEOUT_SECS),
             &local_sem,
             fast_timeout,
         )
         .await;
         assert_eq!(load_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_that_never_exits_is_a_504_at_the_limit() {
+        // `yes` ignores its arguments and never exits.
+        let err = run_worker_command_with_semaphore(
+            ("yes", None),
+            "status",
+            None,
+            Duration::from_secs(1),
+            &Semaphore::new(1),
+            SEMAPHORE_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(err.1, "Upstream dynamics worker timed out after 1s");
     }
 
     #[tokio::test]

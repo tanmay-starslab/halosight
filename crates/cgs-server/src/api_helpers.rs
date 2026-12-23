@@ -1397,6 +1397,8 @@ pub mod toolkit_guard {
     /// bounded to avoid misconfiguration creating unbounded waits.
     pub fn worker_timeout(default_secs: u64) -> Duration {
         let raw = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS").ok();
+        // Unit tests start real Python workers on hosts of any load, so there it is only a hang guard.
+        let default_secs = if cfg!(test) { MAX_WORKER_TIMEOUT_SECS } else { default_secs };
         parse_worker_timeout(raw.as_deref(), default_secs)
     }
 

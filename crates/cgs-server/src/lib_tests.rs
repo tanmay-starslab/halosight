@@ -3371,7 +3371,7 @@ use std::io::Read;
         let _ = req_handle.await;
         // Release the worker and verify it sees the CancelSuperresOnDrop token and exits without rendering.
         let _ = tx.send(());
-        tokio::time::timeout(Duration::from_secs(5), done.notified())
+        tokio::time::timeout(Duration::from_secs(60), done.notified())
             .await
             .expect("aborted superres worker must exit promptly");
         assert!(

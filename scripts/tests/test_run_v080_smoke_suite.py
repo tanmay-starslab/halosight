@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import inspect
 import json
 import socket
 import subprocess
@@ -120,7 +121,24 @@ def _write_minimal_clean_boundary_repo(root: Path) -> None:
         path.write_text(content, encoding="utf-8")
 
 
-def test_real_repo_offline_smoke_suite_passes() -> None:
+@pytest.fixture(scope="module")
+def repo_audit() -> smoke.SmokeCheckResult:
+    """The one real UI audit of this repository; it costs over 30 CPU seconds."""
+    return smoke.check_ui_invariants(REPO_ROOT, timeout_s=3600.0)
+
+
+@pytest.fixture
+def shared_audit(repo_audit: smoke.SmokeCheckResult, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give smoke-suite runs on this repository the result of the one real audit."""
+
+    def reuse(root: Path) -> smoke.SmokeCheckResult:
+        assert root == REPO_ROOT
+        return repo_audit
+
+    monkeypatch.setattr(smoke, "check_ui_invariants", reuse)
+
+
+def test_real_repo_offline_smoke_suite_passes(shared_audit: None) -> None:
     report = smoke.run_smoke_suite(REPO_ROOT)
     expected_release, expected_schema = smoke.resolve_release_metadata(REPO_ROOT)
     assert report["schema_version"] == expected_schema
@@ -143,30 +161,43 @@ def test_real_repo_offline_smoke_suite_passes() -> None:
     assert by_name["astro_3dgs_scientific_boundary"]["ok"] is True
 
 
-def test_cli_offline_and_json_out(tmp_path: Path) -> None:
+def test_cli_offline_and_json_out(
+    tmp_path: Path, shared_audit: None, capsys: pytest.CaptureFixture[str]
+) -> None:
     out_file = tmp_path / "reports" / "v080_smoke.json"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS_DIR / "run_v080_smoke_suite.py"),
-            "--offline",
-            "--json-out",
-            str(out_file),
-            "--quiet",
-        ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    assert proc.stdout == ""
+    rc = smoke.main(["--offline", "--json-out", str(out_file), "--quiet"])
+    captured = capsys.readouterr()
+    assert rc == 0, f"stderr={captured.err}\nstdout={captured.out}"
+    assert captured.out == ""
     assert out_file.is_file()
 
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert payload["passed"] is True
     assert payload["mode"] == "offline"
     assert payload["total_checks"] == 4
+
+
+def test_script_entry_point_writes_the_report_and_returns_the_exit_code(tmp_path: Path) -> None:
+    # An empty repository fails every offline check, so the exit code must be 1.
+    out_file = tmp_path / "report.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "run_v080_smoke_suite.py"),
+            "--root",
+            str(tmp_path),
+            "--offline",
+            "--json-out",
+            str(out_file),
+            "--quiet",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert proc.stdout == ""
+    assert json.loads(out_file.read_text(encoding="utf-8"))["passed"] is False
 
 
 def test_cli_rejects_invalid_arguments() -> None:
@@ -313,8 +344,17 @@ def test_ui_invariants_failure_handled_cleanly(tmp_path: Path) -> None:
     assert res_fail.data["returncode"] == 1
     assert "VIOLATION FOUND" in res_fail.detail
 
+    # A hung audit is killed and reported; the default limit leaves room for a slow host.
+    script.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
+    res_hung = smoke.check_ui_invariants(tmp_path, timeout_s=0.2)
+    assert res_hung.ok is False
+    assert res_hung.data["returncode"] is None
+    assert "timed out" in res_hung.detail
+    default_limit = inspect.signature(smoke.check_ui_invariants).parameters["timeout_s"].default
+    assert default_limit >= 10 * 36.0, "the audit takes 36 s on a free core"
 
-def test_live_server_ephemeral_all_pass(tmp_path: Path) -> None:
+
+def test_live_server_ephemeral_all_pass(tmp_path: Path, shared_audit: None) -> None:
     out_file = tmp_path / "live_report.json"
     with _ephemeral_http_server(_default_live_routes()) as base_url:
         rc = smoke.main(
@@ -394,7 +434,7 @@ def test_live_server_connection_refused_reports_cleanly() -> None:
 
 
 def test_live_server_auth_token_bearer_for_api_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_audit: None
 ) -> None:
     expected_token = "smoke-secret-token-v080"
     routes = _default_live_routes()
