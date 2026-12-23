@@ -36,6 +36,9 @@ they sit. The first pass loads the bricks within twice the largest cell size of 
 crosses. An empty load is never accepted (the radius doubles). The loaded subset's index inherits
 the full snapshot's support (`SpatialIndex::set_support`), so clipping is identical.
 
+Particle data with a kernel record (`docs/SIGHTLINE_ESTIMATORS.md`) needs no search: the corridor is every brick whose
+seed bbox, grown by the largest kernel support radius in the brick, meets the ray.
+
 ## Maps
 
 `cgs_core::bricked_map` draws 2D maps from a pack. `BrickedPack::map_bricks(&MapFootprint)` lists the bricks whose seed

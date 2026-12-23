@@ -75,6 +75,7 @@ CGS1_FLAG_VSYS = 1 << 10
 CGS1_FLAG_FILE_BASIS = 1 << 11
 CGS1_FLAG_PERIODIC_ORIGIN = 1 << 12
 CGS1_FLAG_CROP_RADIUS = 1 << 13
+CGS1_FLAG_GAS_KERNEL = 1 << 14
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -259,6 +260,88 @@ def _swift_kernel_gamma(f, warn) -> float:
         f"assuming SWIFT's default {SWIFT_DEFAULT_KERNEL} kernel"
     )
     return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
+
+
+# Kernel names of cgs-core (SmoothingKernel) for the names SWIFT writes.
+SWIFT_KERNEL_IDS = {
+    "Cubic spline (M4)": "cubic_spline",
+    "Quartic spline (M5)": "quartic_spline",
+    "Quintic spline (M6)": "quintic_spline",
+    "Wendland C2": "wendland_c2",
+    "Wendland C4": "wendland_c4",
+    "Wendland C6": "wendland_c6",
+}
+# GIZMO KERNEL_FUNCTION numbers (Header "Kernel_Function_ID"; GIZMO src/mesh/kernel.h): 3 is the default.
+GIZMO_KERNEL_IDS = {
+    3: "cubic_spline", 4: "quartic_spline", 5: "quintic_spline", 6: "wendland_c2", 7: "wendland_c4", 9: "wendland_c6",
+}
+
+
+def _gas_kernel_record(f, sim_code: str, code_type: int) -> Optional[dict]:
+    """How the gas elements of a particle code are smoothed (cgs-core GasKernel), or None for
+    moving-mesh and grid codes and for files that do not identify their code or hold no
+    SmoothingLength. `hsml_kpc` is the kernel support radius for every code listed here."""
+    if "PartType0" not in f or _first_present(f["PartType0"], ("SmoothingLength", "SmoothingLengths")) is None:
+        return None
+    # AREPO inherits Gadget's SmoothingLength field; its Config group says it is a mesh (yt's test too).
+    if "Config" in f and {"VORONOI", "AMR"} & set(f["Config"].attrs):
+        return None
+
+    def record(code: str, kernel: Optional[str], source: str) -> dict:
+        if kernel is None:
+            return {"code": code, "kernel": "cubic_spline", "radius": "unknown", "source": source}
+        return {"code": code, "kernel": kernel, "radius": "stored", "source": source}
+
+    header = f["Header"].attrs if "Header" in f else {}
+    names = " ".join(_attr_str(header, k, "") for k in ("SimulationName", "ReadMe", "RunLabel")).lower() + " " + _cutout_source(f)
+    assumed = "SmoothingLength of the snapshot; the file does not name its kernel, "
+    if code_type in (2, 3):  # GIZMO (FIRE-2, STARFORGE, SIMBA)
+        number = _attr_float(header, "Kernel_Function_ID", None)
+        # The field names that mark GIZMO files also occur in Gadget-3 ones.
+        named = number is not None or "GIZMO_version" in header or "starforge" in names or FIRE_NAME_RE.search(names) or "feedback in realistic environments" in names
+        code = "SIMBA (GIZMO MFM)" if code_type == 3 else sim_code if named else "GIZMO or Gadget"
+        if number is None:
+            return record(code, "cubic_spline", assumed + "cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)")
+        return record(
+            code,
+            GIZMO_KERNEL_IDS.get(int(number)),
+            f"SmoothingLength and Kernel_Function_ID = {int(number)} of the snapshot",
+        )
+    if code_type == 4:  # EAGLE, and older Gadget-3 runs with the same element tables (OWLS, GIMIC)
+        if "eagle" in names or ("RuntimePars" in f and "HashTable" in f):
+            return record("EAGLE (Gadget-3, ANARCHY)", "wendland_c2", "SmoothingLength of the snapshot; C2 kernel of Schaye et al. (2015), Appendix A")
+        return record("Gadget-3 (OWLS element tables)", "cubic_spline", assumed + "cubic spline assumed: Gadget's default (Springel 2005)")
+    if code_type == 13:  # SWIFT
+        hs = f["HydroScheme"].attrs if "HydroScheme" in f else {}
+        name = _attr_str(hs, "Kernel function", "")
+        if not name:
+            return record("SWIFT", SWIFT_KERNEL_IDS[SWIFT_DEFAULT_KERNEL], "SmoothingLengths of the snapshot; no kernel name, SWIFT's default assumed")
+        return record("SWIFT", SWIFT_KERNEL_IDS.get(name), f"SmoothingLengths and HydroScheme 'Kernel function' = {name} of the snapshot")
+    if code_type == 1 and sim_code == "Gadget-4":
+        config = {str(k).upper() for k in f["Config"].attrs} if "Config" in f else set()
+        kernel = next((k.lower() for k in ("WENDLAND_C2", "WENDLAND_C4", "WENDLAND_C6") if f"{k}_KERNEL" in config), "cubic_spline")
+        return record("Gadget", kernel, "SmoothingLength of the snapshot; cubic spline assumed unless Config names a Wendland kernel")
+    return None
+
+
+def _yt_gas_kernel_record(ds) -> Optional[dict]:
+    """[`_gas_kernel_record`] for the particle formats only yt reads. AREPO files opened by yt also have a
+    `smoothing_length`, one yt makes up from the cell volume, so formats not listed here get no record."""
+    dtype = str(getattr(ds, "dataset_type", "") or "")
+    kernel = str(getattr(ds, "kernel_name", "") or "")
+    if kernel != "cubic":
+        return None
+    if dtype == "tipsy":
+        n = int(getattr(ds, "num_neighbors", 32))
+        source = (
+            f"Tipsy files hold no smoothing length: the support radius is the distance to neighbour {n} computed by yt, "
+            "not the simulation's own; cubic spline kernel (Wadsley et al. 2004)"
+        )
+        return {"code": "Gasoline or ChaNGa (Tipsy)", "kernel": "cubic_spline", "radius": "stored", "source": source}
+    if dtype == "gadget_binary" and ("Gas", "SmoothingLength") in (getattr(ds, "field_list", ()) or ()):
+        source = "SmoothingLength of the snapshot; cubic spline is Gadget's kernel (Springel 2005)"
+        return {"code": "Gadget (binary)", "kernel": "cubic_spline", "radius": "stored", "source": source}
+    return None
 
 
 def _ensure_entry_inside_dir(real_dir: str, candidate: str) -> None:
@@ -3690,6 +3773,7 @@ def load_parttype0_multifile(
         if det_shard == primary:
             sim_code, code_type = detect_sim_code(f0, primary)
         units_info = _resolve_units_and_cosmology(f0, sim_code)
+        gas_kernel = _gas_kernel_record(f0, sim_code, code_type)
         z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(
             f0, sim_code, units=units_info
         )
@@ -4694,6 +4778,7 @@ def load_parttype0_multifile(
         "file_to_local_basis": file_to_local_basis,
         # Box-frame systemic velocity already subtracted from the cells; not written to CGS1.
         "v_sys_box_kms": (float(v_sys[0]), float(v_sys[1]), float(v_sys[2])),
+        "gas_kernel": gas_kernel,
     }
     arrays = {
         "x_kpc": np.ascontiguousarray(coords[:, 0], dtype="<f4"),
@@ -4741,6 +4826,8 @@ def load_parttype0_multifile(
             )
         else:
             extensive_rescaled = _rescale_extensive(arrays, achieved_stride)
+            if extensive_rescaled and gas_kernel is not None:
+                gas_kernel["sampling_factor"] = achieved_stride
             _warn_once(_stride_rescale_warning(achieved_stride))
 
     stats = {
@@ -5536,6 +5623,11 @@ def amr_cells_from_yt(
     }
     achieved_stride = max(float(n_raw) / float(n), 1.0) if (step > 1 and n > 0) else None
     extensive_rescaled = achieved_stride is not None and _rescale_extensive(arrays, achieved_stride)
+    gas_kernel = _yt_gas_kernel_record(ds) if ptype is not None else None
+    if gas_kernel is not None:
+        if extensive_rescaled:
+            gas_kernel["sampling_factor"] = achieved_stride
+        meta["gas_kernel"] = gas_kernel
     stride_warnings = [_stride_rescale_warning(achieved_stride)] if extensive_rescaled else []
     stats = {
         "shards_total": 1,
@@ -5644,6 +5736,9 @@ def write_cgs1(
     crop_radius = meta.get("crop_radius_kpc")
     if crop_radius is not None and math.isfinite(float(crop_radius)) and float(crop_radius) > 0.0:
         flags |= CGS1_FLAG_CROP_RADIUS
+    gas_kernel = meta.get("gas_kernel")
+    if gas_kernel is not None:
+        flags |= CGS1_FLAG_GAS_KERNEL
 
     num_cells = int(meta["num_cells"])
 
@@ -5755,6 +5850,9 @@ def write_cgs1(
         stream.write(struct.pack("<3d", float(po[0]), float(po[1]), float(po[2])))
     if flags & CGS1_FLAG_CROP_RADIUS:
         stream.write(struct.pack("<d", float(meta["crop_radius_kpc"])))
+    if gas_kernel is not None:
+        blob = json.dumps(gas_kernel, allow_nan=False).encode("utf-8")
+        stream.write(struct.pack("<I", len(blob)) + blob)
 
 
 def _describe_error(exc: Exception, target: str) -> str:

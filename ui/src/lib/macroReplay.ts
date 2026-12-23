@@ -414,6 +414,7 @@ export async function applyMacroCastSightline(
   if (resolvingPower !== undefined && resolvingPower > 0) {
     spectraPatch.rUV = resolvingPower;
   }
+  spectraPatch.estimator = ownProp(k, 'estimator') === 'nearest_cell' ? 'nearest_cell' : undefined;
   const rawLsf = ownProp(k, 'lsf');
   if (rawLsf === undefined || rawLsf === null) {
     spectraPatch.uvLsf = undefined;

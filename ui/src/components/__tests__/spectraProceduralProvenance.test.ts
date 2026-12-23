@@ -206,6 +206,25 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     assert.equal(realRes.provenance, LIVE_RUST_PROVENANCE);
   });
 
+  it('sends the chosen sightline estimator and keeps the one the server used', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      const reply = makeServerSpectrumResponse({ source: 'rust-loaded', synthetic: false });
+      const json = await reply.json();
+      return new Response(JSON.stringify({ ...json, estimator: { id: 'nearest_cell', reason: 'requested' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const args = { engineMode: 'rust-local' as const, object: catalogObject, ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 } };
+    const res = await castSightlineRay({ ...args, controls: { ...controls, estimator: 'nearest_cell' } });
+    assert.equal(bodies.at(-1)?.estimator, 'nearest_cell');
+    assert.equal(res.spectra[0].estimator, 'nearest_cell');
+    await castSightlineRay({ ...args, controls });
+    assert.equal('estimator' in bodies.at(-1)!, false);
+  });
+
   it('SpectraPane footer shows gold Procedural object model for custom rays, fallbacks, and demo snapshots', () => {
     const fallbackView = resolveSpectraProvenanceDisplay(baseDisplayInput({ isCustomRay: false }));
     assert.equal(fallbackView.badgeText, 'Procedural object model');

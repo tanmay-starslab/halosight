@@ -1,0 +1,142 @@
+{
+ "raw/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.553,
+   31.704,
+   31.943,
+   32.138,
+   32.419
+  ]
+ },
+ "raw/m12f_res7100/output/snapdir_600/snapshot_600.0.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.564,
+   31.807,
+   32.01,
+   32.104,
+   32.392
+  ]
+ },
+ "raw/m12m_res7100/output/snapdir_600/snapshot_600.0.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.559,
+   31.868,
+   32.016,
+   32.108,
+   32.402
+  ]
+ },
+ "mhd/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.561,
+   31.713,
+   31.937,
+   32.131,
+   32.399
+  ]
+ },
+ "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.58,
+   31.813,
+   32.047,
+   32.261,
+   32.44
+  ]
+ },
+ "fire2/raw/m11b_res2100/output/snapshot_600.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.629,
+   31.941,
+   32.019,
+   32.124,
+   32.351
+  ]
+ },
+ "STARFORGE_v1.2/M2e3_R3/M2e3_R3_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_1/output/snapshot_2060.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.956,
+   31.982,
+   32.004,
+   32.027,
+   32.07
+  ]
+ },
+ "STARFORGE_v1.2/M2e4_R1/M2e4_R1_Z1_S0_A2_B0.1_I10000_Res126_n2_sol0.5_42/output/snapshot_1200.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.954,
+   31.98,
+   32.004,
+   32.031,
+   39.347
+  ]
+ },
+ "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z0.01_S0_A2_B0.1_I1_Res126_n2_sol0.5_1/output/snapshot_1580.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.955,
+   31.979,
+   32.001,
+   32.023,
+   32.047
+  ]
+ },
+ "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_2570.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.959,
+   31.984,
+   32.005,
+   32.026,
+   33.273
+  ]
+ },
+ "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_4570.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.953,
+   31.974,
+   32.0,
+   32.027,
+   32.05
+  ]
+ },
+ "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_600.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.957,
+   31.98,
+   32.0,
+   32.02,
+   32.046
+  ]
+ },
+ "STARFORGE_v1.2/collision/M2e4_R10_S0_T1_B0.1_Res126_n2_sol0.5_42_collision_1.5_0_1_x/output_v1.2/snapshot_221.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.956,
+   31.981,
+   32.003,
+   32.027,
+   35.612
+  ]
+ },
+ "STARFORGE_v1.3/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_3000.hdf5": {
+  "particles": 2000000,
+  "p1_p16_p50_p84_p99": [
+   31.958,
+   31.982,
+   32.003,
+   32.024,
+   32.049
+  ]
+ }
+}

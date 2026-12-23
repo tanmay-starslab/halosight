@@ -244,6 +244,8 @@ export interface IonSpectrum {
   fluxErr?: Float32Array;
   /** Atomic data the spectrum was synthesized with, when it differs from the app table. */
   atom?: { lam0_A: number; f: number; gamma_s: number };
+  /** Sightline estimator the server reports (`kernel_integral`, `nearest_cell`, ...). */
+  estimator?: string;
   /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
   line?: import('./lib/lineCatalog').LineProvenance;
 }
@@ -269,6 +271,8 @@ export interface SpectraControls {
   bandFilter: 'ALL' | SpectralBand;
   /** Line ids to show (`lib/lineSelection.ts`). Absent or null shows every available line. */
   selectedLineIds?: string[] | null;
+  /** Unset: kernel integral for particle data that records its kernel, nearest cell otherwise. */
+  estimator?: 'nearest_cell';
 }
 
 export type EmissionLineId =

@@ -4,6 +4,7 @@
 //! - `cgs raycast --snapshot <path|demo-cgm> --origin 25,0,-200 --direction 0,0,1 --length 400 [--latex|--json]`
 //! - `cgs radial-stats --snapshot <path|demo-cgm> --ion OVI --threshold 13.5 --bins 0,50,100,150,200 [--latex|--csv|--json]`
 
+use cgs_core::kernel_ray::{EstimatorRecord, RayEstimator};
 use cgs_core::{
     all_16_ion_densities_with_model, compute_kinematics, compute_radial_ensemble_stats,
     format_radial_ensemble_csv, format_radial_ensemble_latex, spice_extract_ions,
@@ -238,7 +239,7 @@ enum Commands {
         /// Ion transition to export when --out is provided (default HI).
         #[arg(long, default_value = "HI")]
         export_ion: String,
-        /// Optional fixed step size in kpc (omit for exact SALSA Voronoi bisector ray-tracing).
+        /// Optional fixed step size in kpc for nearest-cell sampling (omit for the exact estimator).
         #[arg(long, allow_negative_numbers = true)]
         step_kpc: Option<f64>,
         /// Number of parallel sample points along the ray (default 512).
@@ -262,6 +263,10 @@ enum Commands {
         /// (snapshot x_HI, but atomic H I = SH03 cold fraction x (1 - f_H2 BR06) in eEOS star-forming cells).
         #[arg(long, default_value = "snapshot", value_parser = ["snapshot", "cloudy", "eeos"])]
         hi_model: String,
+        /// Sightline estimator: 'auto' (kernel integral for particle data that records its smoothing
+        /// kernel, nearest cell otherwise), 'kernel', or 'nearest_cell'.
+        #[arg(long, default_value = "auto", value_parser = RayEstimator::from_name)]
+        estimator: RayEstimator,
         /// Run multi-component Voigt fitting.
         #[arg(long, default_value_t = false)]
         fit: bool,
@@ -1275,6 +1280,9 @@ struct SurveyArgs {
     /// CLOUDY ionization model grid (`c23-fg20` default, or `c17-fg11`).
     #[arg(long)]
     model: Option<String>,
+    /// Sightline estimator: 'auto', 'kernel' or 'nearest_cell' (see `cgs raycast --help`).
+    #[arg(long, default_value = "auto", value_parser = RayEstimator::from_name)]
+    estimator: RayEstimator,
     /// Extract a SPICE absorber catalog (POST /api/survey/absorber-catalog) instead of raw column densities.
     #[arg(long, default_value_t = false)]
     absorbers: bool,
@@ -1590,6 +1598,9 @@ struct HostedRaycastArgs {
     /// H I neutral-fraction source (`snapshot` or `cloudy`).
     #[arg(long, value_parser = ["snapshot", "cloudy", "eeos"])]
     hi_model: Option<String>,
+    /// Sightline estimator: 'auto', 'kernel' or 'nearest_cell' (see `cgs raycast --help`).
+    #[arg(long, default_value = "auto", value_parser = RayEstimator::from_name)]
+    estimator: RayEstimator,
     /// Disable SPICE absorption-component extraction (enabled by default).
     #[arg(long, default_value_t = false)]
     no_absorbers: bool,
@@ -2737,16 +2748,17 @@ fn format_raycast_json(
 fn format_raycast_csv(
     spectra: &[cgs_core::IonSpectrum],
     kinematics: &[SpectrumKinematics],
+    estimator: &str,
 ) -> String {
     let mut lines = Vec::with_capacity(spectra.len() + 1);
     lines.push(
-        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components"
+        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,estimator"
             .to_string(),
     );
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{estimator}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -4113,6 +4125,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             resolving_power,
             snr,
             hi_model,
+            estimator,
             fit,
             model,
             lines,
@@ -4150,6 +4163,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 })
                 .transpose()?;
             let snap = load_snap(&snapshot, demo_cells)?;
+            EstimatorRecord::select(estimator, snap.meta.gas_kernel.as_ref(), step_kpc.is_some())
+                .map_err(CliError::Usage)?;
             let idx = SpatialIndex::build(&snap);
             let ray = RaySpec {
                 origin_kpc,
@@ -4160,7 +4175,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 redshift: Some(snap.meta.redshift),
                 hubble_flow,
             };
-            let mut rc = idx.cast_ray_with_hi_model(&snap, &ray, hi_model_enum);
+            let mut rc = idx.cast_ray_with_estimator(&snap, &ray, hi_model_enum, estimator);
             apply_ionization_model_to_raycast(
                 &mut rc,
                 &snap,
@@ -4173,7 +4188,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if rc.samples.is_empty() {
                 eprintln!("warning: the sightline crosses no gas cells; every column is zero");
             }
-            let total_dl_kpc: f64 = rc.samples.iter().map(|s| s.dl_kpc).sum();
+            let total_dl_kpc = rc.multi_messenger.covered_path_kpc;
             let mut cfg = SynthesisConfig {
                 resolving_power: Some(resolving_power),
                 snr: Some(snr),
@@ -4221,10 +4236,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     write_raycast_spectrum_output(
                         out_path,
                         &export_ion,
-                        &snap.meta.name,
-                        snap.meta.redshift,
+                        &snap.meta,
                         resolving_power,
                         snr,
+                        &rc.estimator.id,
                         &spectra,
                     )
                     .await?,
@@ -4240,9 +4255,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .zip(kinematics.iter())
                     .map(|(sp, kin)| (sp.label.as_str(), sp.lambda_a, sp.log10_n_cm2, kin))
                     .collect();
+                println!("% Sightline estimator: {}", rc.estimator.id);
                 println!("{}", format_kinematics_latex(&snap.meta.name, b_kpc, &rows));
             } else if csv {
-                print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics));
+                print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics, &rc.estimator.id));
             } else if json {
                 let mut payload = format_raycast_json(
                     &rc,
@@ -4266,6 +4282,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 payload["model_label"] = serde_json::json!(ion_model.label());
                 payload["hi_model"] = serde_json::json!(hi_model_enum.canonical_name());
                 payload["hi_source"] = serde_json::json!(hi_source);
+                payload["estimator"] = serde_json::to_value(&rc.estimator)?;
                 payload["abundance_source"] = serde_json::json!(abundance_source);
                 payload["salsa_compat"] = serde_json::json!(salsa_compat);
                 if let Some(ref abs_list) = spice_absorbers {
@@ -4301,6 +4318,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     rc.elapsed_ms,
                     rc.samples.len(),
                 );
+                println!("Estimator: {} ({})", rc.estimator.id, rc.estimator.reason);
                 println!(
                     "{:<12} {:>10} {:>10} {:>10} {:>10} {:>8}",
                     "Ion", "log10(N)", "EW [mA]", "v_cen", "dv90", "FitComp"
@@ -4393,12 +4411,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .map_err(CliError::Usage)?;
 
+            let estimator = EstimatorRecord::select(RayEstimator::Auto, snap.meta.gas_kernel.as_ref(), false)
+                .map_err(CliError::Runtime)?;
+            // The CSV and LaTeX tables have no place for it.
+            eprintln!("Estimator: {} ({})", estimator.id, estimator.reason);
             if latex {
                 println!("{}", format_radial_ensemble_latex(&stats));
             } else if csv {
                 print_with_single_trailing_newline(&format_radial_ensemble_csv(&stats));
             } else if json {
-                println!("{}", serde_json::to_string_pretty(&stats)?);
+                let mut payload = serde_json::to_value(&stats)?;
+                payload["estimator"] = serde_json::to_value(&estimator)?;
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 println!(
                     "Halo: {} | Ion: {} | Threshold: log N >= {:.2} | Total Rays: {}",
@@ -7050,7 +7074,9 @@ fn format_survey_entries_csv(body: &serde_json::Value) -> String {
         "num_cells".to_string(),
         "covered_path_kpc".to_string(),
         "total_nh_cm2".to_string(),
+        "estimator".to_string(),
     ];
+    let estimator = body["estimator"]["id"].as_str().unwrap_or("");
     for ion in &ions {
         header.push(format!("logN_{ion}"));
     }
@@ -7087,6 +7113,7 @@ fn format_survey_entries_csv(body: &serde_json::Value) -> String {
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0)
                 ),
+                estimator.to_string(),
             ];
             let log_n = e.get("logN").and_then(|v| v.as_object());
             for ion in &ions {
@@ -7114,6 +7141,7 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
         b_max,
         seed,
         model,
+        estimator,
         absorbers,
         salsa_compat,
         ions,
@@ -7154,6 +7182,7 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
         let mut req_body = serde_json::json!({
             "num_rays": n_rays,
             "model": ion_model.id(),
+            "estimator": estimator,
             "spice": {
                 "salsa_compat": salsa_compat,
             },
@@ -7311,6 +7340,7 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
     let mut req_body = serde_json::json!({
         "n_rays": n_rays,
         "model": ion_model.id(),
+        "estimator": estimator,
     });
     if let Some(v) = b_min {
         req_body["b_min_kpc"] = serde_json::json!(v);
@@ -8327,6 +8357,9 @@ fn build_hosted_raycast_request_body_with_overrides(
             );
         }
     }
+    if args.estimator != RayEstimator::Auto {
+        map.insert("estimator".to_string(), serde_json::json!(args.estimator));
+    }
     if let Some(ref hi_model) = args.hi_model {
         map.insert(
             "hi_model".to_string(),
@@ -8446,6 +8479,9 @@ fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
         out,
         "Model:   {model} ({model_label}) | HI: {hi_source} | Cells: {num_cells} | log10(N_H): {log_nh_str}"
     );
+    if let Some(e) = body["estimator"]["id"].as_str() {
+        let _ = writeln!(out, "Estimator: {e} ({})", body["estimator"]["reason"].as_str().unwrap_or(""));
+    }
     let _ = writeln!(
         out,
         "Timing:  raycast {raycast_ms:.2} ms | voigt {voigt_ms:.2} ms | total {total_ms:.2} ms"
@@ -9391,10 +9427,10 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
 async fn write_raycast_spectrum_output(
     path: &Path,
     export_ion: &str,
-    object_name: &str,
-    redshift: f64,
+    meta: &cgs_core::SnapshotMeta,
     resolving_power: f64,
     snr: f64,
+    estimator: &str,
     spectra: &[cgs_core::IonSpectrum],
 ) -> Result<(usize, &'static str), CliError> {
     let needle: String = export_ion
@@ -9439,12 +9475,13 @@ async fn write_raycast_spectrum_output(
     };
     let payload = serde_json::json!({
         "format": fmt,
-        "object": object_name,
+        "object": meta.name,
         "ion": sp.label,
         "lambda_rest_a": sp.lambda_a,
-        "redshift": redshift,
+        "redshift": meta.redshift,
         "resolving_power": resolving_power,
         "snr": snr,
+        "estimator": estimator,
         "vel_kms": sp.velocity_kms,
         "flux": sp.flux_lsf,
         "tau": sp.tau,

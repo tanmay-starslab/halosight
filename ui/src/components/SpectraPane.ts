@@ -240,6 +240,7 @@ import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
   effectiveUvLsf,
+  estimatorLabel,
   rayLabels,
   scaleHasDisk,
   spectraControlRules,
@@ -1730,6 +1731,7 @@ export class SpectraPane {
   // Slider refs
   private rUvInput!: HTMLInputElement;
   private uvLsfSelect!: HTMLSelectElement;
+  private estimatorSelect!: HTMLSelectElement;
   private rEuvInput!: HTMLInputElement;
   private rXrayInput!: HTMLInputElement;
   private snrInput!: HTMLInputElement;
@@ -3718,6 +3720,7 @@ export class SpectraPane {
       incTxt,
       c.velWindow,
       c.uvLsf ?? '',
+      c.estimator ?? '',
     ].join('|');
   }
 
@@ -3898,7 +3901,7 @@ export class SpectraPane {
                 data-action="cast-local-survey"
                 data-slot="local-survey-btn"
                 data-tip-title="Sightline Array"
-                data-tip="Cast an array of exact SALSA rays through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
+                data-tip="Cast an array of sightlines through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
                 data-tip-physics="36 / 64 / 100 rays  |  16 ions"
               ><span data-slot="local-survey-label">Array 64</span></button>
               <button
@@ -4288,6 +4291,12 @@ export class SpectraPane {
 
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Sightline Ray</div>
+                  <div class="obs-popover-row">
+                    <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Moving-mesh and grid codes: the nearest cell at every point.">
+                      <option value="">Kernel for particles, cells otherwise</option>
+                      <option value="nearest_cell">Nearest cell</option>
+                    </select>
+                  </div>
                   <div class="spectra-sliders-grid">
                     <label class="slider-control">
                       <span class="slider-header"><span data-slot="impact-label">Impact b (kpc)</span><span class="slider-val mono" data-val="impactB">69.0 kpc</span></span>
@@ -4360,7 +4369,7 @@ export class SpectraPane {
               data-action="cast-now"
               data-tip-title="Cast Sightline Ray"
               data-tip="Re-integrate the 16-ion Voigt absorption spectrum along the active 3D sightline."
-              data-tip-physics="SALSA Voronoi ray-trace + CLOUDY ion fractions"
+              data-tip-physics="Ray integral + CLOUDY ion fractions"
               data-tip-shortcut="Space"
             >${renderControlGlassIcon('map-sightline', 18)}<span>Cast</span></button>
           </div>
@@ -4969,6 +4978,7 @@ export class SpectraPane {
 
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
     this.uvLsfSelect = this.el.querySelector('[data-spectra-uv-lsf]')!;
+    this.estimatorSelect = this.el.querySelector('[data-spectra-estimator]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
     this.rXrayInput = this.el.querySelector('[data-slider="rXray"]')!;
     this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
@@ -6368,6 +6378,9 @@ export class SpectraPane {
       // A COS kernel implies the HST/COS observatory (its window and R); the preset keeps the chosen kernel.
       if (uvLsf && getObservatoryState().presetId !== 'hst-cos') setObservatoryPreset('hst-cos');
     });
+    this.estimatorSelect.addEventListener('change', () => {
+      store.updateSpectraControls({ estimator: this.estimatorSelect.value === 'nearest_cell' ? 'nearest_cell' : undefined });
+    });
     this.rEuvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rEUV: logSliderToR(Number(this.rEuvInput.value)) });
     });
@@ -7530,12 +7543,12 @@ export class SpectraPane {
       this.localSurveyBtn.disabled = this.localSurveyBusy;
       this.localSurveyBtn.classList.toggle('is-busy', this.localSurveyBusy);
       if (this.localSurveyBusy) {
-        this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
+        this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} sightlines in parallel…`;
       } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
         const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
         this.localSurveyBtn.dataset.tip = `Re-cast array (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
       } else {
-        this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
+        this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} sightlines in parallel (/api/simulation/cast-survey)`;
       }
     }
     if (this.localSurveyCaretBtn) {
@@ -7699,6 +7712,7 @@ export class SpectraPane {
         n_rays: targetRays,
         ...this.localSurveyBRange(),
         model,
+        estimator: store.get().spectraControls.estimator,
         signal: ctrl.signal,
       });
       if (this.destroyed || ctrl.signal.aborted || store.get().activeObject.id !== obj.id) {
@@ -7857,11 +7871,16 @@ export class SpectraPane {
         // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
         // and a new ray can come from different models. The name stops before its self-shielding terms.
         const ionModel = salsaProv || this.lastSource === 'synthetic' ? '' : this.getShownIonModel().split(' + ')[0];
+        const estimator = ionModel ? estimatorLabel(this.spectra[0]?.estimator) : '';
         // First, because a narrow split view clips the end of the line.
         this.provenanceDetailEl.innerHTML =
           (ionModel
             ? `<span data-slot="ion-model">${escapeHtml(ionModel)}</span><span class="v-sep" aria-hidden="true"></span>`
-            : '') + display.detailHtml;
+            : '') +
+          (estimator
+            ? `<span data-slot="estimator">${estimator}</span><span class="v-sep" aria-hidden="true"></span>`
+            : '') +
+          display.detailHtml;
         if (display.detailTipTitle) {
           this.provenanceDetailEl.setAttribute('data-tip-title', display.detailTipTitle);
         }
@@ -8007,6 +8026,8 @@ export class SpectraPane {
     if (!rules.uvLsf) {
       this.uvLsfSelect.setAttribute('data-tip-title', optionReasons.length > 0 ? optionReasons.join('. ') : 'UV Line Spread Function');
     }
+    this.estimatorSelect.value = c.estimator ?? '';
+    gateControl(this.estimatorSelect, rules.estimator);
     gateControl(this.rUvInput, rules.rUV);
     gateControl(this.rEuvInput, rules.rEUV);
     gateControl(this.rXrayInput, rules.rXray);
@@ -8564,7 +8585,7 @@ export class SpectraPane {
       `</div>`;
     this.multiMessengerStripEl.setAttribute(
       'data-tip-title',
-      `Exact SALSA Voronoi Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
+      `Sightline Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
     );
     this.multiMessengerStripEl.setAttribute(
       'data-tip',

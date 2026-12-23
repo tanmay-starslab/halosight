@@ -5901,6 +5901,7 @@ pub fn convert_to_gas_snapshot(
             vsys_kms: native_ref.and_then(|nat| nat.meta.vsys_kms),
             file_to_local_basis: native_ref.and_then(|nat| nat.meta.file_to_local_basis),
             sanitized_counts: Default::default(),
+            gas_kernel: native_ref.and_then(|nat| nat.meta.gas_kernel.clone()),
         },
         x_kpc,
         y_kpc,

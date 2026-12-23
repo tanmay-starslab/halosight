@@ -196,6 +196,9 @@ pub struct RayBundleResult {
     /// Ionization model id the ion densities come from.
     #[serde(default)]
     pub model: String,
+    /// Sightline estimator of every ray in the bundle.
+    #[serde(default)]
+    pub estimator: crate::kernel_ray::EstimatorRecord,
     pub elapsed_ms: f64,
 }
 
@@ -862,6 +865,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
             ray_taus: Vec::new(),
             ray_log_ns: Vec::new(),
             model: model.id().to_string(),
+            estimator: index.resolve_estimator(snapshot, Default::default(), false),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     };
@@ -983,6 +987,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
         ray_taus,
         ray_log_ns,
         model: model.id().to_string(),
+        estimator: index.resolve_estimator(snapshot, Default::default(), false),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
@@ -1221,6 +1226,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,

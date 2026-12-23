@@ -829,12 +829,12 @@ describe('R8 Track 6 — AnalysisView hardening', () => {
           { s_kpc: 50, log_nh: -4.2, log_t: 5.4, log_z: -0.4, v_los_kms: -15 },
         ]);
         const losBadgeA = av.el.querySelector('[data-slot="los-source-text"]')?.textContent ?? '';
-        assert.match(losBadgeA, /SALSA/i);
+        assert.match(losBadgeA, /Simulation LOS Trace/);
 
         // Switching objects without losProfile must revert away from objA's SALSA LOS profile
         av.update(makeUpdate(objB));
         const losBadgeB = av.el.querySelector('[data-slot="los-source-text"]')?.textContent ?? '';
-        assert.doesNotMatch(losBadgeB, /SALSA/i);
+        assert.doesNotMatch(losBadgeB, /Simulation LOS Trace/);
       } finally {
         av?.destroy();
         globalThis.fetch = origFetch;

@@ -4109,6 +4109,7 @@ function bootstrap(): () => void {
         snr: state.spectraControls.snr,
         redshift: obj.redshift,
         ...(state.spectraControls.uvLsf ? { lsf: state.spectraControls.uvLsf } : {}),
+        ...(state.spectraControls.estimator ? { estimator: state.spectraControls.estimator } : {}),
       });
     }
   });

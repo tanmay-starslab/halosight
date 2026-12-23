@@ -4,6 +4,7 @@
 //! For each file: pack it, then trace random sightlines through the full snapshot and through
 //! the certified corridor, and require identical segment lists and ion densities.
 
+use cgs_core::kernel_ray::RayEstimator;
 use cgs_core::bricked::{write_pack, BrickedPack, DATA_FILE, INDEX_FILE, META_FILE};
 use cgs_core::raycast::{RaySpec, SpatialIndex};
 use cgs_core::snapshot::HiModel;
@@ -71,7 +72,7 @@ fn bricked_equals_full_on_real_objects() {
                     })
                     .collect())
             };
-            let r = pack.resolve_ray(&spec, HiModel::Snapshot, &mut fetch).unwrap();
+            let r = pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut fetch).unwrap();
             let got = r.index.cast_ray_with_hi_model(&r.snapshot, &spec, HiModel::Snapshot);
             assert_eq!(want.samples.len(), got.samples.len(), "segment count, ray {nrays}");
             for (w, g) in want.samples.iter().zip(&got.samples) {
