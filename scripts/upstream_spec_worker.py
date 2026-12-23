@@ -1390,6 +1390,10 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
                     )
                     candidates.append((ion_lbl, name_str, wrest, f_osc, gamma))
 
+                # A caller that shows a few lines asks for those: a strong-line cut would drop its weak ones.
+                wanted = payload.get("rest_waves_a")
+                if isinstance(wanted, list) and wanted:
+                    candidates = [c for c in candidates if any(abs(c[2] - float(w)) < 0.02 for w in wanted)]
                 candidates.sort(key=lambda c: -(c[3] * c[2]))
                 candidates = candidates[:60]
 

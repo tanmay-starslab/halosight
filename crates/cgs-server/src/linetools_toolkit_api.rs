@@ -213,6 +213,7 @@ pub async fn linetools_run_handler(
             "step": "line_id",
             "z_abs": payload.z_abs,
             "velocity_tol_kms": payload.v_int_max_kms,
+            "rest_waves_a": payload.analyses.iter().map(|t| t.transition.lambda_rest_a).collect::<Vec<_>>(),
             "wave_a": px.iter().map(|p| p.0).collect::<Vec<_>>(),
             "flux": px.iter().map(|p| p.1).collect::<Vec<_>>(),
             "err": px.iter().map(|p| p.2).collect::<Vec<_>>(),
@@ -226,10 +227,9 @@ pub async fn linetools_run_handler(
             up_req,
         )
         .await;
-        if status == StatusCode::OK
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-            && overlay_linetools_measurements(&mut payload, &val) > 0
-        {
+        let ran = status == StatusCode::OK && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream");
+        let measured = if ran { overlay_linetools_measurements(&mut payload, &val) } else { 0 };
+        if measured > 0 {
             let ver = val
                 .get("upstream_version")
                 .or_else(|| val.get("engine_version"))
@@ -240,6 +240,7 @@ pub async fn linetools_run_handler(
             if let Ok(mut out_val) = serde_json::to_value(&payload) {
                 if let Some(obj) = out_val.as_object_mut() {
                     obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+                    obj.insert("lines_from_linetools".to_string(), serde_json::json!(measured));
                     obj.insert(
                         "engine_used".to_string(),
                         serde_json::json!(format!("upstream_linetools ({ver})")),

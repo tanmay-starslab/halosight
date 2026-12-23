@@ -215,6 +215,11 @@ fn note(slug: &str, body: &Value) -> Option<&'static str> {
         "galfit" => Some("Built-in: Sersic fit, images and profile"),
         "galpy-gala" => Some("Built-in: orbit, actions, stream and rotation curve"),
         "halox" => Some("Built-in: mass function, bias, concentration and power spectrum"),
+        "linetools" if body.get("lines_from_linetools").and_then(Value::as_u64)
+            < body.get("analyses").and_then(Value::as_array).map(|a| a.len() as u64) =>
+        {
+            Some("Built-in: some of the lines, velocities, profiles, limits and ion totals")
+        }
         "linetools" => Some("Built-in: velocities, profiles, limits and ion totals"),
         "phoebe" => Some("Built-in: Roche geometry, masses and fit chi2"),
         "pyigm" => Some("Built-in: CGM covering fraction"),
@@ -602,6 +607,8 @@ mod tests {
             assert_eq!(r["shows_builtin"], true);
         }
         assert_eq!(build("colossus", &json!({"engine_used":"upstream_colossus (1)"}), 5, ex(None))["shows_builtin"], false);
+        let lt = |n: u64| build("linetools", &json!({"engine_used":"upstream_linetools (0.3.2)","lines_from_linetools":n,"analyses":[1,2]}), 5, ex(None))["note"].as_str().unwrap().contains("some of the lines");
+        assert!(lt(1) && !lt(2));
         let rb = |own: bool| build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","log_n_from_rbcodes":own}), 5, ex(None))["note"].as_str().unwrap().contains("column density");
         assert!(rb(false) && !rb(true));
         let p = build("pyneb", &json!({"engine_used":"external_pyneb","upstream_version":"1.1.32"}), 5, ex(None));
