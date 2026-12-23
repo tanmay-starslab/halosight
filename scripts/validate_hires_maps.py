@@ -607,12 +607,12 @@ def same_grid(wide, tight):
 
 
 def brute_verdict(vals, ref, allowed, mask):
-    """dex_stats of map against reference, and whether the part the documented coarse-grid error does not explain
-    has a 99th percentile under 1e-3 dex. Without wide cells `allowed` is zero and this is a plain comparison."""
+    """dex_stats of map against reference, and the verdict: median under 1e-3 dex (no offset), and 99th percentile
+    under 1e-3 dex after the documented coarse-grid error. Without wide cells `allowed` is zero."""
     s = dex_stats(vals, ref, mask)
     over = np.maximum(np.abs(vals.astype(np.float64) - ref) - allowed, 0.0)
     u = dex_stats(over, np.zeros_like(over), mask)
-    ok = s["n"] > 0 and u["p99"] < 1e-3
+    ok = s["n"] > 0 and s["p50"] < 1e-3 and u["p99"] < 1e-3
     return ok, dict(s, p99_unexplained=u.get("p99"), max_unexplained=u.get("max"), max_allowed=float(allowed[mask].max(initial=0.0)))
 
 

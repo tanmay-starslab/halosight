@@ -64,10 +64,17 @@ def test_brute_force_verdict_allows_the_documented_coarse_error_only(vhm) -> Non
         ref, allowed = vhm.brute_fast(cells, "face", 128.0, 256, ["nH", "T"], allowance=True)
         assert (allowed["nH"].max() > 0) == coarse
         lin, peak = 10.0 ** ref["nH"], 10.0 ** np.nanmax(ref["nH"])
-        for frac, ok in ((0.0, True), (0.003, coarse), (0.008, False)):
-            assert vhm.brute_verdict(np.log10(lin + frac * peak), ref["nH"], allowed["nH"], mask)[0] == ok, (coarse, frac)
-        # a weighted map is a ratio of two such sums
-        assert vhm.brute_verdict(ref["T"] + math.log10(1.007), ref["T"], allowed["T"], mask)[0] == coarse
+        some = np.zeros_like(mask)
+        some[::4] = True
+        # nH: a fraction of the peak; T is a ratio of two such sums, so it may be off by twice that
+        for f, off, ok in (
+            ("nH", 0.0, True),
+            ("nH", np.log10(1 + some * 0.003 * peak / lin), coarse),
+            ("nH", np.log10(1 + some * 0.008 * peak / lin), False),
+            ("nH", math.log10(1.003), False),  # the same offset everywhere is a bias, not upsampling error
+            ("T", some * math.log10(1.007), coarse),
+        ):
+            assert vhm.brute_verdict(ref[f] + off, ref[f], allowed[f], mask)[0] == ok, (coarse, f)
 
 
 def test_mass_bounds_count_every_cell_that_reaches_the_view(vhm) -> None:
