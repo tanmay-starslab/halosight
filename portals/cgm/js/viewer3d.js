@@ -175,7 +175,7 @@ const VOL = {k: 1.6, gain: 1.8, opacity: 0.6};
 const STAR_COMP = {mode: 1, occ: [0.4, 0.9], floor: 0.035, core: 0.92, halo: 0.12};   // floor: the stellar envelope fades out below it (raymarch uStarFloor)
 /* tune3: thinner (was 2.5 px), and dimmed where it passes over the galaxy (see selMat) */
 /* tune4: thinner and fainter again (1.25 px, α 0.6), and the fade over the galaxy is stronger and wider (to 0.15 / 0.06
-   within 25 → 90 kpc of the centre), so it never outshines the disk in the default view or the presets */
+   within 25 → 90 kpc of the center), so it never outshines the disk in the default view or the presets */
 const SEL_PX = 1.25, SEL_ALPHA = 0.6, SEL_GAL = {r0: 25, r1: 90, front: 0.15, back: 0.06};
 /* tune2 footprint LOD (raymarch.js lodLevel): a gas level is used while its voxel spans ≥ LOD_C.gas drawing-buffer pixels,
    a star level while it spans ≥ LOD_C.stars (the star kernel floor is 1 voxel, the gas floor 2) */
@@ -450,7 +450,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 body.v3d-noscroll{overflow:hidden}
 .v3d-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
-   stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
+   stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the color bar */
 .v3d{container-type:inline-size}
 @container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d:has(.v3d-lod-hud:not([hidden])) .v3d-pv{top:82px}.v3d:not(.v3d-thumb):has(.v3d-lod-hud:not([hidden])) .v3d-msg{max-width:max(50%,calc(100% - 200px))}
   .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
@@ -561,41 +561,41 @@ async function create(app, opts = {}) {
   el.innerHTML = `<div class="v3d-stage"><canvas tabindex="0" role="img" aria-label="3D view"></canvas>
     <div class="v3d-ov v3d-msg"></div><div class="v3d-sr" id="v3-live" role="status" aria-live="polite"></div>
     <div class="v3d-lod-hud" id="v3-lod-hud" data-stage="idle" data-settled="false" data-tooltip="Progressive 3D volume resolution status" hidden><span class="v3d-lod-dot" aria-hidden="true"></span><span class="v3d-lod-lbl">Loading</span><span class="v3d-lod-bar" aria-hidden="true"><i></i></span></div>
-    <button type="button" class="v3d-orb" id="v3-orbit" aria-pressed="false" aria-label="Orbit" data-tip="Slowly turn the galaxy: tilt it if face-on, else spin it"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/></svg><span>orbit</span></button>
-    <button type="button" class="v3d-fsb v3d-svb" id="v3-save-stage" data-testid="v3-save-stage" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" aria-label="Save 3D figure" data-tip="Save 3D figure or interactive snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg></button>
-    <button type="button" class="v3d-fsb" id="v3-fs-stage" data-testid="v3-fs-stage" aria-pressed="false" aria-label="Fullscreen" data-tip="Fullscreen (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
-    <button type="button" class="v3d-pv" id="v3-pivot" hidden aria-label="Re-centre on the galaxy" data-tip="Orbit centre moved; return to the galaxy (C)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3"/></svg><span>re-centre</span></button>
-    <div class="v3d-tr"><button type="button" id="v3-ctl-toggle" aria-expanded="true" aria-controls="v3-ctl" data-tip="Show or hide the 3D settings">Controls</button><button type="button" id="v3-fs-exit" data-tip="Back to the page (Esc)">Exit fullscreen</button></div>
+    <button type="button" class="v3d-orb" id="v3-orbit" aria-pressed="false" aria-label="Orbit" data-tooltip="Slowly turn the galaxy: tilt it if face-on, else spin it"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/></svg><span>Orbit</span></button>
+    <button type="button" class="v3d-fsb v3d-svb" id="v3-save-stage" data-testid="v3-save-stage" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" aria-label="Save 3D figure" data-tooltip="Save 3D figure or interactive snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg></button>
+    <button type="button" class="v3d-fsb" id="v3-fs-stage" data-testid="v3-fs-stage" aria-pressed="false" aria-label="Fullscreen" data-tooltip="Fullscreen (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+    <button type="button" class="v3d-pv" id="v3-pivot" hidden aria-label="Re-center on the galaxy" data-tooltip="Orbit center moved; return to the galaxy (C)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3"/></svg><span>Re-center</span></button>
+    <div class="v3d-tr"><button type="button" id="v3-ctl-toggle" aria-expanded="true" aria-controls="v3-ctl" data-tooltip="Show or hide the 3D settings">Controls</button><button type="button" id="v3-fs-exit" data-tooltip="Back to the page (Esc)">Exit fullscreen</button></div>
     <div class="v3d-ov v3d-scale" aria-hidden="true"><i></i><span>100 kpc</span></div>
-    <div class="v3d-ov v3d-leg" hidden><div class="ttl"></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>stars off (Layers)</div><div class="gd" hidden></div></div>
+    <div class="v3d-ov v3d-leg" hidden><div class="ttl"></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>Stars off (Layers)</div><div class="gd" hidden></div></div>
     <div class="v3d-ov v3d-doppler-leg" id="v3-doppler-leg" aria-hidden="true" hidden><div class="v3d-doppler-bar"></div><div class="v3d-doppler-ticks"><span class="v3d-doppler-lo">−250</span><span class="v3d-doppler-mid">v<sub>los</sub> [km/s]</span><span class="v3d-doppler-hi">+250</span></div></div>
     <div class="v3d-tt" aria-hidden="true"><span class="f"></span><span>3D</span></div>
-    <button type="button" class="v3d-id" id="v3-id" data-testid="v3d-id" aria-controls="pop-licence" aria-expanded="false" aria-haspopup="dialog" data-tip="Data and credits" hidden><span class="s"></span><span class="g"></span><span class="z"></span></button></div>
+    <button type="button" class="v3d-id" id="v3-id" data-testid="v3d-id" aria-controls="pop-licence" aria-expanded="false" aria-haspopup="dialog" data-tooltip="Data and credits" hidden><span class="s"></span><span class="g"></span><span class="z"></span></button></div>
     <div class="v3d-save-pop" id="v3-save-pop" role="dialog" aria-label="Save 3D view" hidden>
       <h3>Save 3D figure</h3>
       <span class="k">Stage resolution</span>
       <div class="v3c-seg" role="radiogroup" aria-label="Export resolution">
-        <label><input type="radio" name="v3-exp-res" value="1" data-tip="Standard stage render resolution"><span>1×</span></label>
-        <label><input type="radio" name="v3-exp-res" value="2" checked data-tip="High resolution stage render"><span>2×</span></label>
-        <label><input type="radio" name="v3-exp-res" value="4" data-tip="Print resolution stage render"><span>4×</span></label>
+        <label><input type="radio" name="v3-exp-res" value="1" data-tooltip="Standard stage render resolution"><span>1×</span></label>
+        <label><input type="radio" name="v3-exp-res" value="2" checked data-tooltip="High resolution stage render"><span>2×</span></label>
+        <label><input type="radio" name="v3-exp-res" value="4" data-tooltip="Print resolution stage render"><span>4×</span></label>
       </div>
       <span class="k">Figure frame</span>
       <div class="v3c-seg two" role="radiogroup" aria-label="Export frame theme">
-        <label><input type="radio" name="v3-exp-bg" value="white" checked data-tip="White journal margin with black Computer Modern text"><span>Journal white</span></label>
-        <label><input type="radio" name="v3-exp-bg" value="dark" data-tip="Dark cosmic margin with light Computer Modern text"><span>Dark</span></label>
+        <label><input type="radio" name="v3-exp-bg" value="white" checked data-tooltip="White journal margin with black Computer Modern text"><span>Journal white</span></label>
+        <label><input type="radio" name="v3-exp-bg" value="dark" data-tooltip="Dark cosmic margin with light Computer Modern text"><span>Dark</span></label>
       </div>
       <span class="k">Publication elements</span>
       <div class="v3s-checks">
-        <label><input type="checkbox" id="v3-exp-stamp" checked data-tip="Show simulation, snapshot, ID, redshift, stellar and halo mass">Galaxy info</label>
-        <label><input type="checkbox" id="v3-exp-cap" checked data-tip="Include centered figure caption below the plot">Figure caption</label>
-        <label><input type="checkbox" id="v3-exp-leg" checked data-tip="Include vertical colour bar with LaTeX units">Vertical bar</label>
-        <label><input type="checkbox" id="v3-exp-scale" checked data-tip="Include physical length scale bar">Scale bar</label>
-        <label><input type="checkbox" id="v3-exp-lines" data-tip="Include sightlines and sightline legend">Sightlines</label>
+        <label><input type="checkbox" id="v3-exp-stamp" checked data-tooltip="Show simulation, snapshot, ID, redshift, stellar and halo mass">Galaxy info</label>
+        <label><input type="checkbox" id="v3-exp-cap" checked data-tooltip="Include centered figure caption below the plot">Figure caption</label>
+        <label><input type="checkbox" id="v3-exp-leg" checked data-tooltip="Include vertical color bar with LaTeX units">Vertical bar</label>
+        <label><input type="checkbox" id="v3-exp-scale" checked data-tooltip="Include physical length scale bar">Scale bar</label>
+        <label><input type="checkbox" id="v3-exp-lines" data-tooltip="Include sightlines and sightline legend">Sightlines</label>
       </div>
       <div class="v3s-dl">
-        <button type="button" class="v3c-btn pri" id="v3-dl-pdf" data-tip="Download vector publication PDF with Computer Modern axes">Publication PDF</button>
-        <button type="button" class="v3c-btn" id="v3-dl-png" data-tip="Download 400 dpi publication figure PNG">400 dpi PNG</button>
-        <button type="button" class="v3c-btn" id="v3-dl-html" data-tip="Download offline interactive HTML sightline figure card">Interactive HTML</button>
+        <button type="button" class="v3c-btn pri" id="v3-dl-pdf" data-tooltip="Download vector publication PDF with Computer Modern axes">Publication PDF</button>
+        <button type="button" class="v3c-btn" id="v3-dl-png" data-tooltip="Download 400 dpi publication figure PNG">400 dpi PNG</button>
+        <button type="button" class="v3c-btn" id="v3-dl-html" data-tooltip="Download offline interactive HTML sightline figure card">Interactive HTML</button>
       </div>
     </div>`;
   const escH = t => String(t).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
@@ -613,7 +613,7 @@ async function create(app, opts = {}) {
     tcool: "nH-weighted mean radiative cooling time along each ray",
     Mach: "nH-weighted mean thermal Mach number along each ray"};
   const VEL_TIP = {vlos: "Velocity along the camera ray; positive recedes from you",
-    vr: "Radial velocity about the galaxy centre; positive is outflow",
+    vr: "Radial velocity about the galaxy center; positive is outflow",
     vphi: "Rotation about the disk normal; positive co-rotates with the disk",
     vmag: "Speed of the mean gas velocity in each voxel",
     sigmalos: "Velocity spread between voxels along the ray, no thermal motion"};
@@ -637,8 +637,10 @@ async function create(app, opts = {}) {
       : (gas ? GAS_TIP[x.key] || x.long : `${x.label} number density`);
     return `${name}, ${pretty(u)}`; };
   const radio = (x, name) => `<label${x.group === "ion" ? ` class="v3c-ion" style="--ic:${x.color};--icd:${x.color_dark}"` : ""}>` +
-    `<input type="radio" name="${name}" value="${x.key}" data-testid="v3-species-${x.key}"${x.available ? "" : " disabled"} aria-label="${escH(x.spoken || x.label)}" data-tip="${escH(fieldTip(x))}">` +
+    `<input type="radio" name="${name}" value="${x.key}" data-testid="v3-species-${x.key}"${x.available ? "" : " disabled"} aria-label="${escH(x.spoken || x.label)}" data-tooltip="${escH(fieldTip(x))}">` +
     `<span>${x.group === "ion" ? "<i></i>" : ""}${x.group === "vel" || x.group === "temet" || x.group === "mm" || x.group === "ism" ? x.html : escH(x.label)}</span></label>`;   // vel/temet/mm/ism html: our own constant (vizdata)
+  /* inside the HaloSight app the stage button and the rail own Fullscreen and Hands-free; their row returns in fullscreen, where the rail is out of view */
+  const EMBED = document.documentElement.classList.contains("cgs-embedded-studio");
   const ctlBox = document.createElement("div"); ctlBox.className = "v3c"; ctlBox.id = "v3-ctl"; ctlBox.setAttribute("role", "group"); ctlBox.setAttribute("aria-label", "3D view settings");
   /* ux/3d-layout: fixed card places. Column A holds Field, View, Layers; column B holds Mode, Transfer function, Pick ray, so
      what opens with Volume sits below the clicked button. The page lays the columns out (page.css); data-tab names each
@@ -646,52 +648,52 @@ async function create(app, opts = {}) {
   const TABS = [["field", "Field"], ["view", "View"], ["layers", "Layers"], ["pick", "Pick"]];
   ctlBox.dataset.tab = "field";
   /* phone sheet (page.css <= 820 px): .v3c-head is its drag handle (app.js), with the Done button; hidden elsewhere */
-  ctlBox.innerHTML = `<div class="v3c-head"><button type="button" class="grab" aria-label="Resize the 3D settings" data-tip="Drag or tap to resize the 3D settings sheet"></button><span class="gl">3D settings</span>
-      <button type="button" class="v3c-btn v3c-done" data-tip="Close the 3D settings">Done</button></div>
+  ctlBox.innerHTML = `<div class="v3c-head"><button type="button" class="grab" aria-label="Resize the 3D settings" data-tooltip="Drag or tap to resize the 3D settings sheet"></button><span class="gl">3D settings</span>
+      <button type="button" class="v3c-btn v3c-done" data-tooltip="Close the 3D settings">Done</button></div>
     <div class="v3c-tabbar"><div class="v3c-seg v3c-tabs" role="radiogroup" aria-label="Settings group">${TABS.map(([k, t], i) =>
-      `<label><input type="radio" name="v3-tab" value="${k}" data-tab="${k}" data-tip="Show ${t.toLowerCase()} controls"${i ? "" : " checked"}><span>${t}</span></label>`).join("")}</div></div>
+      `<label><input type="radio" name="v3-tab" value="${k}" data-tab="${k}" data-tooltip="Show ${t.toLowerCase()} controls"${i ? "" : " checked"}><span>${t}</span></label>`).join("")}</div></div>
     <div class="v3c-body"><div class="v3c-col" data-col="a"><section class="v3c-card" data-group="field" data-tab="field"><h2>Field</h2>
       <div id="v3-species" role="radiogroup" aria-label="Field"><span class="k">Gas</span><div class="v3c-seg">${SPEC.filter(x => x.group === "gas").map(x => radio(x, "v3-species")).join("")}</div>
         <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div>
         <span class="k">TEMET</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "temet").map(x => radio(x, "v3-species")).join("")}</div>${MM_SPEC.length ? `
-        <span class="k">Multi-Messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}${ISM_SPEC.length ? `
+        <span class="k">Multi-messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}${ISM_SPEC.length ? `
         <span class="k">Molecular &amp; SFR</span><div class="v3c-seg two">${ISM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}
         <span class="k">Velocity</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "vel").map(x => radio(x, "v3-species")).join("")}</div></div>
-      <div class="v3c-row" id="v3-lo-row"><label for="v3-lo">low</label><input id="v3-lo" type="range" step="0.1" data-tip="Bottom of the colour scale, log10 of the field"><output id="v3-lo-o" for="v3-lo"></output></div>
-      <div class="v3c-row" id="v3-hi-row"><label for="v3-hi">high</label><input id="v3-hi" type="range" step="0.1" data-tip="Top of the colour scale, log10 of the field"><output id="v3-hi-o" for="v3-hi"></output></div>
-      <div class="v3c-row v3c-range-row" id="v3-range-row"><span class="lab">range</span><div class="v3c-range-btns"><button type="button" class="v3c-btn" id="v3-range-auto" data-v3d-range-auto aria-pressed="false" data-tip="Auto-range colour scale from active scalar volume percentiles">Auto</button><button type="button" class="v3c-btn" id="v3-range-sigmaclip" data-v3d-range-sigmaclip aria-pressed="false" data-tip="Iterative 3-sigma clipped colour scale bounds">3σ Clip</button><button type="button" class="v3c-btn" id="v3-range-smooth" data-v3d-range-smooth aria-pressed="false" data-tip="Smooth EMA auto-range (instantly snaps when active field changes)">Smooth</button></div></div>
-      <div class="v3c-row" id="v3-vw-row" hidden><label for="v3-vw">window</label><input id="v3-vw" type="range" step="10" data-tip="Velocity range of the colour scale, km/s; beyond it colours saturate"><output id="v3-vw-o" for="v3-vw"></output></div>
-      <div class="v3c-row" id="v3-weight-row" hidden><label for="v3-weight">weight</label><select id="v3-weight" data-tip="Density that weights the velocities: all gas or one ion"></select></div>
-      <div class="v3c-row" id="v3-cmap-row"><label for="v3-cmap">colours</label><select id="v3-cmap" data-tip="Colour map of the field"></select></div></section>
-    <section class="v3c-card" data-group="view" data-tab="view"><h2>View</h2>
-      <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tip="Look down the disk normal (F)">Face-on</button><button type="button" class="v3c-btn" data-p="edge-on" data-tip="Look at the disk from its side (E)">Edge-on</button>
-        <button type="button" class="v3c-btn" data-p="sightline" data-tip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tip="Default camera view (R)">Reset</button></div>
-      <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tip="Axis the orbit turns around"><option value="auto">auto</option><option value="spin">rotation axis</option><option value="major">major axis</option><option value="minor">minor axis</option></select></div>
-      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
-      <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
-      <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
-      <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
-      <div class="v3c-row" id="v3-depth-far-row"><label for="v3-depth-far">far</label><input id="v3-depth-far" data-v3d-depth-far type="range" min="0.01" max="1" step="0.01" value="1" data-tip="Far depth-slab clip fraction along ray (1% to 100%)"><output id="v3-depth-far-o" for="v3-depth-far">100%</output></div>
-      <div class="v3c-pair"><button type="button" class="v3c-btn v3c-wide" id="v3-fs" aria-pressed="false" data-tip="Fill the screen with the 3D view (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg><span>Fullscreen</span></button>
-      ${(t => `<button type="button" class="v3c-btn v3c-wide" id="v3-head" data-testid="v3-head" aria-pressed="false" data-tip="${t ? "Head, hands or tilt." : "Head steers, hands act."} Your camera video stays on your device."><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/></svg><span>Hands-free</span></button>`)(matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches)}</div>
-      <div class="v3c-pair v3c-save-row"><button type="button" class="v3c-btn v3c-wide" id="v3-save-open" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" data-tip="Save publication PNG, vector SVG or PDF, or HTML snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg><span>Save view</span></button>
-      <button type="button" class="v3c-btn v3c-wide" id="v3-copy-link" data-tip="Copy a link to this exact 3D camera view"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4 9.4 6.6"/><path d="M7.4 4.6 8.6 3.4a2.6 2.6 0 0 1 3.7 3.7l-1.2 1.2M8.6 11.4l-1.2 1.2a2.6 2.6 0 0 1-3.7-3.7l1.2-1.2"/></svg><span>Copy link</span></button></div>
-      <div class="v3c-row v3c-pvrow" id="v3-pv-row"><span class="lab">centre</span><div class="v3c-btns v3c-pvb"><button type="button" class="v3c-btn" id="v3-pv-gal" aria-pressed="true" data-tip="Orbit about the galaxy centre (C); double-click elsewhere to move">galaxy</button><button type="button" class="v3c-btn" id="v3-pv-ray" aria-pressed="false" data-tip="Orbit about the selected sightline's closest point">ray</button></div></div>
-      <details id="v3-pv-more"><summary data-tip="Type an orbit centre in kpc, galaxy box axes">kpc</summary><form class="v3tf-g v3c-pvxyz" id="v3-pv-form"><input id="v3-pv-x" type="number" step="1" min="-400" max="400" aria-label="centre x, kpc" placeholder="x" data-tip="x in kpc from the galaxy centre"><input id="v3-pv-y" type="number" step="1" min="-400" max="400" aria-label="centre y, kpc" placeholder="y" data-tip="y in kpc from the galaxy centre"><input id="v3-pv-z" type="number" step="1" min="-400" max="400" aria-label="centre z, kpc" placeholder="z" data-tip="z in kpc from the galaxy centre"><button type="submit" class="v3c-btn" data-tip="Move the orbit centre there">go</button></form></details></section>
+      <div class="v3c-row" id="v3-lo-row"><label for="v3-lo">Low</label><input id="v3-lo" type="range" step="0.1" data-tooltip="Bottom of the color scale, log10 of the field"><output id="v3-lo-o" for="v3-lo"></output></div>
+      <div class="v3c-row" id="v3-hi-row"><label for="v3-hi">High</label><input id="v3-hi" type="range" step="0.1" data-tooltip="Top of the color scale, log10 of the field"><output id="v3-hi-o" for="v3-hi"></output></div>
+      <div class="v3c-row v3c-range-row" id="v3-range-row"><span class="lab">Range</span><div class="v3c-range-btns"><button type="button" class="v3c-btn" id="v3-range-auto" data-v3d-range-auto aria-pressed="false" data-tooltip="Auto-range color scale from active scalar volume percentiles">Auto</button><button type="button" class="v3c-btn" id="v3-range-sigmaclip" data-v3d-range-sigmaclip aria-pressed="false" data-tooltip="Iterative 3-sigma clipped color scale bounds">3σ clip</button><button type="button" class="v3c-btn" id="v3-range-smooth" data-v3d-range-smooth aria-pressed="false" data-tooltip="Smooth EMA auto-range (instantly snaps when active field changes)">Smooth</button></div></div>
+      <div class="v3c-row" id="v3-vw-row" hidden><label for="v3-vw">Window</label><input id="v3-vw" type="range" step="10" data-tooltip="Velocity range of the color scale, km/s; beyond it colors saturate"><output id="v3-vw-o" for="v3-vw"></output></div>
+      <div class="v3c-row" id="v3-weight-row" hidden><label for="v3-weight">Weight</label><select id="v3-weight" data-tooltip="Density that weights the velocities: all gas or one ion"></select></div>
+      <div class="v3c-row" id="v3-cmap-row"><label for="v3-cmap">Colors</label><select id="v3-cmap" data-tooltip="Color map of the field"></select></div></section>
+    <section class="v3c-card" data-group="view" data-tab="view"><h2>Camera</h2>
+      <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tooltip="Look down the disk normal (F)">Face-on</button><button type="button" class="v3c-btn" data-p="edge-on" data-tooltip="Look at the disk from its side (E)">Edge-on</button>
+        <button type="button" class="v3c-btn" data-p="sightline" data-tooltip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tooltip="Default camera view (R)">Reset</button></div>
+      <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">Orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tooltip="Axis the orbit turns around"><option value="auto">Auto</option><option value="spin">Rotation axis</option><option value="major">Major axis</option><option value="minor">Minor axis</option></select></div>
+      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">Orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tooltip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
+      <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">Camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tooltip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tooltip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
+      <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tooltip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
+      <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">Near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tooltip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
+      <div class="v3c-row" id="v3-depth-far-row"><label for="v3-depth-far">Far</label><input id="v3-depth-far" data-v3d-depth-far type="range" min="0.01" max="1" step="0.01" value="1" data-tooltip="Far depth-slab clip fraction along ray (1% to 100%)"><output id="v3-depth-far-o" for="v3-depth-far">100%</output></div>
+      <div class="v3c-row v3c-pvrow" id="v3-pv-row"><span class="lab">Center</span><div class="v3c-btns v3c-pvb"><button type="button" class="v3c-btn" id="v3-pv-gal" aria-pressed="true" data-tooltip="Orbit about the galaxy center (C); double-click elsewhere to move">Galaxy</button><button type="button" class="v3c-btn" id="v3-pv-ray" aria-pressed="false" data-tooltip="Orbit about the selected sightline's closest point">Ray</button></div></div>
+      <details id="v3-pv-more"><summary data-tooltip="Type an orbit center in kpc, galaxy box axes">kpc</summary><form class="v3tf-g v3c-pvxyz" id="v3-pv-form"><input id="v3-pv-x" type="number" step="1" min="-400" max="400" aria-label="Center x, kpc" placeholder="x" data-tooltip="x in kpc from the galaxy center"><input id="v3-pv-y" type="number" step="1" min="-400" max="400" aria-label="Center y, kpc" placeholder="y" data-tooltip="y in kpc from the galaxy center"><input id="v3-pv-z" type="number" step="1" min="-400" max="400" aria-label="Center z, kpc" placeholder="z" data-tooltip="z in kpc from the galaxy center"><button type="submit" class="v3c-btn" data-tooltip="Move the orbit center there">Go</button></form></details>
+      <div class="v3c-pair" id="v3-fs-row"${EMBED ? " hidden" : ""}><button type="button" class="v3c-btn v3c-wide" id="v3-fs" aria-pressed="false" data-tooltip="Fill the screen with the 3D view (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg><span>Fullscreen</span></button>
+      ${(t => `<button type="button" class="v3c-btn v3c-wide" id="v3-head" data-testid="v3-head" aria-pressed="false" data-tooltip="${t ? "Head, hands or tilt." : "Head steers, hands act."} Your camera video stays on your device."><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/></svg><span>Hands-free</span></button>`)(matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches)}</div>
+      <div class="v3c-pair v3c-save-row"><button type="button" class="v3c-btn v3c-wide" id="v3-save-open" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" data-tooltip="Save publication PNG, vector SVG or PDF, or HTML snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg><span>Save view</span></button>
+      <button type="button" class="v3c-btn v3c-wide" id="v3-copy-link" data-tooltip="Copy a link to this exact 3D camera view"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4 9.4 6.6"/><path d="M7.4 4.6 8.6 3.4a2.6 2.6 0 0 1 3.7 3.7l-1.2 1.2M8.6 11.4l-1.2 1.2a2.6 2.6 0 0 1-3.7-3.7l1.2-1.2"/></svg><span>Copy link</span></button></div></section>
     <section class="v3c-card" data-group="layers" data-tab="layers"><h2>Layers</h2>
-      <div class="v3c-row"><label for="v3-gasmix">gas</label><input id="v3-gasmix" type="range" min="0" max="1" step="0.05" data-tip="Strength of the gas layer; 0 hides it"><output id="v3-gasmix-o" for="v3-gasmix"></output></div>
-      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-stars" data-tip="Starlight as a g, r, i colour composite, asinh stretched">stars</label><input id="v3-starmix" type="range" min="0" max="1" step="0.05" aria-label="star layer" data-tip="Strength of the star layer"><output id="v3-starmix-o" for="v3-starmix"></output></div>
-      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-dust" checked data-tip="Attenuate starlight through cold dust lanes along the ray">dust lanes</label></div>
-      <div class="v3c-row"><label for="v3-dust-law">dust law</label><select id="v3-dust-law" data-tip="Dust radiative transfer law: SKIRT, Temet MW, Calzetti, CCM89, or Pei"><option value="skirt">SKIRT (THEMIS + HG)</option><option value="temet">Temet MW (Cardelli+89)</option><option value="calzetti">Calzetti+00 starburst</option><option value="cardelli">Milky Way (CCM89)</option><option value="pei">FIRE Studio (Pei+92)</option></select></div>
-      <details><summary>star brightness</summary><div class="v3c-row"><label for="v3-mu0">μ₀ base</label><input id="v3-mu0" type="range" min="17" max="26" step="0.1" data-tip="Asinh stretch level, mag/arcsec²; higher shows fainter starlight"><output id="v3-mu0-o" for="v3-mu0"></output></div></details>
-      <div class="v3c-row"><label for="v3-lines">lines</label><select id="v3-lines" data-tip="Which sightlines to draw in 3D"><option value="selected">selected only</option><option value="showcase">highlights + your rays</option><option value="all">all</option><option value="none" selected>none</option></select></div>
-      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the R200c ring and the disk normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show a length scale in kpc">scale bar</label><label id="v3-hz-wrap" hidden><input type="checkbox" id="v3-hz" checked data-tip="Compute zoomed-in regions from the native simulation cells">native detail on zoom</label></div></section></div>
+      <div class="v3c-row"><label for="v3-gasmix">Gas</label><input id="v3-gasmix" type="range" min="0" max="1" step="0.05" data-tooltip="Strength of the gas layer; 0 hides it"><output id="v3-gasmix-o" for="v3-gasmix"></output></div>
+      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-stars" data-tooltip="Starlight as a g, r, i color composite, asinh stretched">Stars</label><input id="v3-starmix" type="range" min="0" max="1" step="0.05" aria-label="Star layer" data-tooltip="Strength of the star layer"><output id="v3-starmix-o" for="v3-starmix"></output></div>
+      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-dust" checked data-tooltip="Attenuate starlight through cold dust lanes along the ray">Dust lanes</label></div>
+      <div class="v3c-row"><label for="v3-dust-law">Dust law</label><select id="v3-dust-law" data-tooltip="Dust radiative transfer law: SKIRT, Temet MW, Calzetti, CCM89, or Pei"><option value="skirt">SKIRT (THEMIS + HG)</option><option value="temet">Temet MW (Cardelli+89)</option><option value="calzetti">Calzetti+00 starburst</option><option value="cardelli">Milky Way (CCM89)</option><option value="pei">FIRE Studio (Pei+92)</option></select></div>
+      <details><summary>Star brightness</summary><div class="v3c-row"><label for="v3-mu0">μ₀ base</label><input id="v3-mu0" type="range" min="17" max="26" step="0.1" data-tooltip="Asinh stretch level, mag/arcsec²; higher shows fainter starlight"><output id="v3-mu0-o" for="v3-mu0"></output></div></details>
+      <div class="v3c-row"><label for="v3-lines">Lines</label><select id="v3-lines" data-tooltip="Which sightlines to draw in 3D"><option value="selected">Selected only</option><option value="showcase">Highlights + your rays</option><option value="all">All</option><option value="none" selected>None</option></select></div>
+      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tooltip="Draw the R200c ring and the disk normal">Guides</label><label><input type="checkbox" id="v3-scale" checked data-tooltip="Show a length scale in kpc">Scale bar</label><label id="v3-hz-wrap" hidden><input type="checkbox" id="v3-hz" checked data-tooltip="Compute zoomed-in regions from the native simulation cells">Native detail on zoom</label></div></section></div>
     <div class="v3c-col" data-col="b"><section class="v3c-card" data-group="mode" data-tab="view"><h2>Mode</h2>
-      <div id="v3-mode" class="v3c-seg" role="radiogroup" aria-label="Render mode"><label><input type="radio" name="v3-mode" value="integral" data-testid="v3-mode-integral" data-tip="Projected map: column or weighted mean along each ray"><span>integral</span></label>
-        <label><input type="radio" name="v3-mode" value="emission" data-testid="v3-mode-emission" data-tip="CLOUDY c17.03 line emission surface brightness along each ray"><span>emission</span></label>
-        <label><input type="radio" name="v3-mode" value="volume" data-testid="v3-mode-volume" data-tip="Ray-marched emission and absorption through a transfer function"><span>volume</span></label></div>
-      <div class="v3c-row" id="v3-emis-row" hidden><label for="v3-emis-line">line</label><select id="v3-emis-line" data-testid="v3-emis-line" data-tip="CLOUDY c17.03 emission line for surface brightness map">${CLOUDY_LINES.map(l => `<option value="${l.id}">${escH(l.label)} (${l.band})</option>`).join("")}</select></div>
-      <div class="v3c-row"><label for="v3-op">opacity</label><input id="v3-op" type="range" min="0" max="1" step="0.01" data-tip="Overall opacity of the volume rendering; volume mode only"><output id="v3-op-o" for="v3-op"></output></div></section>
+      <div id="v3-mode" class="v3c-seg" role="radiogroup" aria-label="Render mode"><label><input type="radio" name="v3-mode" value="integral" data-testid="v3-mode-integral" data-tooltip="Projected map: column or weighted mean along each ray"><span>Integral</span></label>
+        <label><input type="radio" name="v3-mode" value="emission" data-testid="v3-mode-emission" data-tooltip="CLOUDY c17.03 line emission surface brightness along each ray"><span>Emission</span></label>
+        <label><input type="radio" name="v3-mode" value="volume" data-testid="v3-mode-volume" data-tooltip="Ray-marched emission and absorption through a transfer function"><span>Volume</span></label></div>
+      <div class="v3c-row" id="v3-emis-row" hidden><label for="v3-emis-line">Line</label><select id="v3-emis-line" data-testid="v3-emis-line" data-tooltip="CLOUDY c17.03 emission line for surface brightness map">${CLOUDY_LINES.map(l => `<option value="${l.id}">${escH(l.label)} (${l.band})</option>`).join("")}</select></div>
+      <div class="v3c-row"><label for="v3-op">Opacity</label><input id="v3-op" type="range" min="0" max="1" step="0.01" data-tooltip="Overall opacity of the volume rendering; volume mode only"><output id="v3-op-o" for="v3-op"></output></div></section>
     <section class="v3c-card" data-group="pick" data-tab="pick"><h2>Pick ray</h2><div class="v3c-pick"></div></section></div></div>
     <div class="v3c-lod" id="v3-lod" aria-hidden="true"></div>`;
   const liquidSegHandles = [];
@@ -709,7 +711,7 @@ async function create(app, opts = {}) {
   ctlBox.querySelector('[data-group="mode"]').after(tfEd.el);
   /* always in place (no reflow when the mode changes): inert and dimmed outside volume mode, with a small hint */
   tfEd.el.hidden = false; tfEd.el.inert = true; tfEd.el.dataset.tab = "view"; tfEd.el.classList.add("v3c-off");
-  tfEd.el.querySelector("h2").insertAdjacentHTML("beforeend", '<span class="v3c-hint" aria-hidden="true">volume</span>');
+  tfEd.el.querySelector("h2").insertAdjacentHTML("beforeend", '<span class="v3c-hint" aria-hidden="true">Volume</span>');
   ctlBox.querySelector(".v3c-tabs").addEventListener("change", ev => { ctlBox.dataset.tab = ev.target.value; });
   ctlBox.querySelector(".v3c-done").addEventListener("click", () => document.getElementById("controls-open")?.click());
   let docked = null, spinRaf = 0, fullHost = null, thumbHost = null;   // Phase 3 docking state (see "docking" below)
@@ -723,7 +725,7 @@ async function create(app, opts = {}) {
     const wait = Math.max(0, 2000 - (performance.now() - liveAt)); if (wait) liveT = setTimeout(go, wait); else go(); }
   const say = (t, bad, transient = false, small = "", prog = false) => { msgEl.textContent = t || ""; if (small) { const s = document.createElement("small"); s.textContent = small; msgEl.appendChild(s); }
     const fullTip = t ? (small ? `${t} — ${small}` : t) : "";
-    if (fullTip) { msgEl.dataset.tip = fullTip; } else { delete msgEl.dataset.tip; }
+    if (fullTip) { msgEl.dataset.tooltip = fullTip; } else { delete msgEl.dataset.tooltip; }
     msgEl.className = "v3d-ov v3d-msg" + (bad ? " bad" : ""); msgEl.dataset.transient = t && transient ? "1" : ""; msgEl.dataset.prog = t && prog ? "1" : "";
     if (t && !prog) announce(t);
     /* final: while an error stands on a stage with no gas data, the sightlines are not drawn (they crossed the message) */
@@ -1107,9 +1109,9 @@ void main() {
   let LINE_IDS = [], LINE_P = [], linesMode = "none", selId = null, nNoEnds = 0, selSuppressed = false;
   const selGroup = new T.Group(); scene.add(selGroup);
   /* tune1: the selected sightline is a fixed-width screen-space ribbon (SEL_PX CSS px) plus round end dots, not a
-     world-space tube, so it never swells into a bar when it passes near the camera or through the view centre */
+     world-space tube, so it never swells into a bar when it passes near the camera or through the view center */
   /* tune3: the ribbon keeps its world position (perspective-correct varying) so each fragment knows how close its view ray
-     passes to the galaxy centre (b) and whether it lies in front of or behind the centre; over the galaxy (b < r1 kpc)
+     passes to the galaxy center (b) and whether it lies in front of or behind the center; over the galaxy (b < r1 kpc)
      it fades to SEL_GAL.front (in front) or SEL_GAL.back (behind), so the line no longer hides the disk and bulge */
   const selU = {uRes: {value: new T.Vector2(1, 1)}, uPx: {value: SEL_PX}, uDot: {value: 7}, uCol: {value: new T.Color(0xe9eef4)}, uA: {value: SEL_ALPHA},
     uGal: {value: new T.Vector4(SEL_GAL.r0, SEL_GAL.r1, SEL_GAL.front, SEL_GAL.back)}};
@@ -1253,7 +1255,7 @@ void main() {
         lodHudEl.dataset.stage = desc.stage;
         lodHudEl.dataset.settled = String(Boolean(desc.settled));
         lodHudEl.setAttribute("data-tooltip", desc.tooltip);
-        lodHudEl.dataset.tip = desc.tooltip;
+        lodHudEl.dataset.tooltip = desc.tooltip;
         if (lodHudLbl) lodHudLbl.textContent = desc.label;
         if (lodHudBar) lodHudBar.style.width = `${Math.max(8, Math.round(desc.progress * 100))}%`;
       }
@@ -1862,7 +1864,7 @@ void main() {
   function speciesUnits() { for (const i of ctlBox.querySelectorAll('input[name="v3-species"]')) { const f = fld(i.value), x = specOf(i.value); if (!f || !x) continue;
     const u = mode === "emission" ? "erg s^-1 cm^-2 arcsec^-2"
       : mode === "integral" && !weighted(i.value) ? (f.proj?.units || "cm^-2") : f.units;
-    i.dataset.tip = fieldTip(x, mode, u); } }
+    i.dataset.tooltip = fieldTip(x, mode, u); } }
   function setMode(m) { if (!["integral", "emission", "volume"].includes(m)) return false; if (m === mode) return true;
     if (!modeOk(wanted || species, m)) { markMode(mode); say(m === "emission" ? "Emission mode requires nH and T cubes." : "The line-of-sight dispersion is a property of the whole ray, so it has no volume view.", false, true); return false; }
     mode = m; markMode(m); speciesUnits();
@@ -1946,7 +1948,7 @@ void main() {
   let scaleOn = true;
 
   /* vel3d: the Field card's rows follow the view: low / high (log windows) for the gas and ion fields; the ±W window and
-     the Weight control for the velocity views; the colour list offers the diverging map for signed views */
+     the Weight control for the velocity views; the color list offers the diverging map for signed views */
   let cmapSet = "";
   function syncVelUi() { const emis = mode === "emission", v = velView(species), vs = !emis && !!v;
     q("#v3-lo-row").hidden = q("#v3-hi-row").hidden = vs; q("#v3-vw-row").hidden = q("#v3-weight-row").hidden = !vs;
@@ -1957,10 +1959,10 @@ void main() {
     if (cmapSet !== want) { const sel = q("#v3-cmap"); sel.textContent = ""; for (const c of names) { const o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); } cmapSet = want; }
     q("#v3-cmap").disabled = !manifest || names.length < 2; q("#v3-cmap-row").style.visibility = manifest && names.length < 2 ? "hidden" : "";   // a one-map list (signed views) is no choice: row hidden, its space kept
     for (const i of ctlBox.querySelectorAll('input[name="v3-mode"]')) { const off = !manifest || !modeOk(species, i.value); i.disabled = off;
-      i.dataset.tip = off && manifest ? (i.value === "emission" ? "Emission mode requires nH and T cubes" : "Integral only: the dispersion belongs to the whole ray")
+      i.dataset.tooltip = off && manifest ? (i.value === "emission" ? "Emission mode requires nH and T cubes" : "Integral only: the dispersion belongs to the whole ray")
         : i.value === "integral" ? (vs ? `Weighted ${species === "sigmalos" ? "spread" : "mean"} velocity along each ray` : "Projected map: column or weighted mean along each ray")
         : i.value === "emission" ? "CLOUDY c17.03 line emission surface brightness along each ray"
-        : vs ? "Colour from the velocity, opacity from the weight density" : "Ray-marched emission and absorption through a transfer function"; }
+        : vs ? "Color from the velocity, opacity from the weight density" : "Ray-marched emission and absorption through a transfer function"; }
     if (!vs) return;
     const s = fieldTf(species), r = q("#v3-vw"); r.min = VEL_WMIN; r.max = Math.max(VEL_WMIN, Math.round(VELI.V)); r.value = s.W;
     q("#v3-vw-o").textContent = v.signed ? `±${Math.round(s.W)}` : `${Math.round(s.W)}`; r.setAttribute("aria-valuetext", `${v.signed ? "plus or minus " : "0 to "}${Math.round(s.W)} km/s`);
@@ -1990,8 +1992,8 @@ void main() {
     lastCmapSpecies = species;
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
-     uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
-     Emission (raymarch.js): colour c and opacity from uTF at the colour field's log value (and gradient magnitude in 2D),
+     uTF = tf.js buildTF(state, color map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
+     Emission (raymarch.js): color c and opacity from uTF at the color field's log value (and gradient magnitude in 2D),
      times (w / w_ref)^gamma with w the emissivity field (bound as uW*) and log10 w_ref = a tenth of the way up its volume window
      (tf.js defaultWRef); uTFW stays 0 until a level of that field is bound, so the view never draws unweighted bands */
   const tfTex = RM.tfTex || (() => { const t = new T.DataTexture(new Uint8Array(TF_W * TF_H * 4), TF_W, TF_H, T.RGBAFormat, T.UnsignedByteType);
@@ -2094,16 +2096,16 @@ void main() {
     if (tfH2.key !== key) tfH2 = {key, h: histogram2D(it.sub, n, f.vmin, f.vmax, st.win, (l0 ? 8 : 2) * gm, 128, 32, 1)};
     return tfH2.h; }
   /* fix UX3: while the TF is on and has no ramp (Iso, THOR, custom bands) the Field card's low / high edit the TF window
-     (st.win: the editor's x axis and uTFWin, a zoom); the colours select is off when every band has its own colour */
+     (st.win: the editor's x axis and uTFWin, a zoom); the colors select is off when every band has its own color */
   const tfWinMode = () => !!species && tfOn() && !tfs[species].ramp;
   function tfWinUi() { if (!manifest || !species) return;
-    if (isVel(species)) { q("#v3-cmap").disabled = false; q("#v3-cmap").dataset.tip = "Colour map of the velocity"; return; }
+    if (isVel(species)) { q("#v3-cmap").disabled = false; q("#v3-cmap").dataset.tooltip = "Color map of the velocity"; return; }
     const tw = tfWinMode(), ts = tfs[species], s = fieldTf(species), lo = tw ? ts.win[0] : s.lo, hi = tw ? ts.win[1] : s.hi;
     q("#v3-lo").value = lo; q("#v3-hi").value = hi; q("#v3-lo-o").textContent = (+lo).toFixed(1); q("#v3-hi-o").textContent = (+hi).toFixed(1);
-    q("#v3-lo").dataset.tip = tw ? "Low edge of the transfer-function window, log10" : "Bottom of the colour scale, log10 of the field";
-    q("#v3-hi").dataset.tip = tw ? "High edge of the transfer-function window, log10" : "Top of the colour scale, log10 of the field";
+    q("#v3-lo").dataset.tooltip = tw ? "Low edge of the transfer-function window, log10" : "Bottom of the color scale, log10 of the field";
+    q("#v3-hi").dataset.tooltip = tw ? "High edge of the transfer-function window, log10" : "Top of the color scale, log10 of the field";
     const fixed = tfOn() && !ts.ramp && ts.bands.length > 0 && ts.bands.every(b => b.rgb), c = q("#v3-cmap");
-    c.disabled = !manifest || fixed; c.dataset.tip = fixed ? "Set by the transfer function: each band has its colour" : "Colour map of the field";
+    c.disabled = !manifest || fixed; c.dataset.tooltip = fixed ? "Set by the transfer function: each band has its color" : "Color map of the field";
     fillRanges(); }
   function setTfWin(lo, hi) { const ts = tfs[species], f = fld(species); let [a, b] = ts.win;
     if (lo !== null) a = Math.max(f.vmin, Math.min(lo, b - 0.1)); if (hi !== null) b = Math.min(f.vmax, Math.max(hi, a + 0.1));
@@ -2143,9 +2145,11 @@ void main() {
     syncTfCard(); applyTfMode(); legend(); aria(); render(); if (emisKey() !== was) { ensure().catch(() => {}); bindAll(); }
     tfUrl(); announce(tfWords()); return true; }
   /* URL: ?tf=<field>~<tf.js encodeTF> while volume mode is on, and ?mode=emission&line=<id> in emission mode */
+  /* mode= is ours only with a render mode: the embedding page keeps its data source there (mode=local, mode=hosted) */
+  const isRenderMode = x => /^mode=(integral|emission|volume)$/.test(x);
   function tfUrl() { try {
     const on = !!species && mode === "volume" && (tfOk(species) || isVel(species)), val = on ? species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "") : "";
-    const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !x.startsWith("tf=") && !x.startsWith("mode=") && !x.startsWith("line="));
+    const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !x.startsWith("tf=") && !isRenderMode(x) && !x.startsWith("line="));
     if (val) parts.push("tf=" + val.replace(/~$/, ""));
     if (mode === "emission") { parts.push("mode=emission"); if (emisLine !== CLOUDY_DEFAULT_LINE) parts.push("line=" + encodeURIComponent(emisLine)); }
     const search = parts.length ? "?" + parts.join("&") : "";
@@ -2235,8 +2239,8 @@ void main() {
     const al = `3D view, ${mode} mode${what}` +
       `; stars ${layer.stars ? "on" : "off"}; finest level ${fin || "none"}${layer.stars ? `, stars ${sfin || "none"}` : ""}` +
       `; ${LINE_IDS.length} sightlines drawn${nNoEnds ? ` (${nNoEnds} more have no stored endpoints)` : ""}${selId ? `; selected ${selId}${hasEnds(app.entry(selId)) ? "" : " (not drawn: no stored endpoints)"}` : ""}.` +
-      ` Arrow keys rotate, + and − zoom, F face-on, E edge-on, A along the selected sightline, R reset, C re-centre on the galaxy, double-click to orbit there, P pick a ray, M mode, S stars, G guides, Shift+F fullscreen.` +
-      (offCentre(pivotArr()) ? ` Orbit centre ${pivotArr().map(fmtKpc).join(", ")} kpc.` : "");
+      ` Arrow keys rotate, + and − zoom, F face-on, E edge-on, A along the selected sightline, R reset, C re-center on the galaxy, double-click to orbit there, P pick a ray, M mode, S stars, G guides, Shift+F fullscreen.` +
+      (offCentre(pivotArr()) ? ` Orbit center ${pivotArr().map(fmtKpc).join(", ")} kpc.` : "");
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
@@ -2353,7 +2357,7 @@ void main() {
   function mu0Eff() { return layer.mu0 + STAR_ZOOM.dmag[0] + (STAR_ZOOM.dmag[1] - STAR_ZOOM.dmag[0]) * zoomW(); }
   var lastMuTxt = "", scaleH = 0, scaleW = "", scaleL = 0, scaleHidden = null;   // var: legend() may run before this line is reached
   function starLegend() { const t = `g, r, i asinh stretch: Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²`;   // short swatch label; full stretch in the tip
-    if (t !== lastMuTxt) { const st = q(".v3d-leg .st"); st.querySelector("span").textContent = "Stars g r i"; st.dataset.tip = lastMuTxt = t; } }
+    if (t !== lastMuTxt) { const st = q(".v3d-leg .st"); st.querySelector("span").textContent = "Stars g r i"; st.dataset.tooltip = lastMuTxt = t; } }
   function scale() {   // a round length at the orbit target's distance, in CSS px
     const sc = q(".v3d-scale"), h = scaleH || (scaleH = stage.clientHeight || 400);
     const pxPerKpc = h / (2 * Math.max(hVis(), 1e-6));
@@ -2582,7 +2586,7 @@ void main() {
   let anim = 0;
   const DEF_D = H0 === 400 ? 520 : 520 * boxScale;            // tune2: was 420 at 40°; at 22° the field spans about ±100 kpc (the L1 box) vertically
   /* tune4: the default camera keeps 60° from the disk normal but sits at azimuth 60° from xhat (was 0°): the page's default
-     sightline (edge_b100_a090, along xhat 100 kpc above the disk) then projects about 83 kpc from the centre instead of
+     sightline (edge_b100_a090, along xhat 100 kpc above the disk) then projects about 83 kpc from the center instead of
      straight through the disk, and the disk is seen from the same inclination */
   const DEF_AZ = 60 * Math.PI / 180;
   const DEF_DIR = Lv.clone().multiplyScalar(0.5).addScaledVector(Xv, 0.866 * Math.cos(DEF_AZ)).addScaledVector(Yv, 0.866 * Math.sin(DEF_AZ)).normalize();
@@ -2680,7 +2684,7 @@ void main() {
     for (const [i, a] of ["x", "y", "z"].entries()) { const inp = q("#v3-pv-" + a); if (document.activeElement !== inp) inp.value = off ? String(Math.round(p[i])) : ""; }
     const val = formatPivot(p);
     if (val !== pivotUrlLast) { pivotUrlLast = val;
-      if (pivotWhy) announce(off ? `Orbit centre ${p.map(x => fmtKpc(x)).join(", ")} kpc${pivotWhy === "ray" ? ", on the sightline" : ""}` : "Orbit centre back on the galaxy");
+      if (pivotWhy) announce(off ? `Orbit center ${p.map(x => fmtKpc(x)).join(", ")} kpc${pivotWhy === "ray" ? ", on the sightline" : ""}` : "Orbit center back on the galaxy");
       try { const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !x.startsWith("pv="));
         if (val) parts.push("pv=" + val);
         const search = parts.length ? "?" + parts.join("&") : "";
@@ -2688,7 +2692,7 @@ void main() {
     pivotWhy = "";
   }
   /* double-click: the densest sample of the shown field along the clicked ray (half-resolution L1 / L0 copies kept for
-     the TF histograms; a velocity view reads its weight field), else the point on the plane through the current centre
+     the TF histograms; a velocity view reads its weight field), else the point on the plane through the current center
      facing the camera */
   function pickPivot(cx, cy) {
     const r = canvas.getBoundingClientRect();
@@ -2766,8 +2770,8 @@ void main() {
     const on = isFs(); if (!on) fsExitAt = performance.now();
     if (!on && fsScroll) { const [x, y] = fsScroll; fsScroll = null;   // back to where the page was (after the layout settles)
       requestAnimationFrame(() => requestAnimationFrame(() => scrollTo({left: x, top: y, behavior: "instant"}))); }
-    q("#v3-fs span").textContent = on ? "Exit fullscreen" : "Fullscreen"; q("#v3-fs").setAttribute("aria-pressed", String(on));
-    { const b = q("#v3-fs-stage"); b.setAttribute("aria-pressed", String(on)); b.setAttribute("aria-label", on ? "Exit fullscreen" : "Fullscreen"); b.dataset.tip = on ? "Exit fullscreen (Esc)" : "Fullscreen (Shift+F)";
+    q("#v3-fs span").textContent = on ? "Exit fullscreen" : "Fullscreen"; q("#v3-fs").setAttribute("aria-pressed", String(on)); q("#v3-fs-row").hidden = EMBED && !on;
+    { const b = q("#v3-fs-stage"); b.setAttribute("aria-pressed", String(on)); b.setAttribute("aria-label", on ? "Exit fullscreen" : "Fullscreen"); b.dataset.tooltip = on ? "Exit fullscreen (Esc)" : "Fullscreen (Shift+F)";
       b.querySelector("path").setAttribute("d", on ? "M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4" : "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"); }
     /* Phase 3: the control column lives beside the stage; in fullscreen it moves onto it as the closable panel, and back */
     if (on && ctlBox.parentNode !== el) { ctlHome = [ctlBox.parentNode, ctlBox.nextSibling]; el.appendChild(ctlBox); }
@@ -2776,7 +2780,7 @@ void main() {
        from the canvas to the Fullscreen button without a focus ring, so no outline is left around the stage */
     setPanel(on ? false : true); resize(); el.classList.add("v3d-pf");
     if (on) canvas.focus({preventScroll: true, focusVisible: false});   // keyboard ready, but no ring around the whole screen
-    else if (document.activeElement === canvas || el.contains(document.activeElement)) { try { q("#v3-fs").focus({preventScroll: true, focusVisible: false}); } catch { canvas.blur(); } } }
+    else if (document.activeElement === canvas || el.contains(document.activeElement)) { try { q(EMBED ? "#v3-fs-stage" : "#v3-fs").focus({preventScroll: true, focusVisible: false}); } catch { canvas.blur(); } } }
   let ctlHome = null;
   function setPanel(open) { const c = ctlBox; c.hidden = isFs() ? !open : false; q("#v3-ctl-toggle").setAttribute("aria-expanded", String(!c.hidden));
     el.classList.toggle("v3d-panel", isFs() && !c.hidden); }
@@ -3278,7 +3282,7 @@ void main() {
     const tfOnNow = !!species && mode === "volume" && (tfOk(species) || isVel(species));
     const tfVal = tfOnNow ? (species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "")).replace(/~$/, "") : "";
     try {
-      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot|mode|line)=/.test(x));
+      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !isRenderMode(x) && !/^(cam|pv|tf|proj|fov|oz|ot|line)=/.test(x));
       if (camVal) parts.push("cam=" + camVal);
       if (pvVal) parts.push("pv=" + pvVal);
       if (tfVal) parts.push("tf=" + tfVal);
@@ -3670,7 +3674,7 @@ void main() {
   }
   /* 88B offline HTML export: a copy of the half-res gas byte cube kept for the TF histograms,
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
-     field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
+     field's encoding range, volume window, color map and the camera in the disk frame the cube is stored in */
   function getExportCube(maxN = 128) {
     const g = app?.config?.galaxy || manifest?.galaxy || {};
     return buildExportCube({
@@ -4228,8 +4232,8 @@ void main() {
   /* the orbit button's tooltip names what the orbit will do (no key letters in the text; the key list has O) */
   const ORBIT_TIPS = {auto: "Slowly turn the galaxy: tilt it if face-on, else spin it", spin: "Slowly spin the galaxy around its rotation axis",
     major: "Slowly tilt the galaxy around its major axis", minor: "Slowly rock the galaxy around its minor axis"};
-  function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
-  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
+  function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tooltip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
+  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "Stop" : "Orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
   function setRenderPaused(paused) {
@@ -4323,7 +4327,7 @@ void main() {
     return started ||= (async () => {
       if (!manifest && hostDown) { hostMessage(new HostError(manErr || "no answer", hostDown)); return false; }
       if (!manifest) { say(viz ? `3D data not available${manErr ? ` (${manErr})` : ""}. Sightlines, ray picking and the spectra still work.` : "3D data not published for this build. Sightlines, ray picking and the spectra still work."); return false; }
-      const modeBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("mode="));
+      const modeBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(isRenderMode);
         const v = raw ? decodeURIComponent(raw.slice(5)) : ""; return ["integral", "emission", "volume"].includes(v) ? v : null; } catch { return null; } })();
       const lineBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("line="));
         const v = raw ? decodeURIComponent(raw.slice(5)) : ""; return isCloudyLine(v) ? v : null; } catch { return null; } })();

@@ -752,6 +752,13 @@ export interface EmbeddedServerConfig {
   docs_ready?: boolean;
   toolkits_ready?: boolean;
   scripts_ready?: boolean;
+  os_version?: string | null;
+}
+
+let desktopOsVersion = '';
+/** OS name and version from the desktop host, '' in a browser. */
+export function getDesktopOsVersion(): string {
+  return desktopOsVersion;
 }
 
 /**
@@ -792,6 +799,7 @@ export async function initDesktopBackend(
       const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
       if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
         configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
+        desktopOsVersion = typeof cfg.os_version === 'string' ? cfg.os_version.trim() : '';
         return cfg;
       }
       desktopBackendFailed = true;

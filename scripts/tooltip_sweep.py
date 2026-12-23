@@ -73,7 +73,7 @@ PORTAL_PAGES = [
     "/docs/",
 ]
 WORKSPACES = ["cgm", "fits", "spectra", "studio"]
-SETTINGS_SECTIONS = ["appearance", "rendering", "spectra", "data_hpc", "scientific_backends", "ai_providers", "shortcuts"]
+SETTINGS_SECTIONS = ["general", "appearance", "rendering", "spectra", "data_hpc", "terminal", "scientific_backends", "ai_providers", "shortcuts"]
 # Off-host requests are aborted by default: the 3D frame then shows its controls without a live
 # WebGL scene, which keeps each hover fast. --live-3d only blocks the multi-GB Hugging Face volumes.
 OFFHOST = r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"
