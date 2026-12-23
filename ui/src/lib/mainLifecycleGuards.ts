@@ -12,6 +12,7 @@ import type {
 } from '../types';
 import type { WorkspaceId } from '../state/workspaceRouter';
 import { DUST_OPACITY_RANGE, STAR_MU0_RANGE } from './layerSync';
+import { sanitizeLineIds } from './lineSelection';
 
 export const VALID_FIELD_IDS: ReadonlySet<string> = new Set<FieldId>([
   'nH',
@@ -469,6 +470,9 @@ export function sanitizeSpectraControlsImport(raw: unknown): Partial<SpectraCont
     VALID_BAND_FILTERS.has(obj.bandFilter)
   ) {
     out.bandFilter = obj.bandFilter as SpectraControls['bandFilter'];
+  }
+  if (hasOwn(obj, 'selectedLineIds')) {
+    out.selectedLineIds = sanitizeLineIds(obj.selectedLineIds);
   }
 
   return out;

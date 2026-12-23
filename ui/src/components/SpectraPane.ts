@@ -208,7 +208,17 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { IONS_16 } from '../data/catalog';
+import { IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { LinePicker } from './LinePicker';
+import {
+  GRID_FIT_MAX_PANELS,
+  buildPickerLines,
+  effectiveBandFilter,
+  filterBySelection,
+  gridCanvasHeight,
+  gridColumns,
+  sameLineIds,
+} from '../lib/lineSelection';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
@@ -1421,6 +1431,11 @@ export class SpectraPane {
   private paneVisible = true;
   private pendingInitialCast = false;
   private bandFilterGroupEl!: HTMLElement;
+  private linePickerAnchorEl!: HTMLElement;
+  private linePickerBtn!: HTMLButtonElement;
+  private linePicker!: LinePicker;
+  /** Panel count the canvas height was last sized for (grid scroll above 16 panels). */
+  private gridSizedForPanels = 0;
   private spectraLayoutGroupEl!: HTMLElement;
   private spectraToolbarEl!: HTMLElement;
   private spectraContextRowEl!: HTMLElement;
@@ -1717,6 +1732,7 @@ export class SpectraPane {
     this.onWindowClickBound = () => {
       if (this.destroyed) return;
       if (this.controlsOpen) this.setControlsOpen(false);
+      this.linePicker?.close();
       if (this.sightlineFinderOpen) this.closeSightlineFinder({ silent: true });
       if (this.xcorrPinned) {
         this.xcorrPinned = false;
@@ -2190,7 +2206,11 @@ export class SpectraPane {
     this.syncSelectedHighlight();
     this.recordHistorySnapshot();
     if (this.viewMode === 'spectra') {
-      this.draw();
+      if (this.gridSizedForPanels > GRID_FIT_MAX_PANELS || this.getVisibleSpectra().length > GRID_FIT_MAX_PANELS) {
+        this.resize();
+      } else {
+        this.draw();
+      }
     }
   }
 
@@ -2248,6 +2268,15 @@ export class SpectraPane {
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal?.isOpen()) return;
     if (e.key === 'Escape' && e.defaultPrevented) return;
+    if (this.linePicker?.isOpen()) {
+      if (e.key === 'Escape' && !hasOpenModalOverlay(this.linePicker.el)) {
+        consumeEscapeEvent(e);
+        this.linePicker.close();
+        return;
+      }
+      // Keys typed in the picker never reach the pane shortcuts.
+      if (this.linePicker.el.contains(e.target as Node | null)) return;
+    }
     if (e.key === 'Escape' && this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
       if (hasOpenModalOverlay(this.salsaInfoPopoverEl)) return;
       consumeEscapeEvent(e);
@@ -2441,6 +2470,7 @@ export class SpectraPane {
       selectedIonId: this.selectedIonId,
       bandFilter: st.spectraControls.bandFilter,
       layoutMode: this.spectraLayoutMode,
+      selectedLineIds: st.spectraControls.selectedLineIds ?? null,
     });
   }
 
@@ -2501,6 +2531,9 @@ export class SpectraPane {
       }
       if (st.spectraControls.bandFilter !== snap.bandFilter) {
         patch.bandFilter = snap.bandFilter;
+      }
+      if (!sameLineIds(st.spectraControls.selectedLineIds, snap.selectedLineIds)) {
+        patch.selectedLineIds = snap.selectedLineIds ?? null;
       }
       if (Object.keys(patch).length > 0) {
         store.updateSpectraControls(patch);
@@ -4028,6 +4061,18 @@ export class SpectraPane {
               >X-ray</button>
             </div>
 
+            <div class="line-picker-anchor" data-slot="line-picker-anchor">
+              <button
+                type="button"
+                class="segmented-btn line-picker-btn"
+                data-action="toggle-line-picker"
+                data-slot="line-picker-btn"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                data-tooltip="Choose which lines are shown"
+              >Lines</button>
+            </div>
+
             <div class="segmented spectra-layout-toggle" role="tablist" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
               <button
                 type="button"
@@ -4830,6 +4875,23 @@ export class SpectraPane {
     });
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
+    this.linePickerAnchorEl = this.el.querySelector('[data-slot="line-picker-anchor"]')!;
+    this.linePickerBtn = this.el.querySelector('[data-slot="line-picker-btn"]')!;
+    this.linePicker = new LinePicker({
+      onChange: (ids) => this.applyLineSelection(ids),
+      onClose: () => {
+        const hadFocus = this.linePicker.el.contains(document.activeElement);
+        this.linePickerBtn.classList.remove('active');
+        this.linePickerBtn.setAttribute('aria-expanded', 'false');
+        if (hadFocus) this.linePickerBtn.focus({ preventScroll: true });
+      },
+    });
+    this.linePickerAnchorEl.appendChild(this.linePicker.el);
+    this.linePicker.el.addEventListener('click', (e) => e.stopPropagation());
+    this.linePickerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setLinePickerOpen(!this.linePicker.isOpen());
+    });
     this.spectraLayoutGroupEl = this.el.querySelector('[data-slot="spectra-layout-group"]')!;
     this.spectraToolbarEl = this.el.querySelector('.spectra-toolbar')!;
     this.spectraContextRowEl = this.el.querySelector('[data-slot="spectra-context-row"]')!;
@@ -5102,6 +5164,7 @@ export class SpectraPane {
     if (open && this.sightlineFinderOpen) {
       this.closeSightlineFinder({ silent: true });
     }
+    if (open) this.linePicker?.close();
     this.controlsOpen = open;
     this.controlsPopover.classList.toggle('open', open);
     this.controlsPopover.setAttribute('aria-hidden', String(!open));
@@ -5159,6 +5222,7 @@ export class SpectraPane {
   openSightlineFinder(): void {
     if (this.sightlineFinderOpen) return;
     if (this.controlsOpen) this.setControlsOpen(false);
+    this.linePicker?.close();
     this.sightlineFinderOpen = true;
     void this.ensureSightlineFinderTools().catch(() => {});
     this.sightlineFinderPopover.classList.add('open');
@@ -5436,7 +5500,7 @@ export class SpectraPane {
   }
 
   private computeGridLayout(w: number, h: number, count: number): GridLayout {
-    const cols = count <= 4 ? 1 : count <= 8 ? 2 : w < 460 ? 2 : w < 680 ? 3 : 4;
+    const cols = gridColumns(count, w);
     const rows = Math.max(1, Math.ceil(count / cols));
     const pad = { top: 10, right: 12, bottom: 28, left: 40 };
     const cellW = (w - pad.left - pad.right) / cols;
@@ -6579,6 +6643,8 @@ export class SpectraPane {
         }
         this.syncControlsBarVisibility();
         this.bandFilterGroupEl.hidden = !isSpectra;
+        this.linePickerAnchorEl.hidden = !isSpectra;
+        if (!isSpectra) this.linePicker.close();
         if (this.spectraLayoutGroupEl) {
           this.spectraLayoutGroupEl.hidden = !isSpectra;
         }
@@ -6996,6 +7062,8 @@ export class SpectraPane {
         const { col, row, layout } = hit;
         const cellTop = layout.pad.top + row * layout.cellH;
         if (y - cellTop <= 24) return;
+        // Above 16 panels the grid scrolls: the wheel scrolls it, Ctrl or ⌘ plus wheel (or a pinch) zooms.
+        if (this.canvasWrap.classList.contains('is-grid-scroll') && !e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         const plotX = layout.pad.left + col * layout.cellW + 11;
         const plotW = Math.max(1, layout.cellW - 22);
@@ -7834,7 +7902,7 @@ export class SpectraPane {
     }
 
     if (this.allBandBtn) {
-      const count = this.spectra.length > 0 ? this.spectra.length : isLocal ? 16 : 12;
+      const count = this.spectra.length > 0 ? this.getPickedSpectra().length : isLocal ? 16 : 12;
       this.allBandBtn.textContent = `All ${count}`;
     }
 
@@ -7852,6 +7920,7 @@ export class SpectraPane {
 
   private syncControls(state: StudioState): void {
     const c = state.spectraControls;
+    this.syncLinePicker(state);
     const r = state.ray;
     const bounds = getPhysicalRayBounds(state.activeObject);
     const scaleCfg = SCALE_PHYSICS[state.activeObject.scale];
@@ -7948,10 +8017,19 @@ export class SpectraPane {
       this.onControlStatus?.(status);
     }
 
+    const pickedSpectra = this.getPickedSpectra();
+    const linesPicked = pickedSpectra.length < this.spectra.length;
+    const shownBand = this.getShownBand(pickedSpectra);
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
+      btn.classList.toggle('active', btn.dataset.band === shownBand);
       // Keep the active filter clickable so the user can always see what it selects.
-      gateControl(btn, btn.dataset.band === c.bandFilter ? null : (rules[`band:${btn.dataset.band}`] ?? null));
+      const band = btn.dataset.band;
+      const reason =
+        rules[`band:${band}`] ??
+        (!linesPicked || band === 'ALL' || pickedSpectra.some((s) => s.band === band)
+          ? null
+          : `None of the picked lines is ${band}`);
+      gateControl(btn, band === shownBand ? null : reason);
     });
     const frameText = this.el.querySelector('[data-slot="intuition-lead"]');
     if (frameText) {
@@ -8848,11 +8926,65 @@ export class SpectraPane {
       .catch(() => {});
   }
 
+  /** The spectra the line selection keeps (every one when nothing is picked), before the band filter. */
+  private getPickedSpectra(): IonSpectrum[] {
+    return filterBySelection(this.spectra, store.get().spectraControls.selectedLineIds, SPECTRA_LINE_CATALOG);
+  }
+
+  /** The band filter in effect: all bands when the chosen band holds none of the picked lines. */
+  private getShownBand(picked: IonSpectrum[] = this.getPickedSpectra()): 'ALL' | SpectralBand {
+    return effectiveBandFilter(store.get().spectraControls.bandFilter, picked, picked.length < this.spectra.length);
+  }
+
   private getVisibleSpectra(): IonSpectrum[] {
     if (this.viewMode === 'detectability') return this.spectra;
-    const filter = store.get().spectraControls.bandFilter;
-    if (filter === 'ALL') return this.spectra;
-    return this.spectra.filter((s) => s.band === filter);
+    const picked = this.getPickedSpectra();
+    const filter = this.getShownBand(picked);
+    if (filter === 'ALL') return picked;
+    return picked.filter((s) => s.band === filter);
+  }
+
+  private setLinePickerOpen(open: boolean): void {
+    if (open === this.linePicker.isOpen()) return;
+    if (!open) {
+      this.linePicker.close();
+      uisfx.play('popover-close');
+      return;
+    }
+    if (this.controlsOpen) this.setControlsOpen(false);
+    if (this.sightlineFinderOpen) this.closeSightlineFinder({ silent: true });
+    this.syncLinePicker(store.get());
+    this.linePicker.open();
+    this.linePickerBtn.classList.add('active');
+    this.linePickerBtn.setAttribute('aria-expanded', 'true');
+    uisfx.play('popover-open');
+  }
+
+  private applyLineSelection(ids: string[] | null): void {
+    const st = store.get();
+    const band = st.spectraControls.bandFilter;
+    const picked = filterBySelection(this.spectra, ids, SPECTRA_LINE_CATALOG);
+    // A band with none of the picked lines would leave the pane blank, so the filter returns to all bands.
+    const keepBand = effectiveBandFilter(band, picked, picked.length < this.spectra.length) === band;
+    store.updateSpectraControls({ selectedLineIds: ids, ...(keepBand ? {} : { bandFilter: 'ALL' as const }) });
+    this.recordHistorySnapshot();
+  }
+
+  private syncLinePicker(state: StudioState): void {
+    if (!this.linePicker) return;
+    const ids = state.spectraControls.selectedLineIds ?? null;
+    this.linePicker.setLines(buildPickerLines(this.spectra, SPECTRA_LINE_CATALOG), getObservatoryState().zObs);
+    this.linePicker.setSelection(ids);
+    const picked = this.getPickedSpectra();
+    const filtered = ids !== null && picked.length < this.spectra.length;
+    const label = filtered ? `${picked.length} ${picked.length === 1 ? 'line' : 'lines'}` : 'Lines';
+    if (this.linePickerBtn.textContent !== label) this.linePickerBtn.textContent = label;
+    this.linePickerBtn.classList.toggle('is-filtered', filtered);
+    // More than 16 grid panels scroll: resize when the panel count crosses or moves above that limit.
+    const n = this.getVisibleSpectra().length;
+    if (n !== this.gridSizedForPanels && Math.max(n, this.gridSizedForPanels) > GRID_FIT_MAX_PANELS) {
+      this.scheduleResize();
+    }
   }
 
   resize(): void {
@@ -8863,8 +8995,15 @@ export class SpectraPane {
       return;
     }
     const w = this.canvasWrap.clientWidth;
-    const h = this.canvasWrap.clientHeight;
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+    const paneH = this.canvasWrap.clientHeight;
+    if (!Number.isFinite(w) || !Number.isFinite(paneH) || w <= 0 || paneH <= 0) return;
+    // Above 16 grid panels the canvas grows past the pane and the pane scrolls.
+    const gridPanels =
+      this.viewMode === 'spectra' && this.spectraLayoutMode === 'grid' ? this.getVisibleSpectra().length : 0;
+    const h = gridCanvasHeight(gridPanels, w, paneH);
+    this.gridSizedForPanels = gridPanels;
+    this.canvasWrap.classList.toggle('is-grid-scroll', h > paneH);
+    this.canvas.style.height = h > paneH ? `${h}px` : '';
     this.canvasWrapCssW = w;
     this.canvasWrapCssH = h;
     const dpr = getCappedDpr();
@@ -9912,5 +10051,6 @@ export class SpectraPane {
     this.analysisView?.destroy();
     this.analysisView = null;
     this.analysisViewPromise = null;
+    this.linePicker?.destroy();
   }
 }
