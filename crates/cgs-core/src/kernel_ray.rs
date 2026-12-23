@@ -191,9 +191,13 @@ impl GasKernel {
     pub fn radius_and_volume(&self, snap: &GasSnapshot, i: usize) -> Option<(f64, f64)> {
         let h = snap.hsml_kpc[i] as f64 * self.radius_per_hsml();
         let sphere = 4.0 / 3.0 * PI * h * h * h;
+        let from_mass = || crate::clipmap::cell_gas_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.cell_x_h(i));
         let v = match self.neighbour_number {
-            Some(n) if self.radius == KernelRadius::FromVolume || !snap.has_cell_x_h(i) => sphere / n,
-            _ => crate::clipmap::cell_gas_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.cell_x_h(i)),
+            Some(n) if self.radius == KernelRadius::FromVolume => sphere / n,
+            // The few particles whose H is held at a floor hold more neighbours than n. The volume
+            // of the primordial hydrogen fraction (0.76, the largest possible) bounds V for them.
+            Some(n) if !snap.has_cell_x_h(i) => (sphere / n).min(from_mass()),
+            _ => from_mass(),
         };
         (h.is_finite() && h > 0.0 && v.is_finite() && v > 0.0).then_some((h, v))
     }

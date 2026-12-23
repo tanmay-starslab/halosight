@@ -2171,7 +2171,8 @@ mod tests {
             "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator"
         );
         for line in &lines[1..] {
-            assert_eq!(line.split(',').count(), 13);
+            assert_eq!(line.split(',').count(), 14);
+            assert!(line.ends_with(",nearest_cell"));
         }
 
         // Verify Wilson 68% CI, CDDF normalization, Delta X, and kinematic alignments

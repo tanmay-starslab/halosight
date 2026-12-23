@@ -49,9 +49,9 @@ where `W` is the simulation's own 3-D kernel for unit support radius. Since `n_i
 | Hosted CAMELS-Astrid, CAMELS-Swift-EAGLE | - | unknown | nearest cell |
 
 Many hosted bundles store `hsml = 2 (3 V / 4 pi)^(1/3)`, a volume-equivalent size. For those `V = (4 pi / 3)(hsml / 2)^3` exactly and `H = (hsml / 2) N_ngb^(1/3)` from the code's own neighbour definition `(4 pi / 3) H^3 = N_ngb V`.
-In raw GIZMO snapshots that definition holds to better than 1 percent in `N_ngb`, 0.4 percent in `H` (table in `benchmarks/results/sightline_estimator_radius.json`).
+In 14 raw GIZMO snapshots the median of `(4 pi / 3) H^3 rho / m` is 32.0 to 32.05. For FIRE-2 the 1st and 99th percentiles are 31.5 and 32.5 (0.5 percent in `H`); for STARFORGE 31.95 and 32.07 in five of eight snapshots, with a tail up to 39 in the others (`benchmarks/results/sightline_estimator_radius.json`).
 
-`V` needs the hydrogen fraction when only `n_H` is stored. A recorded per-cell value is used; without one, a recorded neighbour number gives `V` from `H`; otherwise 0.76 is assumed.
+`V` needs the hydrogen fraction when only `n_H` is stored. A recorded per-cell value is used; without one, a recorded neighbour number gives `V` from `H`, never above the volume that the primordial fraction 0.76 gives (this catches the few particles whose `H` sits at a floor); otherwise 0.76 is assumed.
 
 A load that keeps one particle in `k` multiplies the masses by `k`. `H` then grows by `k^(1/3)`, so the kernel still holds the code's number of loaded neighbours.
 

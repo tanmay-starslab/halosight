@@ -7309,7 +7309,7 @@ with h5py.File(path, "w") as f:
         let lines: Vec<&str> = csv_text.lines().collect();
         assert_eq!(
             lines[0],
-            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc"
+            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator"
         );
         assert_eq!(lines.len(), 1 + catalog.len());
 

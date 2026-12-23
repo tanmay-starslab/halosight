@@ -367,11 +367,17 @@ fn radius_records_agree_where_they_describe_the_same_particles() {
     for i in 0..stored.len() {
         // Twice the volume-equivalent radius, as the hosted bundles store it.
         from_volume.hsml_kpc[i] = (2.0 * stored.hsml_kpc[i] as f64 / 32f64.cbrt()) as f32;
-        by_number.mass_msun[i] *= 1.11; // a wrong X_H must not matter
+        by_number.mass_msun[i] *= 1.11; // hydrogen-poor gas: 0.76 would overstate V
     }
     from_volume.meta.gas_kernel =
         Some(gas_kernel(SmoothingKernel::CubicSpline, KernelRadius::FromVolume, Some(32.0)));
     by_number.meta.gas_kernel = Some(gas_kernel(SmoothingKernel::CubicSpline, KernelRadius::Stored, Some(32.0)));
+    // H at a floor, 20 percent above the 32-neighbour value: V stays that of the mass.
+    let mut floored = stored.clone();
+    floored.hsml_kpc[5] *= 1.2;
+    floored.meta.gas_kernel = by_number.meta.gas_kernel.clone();
+    let v_of = |s: &GasSnapshot| s.meta.gas_kernel.as_ref().unwrap().radius_and_volume(s, 5).unwrap().1;
+    assert!(rel(v_of(&floored), v_of(&stored)) < 1e-4);
     let mut strided = stored.clone();
     assert!(strided.rescale_extensive(8.0));
     let g = strided.meta.gas_kernel.as_ref().unwrap();

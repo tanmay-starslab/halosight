@@ -1697,7 +1697,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.35 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.35 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.58 Zsun here",
       "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 123,082 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1767,7 +1767,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.13 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.13 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.55 Zsun here",
       "FIRE-2 run mhd/m12i_res7100 (Milky Way-mass galaxy, MHD+): 135,273 native GIZMO MFM cells, never resampled, from 55,633,181 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1837,7 +1837,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.50 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 1.50 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 1.59 Zsun here",
       "FIRE-2 run cosmic_ray/m12i_res7100 (Milky Way-mass galaxy, MHD+ with cosmic rays): 57,706 native GIZMO MFM cells, never resampled, from 65,046,705 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1907,7 +1907,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.32 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.32 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 4.48 Zsun here",
       "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 133,235 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1976,7 +1976,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.21 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.21 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.72 Zsun here",
       "FIRE-2 run m12f_res7100 (Milky Way-mass galaxy, hydrodynamics): 72,529 native GIZMO MFM cells, never resampled, from 80,307,825 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -2068,7 +2068,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.22 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.22 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.79 Zsun here",
       "FIRE-2 run m12m_res7100 (Milky Way-mass galaxy, hydrodynamics): 107,766 native GIZMO MFM cells, never resampled, from 116,752,958 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -2119,7 +2119,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.13 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 1.13 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 0.10 Zsun here",
       "FIRE-2 run m11b_res2100 (dwarf galaxy, hydrodynamics): 74,238 native GIZMO MFM cells, never resampled, from 22,336,883 gas cells of the zoom-in region",
       "cubic 8 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",

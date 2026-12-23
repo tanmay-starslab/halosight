@@ -3870,7 +3870,7 @@ export class SpectraPane {
                 data-action="cast-local-survey"
                 data-slot="local-survey-btn"
                 data-tip-title="Sightline Array"
-                data-tip="Cast an array of exact SALSA rays through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
+                data-tip="Cast an array of sightlines through the loaded snapshot. Impact parameters are stratified over the b range, azimuths follow the golden angle. Covering fraction and azimuthal trends appear in Analysis."
                 data-tip-physics="36 / 64 / 100 rays  |  16 ions"
               ><span data-slot="local-survey-label">Array 64</span></button>
               <button
@@ -4338,7 +4338,7 @@ export class SpectraPane {
               data-action="cast-now"
               data-tip-title="Cast Sightline Ray"
               data-tip="Re-integrate the 16-ion Voigt absorption spectrum along the active 3D sightline."
-              data-tip-physics="SALSA Voronoi ray-trace + CLOUDY ion fractions"
+              data-tip-physics="Ray integral + CLOUDY ion fractions"
               data-tip-shortcut="Space"
             >${renderControlGlassIcon('map-sightline', 18)}<span>Cast</span></button>
           </div>
@@ -7501,12 +7501,12 @@ export class SpectraPane {
       this.localSurveyBtn.disabled = this.localSurveyBusy;
       this.localSurveyBtn.classList.toggle('is-busy', this.localSurveyBusy);
       if (this.localSurveyBusy) {
-        this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
+        this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} sightlines in parallel…`;
       } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
         const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
         this.localSurveyBtn.dataset.tip = `Re-cast array (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
       } else {
-        this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
+        this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} sightlines in parallel (/api/simulation/cast-survey)`;
       }
     }
     if (this.localSurveyCaretBtn) {
@@ -8543,7 +8543,7 @@ export class SpectraPane {
       `</div>`;
     this.multiMessengerStripEl.setAttribute(
       'data-tip-title',
-      `Exact SALSA Voronoi Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
+      `Sightline Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
     );
     this.multiMessengerStripEl.setAttribute(
       'data-tip',

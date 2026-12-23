@@ -151,7 +151,7 @@ Magnetic field columns exist only for the MHD runs. The galaxy centre, velocity 
 - cosmic-ray energy (CosmicRayEnergy) is part of the run but not of the bundle
 - each object is read as a non-periodic volume; the patch's mean velocity is subtracted (value in `manifest.json`)
 - the preview cubes are a cubic-spline scatter of the cells onto 128^3 voxels, 8-bit; they are for display, the cells are the data
-- **HaloSight sightlines through these objects currently read high.** The server uses the density of the nearest cell along the ray; averaged over the box that is 1.13 to 2.35 times the true mean density for these clustered cells. Column maps are built from the cell masses and are not affected
+- HaloSight sightlines integrate the smoothing kernel of each particle. Versions that used the density of the nearest cell read high here: averaged over the box that is 1.13 to 2.35 times the true mean density for these clustered cells. It remains available as `estimator: nearest_cell`
 
 ## Checks made on these files before upload
 

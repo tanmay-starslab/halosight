@@ -303,7 +303,7 @@ def radius(a):
             g, s = f["PartType0"], slice(0, 2_000_000)
             n = 4 * np.pi / 3 * g["SmoothingLength"][s].astype(float) ** 3 * g["Density"][s] / g["Masses"][s]
         n = n[np.isfinite(n)]
-        out["/".join(Path(path).parts[-4:])] = {"particles": int(n.size), "p1_p16_p50_p84_p99": [round(float(v), 3) for v in np.percentile(n, [1, 16, 50, 84, 99])]}
+        out["/".join(Path(path).parts[-5:])] = {"particles": int(n.size), "p1_p16_p50_p84_p99": [round(float(v), 3) for v in np.percentile(n, [1, 16, 50, 84, 99])]}
     print(json.dumps(out, indent=1))
     return out
 
