@@ -80,6 +80,18 @@ describe('3D page: drawer functions run from source', () => {
     });
   });
 
+  it('reports a drawer change to the app even while the 3D view holds back its frames', async () => {
+    let ran = 0;
+    const schedule = new Function('applyView3dRules', 'requestAnimationFrame', `let view3dRulesTimer = 0; ${fn('scheduleView3dRules')} return scheduleView3dRules;`)(
+      () => { ran += 1; },
+      () => 1,
+    );
+    schedule();
+    schedule();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(ran, 1);
+  });
+
   it('draws the marker labels in a font a canvas can read', () => {
     const src = fn('renderPartTypeOverlay2D');
     assert.match(src, /ctx\.font = /);
@@ -176,6 +188,120 @@ describe('Viewport3D to the 3D page', () => {
         settingsStore.update({ gpuTier: 'low' });
         settingsStore.update({ gpuTier: 'high' });
         assert.deepEqual(sent.filter((m) => m.type === 'cgs:set-local-resolution').map((m) => m.n), [128, 256]);
+      } finally {
+        vp.dispose();
+        settingsStore.reset();
+      }
+    });
+  });
+
+  const mount = () => {
+    const vp = new Viewport3D();
+    document.body.appendChild(vp.el);
+    const sent: Array<Record<string, any>> = [];
+    const inner = vp as unknown as {
+      post(p: Record<string, unknown>): void;
+      iframeReady: boolean;
+      localVizN: number | null;
+      applyView3dRules(m: unknown): void;
+      syncLiveStateAfterReady(): void;
+      buildParams(s: unknown): Record<string, unknown>;
+    };
+    inner.post = (p) => void sent.push(p);
+    inner.iframeReady = true;
+    const of = (type: string) => sent.filter((m) => m.type === type);
+    return { vp, inner, sent, of };
+  };
+
+  it('a Studio control never sends a setting the 3D drawer owns, also when replayed to a reloaded frame', async () => {
+    await withDom(async () => {
+      const { vp, inner, sent, of } = mount();
+      try {
+        const panel = (await vp.ensureRenderStudioPanel(true))!;
+        const set = (id: string, v: string) => {
+          const el = panel.el.querySelector<HTMLInputElement>(`[data-rs-control="${id}"]`)!;
+          el.value = v;
+          el.dispatchEvent(new Event('input'));
+        };
+        // The user moved the drawer: another map, less opacity.
+        inner.applyView3dRules({ rules: {}, view: { cmap: 'magma', opacity: 0.3, starsOn: true, dustOn: true, dustLaw: 'pei' } });
+        sent.length = 0;
+        set('vol-gamma', '1.4');
+        set('stars-size', '2');
+        set('dust-strength', '1.5');
+        set('stars-crisp', '1.5');
+        const volume = of('cgs:renderStudio')[0].state.volume;
+        assert.equal(volume.gamma, 1.4);
+        assert.equal(volume.colormap, 'magma', 'the gamma curve is drawn on the map the drawer shows');
+        const owned = ['opacity', 'densityFloor', 'densityCeiling'];
+        for (const k of owned) assert.ok(!(k in volume), `${k} belongs to the drawer`);
+        assert.equal(of('cgs:renderStudio').length, 1, 'star edits must not send a whole star section');
+        assert.deepEqual(of('cgs:set-star-render'), [
+          { type: 'cgs:set-star-render', pointSize: 2 },
+          { type: 'cgs:set-star-render', dustStrength: 1.5 },
+          { type: 'cgs:set-star-render', crispness: 1.5, Q: 12 },
+        ]);
+
+        inner.applyView3dRules({ rules: {}, view: { cmap: 'viridis', opacity: 0.6 } });
+        sent.length = 0;
+        inner.syncLiveStateAfterReady();
+        const replay = of('cgs:renderStudio')[0].state;
+        assert.deepEqual([replay.volume.gamma, replay.volume.colormap, replay.stars], [1.4, 'viridis', undefined]);
+        for (const k of owned) assert.ok(!(k in replay.volume), `${k} must not be replayed`);
+        assert.ok(of('cgs:set-star-render').some((m) => m.pointSize === 2 && m.dustStrength === 1.5));
+      } finally {
+        vp.dispose();
+      }
+    });
+  });
+
+  it('a preset sets the whole look, and a look starred without one leaves the drawer settings alone', async () => {
+    await withDom(async () => {
+      const { vp, sent, of } = mount();
+      try {
+        const panel = (await vp.ensureRenderStudioPanel(true))!;
+        const plain = panel.starCurrentPreset('plain')!;
+        assert.equal(plain.studioOnly, true);
+        panel.applyProPreset('deep-cgm-halo');
+        const look = of('cgs:renderStudio').at(-1)!.state;
+        assert.deepEqual([look.volume.opacity, look.volume.densityFloor, look.stars.gasStarsBlend], [0.88, -5.4, 0.32]);
+        // Same look again after the user moved the drawer: it must be sent again.
+        sent.length = 0;
+        panel.applyProPreset('deep-cgm-halo');
+        assert.equal(of('cgs:renderStudio').at(-1)?.state.stars.gasStarsBlend, 0.32);
+        assert.equal(panel.starCurrentPreset('full')!.studioOnly, undefined);
+        sent.length = 0;
+        panel.restoreStarredPreset(plain.id);
+        for (const m of of('cgs:renderStudio')) {
+          assert.equal(m.state.stars, undefined);
+          assert.ok(!('densityFloor' in (m.state.volume ?? {})));
+        }
+        panel.restoreStarredPreset(panel.getStarredPresets().find((r) => r.name === 'full')!.id);
+        assert.equal(of('cgs:renderStudio').at(-1)?.state.stars.gasStarsBlend, 0.32);
+      } finally {
+        vp.dispose();
+      }
+    });
+  });
+
+  it('keeps local data through 256, 128 and 256, also when the tier changes while the frame loads', async () => {
+    await withDom(() => {
+      settingsStore.reset();
+      const { vp, inner, sent, of } = mount();
+      const local = { ...store.get(), activeObject: { ...store.get().activeObject, hdf5Path: '/data/snap.hdf5' } };
+      const grid = () => { const p = inner.buildParams(local); return [p.mode, p.n]; };
+      try {
+        assert.deepEqual(grid(), ['local', 256]);
+        settingsStore.update({ gpuTier: 'low' });
+        assert.deepEqual(grid(), ['local', 128]);
+        inner.iframeReady = false;
+        sent.length = 0;
+        settingsStore.update({ gpuTier: 'high' });
+        assert.equal(of('cgs:set-local-resolution').length, 0, 'the loading frame cannot listen yet');
+        inner.iframeReady = true;
+        inner.syncLiveStateAfterReady();
+        assert.deepEqual(of('cgs:set-local-resolution').map((m) => m.n), [256]);
+        assert.deepEqual(grid(), ['local', 256]);
       } finally {
         vp.dispose();
         settingsStore.reset();

@@ -463,7 +463,7 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
     assert.equal(loaded[0].state.camera.fov, createDefaultRenderStudioState().camera.fov);
   });
 
-  it('guards applyView3dRules, setHistogramBins, XSS starred names, slider NaN, and async dispose', async () => {
+  it('guards applyView3dRules, XSS starred names, slider NaN, and async dispose', async () => {
     await withDom(async ({ document }) => {
       const studioCalls: unknown[] = [];
       const poseDef = deferred<Record<string, unknown> | null>();
@@ -477,7 +477,7 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
       const panel = new RenderStudioPanel(host, { storage: createMemoryStorage(), initialOpen: true });
       document.body.appendChild(panel.el);
 
-      // Malformed applyView3dRules / syncExternalState / setSplatRenderMode / setHistogramBins
+      // Malformed applyView3dRules / syncExternalState / setSplatRenderMode
       panel.applyView3dRules(null as never);
       panel.applyView3dRules({ view: { fov: 999, orbitSpeed: -5, opacity: 50 }, rules: null } as never);
       assert.equal(panel.getState().camera.fov, 90);
@@ -485,9 +485,6 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
       assert.equal(panel.getState().volume.opacity, 1.0);
       panel.syncExternalState(null as never);
       panel.setSplatRenderMode(null as never);
-      panel.setHistogramBins(null as never);
-      panel.setHistogramBins([]);
-      panel.setHistogramBins([NaN, Infinity, -1]);
 
       // XSS-safe starred preset rendering
       panel.starCurrentPreset('<script>window.__xss=1</script>');
@@ -497,11 +494,11 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
       // Non-finite slider input is ignored instead of propagating NaN into state/host
       // (override getter because HTML range inputs coerce '' to the numeric midpoint in happy-dom)
       const callsBefore = studioCalls.length;
-      const opacity = panel.el.querySelector<HTMLInputElement>('[data-rs-control="vol-opacity"]')!;
-      Object.defineProperty(opacity, 'value', { get: () => 'NaN', configurable: true });
-      opacity.dispatchEvent(new Event('input'));
+      const gamma = panel.el.querySelector<HTMLInputElement>('[data-rs-control="vol-gamma"]')!;
+      Object.defineProperty(gamma, 'value', { get: () => 'NaN', configurable: true });
+      gamma.dispatchEvent(new Event('input'));
       assert.equal(studioCalls.length, callsBefore);
-      assert.equal(panel.getState().volume.opacity, 1.0);
+      assert.equal(panel.getState().volume.gamma, 1.0);
 
       // Stale addCameraKey after dispose must not append keys
       panel.el.querySelector<HTMLButtonElement>('[data-rs-campath-add]')?.click();

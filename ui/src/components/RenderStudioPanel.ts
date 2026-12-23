@@ -17,6 +17,7 @@ import {
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { NAMES } from '../engine/colormaps';
 import { applyRuleTargets, type View3dRulesMessage } from '../lib/controlGate';
 import {
   applyTransferFunction2DPresetToState,
@@ -44,7 +45,11 @@ export type StudioColormapId =
   | 'plasma'
   | 'cividis'
   | 'turbo'
-  | 'ice-fire';
+  | 'ice-fire'
+  | 'tng_dusk'
+  | 'tng_ice'
+  | 'coolwarm'
+  | 'grey';
 
 export type RaymarchQuality = 'draft' | 'balanced' | 'ultra';
 export type ScaleMode = 'log' | 'linear';
@@ -203,6 +208,8 @@ export interface StarredPresetRecord {
   name: string;
   createdAt: number;
   state: RenderStudioState;
+  /** Saved without the drawer's gas and star mix, star brightness and density window; restoring leaves those alone. */
+  studioOnly?: true;
 }
 
 export interface ProLookPreset {
@@ -220,7 +227,8 @@ export interface ProLookPreset {
 }
 
 export interface RenderStudioHost {
-  applyRenderStudio(state: RenderStudioState): void;
+  /** `look`: a whole look (preset, restored, reset), including the settings the 3D drawer owns. */
+  applyRenderStudio(state: RenderStudioState, look?: boolean): void;
   applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }): void;
   applyStudioPostFx(postfx: RenderStudioPostFxState): void;
   applyStudioClip(clip: RenderStudioClipState): void;
@@ -245,49 +253,8 @@ export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPreset
 const MAX_STARRED_PRESETS = 24;
 const STYLE_ELEMENT_ID = 'cgs-render-studio-panel-styles';
 
-export interface ColormapSwatchMeta {
-  id: StudioColormapId;
-  label: string;
-  gradient: string;
-}
-
-export const STUDIO_COLORMAPS: readonly ColormapSwatchMeta[] = [
-  {
-    id: 'viridis',
-    label: 'Viridis',
-    gradient: 'linear-gradient(90deg, #440154 0%, #3b528b 28%, #21918c 55%, #5ec962 78%, #fde725 100%)',
-  },
-  {
-    id: 'inferno',
-    label: 'Inferno',
-    gradient: 'linear-gradient(90deg, #000004 0%, #57106e 28%, #bc3754 55%, #f98e09 78%, #fcffa4 100%)',
-  },
-  {
-    id: 'magma',
-    label: 'Magma',
-    gradient: 'linear-gradient(90deg, #000004 0%, #51127c 28%, #b73779 55%, #fb8861 78%, #fcfdbf 100%)',
-  },
-  {
-    id: 'plasma',
-    label: 'Plasma',
-    gradient: 'linear-gradient(90deg, #0d0887 0%, #7e03a8 28%, #cc4778 55%, #f89540 78%, #f0f921 100%)',
-  },
-  {
-    id: 'cividis',
-    label: 'Cividis',
-    gradient: 'linear-gradient(90deg, #002051 0%, #3d4d6c 28%, #7b7b78 55%, #bcaf6f 78%, #fdea45 100%)',
-  },
-  {
-    id: 'turbo',
-    label: 'Turbo',
-    gradient: 'linear-gradient(90deg, #30123b 0%, #28bbec 28%, #a2fc3c 55%, #fb8022 78%, #7a0403 100%)',
-  },
-  {
-    id: 'ice-fire',
-    label: 'Ice-Fire',
-    gradient: 'linear-gradient(90deg, #061838 0%, #1d78c8 25%, #e5eef5 50%, #eb7a28 75%, #6e1008 100%)',
-  },
-];
+/** Views the camera rail already offers. */
+const RAIL_BOOKMARKS: ReadonlySet<StudioCameraBookmark> = new Set(['face-on', 'edge-on', 'iso']);
 
 export const CAMERA_BOOKMARKS: ReadonlyArray<{
   id: StudioCameraBookmark;
@@ -596,7 +563,7 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (base.volume.densityFloor >= base.volume.densityCeiling) {
       base.volume.densityCeiling = Math.min(3.0, base.volume.densityFloor + 0.5);
     }
-    if (typeof v.colormap === 'string' && STUDIO_COLORMAPS.some((c) => c.id === v.colormap)) {
+    if (typeof v.colormap === 'string' && (NAMES as readonly string[]).includes(v.colormap)) {
       base.volume.colormap = v.colormap as StudioColormapId;
     }
     if (v.scaleMode === 'log' || v.scaleMode === 'linear') base.volume.scaleMode = v.scaleMode;
@@ -712,6 +679,7 @@ export function loadStarredPresets(storage?: Pick<Storage, 'getItem'> | null): S
         name,
         createdAt,
         state: sanitizeLoadedState(rec.state),
+        ...(rec.studioOnly === true ? { studioOnly: true as const } : {}),
       });
       if (out.length >= MAX_STARRED_PRESETS) break;
     }
@@ -739,19 +707,19 @@ const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: strin
   {
     id: 'volume',
     label: 'Volume',
-    tip: 'Volume transfer opacity, gamma, density bounds, colormaps, and isosurface',
+    tip: 'Render engine, transfer curve, step quality, and isosurface',
     iconName: 'ctrl-volume',
   },
   {
     id: 'stars',
     label: 'Stars',
-    tip: 'Starlight point size, PSF sharpness, gas-star blend, and dust attenuation',
+    tip: 'Star point size, PSF sharpness, and dust strength',
     iconName: 'ctrl-stars-dust',
   },
   {
     id: 'camera',
     label: 'Camera',
-    tip: 'Auto-orbit speed, FOV, projection mode, camera bookmarks, and turntable',
+    tip: 'Auto-orbit, turntable, framing, and camera path',
     iconName: 'ctrl-camera',
   },
   {
@@ -1170,55 +1138,6 @@ function ensureRenderStudioStyles(): void {
   border-color: #8a5c0c;
   color: #5c3a04;
 }
-.cgs-rs-cmap-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 5px;
-}
-.cgs-rs-cmap-btn {
-  appearance: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.03);
-  color: #e4e4e7;
-  font-size: 11px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-.cgs-rs-cmap-btn:hover {
-  border-color: rgba(255, 255, 255, 0.30);
-}
-.cgs-rs-cmap-btn.active {
-  border-color: #d9a441;
-  background: rgba(217, 164, 65, 0.18);
-  color: #f8de97;
-}
-[data-theme="light"] .cgs-rs-cmap-btn {
-  border-color: rgba(24, 24, 27, 0.15);
-  background: #ffffff;
-  color: #27272a;
-}
-[data-theme="light"] .cgs-rs-cmap-btn.active {
-  border-color: #8a5c0c;
-  background: #f5e7c6;
-  color: #5c3a04;
-}
-.cgs-rs-cmap-swatch {
-  display: block;
-  width: 100%;
-  height: 8px;
-  border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-}
-[data-theme="light"] .cgs-rs-cmap-swatch {
-  border-color: rgba(24, 24, 27, 0.18);
-}
 .cgs-rs-chip-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -1442,7 +1361,6 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-icon-btn:focus-visible,
 .cgs-rs-switch:focus-visible,
 .cgs-rs-seg-btn:focus-visible,
-.cgs-rs-cmap-btn:focus-visible,
 .cgs-rs-chip-btn:focus-visible,
 .cgs-rs-preset-card:focus-visible,
 .cgs-rs-btn-sm:focus-visible,
@@ -1456,7 +1374,6 @@ function ensureRenderStudioStyles(): void {
 [data-theme="light"] .cgs-rs-icon-btn:focus-visible,
 [data-theme="light"] .cgs-rs-switch:focus-visible,
 [data-theme="light"] .cgs-rs-seg-btn:focus-visible,
-[data-theme="light"] .cgs-rs-cmap-btn:focus-visible,
 [data-theme="light"] .cgs-rs-chip-btn:focus-visible,
 [data-theme="light"] .cgs-rs-preset-card:focus-visible,
 [data-theme="light"] .cgs-rs-btn-sm:focus-visible,
@@ -1509,7 +1426,6 @@ function ensureRenderStudioStyles(): void {
     grid-auto-flow: row;
     grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
   }
-  .cgs-rs-cmap-grid,
   .cgs-rs-chip-grid {
     grid-template-columns: 1fr;
   }
@@ -1522,99 +1438,6 @@ function ensureRenderStudioStyles(): void {
   }
 }
 /* Transfer-Function Histogram Range Control (Wave 88B) */
-.cgs-rs-tf-hist {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin-bottom: 4px;
-}
-.cgs-rs-tf-plot {
-  position: relative;
-  height: 74px;
-  border-radius: 8px;
-  overflow: hidden;
-  background: rgba(10, 12, 18, 0.56);
-  border: 1px solid var(--cgs-glass-border, rgba(255, 255, 255, 0.1));
-  touch-action: none;
-  cursor: ew-resize;
-}
-:root[data-theme="light"] .cgs-rs-tf-plot {
-  background: rgba(24, 24, 27, 0.05);
-  border-color: rgba(24, 24, 27, 0.14);
-}
-.cgs-rs-tf-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-.cgs-rs-tf-band {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  pointer-events: none;
-  border-left: 1.5px solid var(--cgs-accent, #7db2f0);
-  border-right: 1.5px solid var(--cgs-accent, #7db2f0);
-  background: rgba(125, 178, 240, 0.08);
-}
-.cgs-rs-tf-handle {
-  position: absolute;
-  top: 50%;
-  width: 24px;
-  height: 28px;
-  padding: 0;
-  margin: 0;
-  transform: translate(-50%, -50%);
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  box-shadow: none;
-  cursor: grab;
-  touch-action: none;
-  z-index: 2;
-}
-.cgs-rs-tf-handle::before {
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 0;
-  width: 14px;
-  height: 28px;
-  box-sizing: border-box;
-  border-radius: 6px;
-  border: 1.5px solid var(--cgs-accent, #7db2f0);
-  background: rgba(18, 22, 30, 0.92);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
-}
-.cgs-rs-tf-handle:active,
-.cgs-rs-tf-handle.is-dragging {
-  cursor: grabbing;
-}
-.cgs-rs-tf-handle:active::before,
-.cgs-rs-tf-handle.is-dragging::before {
-  background: var(--cgs-accent, #7db2f0);
-}
-.cgs-rs-tf-handle:focus-visible {
-  outline: 2px solid var(--cgs-accent, #7db2f0);
-  outline-offset: 2px;
-}
-:root[data-theme="light"] .cgs-rs-tf-handle::before {
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
-}
-.cgs-rs-tf-axis {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--cgs-ink-muted, #9aa4b6);
-}
-.cgs-rs-tf-axis-label {
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  opacity: 0.85;
-}
 /* Astro-3DGS Render Engine Mode Selector (Wave 94B) */
 .cgs-rs-engine-scope {
   font-size: 9.5px;
@@ -1781,7 +1604,6 @@ function ensureRenderStudioStyles(): void {
   .cgs-rs-switch::after,
   .cgs-rs-seg-btn,
   .cgs-rs-engine-btn,
-  .cgs-rs-cmap-btn,
   .cgs-rs-chip-btn,
   .cgs-rs-preset-card,
   .cgs-rs-panel .cgs-loading-hairline::after,
@@ -1798,17 +1620,11 @@ function ensureRenderStudioStyles(): void {
 
 /** Studio controls for each view3d_rules key (portals/shared/js/view3d_rules.js). */
 export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
-  fov: ['[data-rs-control="cam-fov"]'],
-  colorblindSafe: ['[data-rs-cmap]'],
   starDependents: [
     '[data-rs-control="stars-size"]',
     '[data-rs-control="stars-crisp"]',
-    '[data-rs-control="stars-bright"]',
-    '[data-rs-control="stars-blend"]',
-    '[data-rs-toggle-ctrl="dust-visible"]',
   ],
-  dustDependents: ['[data-rs-control="dust-strength"]', '[data-rs-seg="dust-law"] [data-rs-seg-val]'],
-  volumeOnly: ['[data-rs-control="vol-opacity"]', '[data-rs-control="vol-floor"]', '[data-rs-control="vol-ceil"]'],
+  dustDependents: ['[data-rs-control="dust-strength"]'],
   turntable: ['[data-rs-toggle-ctrl="cam-turntable"]'],
   splatEngines: [
     '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="astro-3dgs"]',
@@ -1818,8 +1634,6 @@ export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
   halo: [
     '[data-rs-toggle-ctrl="ov-virial"]',
     '[data-rs-toggle-ctrl="ov-rings"]',
-    '[data-rs-cam-bookmark="face-on"]',
-    '[data-rs-cam-bookmark="edge-on"]',
     '[data-rs-cam-bookmark="zoom-core"]',
     '[data-rs-cam-bookmark="virial-r200c"]',
     '[data-rs-cam-bookmark="wide-halo"]',
@@ -1833,6 +1647,8 @@ export class RenderStudioPanel {
   private state: RenderStudioState;
   private activeTab: RenderStudioTabId = 'volume';
   private activePresetId: string | null = null;
+  /** The last look set the gas and star mix, star brightness and density window, which the drawer never reports back. */
+  private lookApplied = false;
   private activeTf2dConfig: TransferFunction2DConfig | null = null;
   private activeTf2dLut: TransferFunction2DLut | null = null;
   private open = false;
@@ -1859,51 +1675,8 @@ export class RenderStudioPanel {
   private movieCancel = false;
   private movieAbort: AbortController | null = null;
   private disposed = false;
-  private tfHistCanvas: HTMLCanvasElement | null = null;
-  private tfHistBandEl: HTMLElement | null = null;
-  private tfMinHandleEl: HTMLButtonElement | null = null;
-  private tfMaxHandleEl: HTMLButtonElement | null = null;
-  private tfMinReadoutEl: HTMLElement | null = null;
-  private tfMaxReadoutEl: HTMLElement | null = null;
   private tf2dMetaEl: HTMLElement | null = null;
   private tf2dClearBtn: HTMLButtonElement | null = null;
-  private tfHistogramBins: number[] = RenderStudioPanel.buildDefaultHistogramBins();
-
-  private static readonly TF_DOMAIN_MIN = -6.0;
-  private static readonly TF_DOMAIN_MAX = 3.0;
-  private static readonly TF_FLOOR_MAX = 0.0;
-  private static readonly TF_CEIL_MIN = -3.0;
-  private static readonly TF_MIN_GAP = 0.2;
-
-  private static buildDefaultHistogramBins(count = 64): number[] {
-    const out: number[] = [];
-    for (let i = 0; i < count; i++) {
-      const t = i / (count - 1);
-      const hotHalo = 0.72 * Math.exp(-0.5 * ((t - 0.26) / 0.14) ** 2);
-      const warmCgm = 0.95 * Math.exp(-0.5 * ((t - 0.48) / 0.12) ** 2);
-      const coldDisk = 0.56 * Math.exp(-0.5 * ((t - 0.74) / 0.1) ** 2);
-      out.push(Math.max(0.04, Math.min(1, hotHalo + warmCgm + coldDisk)));
-    }
-    return out;
-  }
-
-  setHistogramBins(bins: ArrayLike<number>): void {
-    if (!bins || typeof bins.length !== 'number' || !Number.isFinite(bins.length) || bins.length <= 0) {
-      return;
-    }
-    const arr: number[] = [];
-    let maxVal = 0;
-    for (let i = 0; i < bins.length; i++) {
-      const v = Number(bins[i]);
-      const safe = Number.isFinite(v) && v > 0 ? v : 0;
-      arr.push(safe);
-      if (safe > maxVal) maxVal = safe;
-    }
-    if (arr.length > 0 && maxVal > 0) {
-      this.tfHistogramBins = arr.map((v) => Math.log1p(v) / Math.log1p(maxVal));
-      this.drawTfHistogramCanvas();
-    }
-  }
 
   constructor(host: RenderStudioHost, opts?: { storage?: Storage | null; initialOpen?: boolean }) {
     ensureRenderStudioStyles();
@@ -2081,16 +1854,21 @@ export class RenderStudioPanel {
     this.emitSplatRenderMode();
   }
 
-  applyState(next: RenderStudioState): void {
+  applyState(next: RenderStudioState, look = true): void {
     const wasOrbiting = this.state.camera.autoOrbit;
     const sanitized = sanitizeLoadedState(next);
     if (wasOrbiting) {
       sanitized.camera.autoOrbit = true;
     }
+    if (!look) {
+      const { volume, stars } = this.state;
+      Object.assign(sanitized.volume, { densityFloor: volume.densityFloor, densityCeiling: volume.densityCeiling });
+      Object.assign(sanitized.stars, { gasStarsBlend: stars.gasStarsBlend, brightness: stars.brightness });
+    }
     this.state = sanitized;
     this.refreshActiveTf2dCache();
     this.syncControlsFromState();
-    this.emitAll(Boolean(this.state.camera.bookmark));
+    this.emitAll(Boolean(this.state.camera.bookmark), look);
     this.emitSplatRenderMode();
     this.emitTransferFunction2D();
   }
@@ -2178,6 +1956,7 @@ export class RenderStudioPanel {
       name,
       createdAt: Date.now(),
       state: cloneRenderStudioState(this.state),
+      ...(this.lookApplied ? {} : { studioOnly: true as const }),
     };
     this.starredPresets = [rec, ...this.starredPresets].slice(0, MAX_STARRED_PRESETS);
     saveStarredPresets(this.starredPresets, this.storage);
@@ -2190,7 +1969,7 @@ export class RenderStudioPanel {
     const found = this.starredPresets.find((r) => r.id === id);
     if (!found) return false;
     this.activePresetId = null;
-    this.applyState(found.state);
+    this.applyState(found.state, !found.studioOnly);
     return true;
   }
 
@@ -2281,20 +2060,19 @@ export class RenderStudioPanel {
     status.classList.toggle('is-error', tone === 'error');
   }
 
-  private emitRenderStudio(): void {
-    this.host.applyRenderStudio(cloneRenderStudioState(this.state));
+  private emitRenderStudio(look = false): void {
+    this.host.applyRenderStudio(cloneRenderStudioState(this.state), look);
   }
 
   private emitSplatRenderMode(): void {
     this.host.applySplatRenderMode?.({ ...this.state.renderEngine });
   }
 
-  private emitCamera(reset = false, applyBookmark = false, explicitOrbit = false): void {
+  private emitCamera(applyBookmark = false, explicitOrbit = false): void {
     this.host.applyStudioCamera({
       ...this.state.camera,
       bookmark: applyBookmark ? this.state.camera.bookmark : null,
       explicitOrbit,
-      ...(reset ? { reset: true } : {}),
     });
   }
 
@@ -2310,9 +2088,10 @@ export class RenderStudioPanel {
     this.host.applyStudioTransferFunction2D?.(this.getActiveTransferFunction2D());
   }
 
-  private emitAll(applyBookmark = false): void {
-    this.emitRenderStudio();
-    this.emitCamera(false, applyBookmark);
+  private emitAll(applyBookmark = false, look = true): void {
+    this.lookApplied = look;
+    this.emitRenderStudio(look);
+    this.emitCamera(applyBookmark);
   }
 
   private buildDom(): void {
@@ -2592,312 +2371,6 @@ export class RenderStudioPanel {
     return wrap;
   }
 
-  private buildTfHistogramRange(): HTMLElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'cgs-rs-tf-hist';
-    wrap.setAttribute('data-rs-tf-hist', '');
-
-    const plot = document.createElement('div');
-    plot.className = 'cgs-rs-tf-plot';
-    plot.setAttribute('data-rs-tf-plot', '');
-
-    const canvas = document.createElement('canvas');
-    canvas.className = 'cgs-rs-tf-canvas';
-    canvas.setAttribute('data-rs-tf-canvas', '');
-    canvas.setAttribute('aria-hidden', 'true');
-    canvas.width = 260;
-    canvas.height = 72;
-    this.tfHistCanvas = canvas;
-
-    const band = document.createElement('div');
-    band.className = 'cgs-rs-tf-band';
-    band.setAttribute('data-rs-tf-band', '');
-    band.setAttribute('aria-hidden', 'true');
-    this.tfHistBandEl = band;
-
-    const makeHandle = (which: 'min' | 'max'): HTMLButtonElement => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `cgs-rs-tf-handle is-${which}`;
-      btn.setAttribute('data-rs-tf-handle', which);
-      btn.setAttribute('role', 'slider');
-      btn.tabIndex = 0;
-      btn.setAttribute(
-        'aria-label',
-        which === 'min' ? 'Transfer function minimum density' : 'Transfer function maximum density',
-      );
-      btn.setAttribute(
-        'aria-valuemin',
-        String(which === 'min' ? RenderStudioPanel.TF_DOMAIN_MIN : RenderStudioPanel.TF_CEIL_MIN),
-      );
-      btn.setAttribute(
-        'aria-valuemax',
-        String(which === 'min' ? RenderStudioPanel.TF_FLOOR_MAX : RenderStudioPanel.TF_DOMAIN_MAX),
-      );
-      btn.setAttribute(
-        'data-tooltip',
-        which === 'min'
-          ? 'Drag or press ArrowLeft/ArrowRight to adjust minimum density cutoff'
-          : 'Drag or press ArrowLeft/ArrowRight to adjust maximum density ceiling',
-      );
-      return btn;
-    };
-
-    const minHandle = makeHandle('min');
-    const maxHandle = makeHandle('max');
-    this.tfMinHandleEl = minHandle;
-    this.tfMaxHandleEl = maxHandle;
-
-    const snapVal = (v: number): number => Math.round(v * 10) / 10;
-    const clientXToDensity = (clientX: number): number => {
-      if (!Number.isFinite(clientX)) return this.state.volume.densityFloor;
-      const rect =
-        typeof plot.getBoundingClientRect === 'function'
-          ? plot.getBoundingClientRect()
-          : { left: 0, width: 260 };
-      const left = Number.isFinite(rect.left) ? rect.left : 0;
-      const width = Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 260;
-      const frac = clamp((clientX - left) / width, 0, 1);
-      return snapVal(
-        RenderStudioPanel.TF_DOMAIN_MIN +
-          frac * (RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN),
-      );
-    };
-
-    const applyRangeBound = (which: 'min' | 'max', rawVal: number): void => {
-      if (this.disposed || !Number.isFinite(rawVal)) return;
-      if (this.activePresetId !== null) {
-        this.activePresetId = null;
-        this.syncProPresetsDom();
-      }
-      if (which === 'min') {
-        const nextFloor = clamp(
-          snapVal(rawVal),
-          RenderStudioPanel.TF_DOMAIN_MIN,
-          RenderStudioPanel.TF_FLOOR_MAX,
-        );
-        this.state.volume.densityFloor = nextFloor;
-        if (this.state.volume.densityCeiling < nextFloor + RenderStudioPanel.TF_MIN_GAP) {
-          this.state.volume.densityCeiling = clamp(
-            snapVal(nextFloor + RenderStudioPanel.TF_MIN_GAP),
-            RenderStudioPanel.TF_CEIL_MIN,
-            RenderStudioPanel.TF_DOMAIN_MAX,
-          );
-        }
-      } else {
-        const nextCeil = clamp(
-          snapVal(rawVal),
-          RenderStudioPanel.TF_CEIL_MIN,
-          RenderStudioPanel.TF_DOMAIN_MAX,
-        );
-        this.state.volume.densityCeiling = nextCeil;
-        if (this.state.volume.densityFloor > nextCeil - RenderStudioPanel.TF_MIN_GAP) {
-          this.state.volume.densityFloor = clamp(
-            snapVal(nextCeil - RenderStudioPanel.TF_MIN_GAP),
-            RenderStudioPanel.TF_DOMAIN_MIN,
-            RenderStudioPanel.TF_FLOOR_MAX,
-          );
-        }
-      }
-      this.setSliderDom('vol-floor', this.state.volume.densityFloor, (x) => x.toFixed(1));
-      this.setSliderDom('vol-ceil', this.state.volume.densityCeiling, (x) => x.toFixed(1));
-      this.syncTfHistogramDom();
-      this.emitRenderStudio();
-    };
-
-    let activeDrag: 'min' | 'max' | null = null;
-    const setDragState = (which: 'min' | 'max' | null): void => {
-      activeDrag = which;
-      minHandle.classList.toggle('is-dragging', which === 'min');
-      maxHandle.classList.toggle('is-dragging', which === 'max');
-    };
-
-    const beginDrag = (which: 'min' | 'max', ev: PointerEvent, targetEl: HTMLElement): void => {
-      if (this.disposed) return;
-      if (typeof ev.button === 'number' && ev.button !== 0) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      setDragState(which);
-      try {
-        if (typeof targetEl.setPointerCapture === 'function' && typeof ev.pointerId === 'number') {
-          targetEl.setPointerCapture(ev.pointerId);
-        }
-      } catch {
-        // synthetic pointer events in tests
-      }
-      if (typeof ev.clientX === 'number') {
-        applyRangeBound(which, clientXToDensity(ev.clientX));
-      }
-    };
-
-    const moveDrag = (ev: PointerEvent): void => {
-      if (this.disposed || !activeDrag || typeof ev.clientX !== 'number') return;
-      ev.preventDefault();
-      applyRangeBound(activeDrag, clientXToDensity(ev.clientX));
-    };
-
-    const endDrag = (): void => {
-      if (!activeDrag) return;
-      setDragState(null);
-    };
-
-    minHandle.addEventListener('pointerdown', (ev) => beginDrag('min', ev as PointerEvent, minHandle));
-    maxHandle.addEventListener('pointerdown', (ev) => beginDrag('max', ev as PointerEvent, maxHandle));
-    plot.addEventListener('pointerdown', (ev) => {
-      const pe = ev as PointerEvent;
-      if (pe.target === minHandle || pe.target === maxHandle) return;
-      const val = typeof pe.clientX === 'number' ? clientXToDensity(pe.clientX) : this.state.volume.densityFloor;
-      const dMin = Math.abs(val - this.state.volume.densityFloor);
-      const dMax = Math.abs(val - this.state.volume.densityCeiling);
-      beginDrag(dMin <= dMax ? 'min' : 'max', pe, plot);
-    });
-
-    for (const el of [minHandle, maxHandle, plot]) {
-      el.addEventListener('pointermove', (ev) => moveDrag(ev as PointerEvent));
-      el.addEventListener('pointerup', () => endDrag());
-      el.addEventListener('pointercancel', () => endDrag());
-      el.addEventListener('lostpointercapture', () => endDrag());
-    }
-
-    const bindHandleKeys = (which: 'min' | 'max', handleEl: HTMLButtonElement): void => {
-      handleEl.addEventListener('keydown', (ev) => {
-        const ke = ev as KeyboardEvent;
-        const step = ke.shiftKey ? 0.5 : 0.1;
-        const cur = which === 'min' ? this.state.volume.densityFloor : this.state.volume.densityCeiling;
-        if (ke.key === 'ArrowLeft' || ke.key === 'ArrowDown') {
-          ke.preventDefault();
-          ke.stopPropagation();
-          applyRangeBound(which, cur - step);
-        } else if (ke.key === 'ArrowRight' || ke.key === 'ArrowUp') {
-          ke.preventDefault();
-          ke.stopPropagation();
-          applyRangeBound(which, cur + step);
-        } else if (ke.key === 'Home') {
-          ke.preventDefault();
-          ke.stopPropagation();
-          applyRangeBound(
-            which,
-            which === 'min'
-              ? RenderStudioPanel.TF_DOMAIN_MIN
-              : Math.max(RenderStudioPanel.TF_CEIL_MIN, this.state.volume.densityFloor + RenderStudioPanel.TF_MIN_GAP),
-          );
-        } else if (ke.key === 'End') {
-          ke.preventDefault();
-          ke.stopPropagation();
-          applyRangeBound(
-            which,
-            which === 'min'
-              ? Math.min(RenderStudioPanel.TF_FLOOR_MAX, this.state.volume.densityCeiling - RenderStudioPanel.TF_MIN_GAP)
-              : RenderStudioPanel.TF_DOMAIN_MAX,
-          );
-        }
-      });
-    };
-    bindHandleKeys('min', minHandle);
-    bindHandleKeys('max', maxHandle);
-
-    plot.append(canvas, band, minHandle, maxHandle);
-
-    const axis = document.createElement('div');
-    axis.className = 'cgs-rs-tf-axis';
-    const minOut = document.createElement('span');
-    minOut.setAttribute('data-rs-tf-min-val', '');
-    const midLab = document.createElement('span');
-    midLab.className = 'cgs-rs-tf-axis-label';
-    midLab.textContent = 'Density Range (dex)';
-    const maxOut = document.createElement('span');
-    maxOut.setAttribute('data-rs-tf-max-val', '');
-    this.tfMinReadoutEl = minOut;
-    this.tfMaxReadoutEl = maxOut;
-    axis.append(minOut, midLab, maxOut);
-
-    wrap.append(plot, axis);
-    return wrap;
-  }
-
-  private syncTfHistogramDom(): void {
-    const floor = this.state.volume.densityFloor;
-    const ceil = this.state.volume.densityCeiling;
-    const span = RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN;
-    const minPct = clamp(((floor - RenderStudioPanel.TF_DOMAIN_MIN) / span) * 100, 0, 100);
-    const maxPct = clamp(((ceil - RenderStudioPanel.TF_DOMAIN_MIN) / span) * 100, 0, 100);
-
-    if (this.tfMinHandleEl) {
-      this.tfMinHandleEl.style.left = `${minPct.toFixed(2)}%`;
-      this.tfMinHandleEl.setAttribute('aria-valuenow', floor.toFixed(1));
-      this.tfMinHandleEl.setAttribute('aria-valuetext', `${floor.toFixed(1)} dex`);
-    }
-    if (this.tfMaxHandleEl) {
-      this.tfMaxHandleEl.style.left = `${maxPct.toFixed(2)}%`;
-      this.tfMaxHandleEl.setAttribute('aria-valuenow', ceil.toFixed(1));
-      this.tfMaxHandleEl.setAttribute('aria-valuetext', `${ceil.toFixed(1)} dex`);
-    }
-    if (this.tfHistBandEl) {
-      this.tfHistBandEl.style.left = `${minPct.toFixed(2)}%`;
-      this.tfHistBandEl.style.width = `${Math.max(1, maxPct - minPct).toFixed(2)}%`;
-    }
-    if (this.tfMinReadoutEl) this.tfMinReadoutEl.textContent = floor.toFixed(1);
-    if (this.tfMaxReadoutEl) this.tfMaxReadoutEl.textContent = ceil.toFixed(1);
-    this.drawTfHistogramCanvas();
-  }
-
-  private drawTfHistogramCanvas(): void {
-    const cv = this.tfHistCanvas;
-    if (!cv || typeof cv.getContext !== 'function') return;
-    const ctx = cv.getContext('2d');
-    if (!ctx) return;
-
-    const w = cv.width || 260;
-    const h = cv.height || 72;
-    ctx.clearRect(0, 0, w, h);
-
-    const bins = this.tfHistogramBins;
-    const bw = w / Math.max(1, bins.length);
-    const span = RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN;
-    const minFrac = clamp((this.state.volume.densityFloor - RenderStudioPanel.TF_DOMAIN_MIN) / span, 0, 1);
-    const maxFrac = clamp((this.state.volume.densityCeiling - RenderStudioPanel.TF_DOMAIN_MIN) / span, 0, 1);
-
-    // Background log-density histogram bars
-    for (let i = 0; i < bins.length; i++) {
-      const frac = (i + 0.5) / bins.length;
-      const inRange = frac >= minFrac && frac <= maxFrac;
-      const barH = Math.max(2, bins[i] * (h - 10));
-      ctx.fillStyle = inRange ? 'rgba(148, 178, 224, 0.34)' : 'rgba(148, 163, 184, 0.14)';
-      ctx.fillRect(i * bw, h - barH, Math.max(1, bw - 0.6), barH);
-    }
-
-    // Active opacity / gamma transfer curve over [minFrac, maxFrac]
-    const opacity = clamp(this.state.volume.opacity, 0.05, 1.0);
-    const gamma = clamp(this.state.volume.gamma, 0.3, 3.0);
-    const x0 = minFrac * w;
-    const x1 = Math.max(x0 + 2, maxFrac * w);
-    ctx.beginPath();
-    ctx.moveTo(x0, h - 1);
-    const steps = 48;
-    for (let s = 0; s <= steps; s++) {
-      const u = s / steps;
-      const yVal = Math.pow(u, gamma) * opacity;
-      ctx.lineTo(x0 + u * (x1 - x0), h - 2 - yVal * (h - 10));
-    }
-    ctx.lineTo(x1, h - 1);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(125, 178, 240, 0.24)';
-    ctx.fill();
-
-    ctx.beginPath();
-    for (let s = 0; s <= steps; s++) {
-      const u = s / steps;
-      const yVal = Math.pow(u, gamma) * opacity;
-      const px = x0 + u * (x1 - x0);
-      const py = h - 2 - yVal * (h - 10);
-      if (s === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.strokeStyle = 'rgba(216, 232, 255, 0.92)';
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-  }
-
   private buildRenderEngineSection(): HTMLElement {
     const engineSec = document.createElement('div');
     engineSec.className = 'cgs-rs-section';
@@ -2998,23 +2471,8 @@ export class RenderStudioPanel {
 
     const transferSec = document.createElement('div');
     transferSec.className = 'cgs-rs-section';
-    transferSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Transfer & Density</span></div>';
+    transferSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Transfer Curve</span></div>';
     transferSec.append(
-      this.buildTfHistogramRange(),
-      this.createSliderRow({
-        id: 'vol-opacity',
-        label: 'Opacity',
-        tip: 'Volume transfer opacity multiplier',
-        min: 0.05,
-        max: 1.0,
-        step: 0.01,
-        format: (v) => v.toFixed(2),
-        onChange: (v) => {
-          this.state.volume.opacity = v;
-          this.syncTfHistogramDom();
-          this.emitRenderStudio();
-        },
-      }),
       this.createSliderRow({
         id: 'vol-gamma',
         label: 'Gamma',
@@ -3025,74 +2483,10 @@ export class RenderStudioPanel {
         format: (v) => v.toFixed(2),
         onChange: (v) => {
           this.state.volume.gamma = v;
-          this.syncTfHistogramDom();
-          this.emitRenderStudio();
-        },
-      }),
-      this.createSliderRow({
-        id: 'vol-floor',
-        label: 'Density Floor',
-        tip: 'Lower log10 density cutoff',
-        min: -6.0,
-        max: 0.0,
-        step: 0.1,
-        format: (v) => v.toFixed(1),
-        onChange: (v) => {
-          this.state.volume.densityFloor = v;
-          if (this.state.volume.densityCeiling <= v + 0.1) {
-            this.state.volume.densityCeiling = Math.min(3.0, +(v + 0.2).toFixed(1));
-            this.setSliderDom('vol-ceil', this.state.volume.densityCeiling, (x) => x.toFixed(1));
-          }
-          this.syncTfHistogramDom();
-          this.emitRenderStudio();
-        },
-      }),
-      this.createSliderRow({
-        id: 'vol-ceil',
-        label: 'Density Ceiling',
-        tip: 'Upper log10 density saturation',
-        min: -3.0,
-        max: 3.0,
-        step: 0.1,
-        format: (v) => v.toFixed(1),
-        onChange: (v) => {
-          this.state.volume.densityCeiling = v;
-          if (this.state.volume.densityFloor >= v - 0.1) {
-            this.state.volume.densityFloor = Math.max(-6.0, +(v - 0.2).toFixed(1));
-            this.setSliderDom('vol-floor', this.state.volume.densityFloor, (x) => x.toFixed(1));
-          }
-          this.syncTfHistogramDom();
           this.emitRenderStudio();
         },
       }),
     );
-
-    const cmapSec = document.createElement('div');
-    cmapSec.className = 'cgs-rs-section';
-    cmapSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Colormap</span></div>';
-    const cmapGrid = document.createElement('div');
-    cmapGrid.className = 'cgs-rs-cmap-grid';
-    for (const cm of STUDIO_COLORMAPS) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'cgs-rs-cmap-btn';
-      btn.setAttribute('data-rs-cmap', cm.id);
-      btn.setAttribute('data-cursor', 'pointer');
-      btn.setAttribute('data-tooltip', `Apply ${cm.label} colormap LUT`);
-      btn.setAttribute('aria-pressed', 'false');
-      btn.innerHTML = `<span>${cm.label}</span><span class="cgs-rs-cmap-swatch" style="background:${cm.gradient}"></span>`;
-      btn.addEventListener('click', () => {
-        if (this.activePresetId !== null) {
-          this.activePresetId = null;
-          this.syncProPresetsDom();
-        }
-        this.state.volume.colormap = cm.id;
-        this.syncColormapDom();
-        this.emitRenderStudio();
-      });
-      cmapGrid.appendChild(btn);
-    }
-    cmapSec.appendChild(cmapGrid);
 
     const modeSec = document.createElement('div');
     modeSec.className = 'cgs-rs-section';
@@ -3196,7 +2590,7 @@ export class RenderStudioPanel {
 
     tf2dSec.append(tf2dList, tf2dMeta);
 
-    pane.append(engineSec, transferSec, tf2dSec, cmapSec, modeSec);
+    pane.append(engineSec, transferSec, tf2dSec, modeSec);
     return pane;
   }
 
@@ -3207,15 +2601,6 @@ export class RenderStudioPanel {
     starSec.className = 'cgs-rs-section';
     starSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Stellar Field</span></div>';
     starSec.append(
-      this.createToggleRow({
-        id: 'stars-visible',
-        label: 'Stars Visible',
-        tip: 'Toggle 3D stellar light composite layer',
-        onChange: (checked) => {
-          this.state.stars.starsVisible = checked;
-          this.emitRenderStudio();
-        },
-      }),
       this.createSliderRow({
         id: 'stars-size',
         label: 'Point Size',
@@ -3242,47 +2627,12 @@ export class RenderStudioPanel {
           this.emitRenderStudio();
         },
       }),
-      this.createSliderRow({
-        id: 'stars-bright',
-        label: 'Star Exposure',
-        tip: 'Stellar surface brightness exposure',
-        min: 0.2,
-        max: 3.0,
-        step: 0.05,
-        format: (v) => `${v.toFixed(2)}x`,
-        onChange: (v) => {
-          this.state.stars.brightness = v;
-          this.emitRenderStudio();
-        },
-      }),
     );
 
     const blendSec = document.createElement('div');
     blendSec.className = 'cgs-rs-section';
-    blendSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Blend & Dust</span></div>';
+    blendSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Dust</span></div>';
     blendSec.append(
-      this.createSliderRow({
-        id: 'stars-blend',
-        label: 'Gas / Stars',
-        tip: 'Balance between gas volume (0%) and stellar light (100%)',
-        min: 0.0,
-        max: 1.0,
-        step: 0.02,
-        format: (v) => `${Math.round(v * 100)}%`,
-        onChange: (v) => {
-          this.state.stars.gasStarsBlend = v;
-          this.emitRenderStudio();
-        },
-      }),
-      this.createToggleRow({
-        id: 'dust-visible',
-        label: 'Dust Visible',
-        tip: 'Toggle radiative dust attenuation through the disk',
-        onChange: (checked) => {
-          this.state.stars.dustVisible = checked;
-          this.emitRenderStudio();
-        },
-      }),
       this.createSliderRow({
         id: 'dust-strength',
         label: 'Dust Strength',
@@ -3293,20 +2643,6 @@ export class RenderStudioPanel {
         format: (v) => `${v.toFixed(2)}x`,
         onChange: (v) => {
           this.state.stars.dustStrength = v;
-          this.emitRenderStudio();
-        },
-      }),
-      this.createSegmented<StudioDustLaw>({
-        id: 'dust-law',
-        options: [
-          { value: 'skirt', label: 'SKIRT', tip: 'SKIRT THEMIS + Henyey-Greenstein scattering' },
-          { value: 'temet', label: 'Temet', tip: 'Temet Milky Way Cardelli+89 with scattering' },
-          { value: 'calzetti', label: 'Calzetti', tip: 'Calzetti+00 starburst attenuation curve' },
-          { value: 'cardelli', label: 'MW', tip: 'Cardelli+89 Milky Way extinction law' },
-          { value: 'pei', label: 'Pei', tip: 'FIRE Studio Pei+92 extinction curve' },
-        ],
-        onChange: (val) => {
-          this.state.stars.dustLaw = val;
           this.emitRenderStudio();
         },
       }),
@@ -3321,7 +2657,7 @@ export class RenderStudioPanel {
 
     const motionSec = document.createElement('div');
     motionSec.className = 'cgs-rs-section';
-    motionSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Orbit & Optics</span></div>';
+    motionSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Orbit</span></div>';
     motionSec.append(
       this.createToggleRow({
         id: 'cam-orbit',
@@ -3329,20 +2665,7 @@ export class RenderStudioPanel {
         tip: 'Play or pause continuous 3D camera orbit',
         onChange: (checked) => {
           this.state.camera.autoOrbit = checked;
-          this.emitCamera(false, false, true);
-        },
-      }),
-      this.createSliderRow({
-        id: 'cam-speed',
-        label: 'Orbit Speed',
-        tip: 'Angular orbit speed in degrees per second (default 20, max 45)',
-        min: 0,
-        max: 45,
-        step: 1,
-        format: (v) => `${Math.round(v)} deg/s`,
-        onChange: (v) => {
-          this.state.camera.orbitSpeed = v;
-          this.emitCamera(false);
+          this.emitCamera(false, true);
         },
       }),
       this.createToggleRow({
@@ -3351,7 +2674,7 @@ export class RenderStudioPanel {
         tip: 'Reverse auto-orbit rotation direction',
         onChange: (checked) => {
           this.state.camera.orbitReverse = checked;
-          this.emitCamera(false);
+          this.emitCamera();
         },
       }),
       this.createToggleRow({
@@ -3360,31 +2683,7 @@ export class RenderStudioPanel {
         tip: 'Enable smooth elevation rocking during turntable sweep',
         onChange: (checked) => {
           this.state.camera.turntableSweep = checked;
-          this.emitCamera(false, false, true);
-        },
-      }),
-      this.createSliderRow({
-        id: 'cam-fov',
-        label: 'Field of View',
-        tip: 'Vertical camera field of view (15 to 90 deg)',
-        min: 15,
-        max: 90,
-        step: 1,
-        format: (v) => `${Math.round(v)} deg`,
-        onChange: (v) => {
-          this.state.camera.fov = v;
-          this.emitCamera(false);
-        },
-      }),
-      this.createSegmented<StudioProjection>({
-        id: 'cam-proj',
-        options: [
-          { value: 'persp', label: 'Perspective', tip: 'Perspective 3D camera projection' },
-          { value: 'ortho', label: 'Orthographic', tip: 'Orthographic distortion-free projection' },
-        ],
-        onChange: (val) => {
-          this.state.camera.projection = val;
-          this.emitCamera(false);
+          this.emitCamera(false, true);
         },
       }),
     );
@@ -3393,26 +2692,13 @@ export class RenderStudioPanel {
     bookSec.className = 'cgs-rs-section';
     const bookHead = document.createElement('div');
     bookHead.className = 'cgs-rs-sec-head';
-    bookHead.innerHTML = '<span>Camera Bookmarks</span>';
+    bookHead.innerHTML = '<span>Framing</span>';
 
-    const resetCamBtn = document.createElement('button');
-    resetCamBtn.type = 'button';
-    resetCamBtn.className = 'cgs-rs-btn-sm';
-    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 20)}<span>Reset Camera</span>`;
-    resetCamBtn.setAttribute('data-rs-cam-reset', '');
-    resetCamBtn.setAttribute('data-cursor', 'pointer');
-    resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
-    resetCamBtn.addEventListener('click', () => {
-      this.state.camera.bookmark = null;
-      this.syncCameraBookmarksDom();
-      this.emitCamera(true);
-    });
-    bookHead.appendChild(resetCamBtn);
     bookSec.appendChild(bookHead);
 
     const bookGrid = document.createElement('div');
     bookGrid.className = 'cgs-rs-chip-grid';
-    for (const bm of CAMERA_BOOKMARKS) {
+    for (const bm of CAMERA_BOOKMARKS.filter((b) => !RAIL_BOOKMARKS.has(b.id))) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cgs-rs-chip-btn';
@@ -3424,7 +2710,7 @@ export class RenderStudioPanel {
       btn.addEventListener('click', () => {
         this.state.camera.bookmark = bm.id;
         this.syncCameraBookmarksDom();
-        this.emitCamera(false, true);
+        this.emitCamera(true);
       });
       bookGrid.appendChild(btn);
     }
@@ -4273,14 +3559,6 @@ export class RenderStudioPanel {
     });
   }
 
-  private syncColormapDom(): void {
-    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-cmap]').forEach((btn) => {
-      const act = btn.getAttribute('data-rs-cmap') === this.state.volume.colormap;
-      btn.classList.toggle('active', act);
-      btn.setAttribute('aria-pressed', String(act));
-    });
-  }
-
   private syncCameraBookmarksDom(): void {
     this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-cam-bookmark]').forEach((btn) => {
       const act = btn.getAttribute('data-rs-cam-bookmark') === this.state.camera.bookmark;
@@ -4350,35 +3628,22 @@ export class RenderStudioPanel {
     this.syncRenderEngineDom();
 
     // Volume
-    this.setSliderDom('vol-opacity', volume.opacity, (v) => v.toFixed(2));
     this.setSliderDom('vol-gamma', volume.gamma, (v) => v.toFixed(2));
-    this.setSliderDom('vol-floor', volume.densityFloor, (v) => v.toFixed(1));
-    this.setSliderDom('vol-ceil', volume.densityCeiling, (v) => v.toFixed(1));
-    this.syncTfHistogramDom();
     this.syncTf2dDom();
-    this.syncColormapDom();
     this.markSegmented('vol-scale', volume.scaleMode);
     this.markSegmented('vol-quality', volume.quality);
     this.setToggleDom('vol-iso-on', volume.isoEnabled);
     this.setSliderDom('vol-iso-thresh', volume.isoThreshold, (v) => v.toFixed(2));
 
     // Stars & Dust
-    this.setToggleDom('stars-visible', stars.starsVisible);
     this.setSliderDom('stars-size', stars.pointSize, (v) => `${v.toFixed(1)}x`);
     this.setSliderDom('stars-crisp', stars.crispness, (v) => v.toFixed(2));
-    this.setSliderDom('stars-bright', stars.brightness, (v) => `${v.toFixed(2)}x`);
-    this.setSliderDom('stars-blend', stars.gasStarsBlend, (v) => `${Math.round(v * 100)}%`);
-    this.setToggleDom('dust-visible', stars.dustVisible);
     this.setSliderDom('dust-strength', stars.dustStrength, (v) => `${v.toFixed(2)}x`);
-    this.markSegmented('dust-law', stars.dustLaw);
 
     // Camera
     this.setToggleDom('cam-orbit', camera.autoOrbit);
-    this.setSliderDom('cam-speed', camera.orbitSpeed, (v) => `${Math.round(v)} deg/s`);
     this.setToggleDom('cam-reverse', camera.orbitReverse);
     this.setToggleDom('cam-turntable', camera.turntableSweep);
-    this.setSliderDom('cam-fov', camera.fov, (v) => `${Math.round(v)} deg`);
-    this.markSegmented('cam-proj', camera.projection);
     this.syncCameraBookmarksDom();
 
     // Post-FX

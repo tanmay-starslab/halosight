@@ -288,7 +288,7 @@ describe('WCAG 2.2 SC 2.5.8 target size and global prefers-reduced-motion (Issue
 });
 
 describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset pill clearance (PR #503)', () => {
-  it('keeps .cgs-cam-preset-pill at top: 374px on viewports <= 1180px so it clears #v3d-left-rail', () => {
+  it('keeps .cgs-cam-preset-pill at top: 240px on viewports <= 1180px so it clears #v3d-left-rail', () => {
     const css = uiSrc('styles/studio.css');
     const narrowBlockMatch = css.match(
       /@media\s*\(max-width:\s*1180px\)\s*\{[\s\S]*?\.viewport-root\s+\.cgs-cam-preset-pill\s*\{([^}]*)\}/,
@@ -296,8 +296,8 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
     assert.ok(narrowBlockMatch, 'expected @media (max-width: 1180px) rule for .viewport-root .cgs-cam-preset-pill');
     const decls = narrowBlockMatch[1];
     assert.ok(
-      /top:\s*374px\s*;/.test(decls),
-      `expected top: 374px in <=1180px media query, got: ${decls.trim()}`,
+      /top:\s*240px\s*;/.test(decls),
+      `expected top: 240px in <=1180px media query, got: ${decls.trim()}`,
     );
     assert.ok(!/top:\s*246px\s*;/.test(decls), 'stale top: 246px override must not be present');
   });

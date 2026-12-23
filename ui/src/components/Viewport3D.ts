@@ -548,7 +548,7 @@ function ensureCameraPresetStyles(): void {
 .cgs-cam-preset-pill {
   position: absolute;
   left: 12px;
-  top: 374px;
+  top: 240px;
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -945,8 +945,8 @@ export class Viewport3D {
   private view3dRules: View3dRulesMessage | null = null;
   /** What the iframe already shows of the Studio state (last sent, or mirrored from the drawer); emits diff against it. */
   private studioBaseline: RenderStudioState | null = null;
-  /** Studio sections the user has changed since mount (replayed to a reloaded iframe). */
-  private studioTouched = new Set<keyof RenderStudioState>();
+  /** Studio settings sent since mount, replayed to a reloaded iframe: whole sections, and single star settings on top. */
+  private studioSent: { sections: Record<string, object>; stars: Record<string, unknown> } = { sections: {}, stars: {} };
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
   /** store.layers as last sent to the iframe; the layers branch posts only what differs from it. */
@@ -1584,40 +1584,32 @@ export class Viewport3D {
     const specs: Array<{
       preset: CameraPreset;
       label: string;
-      tipTitle: string;
-      tipBody: string;
-      tipPhysics?: string;
+      tip: string;
       tipShortcut: string;
       sepBefore?: boolean;
     }> = [
       {
         preset: 'face-on',
         label: 'Face',
-        tipTitle: 'Face-On Camera',
-        tipBody: 'Align 3D view along the galaxy angular momentum axis to inspect spiral structure and azimuthal CGM.',
-        tipPhysics: 'Inclination i = 0° (along L̂)',
+        tip: 'Face-on view, along the angular momentum axis',
         tipShortcut: '1',
       },
       {
         preset: 'edge-on',
         label: 'Edge',
-        tipTitle: 'Edge-On Camera',
-        tipBody: 'View the stellar disk edge-on to inspect biconical minor-axis outflows and extraplanar gas.',
-        tipPhysics: 'Inclination i = 90° (perpendicular to L̂)',
+        tip: 'Edge-on view, across the angular momentum axis',
         tipShortcut: '2',
       },
       {
         preset: 'iso',
         label: 'Iso',
-        tipTitle: 'Isometric 3D View',
-        tipBody: 'Balanced 35°/45° three-quarter framing highlighting 3D depth and virial shell geometry.',
+        tip: 'Three-quarter view',
         tipShortcut: '3',
       },
       {
         preset: 'reset',
         label: 'Reset',
-        tipTitle: 'Reset Home View',
-        tipBody: 'Restore scale-calibrated default framing, zoom distance, and target center.',
+        tip: 'Reset the camera',
         tipShortcut: '0 / R',
         sepBefore: true,
       },
@@ -1634,9 +1626,7 @@ export class Viewport3D {
       btn.type = 'button';
       btn.className = 'cgs-cam-preset-btn';
       btn.dataset.cameraPreset = spec.preset;
-      btn.dataset.tipTitle = spec.tipTitle;
-      btn.dataset.tip = spec.tipBody;
-      if (spec.tipPhysics) btn.dataset.tipPhysics = spec.tipPhysics;
+      btn.dataset.tooltip = spec.tip;
       btn.dataset.tipShortcut = spec.tipShortcut;
       btn.dataset.tipPlacement = 'right';
       btn.textContent = spec.label;
@@ -1663,8 +1653,7 @@ export class Viewport3D {
     undoBtn.className = 'cgs-cam-preset-btn cgs-cam-history-btn';
     undoBtn.dataset.cameraHistory = 'undo';
     undoBtn.setAttribute('aria-label', 'Undo camera move');
-    undoBtn.dataset.tipTitle = 'Undo Camera';
-    undoBtn.dataset.tip = 'Step back to the previous 3D camera viewpoint.';
+    undoBtn.dataset.tooltip = 'Undo camera move';
     undoBtn.dataset.tipShortcut = 'Ctrl+Z';
     undoBtn.dataset.tipPlacement = 'right';
     undoBtn.textContent = '↩';
@@ -1679,8 +1668,7 @@ export class Viewport3D {
     redoBtn.className = 'cgs-cam-preset-btn cgs-cam-history-btn';
     redoBtn.dataset.cameraHistory = 'redo';
     redoBtn.setAttribute('aria-label', 'Redo camera move');
-    redoBtn.dataset.tipTitle = 'Redo Camera';
-    redoBtn.dataset.tip = 'Step forward to the next 3D camera viewpoint.';
+    redoBtn.dataset.tooltip = 'Redo camera move';
     redoBtn.dataset.tipShortcut = 'Ctrl+Shift+Z';
     redoBtn.dataset.tipPlacement = 'right';
     redoBtn.textContent = '↪';
@@ -1706,8 +1694,7 @@ export class Viewport3D {
     brightBtn.setAttribute('data-brightness-toggle', '');
     brightBtn.setAttribute('aria-label', 'Brightness and 3D exposure controls');
     brightBtn.setAttribute('aria-expanded', 'false');
-    brightBtn.dataset.tipTitle = 'Brightness & 3D Exposure';
-    brightBtn.dataset.tip = 'Adjust live 3D GPU exposure and overall UI brightness.';
+    brightBtn.dataset.tooltip = 'Brightness and exposure';
     brightBtn.dataset.tipPlacement = 'right';
     brightBtn.innerHTML =
       '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.2" x2="12" y2="4.6"/><line x1="12" y1="19.4" x2="12" y2="21.8"/><line x1="4.9" y1="4.9" x2="6.6" y2="6.6"/><line x1="17.4" y1="17.4" x2="19.1" y2="19.1"/><line x1="2.2" y1="12" x2="4.6" y2="12"/><line x1="19.4" y1="12" x2="21.8" y2="12"/><line x1="4.9" y1="19.1" x2="6.6" y2="17.4"/><line x1="17.4" y1="6.6" x2="19.1" y2="4.9"/></svg>';
@@ -1726,7 +1713,7 @@ export class Viewport3D {
     pop.innerHTML = `
       <div class="cgs-brightness-pop-head">
         <span>Brightness &amp; Exposure</span>
-        <button type="button" class="cgs-brightness-reset-btn" data-brightness-reset>Reset</button>
+        <button type="button" class="cgs-brightness-reset-btn" data-brightness-reset data-tooltip="Reset brightness and exposure">Reset</button>
       </div>
       <label class="cgs-brightness-row">
         <span class="cgs-brightness-row-top">
@@ -1999,9 +1986,9 @@ export class Viewport3D {
       return;
     }
     this.presetPillEl.hidden = false;
-    // Left-docked camera rail (left: 12px, top: 374px, width: 44px, height: ~135px) clears #v3d-left-rail
-    // (y=52..366px) and bottom-left .v3d-scale (bottom: 14px, height: ~30px); hide when height < 564px.
-    const hideForTinyHeight = height > 0 && height < 564;
+    // Left-docked camera rail (top: 240px, height: up to 237px) clears #v3d-left-rail (y=52..228px)
+    // and bottom-left .v3d-scale (bottom: 14px, height: ~30px); hide when height < 530px.
+    const hideForTinyHeight = height > 0 && height < 530;
     if (hideForTinyHeight && this.brightnessPopoverOpen) {
       this.setBrightnessPopoverOpen(false);
     }
@@ -2532,6 +2519,8 @@ export class Viewport3D {
       });
     }
     this.attachIframeInteractionBridge();
+    // A tier change made while the frame was loading; the frame ignores the grid it already shows.
+    if (this.localVizN) this.post({ type: 'cgs:set-local-resolution', n: this.localVizN });
     if (this.pendingRenderStudio) {
       const syncedStudio: RenderStudioState = {
         ...this.pendingRenderStudio,
@@ -2546,9 +2535,12 @@ export class Viewport3D {
         },
       };
       this.pendingRenderStudio = syncedStudio;
-      // A new iframe starts from its own drawer defaults: replay only the Studio sections the user changed.
-      const touched = Object.fromEntries(Array.from(this.studioTouched, (k) => [k, syncedStudio[k]]));
-      if (Object.keys(touched).length > 0) this.post({ type: 'cgs:renderStudio', state: touched });
+      // A new iframe starts from its own drawer defaults: replay only the Studio settings the user changed.
+      const { sections, stars } = this.studioSent;
+      if (sections.camera) sections.camera = syncedStudio.camera;
+      if (sections.overlays) sections.overlays = syncedStudio.overlays;
+      if (Object.keys(sections).length > 0) this.post({ type: 'cgs:renderStudio', state: sections });
+      if (Object.keys(stars).length > 0) this.post({ type: 'cgs:set-star-render', ...stars });
     }
     const userExposure = settingsStore.get().viewportExposure;
     if (this.pendingStudioPostFx) {
@@ -2761,7 +2753,7 @@ export class Viewport3D {
     return this.renderStudioPanel;
   }
 
-  applyRenderStudio(state: RenderStudioState): void {
+  applyRenderStudio(state: RenderStudioState, look = false): void {
     const prevStudio = this.studioBaseline;
     const st = store.get();
     const nextState: RenderStudioState = {
@@ -2811,16 +2803,44 @@ export class Viewport3D {
         sightline: nextState.overlays.showSightlines,
       });
     }
-    // Send only the sections that changed: an opacity move must not re-apply stars, guides or post-FX in the viewer.
-    const changed = prevStudio
-      ? Object.fromEntries(
-          (Object.keys(nextState) as Array<keyof RenderStudioState>)
-            .filter((k) => JSON.stringify(nextState[k]) !== JSON.stringify(prevStudio[k]))
-            .map((k) => [k, nextState[k]]),
-        )
-      : nextState;
     this.studioBaseline = nextState;
-    for (const k of Object.keys(changed)) this.studioTouched.add(k as keyof RenderStudioState);
+    // Send only what changed: a gamma move must not re-apply stars, guides or post-FX in the viewer.
+    const diff = <T extends object>(next: T, prev: T | undefined): Partial<T> =>
+      Object.fromEntries(
+        Object.entries(next).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(prev?.[k as keyof T])),
+      ) as Partial<T>;
+    const changed: Record<string, object> = { ...diff(nextState, prevStudio ?? undefined) };
+    if (look) {
+      changed.volume = nextState.volume;
+      changed.stars = nextState.stars;
+    } else if (prevStudio) {
+      // The 3D drawer owns these and does not report them all back, so an unchanged value here may be stale.
+      if (changed.volume) {
+        const { opacity, densityFloor, densityCeiling, ...own } = nextState.volume;
+        const owned = { opacity, densityFloor, densityCeiling };
+        const { opacity: o, densityFloor: f, densityCeiling: c } = prevStudio.volume;
+        changed.volume = { ...own, ...diff(owned, { opacity: o, densityFloor: f, densityCeiling: c }) };
+      }
+      if (changed.stars) {
+        delete changed.stars;
+        const { starsVisible: on, dustVisible: dust, gasStarsBlend: _mix, brightness: _mu0, ...rest } = nextState.stars;
+        const p = prevStudio.stars;
+        const patch: Record<string, unknown> = diff(
+          { on, dust, ...rest },
+          { ...p, on: p.starsVisible, dust: p.dustVisible },
+        );
+        // Sharpness also sets the asinh softening, as the viewer does for a whole look (viewer3d.js applyRenderStudio).
+        if (typeof patch.crispness === 'number') patch.Q = 8 * patch.crispness;
+        if (Object.keys(patch).length > 0) {
+          Object.assign(this.studioSent.stars, patch);
+          this.post({ type: 'cgs:set-star-render', ...patch });
+        }
+      }
+    }
+    if (changed.stars) this.studioSent.stars = {};
+    for (const [k, v] of Object.entries(changed)) {
+      this.studioSent.sections[k] = { ...this.studioSent.sections[k], ...v };
+    }
     if (Object.keys(changed).length > 0) this.post({ type: 'cgs:renderStudio', state: changed });
   }
 
@@ -2833,6 +2853,9 @@ export class Viewport3D {
       this.renderStudioPanel.applyView3dRules(msg);
       this.studioBaseline = this.renderStudioPanel.getState();
     }
+    // The drawer owns the colormap: a replay after a reload must not bring back an older one.
+    const sentVolume = this.studioSent.sections.volume as { colormap?: string } | undefined;
+    if (sentVolume && msg.view?.cmap) sentVolume.colormap = msg.view.cmap;
     publishView3dRules(msg);
   }
 
@@ -4469,7 +4492,7 @@ export class Viewport3D {
     this.pendingLocalSurvey = null;
     this.view3dRules = null;
     this.studioBaseline = null;
-    this.studioTouched.clear();
+    this.studioSent = { sections: {}, stars: {} };
     this.lastSentLayers = null;
     this.emptyStateReason = null;
     this.emptyStateEl?.remove();
