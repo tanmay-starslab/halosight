@@ -350,6 +350,8 @@ async fn hosted_map_equals_the_full_snapshot_map_bit_for_bit() {
         let want = direct_map(&bytes, field, method, view, half, 96, shift, incl);
         assert!(same_bits(&got.map.values, &want), "{field} {method} {view} differs from the full-snapshot map");
         assert_eq!(got.provenance.as_ref().unwrap()["source"], "hosted_cells");
+        // no radius in the label: ISM boxes are hosted too, and are far smaller than a galaxy cutout
+        assert_eq!((got.settings["cell_set"].as_str(), got.settings["cell_set_label"].as_str()), (Some("all"), Some("All hosted cells")));
     }
 }
 
