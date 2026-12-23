@@ -413,3 +413,36 @@ def test_repository_pipe_separators_within_baseline() -> None:
     root = Path(__file__).resolve().parents[2]
     _, violations = audit.check_no_pipe_separators(root)
     assert violations == [], violations[:5]
+
+
+@pytest.mark.parametrize("rel", audit.VIEW3D_FILES)
+def test_3d_panel_file_is_scanned_from_start_to_end(tmp_path: Path, rel: str) -> None:
+    """One violation of each kind after a top-level closing brace early, midway and late in the real file."""
+    lines = (Path(__file__).resolve().parents[2] / rel).read_text(encoding="utf-8").split("\n")
+    start = lines.index('<script type="module">') if rel.endswith(".html") else 0
+    ends = [i for i, ln in enumerate(lines) if i > start and ln in ("}", "};")]
+    assert len(ends) >= 3, ends
+    planted = [ends[-1], ends[len(ends) // 2], ends[0]]
+    for i in planted:
+        lines.insert(i + 1, 'el.innerHTML = "Star source | 6k"; el.innerHTML = `<b data-tip="x">Live 256³ GPU</b>`; el.textContent = "60 FPS";')
+    want = sorted(i + 2 + k for k, i in enumerate(sorted(planted)))
+    root = _tree(tmp_path, {rel: "\n".join(lines)})
+    _, pipes = audit.check_no_pipe_separators(root, baseline={rel: 2})
+    assert len(pipes) == 1 and "3 ' | ' separator(s)" in pipes[0] and f"{rel}:{want[-1]}:" in pipes[0], pipes
+    _, found = audit.check_view3d_tips_and_fixed_numbers(root)
+    assert sorted(int(v.split(":")[1]) for v in found) == sorted(want * 3), found
+
+
+def test_3d_page_markup_is_scanned_and_legal_text_passes(tmp_path: Path) -> None:
+    rel = "portals/unified3d/index.html"
+    good = (
+        "<style>/* a | b, 60 FPS */</style>\n<!-- 256³ | 128³ -->\n"
+        '<button data-tooltip="Two points" data-tip-placement="left">Rays</button>\n'
+        "<script>\nconst a = `${n}³`; const f = `${fps} FPS`; const css = `/* galaxy | ray */ .a{}`; // 256³ | FPS\n</script>\n"
+    )
+    root = _tree(tmp_path / "good", {rel: good})
+    assert audit.check_view3d_tips_and_fixed_numbers(root)[1] == []
+    assert audit.check_no_pipe_separators(root, baseline={})[1] == []
+    bad = _tree(tmp_path / "bad", {rel: good + "<b>256<sup>3</sup></b>\n<i data-tip-title='x'>A | B</i>\n"})
+    assert [v.split(":")[1] for v in audit.check_view3d_tips_and_fixed_numbers(bad)[1]] == ["8", "7"]
+    assert f"{rel}:8:" in audit.check_no_pipe_separators(bad, baseline={})[1][0]

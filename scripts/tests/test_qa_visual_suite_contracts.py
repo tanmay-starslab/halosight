@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 QA_SCRIPT = REPO_ROOT / "scripts" / "qa_visual_suite.py"
 
 
+@lru_cache
 def _prod_ui_and_portal_corpus() -> tuple[str, str]:
     ui_texts: list[str] = []
     for p in (REPO_ROOT / "ui" / "src").rglob("*"):
@@ -93,3 +97,16 @@ def test_qa_visual_suite_3d_drawer_steps_select_required_tabs() -> None:
     parttypes = _fn_body("_step_parttypes_dm_smbh_3d_layers")
     assert 'select_v3d_drawer_tab(frame, "overlays"' in parttypes
     assert parttypes.index('select_v3d_drawer_tab(frame, "overlays"') < parttypes.index("[data-v3d-layer='dm']")
+
+
+@pytest.mark.parametrize("script", ["qa_visual_suite.py", "tooltip_sweep.py", "e2e_hud_layout.py"])
+def test_3d_panel_selectors_of_browser_scripts_exist(script: str) -> None:
+    """Ids and data-v3d-* attributes that a browser script names must still be set somewhere in the app or portals."""
+    code = (REPO_ROOT / "scripts" / script).read_text(encoding="utf-8")
+    names = set(re.findall(r"""(?:#|getElementById\(['"])((?:v3d?|pill)-[a-z][\w-]*\w)(?![\w{-])""", code))
+    names |= set(re.findall(r"data-v3d-[\w-]*\w", code))
+    assert names, script
+    corpus = "\n".join(_prod_ui_and_portal_corpus())
+    # Both are probed as "absent": the removed bottom bar, and an optional reset button.
+    gone = {n for n in names if not re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", corpus)} - {"v3d-bottom-bar", "data-v3d-depth-reset"}
+    assert not gone, f"scripts/{script} selects 3D panel elements that no longer exist: {sorted(gone)}"

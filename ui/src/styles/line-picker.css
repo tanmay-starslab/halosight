@@ -221,10 +221,11 @@
   color: var(--text-muted);
 }
 
-/*
- * Above 16 grid panels the canvas is taller than the pane and the pane scrolls.
- * shortcut: the hover readout scrolls with the grid, pin it when on-the-fly lines (lane U2) make more than 16 panels reachable.
- */
+/* Above 16 grid panels the canvas is taller than the pane and the pane scrolls; readouts and messages stay in view. */
 .spectra-canvas-wrap.is-grid-scroll {
   overflow-y: auto;
+}
+
+.spectra-canvas-wrap.is-grid-scroll > :not(canvas) {
+  translate: 0 var(--grid-scroll-y, 0px);
 }

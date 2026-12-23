@@ -246,6 +246,8 @@ export interface IonSpectrum {
   atom?: { lam0_A: number; f: number; gamma_s: number };
   /** Sightline estimator the server reports (`kernel_integral`, `nearest_cell`, ...). */
   estimator?: string;
+  /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
+  line?: import('./lib/lineCatalog').LineProvenance;
 }
 
 export interface RayGeometry {
