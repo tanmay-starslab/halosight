@@ -72,8 +72,9 @@ route computes b from the cell temperature alone. The catalogs do not record thi
 were checked too: a sum of Gaussians that all have b ≥ 5 km/s cannot have −d²ln τ/dv² above 2/25 anywhere,
 and the spectra exceed that in at least one object of each of the 14 CGM and ICM sources tested first
 (narrowest line b ≤ 1.4 to 3.7 km/s). A second test, on 15 to 40 rays per object, found the same for all six IGM
-boxes, all DREAMS objects, all Auriga objects, AGORA-AREPO, and every CAMELS suite (narrowest line b ≤ 1.1 to 3.1 km/s
-per suite). 20 of the 28 CAMELS-GZ28 objects and one CAMELS-EAGLE object show no line narrow enough to decide.
+boxes, both DREAMS sets, every Auriga object, AGORA-AREPO, most FIRE-2 objects, and at least one object of every CAMELS suite. 20 of the 28
+CAMELS-GZ28 objects and one CAMELS-EAGLE object show no line narrow enough to decide. This rules out 5 km/s; that the
+turbulent term is zero rests on the two pipelines.
 
 ## What it changes
 
@@ -110,10 +111,14 @@ R = 18,000 on 5 km/s pixels, log N came out up to 1.4 dex low for b = 1.7 km/s w
 0.8 dex low for b = 3 km/s with log N = 14.5, depending on where the line falls on the pixels.
 
 An unresolved, saturated line has no unique answer: a narrow line with a large column and a broader one with
-a small column give the same profile. The fit then returns a warning that b is not constrained. A fitted b of
-0.5 km/s is the lower limit of the fit, not a measurement. On the CGM ray
-above, the Fe II fit returns log N = 14.1 where the gas holds 16.4. Use a weaker transition or the known
-column density in that case. Fitted b is limited to 0.5 to 250 km/s.
+a small column give the same profile. The fit returns a warning when b is not constrained. It does not catch
+every case: a comb of narrow saturated lines can look like one broad, shallow line, and the fit then returns a
+well-constrained b and a column that is far too low. On 28 real rays (TNG50, AGORA-AREPO, TIGRESS, SILCC, FIRE-2;
+R = 20,000, S/N 30, 222 fits of lines above 20 mÅ) the fitted column was more than 1 dex low in 43 fits at 0 km/s,
+and 31 of those had no warning. At 5 km/s it was 30 fits, so turbulence hides part of this but does not remove it.
+A fitted b of 0.5 km/s is the lower limit of the fit, not a measurement. On the CGM ray above, the Fe II fit returns
+log N = 14.1 where the gas holds 16.4. For low ions compare the fit with the column of the gas, which every spectrum
+carries (`log10_n_cm2`), or use a weaker transition. Fitted b is limited to 0.5 to 250 km/s.
 
 ## References
 
