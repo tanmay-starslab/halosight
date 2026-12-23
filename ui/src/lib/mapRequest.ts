@@ -52,7 +52,7 @@ export interface MapRenderBody {
   scale?: string;
   /** Forces a built-in demo snapshot (`cgm` or `icm`) even if a local HDF5 snapshot is loaded. */
   demo_scale?: string;
-  /** CLOUDY grid for ion fields (`c17-fg11` default or `c23-fg20`). */
+  /** CLOUDY grid for ion fields (`c23-fg20` default or `c17-fg11`). */
   model?: string;
   /** `gas` (default) or `star`; star fields are `mass`, `age`, `metallicity`, `luminosity`. */
   particle?: 'gas' | 'star' | 'dm';

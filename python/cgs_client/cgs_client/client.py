@@ -261,6 +261,22 @@ VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy", "eeos")
 VALID_ENGINE_MODES: tuple[str, ...] = ("auto", "preview", "upstream")
 
 
+MAX_LINES_PER_REQUEST = 64
+
+
+def _validate_line_ids(lines: Any) -> list[str]:
+    """Line ids of the ``halosight-v1`` list for a ray request (``GET /api/lines`` lists them)."""
+    if isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence):
+        raise ValueError("lines must be a sequence of line ids such as ['OVI_1037', 'HI_1025']")
+    ids = list(lines)
+    if len(ids) > MAX_LINES_PER_REQUEST:
+        raise ValueError(f"{len(ids)} lines requested; at most {MAX_LINES_PER_REQUEST} per request")
+    for line_id in ids:
+        if not isinstance(line_id, str) or not line_id.strip():
+            raise ValueError(f"Invalid line id {line_id!r}: expected a non-empty string")
+    return [line_id.strip() for line_id in ids]
+
+
 def _validate_hi_model(hi_model: Any) -> str:
     if not isinstance(hi_model, str) or hi_model not in VALID_HI_MODELS:
         raise ValueError(
@@ -1449,6 +1465,16 @@ class CgsClient:
         """Return the canonical 16-ion atomic transition catalog (`GET /api/ions`)."""
         return self._request_json("GET", "/api/ions")
 
+    def lines(self) -> dict[str, Any]:
+        """Return the cited ``halosight-v1`` line list (`GET /api/lines`).
+
+        Each line carries its atomic data, its citation and, per ionization model, whether it
+        can be synthesized (``availability[model]["available"]``) and the reason when it cannot.
+        Pass ids from this list as ``lines=[...]`` to :meth:`raycast`, :meth:`raycast_two_point`
+        or :meth:`hosted_raycast`; the response then has one ``line_spectra`` entry per id.
+        """
+        return self._request_json("GET", "/api/lines")
+
     def voigt_fit(
         self,
         payload: dict[str, Any] | None = None,
@@ -1587,6 +1613,8 @@ class CgsClient:
         run_voigt_fit: bool = False,
         model: str | None = None,
         hi_model: str | None = None,
+        lines: Sequence[str] | None = None,
+        line_list: str | None = None,
         include_samples: bool = False,
         include_absorbers: bool = False,
         spice: dict[str, Any] | None = None,
@@ -1643,6 +1671,10 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if lines is not None:
+            body["lines"] = _validate_line_ids(lines)
+        if line_list is not None:
+            body["line_list"] = line_list
         if include_absorbers:
             body["include_absorbers"] = True
         merged_spice = _merge_spice_config(spice, salsa_compat)
@@ -1674,6 +1706,8 @@ class CgsClient:
         run_voigt_fit: bool = False,
         model: str | None = None,
         hi_model: str | None = None,
+        lines: Sequence[str] | None = None,
+        line_list: str | None = None,
         include_samples: bool = False,
         include_absorbers: bool = False,
         spice: dict[str, Any] | None = None,
@@ -1723,6 +1757,10 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if lines is not None:
+            body["lines"] = _validate_line_ids(lines)
+        if line_list is not None:
+            body["line_list"] = line_list
         if include_absorbers:
             body["include_absorbers"] = True
         merged_spice = _merge_spice_config(spice, salsa_compat)
@@ -1755,6 +1793,8 @@ class CgsClient:
         synthesis: dict[str, Any] | None = None,
         model: str | None = None,
         hi_model: str | None = None,
+        lines: Sequence[str] | None = None,
+        line_list: str | None = None,
         include_samples: bool = False,
         include_flux_true: bool = True,
         include_flux_lsf: bool = True,
@@ -1872,6 +1912,10 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if lines is not None:
+            body["lines"] = _validate_line_ids(lines)
+        if line_list is not None:
+            body["line_list"] = line_list
         merged_spice = _merge_spice_config(spice, salsa_compat)
         if merged_spice is not None:
             body["spice"] = merged_spice

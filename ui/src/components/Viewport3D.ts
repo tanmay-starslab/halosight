@@ -2112,7 +2112,7 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
-  /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes when c23.01 FG20 is active. */
+  /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes with the selected grid. */
   private syncCloudyGridBadge(state: StudioState): void {
     if (this.disposed || this.destroyed) return;
     if (this.emptyStateReason !== null) {
@@ -2141,13 +2141,14 @@ export class Viewport3D {
         state.cloudyModel === 'c23-fg20'
           ? 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11 (sightlines use c23.01 / FG20).'
           : 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11.';
-    } else if (state.cloudyModel === 'c23-fg20') {
+    } else if (state.cloudyModel === 'c17-fg11') {
+      // c17.03 FG11 is no longer the default, so it is named too.
+      label = ['CLOUDY c17.03 FG11'];
+      tooltip = 'Local 3D ion volume voxelized with CLOUDY c17.03 / FG11.';
+    } else {
       gridId = 'c23-fg20';
       label = ['CLOUDY c23.01 FG20'];
       tooltip = 'Local 3D ion volume voxelized with CLOUDY c23.01 / FG20.';
-    } else {
-      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
-      return;
     }
 
     if (!this.cloudyGridBadgeEl) {

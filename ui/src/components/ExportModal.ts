@@ -34,6 +34,10 @@ export interface ExportContext {
   objectId?: string;
   galaxyLabel: string;
   suite: string;
+  /** Ion model of the spectra shown. */
+  ionModel?: string;
+  /** Selected ionization model id, sent by the exported scripts so they cast what the app casts. */
+  model?: string;
   bKpc: number;
   rVirKpc: number;
   redshift: number;
@@ -224,7 +228,7 @@ export function buildReproducibleScriptsForContext(
     | 'scale'
     | 'objectId'
     | 'galaxyLabel'
-    | 'suite'
+    | 'suite' | 'model'
     | 'bKpc'
     | 'rVirKpc'
     | 'redshift'
@@ -285,6 +289,7 @@ export function buildReproducibleScriptsForContext(
     `        redshift=${zVal},`,
     `        resolving_power=${rPower}.0,`,
     `        snr=${snr}.0,`,
+    ...(ctx.model ? [`        model=${escapePythonString(ctx.model)},`] : []),
     '    )',
     '    for spec in ray["spectra"]:',
     '        if spec["log10_n_cm2"] >= 12.5:',
@@ -305,6 +310,7 @@ export function buildReproducibleScriptsForContext(
       length_kpc: totalLen,
       redshift: zVal,
     },
+    ...(ctx.model ? { model: ctx.model } : {}),
     synthesis: {
       resolving_power: rPower,
       snr,
@@ -421,7 +427,7 @@ export function buildPaperPackageRequestPayload(
   const sessionMetadata = safeSerializeSession(ctx);
 
   const toolkitSet = new Set<string>(
-    (opts.activeToolkits ?? ['CLOUDY c17.03', ctx.suite]).filter(
+    (opts.activeToolkits ?? [ctx.ionModel ?? 'CLOUDY', ctx.suite]).filter(
       (t): t is string => typeof t === 'string' && t.trim().length > 0,
     ),
   );
@@ -3075,7 +3081,7 @@ export class ExportModal {
     g.fillText(subline, padX, 50);
 
     // Header right publication tag
-    const rightTag = 'CLOUDY c17.03 / FG11 UVB';
+    const rightTag = ctx.ionModel ?? 'CLOUDY';
     g.font = `600 10.5px ${MONO_FONT}`;
     const tagW = g.measureText(rightTag).width + 18;
     const tagX = W - padX - tagW;
@@ -3218,7 +3224,7 @@ export class ExportModal {
     g.lineTo(W - padX, footerTop);
     g.stroke();
 
-    const bannerText = `HaloSight\u2003${ctx.scale}\u2003${ctx.galaxyLabel}\u2003b = ${bStr} kpc\u2003CLOUDY c17.03`;
+    const bannerText = `HaloSight\u2003${ctx.scale}\u2003${ctx.galaxyLabel}\u2003b = ${bStr} kpc`;
     g.fillStyle = pal.ink;
     g.font = `500 11.5px ${MONO_FONT}`;
     g.textAlign = 'left';
