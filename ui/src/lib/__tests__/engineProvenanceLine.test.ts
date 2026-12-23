@@ -7,9 +7,10 @@ import {
   installProvenanceLineHook,
   isEngineProvenanceRecord,
   mountProvenanceLine,
-  ranLabel,
   recordFromLabJob,
   type EngineProvenanceRecord,
+  markQuantities,
+  quantityNote,
 } from '../engineProvenanceLine';
 import { McmcSimRealToolsBar } from '../mcmcSimRealTools';
 import { getToolkitRegistry } from '../toolkitRegistry';
@@ -78,13 +79,25 @@ describe('engine provenance line', () => {
     });
   });
 
+  it('says at each label what the package did not compute or defines differently', async () => {
+    await withDom(async ({ document }) => {
+      const root = document.createElement('div');
+      root.innerHTML = '<h3 data-quantity="mah_track">Merger history</h3><i data-quantity="ew">W</i><b data-quantity="r_vir">R</b>';
+      const text = (): string => Array.from(root.children).map((c) => c.textContent).join('; ');
+      const answer = { builtin_quantities: { mah_track: 'merger history' }, conventions: { ew: 'thermal widths' } };
+      markQuantities(root, answer);
+      markQuantities(root, answer);
+      assert.equal(text(), 'Merger history (built-in); W (thermal widths); R');
+      markQuantities(root, {});
+      assert.equal(text(), 'Merger history; W; R', 'a preview is labelled once, by the badge');
+      assert.equal(quantityNote(null, 'ew'), '');
+    });
+  });
+
   it('gives the header badge and the exports the same engine as the line', async () => {
     assert.equal(engineModeOf({ engine_provenance: up('colossus') }), 'upstream');
     assert.equal(engineModeOf({ engine_provenance: pre('colossus', null), engine_used: 'upstream_x' }), 'analytical_preview');
     assert.equal(engineModeOf({}), 'analytical_preview');
-    const builtin = { ...up('galpy-gala'), note: 'Built-in: orbit', shows_builtin: true };
-    assert.equal(engineModeOf({ engine_provenance: builtin }), 'analytical_preview', 'built-in numbers are not labelled upstream');
-    assert.equal(ranLabel(builtin), null);
     await withDom(async ({ window, document }) => {
       const w = window as unknown as Window & typeof globalThis;
       let next = { ...up('galfit'), package: 'statmorph', version: '0.7.3', note: 'Built-in: colours' } as EngineProvenanceRecord;

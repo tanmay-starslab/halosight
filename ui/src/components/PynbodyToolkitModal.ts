@@ -1,3 +1,4 @@
+import { markQuantities, quantityNote } from '../lib/engineProvenanceLine';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -1081,19 +1082,19 @@ export class PynbodyToolkitModal {
                 <div class="pynbody-tk-kpi-val" data-kpi="vmax">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">D/T<sub>kin</sub></div>
+                <div class="pynbody-tk-kpi-label" data-quantity="circularity">D/T<sub>kin</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="dt">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">B/T<sub>Abadi</sub></div>
+                <div class="pynbody-tk-kpi-label" data-quantity="circularity">B/T<sub>Abadi</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="bt">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">min Q<sub>eff</sub></div>
+                <div class="pynbody-tk-kpi-label" data-quantity="radial_profile.toomre_q_eff">min Q<sub>eff</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="qmin">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">SFR (M<sub>\u2609</sub> yr<sup>&minus;1</sup>)</div>
+                <div class="pynbody-tk-kpi-label" data-quantity="sfr_total_msun_yr">SFR (M<sub>\u2609</sub> yr<sup>&minus;1</sup>)</div>
                 <div class="pynbody-tk-kpi-val" data-kpi="sfr">--</div>
               </div>
             </section>
@@ -1124,7 +1125,7 @@ export class PynbodyToolkitModal {
                   <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" data-cursor="crosshair" aria-label="Multi-component rotation curve plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
-                  <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
+                  <div class="pynbody-tk-canvas-title" data-quantity="radial_profile.toomre_q_eff">Toomre Q Stability &amp; SFR Surface Density</div>
                   <div class="pynbody-tk-canvas-skeleton" data-slot="toomre-skeleton" hidden></div>
                   <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" data-cursor="crosshair" aria-label="Toomre Q and star formation surface density plot"></canvas>
                 </div>
@@ -1134,7 +1135,7 @@ export class PynbodyToolkitModal {
             <div id="pynbody-panel-circularity" class="pynbody-tk-panel" data-panel="circularity" role="tabpanel" aria-labelledby="pynbody-tab-circularity" tabindex="0" hidden>
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
-                  <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
+                  <div class="pynbody-tk-canvas-title" data-quantity="circularity">Stellar Circularity Distribution P(j_z / j_circ)</div>
                   <div class="pynbody-tk-canvas-skeleton" data-slot="circ-skeleton" hidden></div>
                   <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" data-cursor="crosshair" aria-label="Stellar kinematic circularity histogram"></canvas>
                 </div>
@@ -1148,12 +1149,12 @@ export class PynbodyToolkitModal {
             <div id="pynbody-panel-tangos" class="pynbody-tk-panel" data-panel="tangos" role="tabpanel" aria-labelledby="pynbody-tab-tangos" tabindex="0" hidden>
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
-                  <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
+                  <div class="pynbody-tk-canvas-title" data-quantity="tangos_track">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
                   <div class="pynbody-tk-canvas-skeleton" data-slot="tangos-mass-skeleton" hidden></div>
                   <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" data-cursor="crosshair" aria-label="Tangos progenitor mass evolution plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
-                  <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
+                  <div class="pynbody-tk-canvas-title" data-quantity="tangos_track">Morphology D/T &amp; sSFR Along Merger Tree</div>
                   <div class="pynbody-tk-canvas-skeleton" data-slot="tangos-dt-skeleton" hidden></div>
                   <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" data-cursor="crosshair" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
                 </div>
@@ -1278,6 +1279,10 @@ export class PynbodyToolkitModal {
           } else {
             this.renderEngineBadge();
           }
+        },
+        runInWindow: () => {
+          this.readControlsIntoParams();
+          return this.runModel(true);
         },
         onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
       });
@@ -1539,7 +1544,7 @@ export class PynbodyToolkitModal {
     }
   }
 
-  private async runModel(): Promise<void> {
+  private async runModel(requireUpstream = false): Promise<void> {
     const gen = ++this.requestGen;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1555,13 +1560,11 @@ export class PynbodyToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/pynbody-tangos/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.params),
+        body: JSON.stringify(requireUpstream ? { ...this.params, engine_mode: 'upstream' } : this.params),
         signal: ctrl.signal,
       });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const data = (await resp.json()) as PynbodyToolkitResponse;
+      const data = (await resp.json()) as PynbodyToolkitResponse & { error?: string };
+      if (!resp.ok) throw new Error(data.error ?? `HTTP ${resp.status}`);
       if (!this.isOpen || gen !== this.requestGen) return;
 
       this.lastResponse = data;
@@ -1613,7 +1616,7 @@ export class PynbodyToolkitModal {
       const matRows = a.rotation_matrix
         .map(
           (row, idx) =>
-            `<tr><th>R[${idx}]</th><td>${row.map((v) => formatFinite(v, 4)).join('  ')}</td></tr>`,
+            `<tr><th data-quantity="alignment.rotation_matrix">R[${idx}]</th><td>${row.map((v) => formatFinite(v, 4)).join('  ')}</td></tr>`,
         )
         .join('');
       alignSlot.innerHTML = `
@@ -1623,7 +1626,7 @@ export class PynbodyToolkitModal {
             <tr><th>j_star (kpc km/s)</th><td>${formatFinite(a.j_star_kpc_kms, 1)}</td></tr>
             <tr><th>j_gas (kpc km/s)</th><td>${formatFinite(a.j_gas_kpc_kms, 1)}</td></tr>
             <tr><th>Gas-Star Tilt (deg)</th><td>${formatFinite(a.gas_star_misalignment_deg, 1)}</td></tr>
-            <tr><th>Axis Ratios b/a, c/a</th><td>${formatFinite(a.axis_ratio_ba, 3)}, ${formatFinite(a.axis_ratio_ca, 3)}</td></tr>
+            <tr><th data-quantity="alignment.axis_ratio_ca">Axis Ratios b/a, c/a</th><td>${formatFinite(a.axis_ratio_ba, 3)}, ${formatFinite(a.axis_ratio_ca, 3)}</td></tr>
             <tr><th>Triaxiality T</th><td>${formatFinite(a.triaxiality, 3)}</td></tr>
             ${matRows}
           </tbody>
@@ -1633,9 +1636,10 @@ export class PynbodyToolkitModal {
 
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status"]');
     if (statusEl) {
-      statusEl.textContent = `${data.target_name}, ${data.sim_format_label}, R_half = ${formatFinite(data.r_half_star_kpc, 2)} kpc, t_dep = ${formatFinite(data.depletion_time_gyr, 2)} Gyr, ${formatFinite(data.elapsed_ms, 2)} ms`;
+      statusEl.textContent = `${data.target_name}, ${data.sim_format_label}, R_half = ${formatFinite(data.r_half_star_kpc, 2)} kpc, t_dep = ${formatFinite(data.depletion_time_gyr, 2)} Gyr${quantityNote(data, 'sfr_total_msun_yr')}, ${formatFinite(data.elapsed_ms, 2)} ms`;
     }
 
+    markQuantities(this.backdrop, data);
     this.renderActiveTabPlots(data);
   }
 

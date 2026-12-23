@@ -15,6 +15,8 @@ export interface RealToolsModalCase {
   group: string;
   /** Run Upstream is disabled until a file is loaded. */
   needsUpload?: boolean;
+  /** Lab route the window's own problem goes to; the bar's route below then only serves a loaded file. */
+  ownRun?: string;
   /** `/api/<family>/upstream-run` path the bar posts to. */
   runPath: string;
   create: (onNotify: (msg: string) => void) => { el?: HTMLElement; open?: () => void; close?: (o?: { silent?: boolean }) => void };
@@ -106,6 +108,13 @@ export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void>
       await uploadToBar(bar);
       assert.equal(run0.disabled, false, `${c.file}: Run Upstream after an upload`);
       assert.equal(need!.hidden, true);
+    }
+    if (c.ownRun) {
+      run0.click();
+      await tick(30);
+      assert.equal(requests.filter((r) => r.path === c.ownRun).at(-1)?.body.engine_mode, 'upstream', `${c.file}: Run Upstream runs the window's problem`);
+      assert.equal(requests.some((r) => r.path === c.runPath), false);
+      await uploadToBar(bar);
     }
     // Run Upstream posts this toolkit id
     (bar.querySelector('[data-rt-run-upstream]') as HTMLButtonElement).click();

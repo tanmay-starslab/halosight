@@ -24,7 +24,7 @@ const MODALS: readonly ModalSpec[] = [
     expectRangeSliders: false,
     skeletonLabels: ['Solving halox halo mass function and bias metrics'],
     coldGuardPattern:
-      /if \(!this\.result && !this\.getActiveUpstreamHmfRows\(\)\) \{\s*this\.renderColdSkeletons\(\);\s*\}/,
+      /if \(!this\.result\) \{\s*this\.renderColdSkeletons\(\);\s*\}/,
     errorStatePattern: /private solverError: string \| null = null;/,
   },
   {

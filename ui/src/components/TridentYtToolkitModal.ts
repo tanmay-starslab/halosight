@@ -1,3 +1,4 @@
+import { markQuantities, quantityNote } from '../lib/engineProvenanceLine';
 import { downloadTextFile } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -872,10 +873,7 @@ export class TridentYtToolkitModal {
           this.result || upstreamResult?.result
             ? {
                 filename: `trident_yt_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`,
-                data: {
-                  analytical_preview: this.result,
-                  upstream_result: upstreamResult?.result ?? this.upstreamResult?.result ?? null,
-                },
+                data: upstreamResult?.result ? { result: this.result, upload_result: upstreamResult.result } : this.result,
               }
             : null,
         getCsvExport: (_upload, upstreamResult) => {
@@ -966,6 +964,7 @@ export class TridentYtToolkitModal {
             this.renderPanel();
           }
         },
+        runInWindow: () => this.runToolkit(true),
         onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
       });
     }
@@ -1015,7 +1014,8 @@ export class TridentYtToolkitModal {
   private updateEngineBadge(): void {
     const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
     if (!badge) return;
-    if (this.realToolsBar?.getEngineMode() === 'upstream' || this.upstreamResult?.engine_mode === 'upstream') {
+    if (this.realToolsBar?.getEngineMode() === 'upstream' && !this.upstreamResult) return; // the bar wrote the label
+    if (this.upstreamResult?.engine_mode === 'upstream') {
       const eng = String(this.upstreamResult?.result?.engine ?? 'yt + Trident');
       badge.textContent = `Upstream (${eng})`;
       return;
@@ -1033,7 +1033,7 @@ export class TridentYtToolkitModal {
       : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
   }
 
-  private async runToolkit(): Promise<void> {
+  private async runToolkit(requireUpstream = false): Promise<void> {
     if (this.runAbortController) {
       this.runAbortController.abort();
     }
@@ -1049,7 +1049,7 @@ export class TridentYtToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/trident-yt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.req),
+        body: JSON.stringify(requireUpstream ? { ...this.req, engine_mode: 'upstream' } : this.req),
         signal: controller.signal,
       });
       const text = await resp.text();
@@ -1067,6 +1067,7 @@ export class TridentYtToolkitModal {
         this.errorMsg = 'Server returned an unreadable response';
       } else {
         this.result = data as TridentYtResultPayload;
+        this.upstreamResult = null;
       }
     } catch (err) {
       if (
@@ -1463,7 +1464,7 @@ export class TridentYtToolkitModal {
     const kpi3Val = upRes
       ? (upRes.mean_temperature_k != null ? `${Number(upRes.mean_temperature_k).toExponential(2)} K` : 'n/a')
       : `${r.instrument_spec.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup>`;
-    const kpi4Label = upRes ? 'Ray Cells (Upstream)' : 'SALSA Components';
+    const kpi4Label = upRes ? 'Ray Cells (Upstream)' : `SALSA Components${quantityNote(r, 'salsa_absorbers')}`;
     const kpi4Val = upRes
       ? `${Number(upRes.ray_n_cells ?? 0)}`
       : `${r.salsa_absorbers.length}`;
@@ -1510,14 +1511,14 @@ export class TridentYtToolkitModal {
       <div class="tyt-split-row">
         <div class="tyt-canvas-card">
           <div class="tyt-canvas-head">
-            <span>Light-Ray Thermodynamic Profile</span>
+            <span data-quantity="ray_samples">Light-Ray Thermodynamic Profile</span>
             <span>log<sub>10</sub>(n<sub>H</sub> / cm<sup>&#8722;3</sup>) &amp; log<sub>10</sub>(T / K)</span>
           </div>
           <canvas role="img" class="tyt-canvas" data-canvas="ray" data-cursor="crosshair" width="480" height="190" aria-label="Trident Yt ray plot"></canvas>
         </div>
         <div class="tyt-canvas-card">
           <div class="tyt-canvas-head">
-            <span>yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
+            <span data-quantity="preview_map">yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
             <span>${escapeHtml(r.preview_map.colorbar_label)}</span>
           </div>
           <canvas role="img" class="tyt-canvas" data-canvas="map" data-cursor="crosshair" width="320" height="190" aria-label="Trident Yt 2D spatial map plot"></canvas>
@@ -1531,7 +1532,7 @@ export class TridentYtToolkitModal {
               <th>Ion Transition</th>
               <th>&#955;<sub>obs</sub></th>
               <th>log<sub>10</sub>(N / cm<sup>&#8722;2</sup>)</th>
-              <th>W<sub>r</sub> (m&#8491;)</th>
+              <th data-quantity="ion_summaries">W<sub>r</sub> (m&#8491;)</th>
               <th>v<sub>cen</sub> (km s<sup>&#8722;1</sup>)</th>
               <th>&#916;v<sub>90</sub> (km s<sup>&#8722;1</sup>)</th>
               <th>Band</th>
@@ -1542,6 +1543,7 @@ export class TridentYtToolkitModal {
       </div>
     `;
 
+    if (!upRes) markQuantities(panel, r);
     requestAnimationFrame(() => this.drawCanvases());
   }
 

@@ -30,7 +30,7 @@ import {
   type SedPhotometryInputPoint,
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
-import { engineModeOf } from '../lib/engineProvenanceLine';
+import { engineModeOf, markQuantities } from '../lib/engineProvenanceLine';
 export type BagpipesTabId = 'joint' | 'sfh' | 'script' | 'lab';
 export type BagpipesPresetId =
   | 'quiescent_z1'
@@ -713,7 +713,7 @@ export class BagpipesToolkitModal {
 
               <div class="sps-table-card">
                 <div class="sps-card-head">
-                  <span class="sps-card-title">Posterior (Laplace, 16th / 50th / 84th)</span>
+                  <span class="sps-card-title" data-quantity="posterior">Posterior (Laplace, 16th / 50th / 84th)</span>
                   <span class="sps-card-meta" data-slot="posterior-meta" data-tooltip="Fisher-matrix approximation on the preview model, fit to the mock spectrum and photometry">Fisher matrix on mock data</span>
                 </div>
                 <div class="sps-table-scroll">
@@ -1134,10 +1134,10 @@ export class BagpipesToolkitModal {
         `Reduced chi2 = ${res.reduced_chi2.toFixed(2)}`,
       );
     } else {
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(this.data);
       this.renderEngineBadge();
-      this.statusEl.textContent = res.fallback_reason ?? res.error ?? 'Upstream Bagpipes unavailable; Analytical Preview active';
-      this.opts.onNotify?.('Analytical Preview active', this.statusEl.textContent);
+      this.statusEl.textContent = res.fallback_reason ?? res.error ?? 'Upstream Bagpipes fit unavailable';
+      this.opts.onNotify?.('Bagpipes fit unavailable', this.statusEl.textContent);
     }
   }
 
@@ -1156,10 +1156,7 @@ export class BagpipesToolkitModal {
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
       },
       this.params,
-      {
-        analytical_preview: this.data,
-        upstream: this.upstreamResult,
-      },
+      this.upstreamResult ? { result: this.data, fit: this.upstreamResult } : this.data,
     );
     this.opts.onNotify?.('Exported Bagpipes JSON', prov.badgeText);
   }
@@ -1308,7 +1305,9 @@ export class BagpipesToolkitModal {
       const res = (await resp.json()) as BagpipesRunResult;
       if (seq !== this.reqSeq || !this.openFlag || controller.signal.aborted) return;
       this.data = res;
+      this.upstreamResult = null; // a fit to the previous model's mock data
       this.activeEngineMode = engineModeOf(res);
+      markQuantities(this.el, res);
       this.renderEngineBadge();
       const clamped = res.clamped ?? [];
       this.statusEl.textContent = clamped.length ? `${res.summary.quenching_state}, inputs clamped` : res.summary.quenching_state;

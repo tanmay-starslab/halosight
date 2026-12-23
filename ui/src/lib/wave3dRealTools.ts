@@ -102,6 +102,8 @@ export interface Wave3dRealToolsConfig {
   onStatusChanged?: (mode: EngineProvenanceMode, label: string, envReady: boolean) => void;
   onUploadChanged?: (upload: UploadedDatasetInspection | null) => void;
   onUpstreamResult?: (res: UpstreamRunResponse) => void;
+  /** Run the window's own problem with the package required. Used instead of the bar's route unless a file is loaded. */
+  runInWindow?: () => Promise<void>;
   onNotify?: (msg: string, detail?: string) => void;
 }
 
@@ -808,6 +810,14 @@ export class Wave3dRealToolsBar {
 
   private async handleRunUpstream(): Promise<void> {
     if (this.disposed) return;
+    if (this.cfg.runInWindow && !this.upload) {
+      this.lastUpstream = null;
+      this.runUpstreamBtn.disabled = true;
+      await this.cfg.runInWindow().finally(() => {
+        this.runUpstreamBtn.disabled = false;
+      });
+      return;
+    }
     this.upstreamAbortController?.abort();
     const controller = new AbortController();
     this.upstreamAbortController = controller;

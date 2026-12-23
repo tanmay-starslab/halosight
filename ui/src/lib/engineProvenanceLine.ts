@@ -18,8 +18,6 @@ export interface EngineProvenanceRecord {
   readonly install_group: string | null;
   /** What the named package did not compute, when it did not compute everything. */
   readonly note?: string | null;
-  /** The package ran, but the window and its exports show the built-in model. */
-  readonly shows_builtin?: boolean;
 }
 
 export const PROVENANCE_LINE_CLASS = 'hs-prov-line';
@@ -232,7 +230,7 @@ function keepLine(host: HTMLElement, rec: EngineProvenanceRecord): void {
 /** Engine of the numbers a `/run` answer puts on screen, for a lab's header badge and exports. */
 export function engineModeOf(answer: unknown): 'upstream' | 'analytical_preview' {
   const rec = isRecord(answer) ? answer.engine_provenance : null;
-  return isRecord(rec) && rec.kind === 'upstream' && rec.shows_builtin !== true ? 'upstream' : 'analytical_preview';
+  return isRecord(rec) && rec.kind === 'upstream' ? 'upstream' : 'analytical_preview';
 }
 
 const RUN_EVENT = 'hs:engine-run';
@@ -249,7 +247,32 @@ export function onEngineRun(toolkit: string, fn: (rec: EngineProvenanceRecord) =
 
 /** "Upstream (sep 1.4.1)" when the package made the numbers on screen, null otherwise. */
 export function ranLabel(rec: EngineProvenanceRecord): string | null {
-  return rec.kind === 'upstream' && rec.shows_builtin !== true ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
+  return rec.kind === 'upstream' ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
+}
+
+/**
+ * " (built-in)" for an answer field the package did not compute, " (<definition>)" where the package defines it
+ * differently, else "". `show_package_values` in api_helpers.rs fills both lists; a preview has neither.
+ */
+export function quantityNote(answer: unknown, field: string): string {
+  if (!isRecord(answer)) return '';
+  const { builtin_quantities: builtin, conventions } = answer;
+  if (isRecord(builtin) && Object.hasOwn(builtin, field)) return ' (built-in)';
+  const definition = isRecord(conventions) && Object.hasOwn(conventions, field) ? conventions[field] : null;
+  return typeof definition === 'string' ? ` (${sanitizeInline(definition)})` : '';
+}
+
+/** Put that note behind every label that names its answer field in `data-quantity`. */
+export function markQuantities(root: ParentNode | null | undefined, answer: unknown): void {
+  root?.querySelectorAll<HTMLElement>('[data-quantity]').forEach((label) => {
+    label.querySelector('.hs-quantity-note')?.remove();
+    const text = quantityNote(answer, label.dataset.quantity ?? '');
+    if (!text) return;
+    const note = label.ownerDocument.createElement('span');
+    note.className = 'hs-quantity-note';
+    note.textContent = text;
+    label.appendChild(note);
+  });
 }
 
 /** Show the line in `host` (replacing an earlier one). Preview with a missing env gets an install button. */

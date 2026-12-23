@@ -2074,7 +2074,7 @@ export class VoigtfitToolkitModal {
       res.summary.iterations === 0 && !res.summary.converged
         ? 'No fit (0 iter)'
         : res.summary.converged
-          ? `${res.summary.iterations} iter`
+          ? `${res.summary.iterations} ${engineModeOf(res) === 'upstream' ? 'evaluations' : 'iter'}`
           : res.summary.termination === 'stalled'
             ? `Stalled (${res.summary.iterations})`
             : `Max (${res.summary.iterations})`,
