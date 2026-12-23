@@ -9,6 +9,7 @@ import {
   decodeTngsBinary,
   deriveHostedProvenance,
   fetchVolumeCube,
+  hostedLibraryIonModel,
   initDesktopBackend,
   maybeGunzipArrayBuffer,
   toServerAssetUrl,
@@ -439,6 +440,24 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
       'https://huggingface.co/datasets/tanmay-starslab/test/resolve/main/',
     );
     assert.equal(customProv, 'SALSA Voronoi (HF SSD)');
+  });
+
+  it('labels each library with the ion model its own catalog records', () => {
+    const catalog = (scale: string) =>
+      JSON.parse(readFileSync(resolve(process.cwd(), `../portals/${scale}/data/catalog.json`), 'utf8'));
+    // TNG50 488530 is a Trident library: it must not be called CLOUDY c17.03 / FG11.
+    assert.equal(hostedLibraryIonModel(catalog('cgm')), 'Trident HM2012');
+    assert.match(hostedLibraryIonModel(catalog('icm')), /^CLOUDY FG11/);
+    assert.match(hostedLibraryIonModel(catalog('igm')), /^CLOUDY c17\.03 FG11/);
+    // The other CGM catalogs carry `spectra_source` (FIRE-2 m09 and TNG50 613192 as published).
+    const published = (source: object, generation: object) =>
+      hostedLibraryIonModel({ spectra_source: source, generation, entries: [] } as never);
+    assert.equal(published({ source: 'trident', ion_model: 'Trident HM2012' }, { trident: '1.4.2' }), 'Trident HM2012');
+    assert.equal(
+      published({ source: 'sbi_cgm', ion_model: 'CLOUDY FG11 + Rahmati13 (THOR)' }, { ion_table: 'CLOUDY c17.03 FG11' }),
+      'CLOUDY FG11 + Rahmati13 (THOR)',
+    );
+    assert.equal(hostedLibraryIonModel({ entries: [] }), 'ion model not recorded');
   });
 
   it('decodePackfileVolumeBytes preserves NaN for non-finite f32/f64 voxels and avoids fabricating [0,1] bounds when empty', () => {

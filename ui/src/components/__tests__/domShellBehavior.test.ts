@@ -698,7 +698,7 @@ describe('Shell DOM behavior (happy-dom)', () => {
         assert.equal(store.get().searchQuery, '');
         await new Promise((r) => setTimeout(r, 110));
         assert.equal(store.get().searchQuery, 'FIRE-2');
-        assert.match(countEl.textContent ?? '', /\/ 507/);
+        assert.match(countEl.textContent ?? '', /\/ 519/);
         assert.equal(
           rail.el.querySelector<HTMLButtonElement>('[data-action="toggle-active-fav"]'),
           activeFavBefore,
@@ -720,7 +720,7 @@ describe('Shell DOM behavior (happy-dom)', () => {
 
         // Empty search results + Reset button
         store.patch({ searchQuery: 'zzznonexistentobject999' });
-        assert.match(countEl.textContent ?? '', /^0 \/ 507$/);
+        assert.match(countEl.textContent ?? '', /^0 \/ 519$/);
         rail.el.querySelector<HTMLButtonElement>('[data-action="reset-filters"]')!.click();
         assert.equal(store.get().searchQuery, '');
 
@@ -761,7 +761,7 @@ describe('Shell DOM behavior (happy-dom)', () => {
         (document.activeElement as HTMLElement).dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
         );
-        // The list is windowed: the last of 507 rows is created on demand, so check it by position, not by the stale snapshot.
+        // The list is windowed: the last of 519 rows is created on demand, so check it by position, not by the stale snapshot.
         const lastRow = listbox.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!;
         assert.equal(lastRow.getAttribute('aria-posinset'), lastRow.getAttribute('aria-setsize'));
         assert.equal(store.get().activeObject.id, lastRow.dataset.objectId);

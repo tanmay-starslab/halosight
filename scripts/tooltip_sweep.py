@@ -73,7 +73,7 @@ PORTAL_PAGES = [
     "/docs/",
 ]
 WORKSPACES = ["cgm", "fits", "spectra", "studio"]
-SETTINGS_SECTIONS = ["appearance", "rendering", "spectra", "data_hpc", "scientific_backends", "ai_providers", "shortcuts"]
+SETTINGS_SECTIONS = ["general", "appearance", "rendering", "spectra", "data_hpc", "terminal", "scientific_backends", "ai_providers", "shortcuts"]
 # Off-host requests are aborted by default: the 3D frame then shows its controls without a live
 # WebGL scene, which keeps each hover fast. --live-3d only blocks the multi-GB Hugging Face volumes.
 OFFHOST = r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"
@@ -403,7 +403,7 @@ def build_states(ctx, base, auth_token: Optional[str] = None):
     states += [(f"settings:{sec}", "/", ['[data-rail-util="open-settings"]', f"#cgs-settings-tab-{sec}"]) for sec in SETTINGS_SECTIONS]
     states.append(("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"]))
     states.append(("ask", "/", ['[data-action="toggle-ask"]']))
-    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("render", "field", "overlays", "camera")]
+    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("field", "render", "overlays", "camera", "rays")]
     states += [("render-studio", "/", ["[data-rs-toggle]"]), ("split-view", "/", ['[data-action="toggle-split-view"]']),
                ("explorer-mode", "/", ['[data-ui-mode-btn="explorer"]'])]
     states.append(("popout:workspace", "/", ['[data-action="popout-workspace"]']))

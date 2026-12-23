@@ -1,6 +1,6 @@
 # HaloSight — User Guide (v0.9.4)
 
-**HaloSight** unifies 3D volumetric exploration, exact 16-ion FP64 Voigt absorption-line spectroscopy, CLOUDY c17.03 ionization and emission diagnostics, and local simulation analysis across **4 cosmic scales** spanning 11 orders of magnitude — from **1760 AU** molecular-cloud cells to **303 Mpc** cosmological volumes.
+**HaloSight** unifies 3D volumetric exploration, exact 16-ion FP64 Voigt absorption-line spectroscopy, CLOUDY ionization and emission diagnostics, and local simulation analysis across **4 cosmic scales** spanning 11 orders of magnitude — from **1760 AU** molecular-cloud cells to **303 Mpc** cosmological volumes.
 
 ---
 
@@ -15,7 +15,7 @@ HaloSight organizes analysis across four synchronized top-level workspace tabs (
 
 Shared chrome and controls across workspaces:
 
-- **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **905 real simulated objects** (`ISM (10)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
+- **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **945 real simulated objects** (`ISM (38)`, `CGM (519)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
 - **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **120 astrophysics tools** (including **46/46 Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane &amp; Focus Layouts (`Alt+1` / `Alt+2` / `Alt+3`):** Inside `3D View`, switch between Split (`Alt+1`) and 3D Focus (`Alt+2`), or press `Alt+3` to switch to the full-window **Spectra** workspace tab. Drag the vertical divider (`22%–72%`, persisted across sessions; double-click the divider, press `0`/`Home`/`Enter` while focused, or press `Alt+0` to reset to `42/58`).
@@ -24,12 +24,12 @@ Shared chrome and controls across workspaces:
 
 ---
 
-## 2. 905-Object Multi-Scale Catalog
+## 2. 945-Object Multi-Scale Catalog
 
 | Scale | Objects | Physical Range | Included Simulation Suites |
 | :--- | ---: | :--- | :--- |
-| **ISM** | 10 | 0.009 pc – 40 kpc | The Well supernova_explosion_64 (2) and turbulence_gravity_cooling (3), Wibking & Krumholz 2023 MHD and hydro (2), CosmicGrain II (1), Dhandha, Faes & Smith 2024 (2); real CC-BY-4.0 gas bundles |
-| **CGM** | 507 | 12 pc – 400 kpc | TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), AGORA-AREPO (1) |
+| **ISM** | 38 | 0.009 pc – 40 kpc | The Well supernova_explosion_64 (2) and turbulence_gravity_cooling (3), Wibking & Krumholz 2023 MHD and hydro (2), CosmicGrain II (1), Dhandha, Faes & Smith 2024 (2), TIGRESS R8 (6), STARFORGE (7), SILCC (8), FIRE-2 disc and centre patches (7); real gas bundles, each with its own licence or data terms (`USEOFDATA.md` Section 7) |
+| **CGM** | 519 | 12 pc – 400 kpc | TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), DREAMS CDM SB5 (7), DREAMS WDM SB4 (5), AGORA-AREPO (1). The DREAMS galaxies have library spectra and one 256³ gas cube; no real-cell sightlines or maps |
 | **ICM** | 382 | 15 kpc – 4 Mpc | TNG-Cluster (352), TNG300-1 (20), SIMBA-100 (10) |
 | **IGM** | 6 | 25 kpc – 303 Mpc | TNG300-1, TNG100-1, TNG50-1, Illustris-1, SIMBA-100, CAMELS-TNG |
 
@@ -64,8 +64,8 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 
 ## 5. Quantitative Analysis, 3-Way Brushing &amp; Ask Assistant
 
-- **Radial + Phase (`T–n_H`):** Radial $N_{\mathrm{ion}}(b)$ profiles with running median + `16th–84th` percentile envelopes paired with the sightline $T$–$n_{\mathrm{H}}$ phase diagram overlaid with exact embedded CLOUDY c17.03 $f_{\mathrm{ion}}$ contours. Hovering any gas parcel illuminates that parcel along the 3D sightline; clicking any radial dot jumps 3D + Spectra to that sightline.
-- **Covering Fraction &amp; Ion-Ion (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{th}})$ with 68% ($1\sigma$) Wilson score confidence intervals paired with multi-ion `Ion X` vs. `Ion Y` scatter plots overlaid with exact CLOUDY c17.03 CIE/PIE ion-ratio bands.
+- **Radial + Phase (`T–n_H`):** Radial $N_{\mathrm{ion}}(b)$ profiles with running median + `16th–84th` percentile envelopes paired with the sightline $T$–$n_{\mathrm{H}}$ phase diagram overlaid with exact embedded CLOUDY $f_{\mathrm{ion}}$ contours. Hovering any gas parcel illuminates that parcel along the 3D sightline; clicking any radial dot jumps 3D + Spectra to that sightline.
+- **Covering Fraction &amp; Ion-Ion (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{th}})$ with 68% ($1\sigma$) Wilson score confidence intervals paired with multi-ion `Ion X` vs. `Ion Y` scatter plots overlaid with exact CLOUDY CIE/PIE ion-ratio bands.
 - **1D LOS Physical Profile (`LOS`):** Stacked $\log_{10} n_{\mathrm{H}}(s)$, $\log_{10} T(s)$, $\log_{10}(Z/Z_\odot)(s)$, and $v_{\mathrm{LOS}}(s)$ profiles centered at closest approach ($s = 0\,\mathrm{kpc}$) with synchronized dual-canvas hover crosshairs.
 - **Multi-Galaxy Comparison:** Click **Pin as Reference** in Analysis, then select a second galaxy to overlay Reference radial profiles and absorption spectra simultaneously.
 - **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in **Dark Observatory** or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.

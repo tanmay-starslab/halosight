@@ -2363,6 +2363,7 @@ export interface HostedCatalog {
     short?: string;
     path?: string;
     text?: string;
+    ion_model?: string;
   };
   entries: HostedSightlineEntry[];
 }
@@ -2395,6 +2396,8 @@ export interface HostedSightlineMeta {
   entryIds: string[];
   entries?: HostedSightlineEntry[];
   provenanceLabel: string;
+  /** Ion model of a pre-computed library ray ({@link hostedLibraryIonModel}); unset for cast rays. */
+  ionModel?: string;
   cacheStatus: string;
   componentsByIonId: Record<string, HostedComponentDetail[]>;
 }
@@ -2513,8 +2516,8 @@ function ensureSlash(u: string): string {
 }
 
 /**
- * Resolve the true hosted catalog/spectra base URL for any of the 905 objects across
- * ISM (10), CGM (507), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
+ * Resolve the true hosted catalog/spectra base URL for any of the 945 objects across
+ * ISM (38), CGM (519), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
  */
 export function resolveHostedBaseUrl(object: CosmicObject): string | null {
   if (object.hdf5Path || object.id.startsWith('native-')) return null;
@@ -3728,6 +3731,19 @@ export function buildHostedIonSpectra(
   return { spectra, componentsByIonId, totalComponents };
 }
 
+/**
+ * Ion model a hosted sightline library was made with, as its catalog records it. The TNG50 488530
+ * catalog has no `spectra_source` and names only its Trident version: that library used Trident's
+ * HM2012 table (the rule of `TRIDENT_SRC` in portals/cgm/js/app.js).
+ */
+export function hostedLibraryIonModel(catalog: HostedCatalog): string {
+  const { ion_table: ionTable, trident } = catalog.generation ?? {};
+  for (const v of [catalog.spectra_source?.ion_model, ionTable]) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return trident ? 'Trident HM2012' : 'ion model not recorded';
+}
+
 export function deriveHostedProvenance(catalog: HostedCatalog, baseUrl: string): string {
   const sourceKind = baseUrl.startsWith('/portals/') ? 'Bundled Portal' : 'HF SSD';
   const pickStr = (val: unknown, keys: readonly string[]): string | null => {
@@ -3836,6 +3852,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
       entryIds: catRes.catalog.entries.map((e) => e.id),
       entries: catRes.catalog.entries,
       provenanceLabel: provenance,
+      ionModel: hostedLibraryIonModel(catRes.catalog),
       cacheStatus: binRes.cacheStatus,
       componentsByIonId: built.componentsByIonId,
     },
@@ -3930,7 +3947,7 @@ export async function castLocalSimulationSurvey(
 
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
- * through `cgs-server`'s local SSD cache for all 905 hosted objects, or cast a live sightline
+ * through `cgs-server`'s local SSD cache for all 945 hosted objects, or cast a live sightline
  * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/spectrum` for
  * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
  */

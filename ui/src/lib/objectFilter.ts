@@ -131,6 +131,8 @@ export function shortSuiteLabel(suite: string): string {
   if (s.startsWith('CosmicGrainII')) return 'CosmicGrain II';
   if (s.startsWith('Dhandha2024-AREPO-')) return `Dhandha ${s.slice(-3)}`;
   if (s.startsWith('CAMELS')) return 'CAMELS';
+  // DREAMS-CDM_SB5 reads as 'DREAMS CDM SB5' in the suites menu.
+  if (s.startsWith('DREAMS-')) return s.replace(/[-_]/g, ' ');
   return s.length > 18 ? `${s.slice(0, 17)}…` : s;
 }
 

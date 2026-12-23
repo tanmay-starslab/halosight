@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import io
+import json
 import sys
 from pathlib import Path
 
@@ -96,3 +97,25 @@ def test_ism_fixture_pack_matches_the_real_bundle_shape():
     # the other scales keep WebP parts and star cubes
     cgm = fx.Pack("CGM", "342447", fx.load_template("CGM"))
     assert not cgm.gas_only and cgm.manifest["stars"]["levels"] and "webp" in cgm.manifest["gas"]["fields"]["nH"]["cubes"]["L0"]
+
+
+def test_dreams_and_second_repo_ism_objects_have_offline_fixtures(router):
+    """A DREAMS galaxy (one gas level, no stars, no velocity) and an ISM object outside ism-the-well-web-0 open without network."""
+    assert ("CGM", "cgm-dreams_cdm_sb5_box_0001", "dreams_cdm_sb5_box_0001") in smoke.OBJECTS
+    assert ("ISM", "ism-tigress_r8_4pc_s0280_midplane", "tigress_r8_4pc_s0280_midplane") in smoke.OBJECTS
+    base = "https://huggingface.co/datasets/tanmay-starslab/"
+    url = base + "dreams-cdm-sb5-optb-0/resolve/main/dreams_cdm_sb5_box_0001/viz/manifest_v2.json"
+    assert smoke.Router.scale_of(url) == "CGM"
+    status, body, _ = router.resolve(url)
+    man = json.loads(body)
+    assert status == 200 and man["galaxy"]["subhalo_id"] == "dreams_cdm_sb5_box_0001"
+    assert man["gas"]["levels"] == ["L0"] and man["stars"]["levels"] == [] and man["stars"]["cubes"] == {} and "vectors" not in man["gas"]
+    assert set(fx.DREAMS_FIELDS) <= set(man["gas"]["fields"]) and not {"vx", "vy", "vz"} & set(man["gas"]["fields"])
+    pack = router.pack("CGM", "dreams_cdm_sb5_box_0001")
+    assert pack.gas_only and not pack.never_served and all(p.endswith(".u8.gz") for p in pack.files)
+    cube = man["gas"]["fields"]["OVI"]["cubes"]["L0"]
+    assert "webp" not in cube and router.resolve(base + "dreams-cdm-sb5-optb-0/resolve/main/dreams_cdm_sb5_box_0001/viz/" + cube["gz"]["path"])[0] == 200
+    url = base + "ism-tigress-web-0/resolve/main/tigress_r8_4pc_s0280_midplane/viz/manifest_v2.json"
+    assert smoke.Router.scale_of(url) == "ISM"
+    man = json.loads(router.resolve(url)[1])
+    assert man["galaxy"]["subhalo_id"] == "tigress_r8_4pc_s0280_midplane" and man["stars"]["levels"] == []

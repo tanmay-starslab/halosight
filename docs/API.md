@@ -42,7 +42,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | `/api/spectrum` | `GET` / `POST` | Synthesize or query 16-ion absorption spectra and `los_profile` for the active local snapshot. |
 | `/api/spectrum/export` | `POST` | Observer-ready 1D absorption spectrum exporter (`format: "fits" \| "ascii"`). Returns a 2880-byte-padded standard FITS file (`application/fits`, `BITPIX=-32`, `NAXIS=2`, rows `[WAVE_OBS_A, FLUX, ERROR, TAU]` + full WCS/astrophysical header cards) or VPFIT/`linetools`-ready TSV/ASCII `.dat` (`text/plain`). |
 | `/api/roi/histogram` | `POST` | Pure-Rust 3D ROI gas-cell histograms (`log_nh`, `log_t`, `log_z`), quantiles (`p16`/`p50`/`p84`/IQR), and iterative `3σ` sigma-clipped statistics (`cgs-core::roi`). |
-| `/api/ray/bundle` | `POST` | `rayon`-parallel `n×n` (`3×3`, `5×5`, `8×8`) ROI sightline bundle across all 16 ions returning median + IQR flux/optical depth $\tau(v)$, covering fraction $f_c$, and per-ray $\log_{10} N$. |
+| `/api/ray/bundle` | `POST` | `rayon`-parallel `n×n` (`3×3`, `5×5`, `8×8`) ROI sightline bundle across all 16 ions returning median + IQR flux/optical depth $\tau(v)$, covering fraction $f_c$, and per-ray $\log_{10} N$. Takes `model` (`c23-fg20` default, `c17-fg11`) and returns it. |
 
 ### Lines beyond the 16 ions
 
@@ -87,9 +87,9 @@ Rules:
 | `/api/simulation/cast-survey` | `POST` | `rayon`-parallel stratified quasi-random sightline survey generator (`{ n_rays?: 8..=256, b_min_kpc?, b_max_kpc?, seed?, model?: "c17-fg11" \| "c23-fg20" }`) casting exact SALSA Voronoi bisector rays in the loaded local snapshot's disk frame `(xhat, yhat, Lhat)` and returning `{ entries, n_rays, elapsed_ms, b_min_kpc, b_max_kpc, model }` with 16-ion `logN`, exact `[p0, p1]` endpoints, and peak `(n_H, T)` directly compatible with Analysis View, Smart Sightline Finder (`⌘J`), Halo Ensemble export, and 3D viewport selection. |
 | `/api/snapshot/open` | `POST` | Load a built-in synthetic benchmark preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local snapshot path, accepting the same optional `center_kpc`, `radius_kpc`, `max_cells` subvolume crop parameters and returning `streaming_stats`. |
 | `/api/volume` | `GET` / `POST` | Return active volume cube metadata or raw binary payload. |
-| `/api/volume/voxelize` | `POST` | On-demand $N^3$ (`128^3` / `256^3`) binary `f32`/`u8` cube for base fields, TEMET thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), all 16 ion densities (`HI`..`FeXVII`), or 12 CLOUDY `SB_<line_id>` fields. Ion fields take `model` (`c23-fg20` default, `c23-fg20`); every voxel response from `/api/volume*` carries `x-cgs-ionization-model` and `x-cgs-hi-source`. `deposition`: `fast` (default), `exact_cubic` or `exact_wendland` (mass-conservative, see [SPH_DEPOSITION.md](SPH_DEPOSITION.md)); cubes report it in `x-cgs-deposition`. |
+| `/api/volume/voxelize` | `POST` | On-demand $N^3$ (`128^3` / `256^3`) binary `f32`/`u8` cube for base fields, TEMET thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), all 16 ion densities (`HI`..`FeXVII`), or 12 CLOUDY `SB_<line_id>` fields. Ion fields take `model` (`c23-fg20` default, `c17-fg11`); every voxel response from `/api/volume*` carries `x-cgs-ionization-model` and `x-cgs-hi-source`. `deposition`: `fast` (default), `exact_cubic` or `exact_wendland` (mass-conservative, see [SPH_DEPOSITION.md](SPH_DEPOSITION.md)); cubes report it in `x-cgs-deposition`. |
 | `/api/volume/multilevel` | `GET` / `POST` | Multi-level nested volume generator (`L0–L4`). Accepts `model` like `/api/volume/voxelize`. |
-| `/api/maps/render`, `/api/maps/panel-grid` | `POST` | temet-style field maps. Ion fields take `model` (`c23-fg20` default, `c23-fg20`); each map returns `model`, `model_label` and `hi_source`. `/api/maps/render`, `/api/maps/fits`, `/api/maps/panel-grid`, `/api/projections/map` and `/api/projections/fits` all take `deposition` (`fast`, `exact_cubic`, `exact_wendland`, subject to the exact evaluation budget); exact FITS exports record `DEPOSIT` in the primary header. |
+| `/api/maps/render`, `/api/maps/panel-grid` | `POST` | temet-style field maps. Ion fields take `model` (`c23-fg20` default, `c17-fg11`); each map returns `model`, `model_label` and `hi_source`. `/api/maps/render`, `/api/maps/fits`, `/api/maps/panel-grid`, `/api/projections/map` and `/api/projections/fits` all take `deposition` (`fast`, `exact_cubic`, `exact_wendland`, subject to the exact evaluation budget); exact FITS exports record `DEPOSIT` in the primary header. |
 | `/api/local-viz/manifest_v2.json` | `GET` | Live `tng50-viz/2` manifest exposing local snapshots to `/portals/unified3d/`. |
 | `/api/local-viz/gas/{level}/{file}` | `GET` | Gzipped `L0–L4` gas scalar cubes (`n^3` `u8`, x-fastest). |
 | `/api/local-viz/stars/{level}/{file}` | `GET` | Gzipped `S0–S4` RGBA8 star+dust cubes (`R=q_i, G=q_r, B=q_g, A=q_dust`). |
@@ -185,14 +185,14 @@ Rules:
 
 ---
 
-## 4. Hosted 905-Object Catalog & SSD Cache Proxy
+## 4. Hosted 945-Object Catalog & SSD Cache Proxy
 
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
 | `/api/catalogs` | `GET` | 4-scale Atlas registry (`ISM`, `CGM`, `ICM`, `IGM`) and synthetic preset metadata. |
 | `/api/hf-cache?url=...` | `GET` | Path-traversal-safe write-through local SSD cache proxy (`X-CGS-Cache: HIT`, `< 1 ms` repeat hits) restricted to `https://huggingface.co/datasets/tanmay-starslab/`. |
 | `/api/hf/{*path}` | `GET` | Disk-cached Hugging Face streaming proxy for `ism/`, `cgm/`, `icm/`, and `igm/` assets. |
-| `/api/hosted/catalog` | `GET` | Cached hosted sightline catalog (`catalog.json`) resolver for the hosted objects that have a precomputed sightline library (CGM, ICM, IGM; the 10 ISM objects have none and use `/api/hosted/raycast`). |
+| `/api/hosted/catalog` | `GET` | Cached hosted sightline catalog (`catalog.json`) resolver for the hosted objects that have a precomputed sightline library (CGM, ICM, IGM; the 38 ISM objects have none and use `/api/hosted/raycast`). |
 | `/api/hosted/spectrum` | `GET` | Real hosted `TNGS` v1/v2 sightline binary (`s/<sid>.bin`) decoder and Voigt component limit annotator (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`). |
 | `/api/hosted/raycast` | `POST` | Live Rust `cgs-core` (`cast_ray` + CLOUDY + SPICE) sightline synthesis on real Hugging Face Option B (`CGS1`) gas bundles cached via `DiskCache` (with optional `CGS_ORACLE_RAYCAST_URL` upstream proxy and structured `hosted_option_b_unavailable` fallback reason when no Option B bundle is published yet). Takes the same optional `lines` and `line_list` as `/api/ray/cast` and returns the same `line_spectra`. |
 | `/portals/{*path}` | `GET` | Serves synced web-portal assets and `/portals/unified3d/index.html`. |

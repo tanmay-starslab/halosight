@@ -135,7 +135,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'ISM',
     name: 'Interstellar Medium',
     rangeLabel: '0.009 pc – 40 kpc',
-    statsLabel: '10 volumes',
+    statsLabel: '38 volumes',
     pluralNoun: 'volumes',
     singularNoun: 'volume',
     unit: 'pc',
@@ -147,7 +147,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'CGM',
     name: 'Circumgalactic Medium',
     rangeLabel: '12 pc – 400 kpc',
-    statsLabel: '507 galaxies, 15 suites',
+    statsLabel: '519 galaxies, 17 suites',
     pluralNoun: 'galaxies',
     singularNoun: 'galaxy',
     unit: 'kpc',
@@ -533,10 +533,10 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
 
 /**
  * Compact inline seed covering the default benchmark galaxy/cluster, one default object
- * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 905-object
+ * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 945-object
  * catalog (`catalog_901.json`, ~422 KB) is dynamically code-split and hydrated on demand
  * via `ensureFullCatalogLoaded()` so initial boot avoids both the payload and synchronous
- * normalization of all 905 entries.
+ * normalization of all 945 entries.
  */
 const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   {
@@ -702,7 +702,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   },
 ];
 
-export const CATALOG_TOTAL_COUNT = 905;
+export const CATALOG_TOTAL_COUNT = 945;
 
 /** Default ISM object: a real simulation bundle whose viz manifest is bundled with the app. */
 export const ISM_DEFAULT_ID = 'ism-supernova_explosion_64_t29';

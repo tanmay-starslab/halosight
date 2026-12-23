@@ -26,6 +26,7 @@ STAR_LEVELS = ("S0", "S1")
 GAS_FIELDS = ("nH", "T", "Z", "HI", "OVI")
 UNKNOWN_FIELDS = ("rho", "OVIII", "Pth")  # not in the viewer's field lists: must be skipped, not fatal
 STAR_ALPHA0_RGB = (200, 120, 60)  # colour kept under alpha = 0 in the star cubes
+DREAMS_FIELDS = ("nH", "T", "Z", "HI", "CIV", "OVI")  # the fields of the hosted DREAMS cubes
 
 
 def _sha(b: bytes) -> str:
@@ -142,3 +143,13 @@ class Pack:
 
 def load_template(scale: str) -> dict:
     return json.loads((REPO / "portals" / scale.lower() / "data" / "viz" / "manifest_v2.json").read_text())
+
+
+def dreams_template(cgm_template: dict) -> dict:
+    """The shape of a hosted DREAMS pack in the CGM tab: one gas level, six fields, gzip-only cubes, no star cubes, no velocity."""
+    m = copy.deepcopy(cgm_template)
+    m["stars"]["levels"], m["stars"]["cubes"] = [], {}
+    m["gas"]["levels"] = ["L0"]
+    m["gas"].pop("vectors", None)
+    m["gas"]["fields"] = {k: m["gas"]["fields"][k] for k in DREAMS_FIELDS}
+    return m

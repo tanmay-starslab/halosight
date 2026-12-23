@@ -2086,6 +2086,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.RoiBundlePanel({
         getActiveObject: () => store.get().activeObject,
+        getCloudyModel: () => store.get().cloudyModel,
         getEngineMode: () => store.get().engineMode,
         onClose: () => {
           roiModeActive = false;

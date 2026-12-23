@@ -9107,6 +9107,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _restore_clipmap_render_mode() -> dict[str, Any]:
                         fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         select_v3d_drawer_tab(fr, "render", timeout_ms=15000)
+                        fr.evaluate("() => { const d = document.getElementById('v3d-advanced'); if (d) d.open = true; }")
                         clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
                         if clip_btn.count() > 0 and clip_btn.is_visible():
                             clip_btn.click(timeout=15000)
@@ -9188,6 +9189,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 "iframe_middle_dots": iframe_dots,
                             }
 
+                        frame.evaluate("() => { const d = document.getElementById('v3d-advanced'); if (d) d.open = true; }")
                         for mode_val in ("clipmap", "voronoi", "slice"):
                             btn_loc = frame.locator(f"[data-v3d-render-mode='{mode_val}']").first
                             btn_loc.wait_for(state="visible", timeout=10000)

@@ -287,7 +287,9 @@ class TestRegistry(unittest.TestCase):
         SREG["standalone_datasets"] = [r for r in SREG["datasets"] if "bundles" in r]
         SREG["datasets"] = [r for r in SREG["datasets"] if "bundles" not in r]
         reg = copy.deepcopy(SREG)
-        self.assertEqual(len(reg["standalone_datasets"]), 7)
+        # 7 records of ism-the-well-web-0, then TIGRESS, STARFORGE, SILCC and FIRE-2 (2026-12-22), each in its own repo
+        self.assertEqual(len(reg["standalone_datasets"]), 11)
+        self.assertEqual([r["id"] for r in reg["standalone_datasets"][7:]], ["ism-tigress-r8", "ism-starforge", "ism-silcc", "ism-fire2"])
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
         self.assertEqual(len(st["bundles"]), 2)

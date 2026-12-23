@@ -2548,9 +2548,9 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
             'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via SALSA Voronoi stepping or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
         },
         {
-          label: '2. CLOUDY c17.03 Ionization Balance',
+          label: '2. CLOUDY Ionization Balance',
           detail:
-            'Each gas cell is mapped to ion number densities n_ion = nH * (Z/Z_sun) * A_elem * f_ion(nH, T, z) using CLOUDY c17.03 tables combining collisional ionization and UV background photoionization (FG11 / HM12).',
+            'Each gas cell is mapped to ion number densities n_ion = nH * (Z/Z_sun) * A_elem * f_ion(nH, T, z) using CLOUDY equilibrium tables (c23.01 / FG20 by default) combining collisional ionization and UV background photoionization.',
         },
         {
           label: '3. Velocity-Space Voigt Optical Depth',
@@ -2600,7 +2600,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Collisional (CIE) vs Photoionization (PIE) Equilibrium',
       paragraphs: [
-        'In HaloSight, ion fractions are evaluated from CLOUDY c17.03 equilibrium grids where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
+        'In HaloSight, ion fractions are evaluated from CLOUDY equilibrium grids (c23.01 / FG20 by default) where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
         contextHint,
       ],
       points: [
@@ -2612,7 +2612,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: 'PIE (Photoionization Equilibrium)',
           detail:
-            'High-energy UV/X-ray photons from the extragalactic UVB (HM12 or FG11) or local stars/AGN ionize cool T ~ 10^4 to 10^4.5 K gas. Controlled by the ionization parameter U = n_gamma / nH: lower density shifts gas to higher ions (C IV, and at nH < 10^-4.5 cm^-3 even O VI) without heating.',
+            'High-energy UV/X-ray photons from the extragalactic UVB or local stars/AGN ionize cool T ~ 10^4 to 10^4.5 K gas. Controlled by the ionization parameter U = n_gamma / nH: lower density shifts gas to higher ions (C IV, and at nH < 10^-4.5 cm^-3 even O VI) without heating.',
         },
         {
           label: 'Breaking the Degeneracy Observationally',
@@ -2985,7 +2985,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
   }
 
   // 11. Cosmic scales (ISM, CGM, ICM, IGM)
-  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|905|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
+  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|945|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
     const scaleTarget = /\b(ism|interstellar|tigress|starforge)\b/i.test(ql)
       ? 'ISM'
       : /\b(icm|intracluster|tng-?cluster|cluster)\b/i.test(ql)
@@ -3007,20 +3007,20 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
       : [];
 
     return {
-      heading: 'Four Cosmic Gas Scales (905 Objects Across 12+ Simulation Suites)',
+      heading: 'Four Cosmic Gas Scales (945 Objects Across 16 Simulation Projects)',
       paragraphs: [
         `HaloSight unifies four astrophysical portals spanning 11 orders of magnitude in physical length (1760 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {
-          label: 'ISM (0.009 pc to 40 kpc, 10 real simulation volumes)',
+          label: 'ISM (0.009 pc to 40 kpc, 38 real simulation volumes)',
           detail:
-            'Real CC-BY-4.0 simulation outputs: The Well supernova and self-gravitating turbulence boxes (Hirashima et al. 2023), Wibking & Krumholz (2023) Milky Way solar-circle patches, a CosmicGrain II Milky Way analogue, and Dhandha, Faes & Smith (2024) molecular clouds.',
+            'Real simulation outputs: The Well supernova and self-gravitating turbulence boxes (Hirashima et al. 2023), Wibking & Krumholz (2023) Milky Way solar-circle patches, a CosmicGrain II Milky Way analogue, Dhandha, Faes & Smith (2024) molecular clouds, TIGRESS R8 solar-neighbourhood boxes, STARFORGE star-forming clouds, SILCC stratified discs and FIRE-2 disc patches. Each object shows its own licence.',
         },
         {
-          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 15 suites)',
+          label: 'CGM (12 pc to 400 kpc, 519 galaxies, 17 suites)',
           detail:
-            'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, and AGORA multiphase halos.',
+            'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, AGORA multiphase halos, and DREAMS CDM and WDM Milky Way-mass zoom-ins (library spectra and one 256³ gas cube).',
         },
         {
           label: 'ICM (15 kpc to 4 Mpc, 382 clusters)',
@@ -3054,7 +3054,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     heading: `HaloSight Assistant (${scale} Context)`,
     paragraphs: [
       `Currently viewing ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) at ${bStr} on the ${ctx.activeTab} tab. ${topSummary}`,
-      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
+      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
     ],
     actions: [
       {
