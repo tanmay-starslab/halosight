@@ -468,7 +468,7 @@ def write_outputs(report: dict, out: Path) -> None:
     s, p = report["summary"], report["provenance"]
     md = [
         "# Ions and lines: HaloSight against yt/Trident on the same cells", "",
-        f"Written by `scripts/validate_ions_lines.py`, engine built at commit `{p['commit'][:9]}`. "
+        f"Written by `scripts/validate_ions_lines.py` at commit `{p['commit'][:9]}`. "
         f"{s['lines']} lines of {s['elements']} elements on {s['rays']} rays through "
         f"`{p['snapshot']}`. Trident {p['trident']}, yt {p['yt']}, table `{p['trident_table']}`.",
         "",

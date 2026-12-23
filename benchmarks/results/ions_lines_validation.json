@@ -1,7 +1,7 @@
 {
  "provenance": {
   "script": "scripts/validate_ions_lines.py",
-  "commit": "298c0142bbc9c0a1ec9b009612afbfbe8a62d739",
+  "commit": "f4a6a24d40fda5fda78637e9af42ae9ec7907d51",
   "snapshot": "cutout_slim_R400_sub488530.hdf5",
   "snapshot_sha256": "52e11e9b1577e447ed48e862f200fbdda67b04b3a4f7446691b458da692b8b3d",
   "trident_table": "hm2012_ss_hr.h5",

@@ -1,6 +1,6 @@
 # Ions and lines: HaloSight against yt/Trident on the same cells
 
-Written by `scripts/validate_ions_lines.py`, engine built at commit `298c0142b`. 20 lines of 9 elements on 3 rays through `cutout_slim_R400_sub488530.hdf5`. Trident 1.4.2, yt 4.4.1, table `hm2012_ss_hr.h5`.
+Written by `scripts/validate_ions_lines.py` at commit `f4a6a24d4`. 20 lines of 9 elements on 3 rays through `cutout_slim_R400_sub488530.hdf5`. Trident 1.4.2, yt 4.4.1, table `hm2012_ss_hr.h5`.
 
 Arm A is Trident's own model (HM2012 table, its abundances and atomic data): a physical difference, reported. Arm B is Trident's synthesis fed HaloSight's densities and atomic data: asserted to 2% in equivalent width above 1 mA. Closure is this script's own sum of HaloSight's per-cell density against the server's column. H I follows the snapshot's neutral fraction in HaloSight and the table in Trident, so its arm A rows compare two H I sources (open markers in the figure; the table-to-table H I columns are listed below).
 
