@@ -58,12 +58,12 @@ def test_cells_partly_in_view_keep_their_outside_weight(vhm) -> None:
 
 
 def test_brute_force_verdict_allows_the_documented_coarse_error_only(vhm) -> None:
-    mask = np.ones((256, 256), bool)
     small, wide = _cells(vhm, [(0.0, 0.0)], [40.0]), _cells(vhm, [(0.0, 0.0)], [200.0])
     for cells, coarse in ((small, False), (wide, True)):
         ref, allowed = vhm.brute_fast(cells, "face", 128.0, 256, ["nH", "T"], allowance=True)
         assert (allowed["nH"].max() > 0) == coarse
         lin, peak = 10.0 ** ref["nH"], 10.0 ** np.nanmax(ref["nH"])
+        mask = lin > 0.3 * peak  # fainter pixels of a lone cell exceed COARSE_P99_MAX
         some = np.zeros_like(mask)
         some[::4] = True
         # nH: a fraction of the peak; T is a ratio of two such sums, so it may be off by twice that
@@ -75,6 +75,15 @@ def test_brute_force_verdict_allows_the_documented_coarse_error_only(vhm) -> Non
             ("T", some * math.log10(1.007), coarse),
         ):
             assert vhm.brute_verdict(ref[f] + off, ref[f], allowed[f], mask)[0] == ok, (coarse, f)
+
+
+def test_brute_force_verdict_has_a_ceiling_however_large_the_allowance(vhm) -> None:
+    ref, mask = np.full((64, 64), 20.0), np.ones((64, 64), bool)
+    some = np.zeros_like(ref)
+    some[::4] = 1.0
+    allowed = np.full_like(ref, 0.1)  # many wide cells on every pixel
+    for off, ok in ((0.004, True), (0.02, False)):
+        assert vhm.brute_verdict(ref + some * off, ref, allowed, mask)[0] == ok, off
 
 
 def test_mass_bounds_count_every_cell_that_reaches_the_view(vhm) -> None:
@@ -90,10 +99,14 @@ def test_same_grid_is_strict_without_coarse_cells_and_bounded_with_them(vhm) -> 
     wide = np.full((2500, 2500), 20.0)
     tight = np.full((500, 500), 20.0)
     assert vhm.same_grid(_map(wide, 0), _map(tight, 0))["ok"]
-    off = tight + math.log10(1.003)  # 0.3 percent, under the documented 0.41 percent
+    some = np.zeros_like(tight)
+    some[::4] = 1.0
+    off = tight + some * math.log10(1.003)  # 0.3 percent, under the documented 0.41 percent
     assert not vhm.same_grid(_map(wide, 0), _map(off, 0))["ok"]
     assert vhm.same_grid(_map(wide, 5), _map(off, 0))["ok"]
-    assert not vhm.same_grid(_map(wide, 5), _map(tight + math.log10(1.005), 0))["ok"]
+    assert not vhm.same_grid(_map(wide, 5), _map(tight + some * math.log10(1.005), 0))["ok"]
+    # the same offset everywhere is a bias, not upsampling error
+    assert not vhm.same_grid(_map(wide, 5), _map(tight + math.log10(1.003), 0))["ok"]
     hole = tight.copy()
     hole[3, 3] = np.nan
     assert not vhm.same_grid(_map(wide, 5), _map(hole, 5))["ok"]

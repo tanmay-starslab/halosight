@@ -12,14 +12,17 @@ Run of 2026-12-22 on 12 hosted bundles from 9 simulation suites, 34 KiB to 350 M
   difference of 1.1e-2 dex, in pixels under 3 percent of the peak column. `deposition=exact_cubic` does not have this error.
 - **What a pixel is judged by.** A cell wider than 48 pixels is upsampled from a coarse grid, which the deposition
   document puts at 0.41 percent of that cell's peak. The harness adds this up for the wide cells on each pixel. The
-  median must stay under 1e-3 dex without it, the 99th percentile with it. No pixel compared exceeds it.
+  median must stay under 1e-3 dex without it, the 99th percentile with it. No pixel compared exceeds it. The sum is a
+  worst case and can reach 0.1 dex, so the 99th percentile must also stay under 5e-3 dex without it (worst: 4.4e-3).
 - **Mass.** A view that holds every cell has the summed cell mass to 8.6e-8.
 - **Zoom.** The same pixels in a 100 kpc and a 20 kpc view agree to 4.8e-7 dex with `exact_cubic`. Fast maps differ
   by up to 1.3e-3 dex, because the coarse grids follow the frame. Fast column maps are held to 0.41 percent of the
-  peak. For Fast temperature and metallicity no document gives a bound, so those rows are informational.
+  peak, with a median difference under 1e-3 dex. For Fast temperature and metallicity no document gives a bound, so
+  those rows are informational.
 - **Edge of the cutout.** A view partly outside the bundle shows what the cells inside it paint, and
   `outside_bundle` is true. In 3 of the 12 bundles wide cells cover the whole view, so no pixel is empty there. Gas
-  beyond the cutout is not in the bundle, so those pixels are lower limits.
+  beyond the cutout is not in the bundle, so those pixels are lower limits. The largest 99th percentile difference
+  from the reference is 4.4e-3 dex, on `illustris1_sub402801`.
 
 A server with the old 24 pixel cut put back fails 95 of 261 checks on `camels_simba_mw63` and 103 of 261 on
 `tng300_sub1379575`.
