@@ -6,11 +6,14 @@ Every number comes from a running cgs-server and from an independent numpy sum o
 
   hosted   25 rays per hosted FIRE-2 / STARFORGE bundle: columns against the numpy kernel integral,
            the Shepard-normalised estimator, equivalent widths with both estimators
+  volume   hosted FIRE-2 and SIMBA galaxies, whose support radius follows from the cell volume
   yt       rays through public yt sample snapshots against yt's SPH ray, particle by particle
   map      a small map pixel against the ray through its centre
   mesh     moving-mesh and grid snapshots: this server against a server built before the change
   radius   (4 pi / 3) H^3 rho / m in raw GIZMO snapshots, the relation behind `from_volume`
 
+Equivalent widths cover -600 to 600 km/s. H I through a disc patch absorbs all of that window, so its width there
+is a lower limit; use the galaxies of `volume` for H I.
 The turbulent broadening is sent explicitly (5 km/s), so a change of its default does not move the widths.
 """
 
@@ -128,6 +131,16 @@ def column(reply, name):
     return float(sp["log10_n_cm2"])
 
 
+def ew_change(rows):
+    out = {}
+    for k in IONS:
+        old, new = (np.array([r[f][k] for r in rows]) for f in ("ew_ma_nearest", "ew_ma_kernel"))
+        use = old > 1.0
+        out[f"ew_{k}"] = {"rays_above_1mA": int(use.sum()), "median_before_ma": float(np.median(old)), "median_after_ma": float(np.median(new)),
+                          **({"after_over_before": stats(new[use] / old[use])} if use.any() else {})}
+    return out
+
+
 def hosted(a):
     out = {}
     for folder in a.bundles:
@@ -164,13 +177,39 @@ def hosted(a):
                "shepard_over_numpy": stats(col("N_H_shepard") / col("N_H_numpy")),
                "sum_nearest_over_sum_numpy": float(col("N_H_nearest").sum() / col("N_H_numpy").sum()),
                "sum_shepard_over_sum_numpy": float(col("N_H_shepard").sum() / col("N_H_numpy").sum())}
-        for k in IONS:
-            o_, n_ = (np.array([r[f][k] for r in rows]) for f in ("ew_ma_nearest", "ew_ma_kernel"))
-            use = o_ > 1.0
-            rec[f"ew_{k}"] = {"rays_above_1mA": int(use.sum()), "median_before_ma": float(np.median(o_)), "median_after_ma": float(np.median(n_)),
-                              **({"after_over_before": stats(n_[use] / o_[use])} if use.any() else {})}
+        rec |= ew_change(rows)
         out[folder.name] = rec
         print(folder.name, {k: rec[k]["median"] for k in ("kernel_over_numpy", "nearest_over_numpy", "shepard_over_numpy")}, flush=True)
+    return out
+
+
+def volume(a):
+    """Hosted bundles that store a volume-equivalent size: H and V rebuilt here from the registry record."""
+    repo = Path(__file__).resolve().parents[1]
+    records = {(d["scale"], d["suite"]): d.get("gas_kernel") for d in json.loads((repo / "data/dataset_registry.json").read_text())["datasets"]}
+    catalog = {o["id"]: o for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text())}
+    head = struct.Struct("<4sIQddddddII")
+    out = {}
+    for oid in a.paths:
+        o_ = catalog[oid]
+        raw = urllib.request.urlopen(o_["baseUrl"].rstrip("/") + "/gas.cgs1", timeout=600).read()
+        n = head.unpack_from(raw)[2]
+        c = np.frombuffer(raw, "<f4", 12 * n, head.size).reshape(12, n).astype(float)
+        rec = records[(o_["scale"], o_["suite"])]
+        h = 0.5 * c[9] * rec["neighbour_number"] ** (1 / 3)
+        mass_h = c[6] * M_P * 4 / 3 * np.pi * (0.5 * c[9] * KPC) ** 3
+        pos, rows = c[:3].T, []
+        r50 = float(np.median(np.linalg.norm(pos, axis=1)))
+        reach = float(np.abs(pos).max())
+        for y, z in np.random.default_rng(4).uniform(-r50, r50, (25, 2)):
+            o, d = np.array([-reach, y, z]), np.array([1.0, 0.0, 0.0])
+            body = {"object_id": oid, "scale": o_["scale"], "base_url": o_["baseUrl"], "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 2 * reach}, "synthesis": SYNTHESIS}
+            new, old = (post(f"{a.server}/api/hosted/raycast", body | e) for e in ({}, {"estimator": "nearest_cell"}))
+            rows.append({"y_kpc": y, "z_kpc": z, "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"], "N_H_numpy": kernel_column(pos, h, mass_h, o, d, 2 * reach),
+                         "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS}})
+        k, near, ref = (np.array([r[f] for r in rows]) for f in ("N_H_kernel", "N_H_nearest", "N_H_numpy"))
+        out[oid] = {"particles": n, "record": new["estimator"]["gas_kernel"], "kernel_over_numpy": stats(k / ref), "nearest_over_numpy": stats(near / ref), "rays": rows} | ew_change(rows)
+        print(oid, out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], flush=True)
     return out
 
 
@@ -322,8 +361,8 @@ def radius(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["hosted", "yt", "map", "mesh", "radius"])
-    p.add_argument("paths", nargs="+", help="bundle folders (hosted) or snapshot files")
+    p.add_argument("what", choices=["hosted", "volume", "yt", "map", "mesh", "radius"])
+    p.add_argument("paths", nargs="+", help="bundle folders (hosted), catalogue ids (volume) or snapshot files")
     p.add_argument("--server", default="http://127.0.0.1:8811")
     p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh)")
     p.add_argument("--yt-ray", action="store_true", help="also build yt's own ray object (slow on large files)")
@@ -331,7 +370,7 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     a.bundles = a.snapshots = a.paths
-    run = {"hosted": hosted, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
+    run = {"hosted": hosted, "volume": volume, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
     Path(a.out).write_text(json.dumps(run(a), indent=1) + "\n")
 
 
