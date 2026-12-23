@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { lineCastKey, mapRustSpectraPayload } from '../../api/coreClient';
+import { buildHostedIonSpectra, lineCastKey, mapRustSpectraPayload } from '../../api/coreClient';
 import { buildReproducibleScriptsForContext } from '../../components/ExportModal';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
 import { store } from '../../state/store';
@@ -50,5 +50,17 @@ describe('turbulent broadening', () => {
     const base = { scale: 'CGM', galaxyLabel: 'g', suite: 's', bKpc: 50, rVirKpc: 200, redshift: 0, activeTab: 'spectra' };
     assert.match(buildReproducibleScriptsForContext({ ...base, bTurbKms: 5 }, 'http://x').python, /b_turb_kms=5,/);
     assert.match(buildReproducibleScriptsForContext(base, 'http://x').cli, /"b_turb_kms":0/);
+  });
+
+  it('a library line narrower than a drawn pixel keeps its equivalent width, and says it is thermal', () => {
+    // b = 1.5 km/s at line centre 3 km/s, stored on 1 km/s pixels and drawn on 10 km/s pixels.
+    const [n, u0, du] = [3001, -1500, 1];
+    const flux = Float64Array.from({ length: n }, (_, i) => Math.exp(-2 * Math.exp(-(((u0 + i * du - 3) / 1.5) ** 2))));
+    const want = flux.reduce((sum, f) => sum + (1 - f) * du, 0);
+    const controls = { ...store.get().spectraControls, velWindow: 1500, bTurbKms: 5 };
+    const decoded = { version: 2, vSys: 0, skipped: [], lines: { MgII: { n, u0, du, rest: 2796.35, flux } } };
+    const { spectra } = buildHostedIonSpectra({ id: 't', b_kpc: 50 }, decoded, { ions: {}, atomic: {} } as never, controls);
+    assert.ok(Math.abs(spectra[0].ewMilliA / ((want / 299792.458) * 2796.35 * 1000) - 1) < 1e-6);
+    assert.equal(spectra[0].bTurbKms, 0);
   });
 });

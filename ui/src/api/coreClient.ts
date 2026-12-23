@@ -3685,14 +3685,18 @@ export function buildHostedIonSpectra(
     const noisy = new Float32Array(nPix);
     const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, R);
     const rng = mulberry32(hashSeed(`${entry.id}|${ionKey}|${R}|${controls.snr}`));
+    // Over the library's own grid: many of its lines are narrower than the pixels drawn here.
     let ewKmS = 0;
+    for (let i = 0; i < line.flux.length; i++) {
+      if (Math.abs(line.u0 + i * line.du + vSys) <= vWin) {
+        ewKmS += (1 - Math.max(0, Math.min(1, line.flux[i]))) * line.du;
+      }
+    }
     for (let i = 0; i < nPix; i++) {
       const u1 = Math.max(1e-7, rng());
       const u2 = rng();
       const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
       noisy[i] = Math.max(-0.15, Math.min(1.35, lsfFlux[i] + g * sigmaNoise));
-      const fClamped = Math.max(0, Math.min(1, intrinsic[i]));
-      ewKmS += (1 - fClamped) * dv;
     }
 
     const ewMilliA = Math.max(0, (ewKmS / C_KMS) * wavelengthA * 1000);
