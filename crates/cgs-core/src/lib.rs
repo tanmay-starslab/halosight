@@ -7,6 +7,8 @@
 //!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), 16-ion point evaluation
 //!   (`evaluate_all_ion_fractions`), and CIE/PIE ion-ratio diagnostics
 //!   (`compute_cloudy_ion_ratio`).
+//! - [`line_catalog`]: The cited `halosight-v1` absorption line list (Morton 2003, Verner et al.
+//!   1996, NIST ASD per line), covering every line of Trident's and temet's lists.
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
@@ -88,6 +90,7 @@ pub mod jwst_nebular;
 pub mod kinematics;
 pub mod lensing;
 pub mod lenstronomy_toolkit;
+pub mod line_catalog;
 pub mod linetools_toolkit;
 pub mod lss_bao;
 pub mod lya_mcrt;
@@ -602,6 +605,7 @@ pub use lenstronomy_toolkit::{
     LenstronomyExternalBridgeStatus, LenstronomyPreset, LenstronomySummary,
     LenstronomyToolkitRequest, LenstronomyToolkitResponse, LENSTRONOMY_BIBTEX,
 };
+pub use line_catalog::{find_line, line_catalog, GammaKind, LineSource, LineSpec, LINE_LIST_ID};
 pub use lensing::{
     build_analytical_sis_sigma, comoving_distance_mpc, compute_lensing_cosmology,
     compute_lensing_from_sigma, compute_lensing_maps, export_lensing_fits, format_delta_sigma_csv,

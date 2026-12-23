@@ -33,7 +33,7 @@ export type GovernorRendererPreference = 'auto' | 'webgpu' | 'webgl2' | 'cpu';
 export interface DeviceCapabilityProbe {
   /** Whether `navigator.gpu` and `requestAdapter` exist. */
   hasWebGpu?: boolean;
-  /** Result of adapter availability probe (`false` triggers WebGL2 fallback). */
+  /** Whether a hardware adapter was found (`false` triggers WebGL2 fallback; a software adapter counts as none). */
   webGpuAdapterAvailable?: boolean;
   /** Runtime WebGPU device-lost signal (`true` forces WebGL2 fallback). */
   webGpuDeviceLost?: boolean;
@@ -462,7 +462,8 @@ export async function probeWebGpuAdapter(
     const nav = navigator as Navigator & {
       gpu?: {
         requestAdapter?: (opts?: { powerPreference?: string }) => Promise<{
-          info?: { description?: string; device?: string; vendor?: string };
+          info?: { description?: string; device?: string; vendor?: string; isFallbackAdapter?: boolean };
+          isFallbackAdapter?: boolean;
           requestAdapterInfo?: () => Promise<{ description?: string; device?: string; vendor?: string }>;
         } | null>;
       };
@@ -478,7 +479,7 @@ export async function probeWebGpuAdapter(
       };
     }
     // Legacy Chrome exposed requestAdapterInfo(); it is gone from the TS 7 DOM types.
-    const legacy = adapter as { requestAdapterInfo?: () => Promise<GPUAdapterInfo> };
+    const legacy = adapter as { requestAdapterInfo?: () => Promise<GPUAdapterInfo>; isFallbackAdapter?: boolean };
     const info =
       typeof legacy.requestAdapterInfo === 'function'
         ? await legacy.requestAdapterInfo().catch(() => null)
@@ -491,7 +492,8 @@ export async function probeWebGpuAdapter(
       '';
     return {
       hasWebGpu: true,
-      webGpuAdapterAvailable: true,
+      // The overlay refuses a software adapter (portals/cgm/js/webgpu_engine.js), so it counts as none here too.
+      webGpuAdapterAvailable: !(adapter.info?.isFallbackAdapter || legacy.isFallbackAdapter),
       rendererString,
     };
   } catch {
