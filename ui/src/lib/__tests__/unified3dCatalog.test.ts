@@ -139,7 +139,7 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
       id: string;
       massLabel?: string;
     }>;
-    assert.equal(rawCatalog.length, 905);
+    assert.equal(rawCatalog.length, 945);
     for (const entry of rawCatalog) {
       assert.ok(
         !/10\^\d{3,}/.test(entry.massLabel ?? ''),

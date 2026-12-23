@@ -243,11 +243,9 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-conformance", action="store_true", help="upload to a repo that has no registry record (loud warning)")
     a = ap.parse_args(argv)
     try:
-        dataset_name = _validate_repo(a.repo)
+        _validate_repo(a.repo)
     except ValueError as exc:
         raise SystemExit(str(exc))
-    if a.public and "dreams" in dataset_name.lower():
-        raise SystemExit("DREAMS datasets must remain private; refusing --public")
     rows = check_pack(a.pack)
     pack_dir = str(Path(a.pack).resolve())
     for r in rows:

@@ -246,7 +246,9 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
         AtlasScale::Ism
     } else if !lower.starts_with("cgm-") && is_icm_cells_live_raw_id(trimmed) {
         AtlasScale::Icm
-    } else if !lower.starts_with("cgm-") && is_ism_the_well_live_raw_id(trimmed) {
+    } else if !lower.starts_with("cgm-")
+        && (is_ism_the_well_live_raw_id(trimmed) || is_ism_catalog_raw_id(trimmed))
+    {
         AtlasScale::Ism
     } else {
         AtlasScale::Cgm
@@ -281,6 +283,13 @@ const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 10] = [
 /// `tanmay-starslab/ism-the-well-web-0`.
 pub(crate) fn is_ism_the_well_live_raw_id(raw_id: &str) -> bool {
     ISM_THE_WELL_LIVE_RAW_IDS.contains(&raw_id)
+}
+
+/// Returns `true` when `raw_id` is an ISM object of the embedded catalog with a hosted directory
+/// (TIGRESS, STARFORGE, SILCC and FIRE-2 patches live in their own repos, not in
+/// `ism-the-well-web-0`): an unprefixed id only needs its scale, the bundle URL is the catalog `baseUrl`.
+pub(crate) fn is_ism_catalog_raw_id(raw_id: &str) -> bool {
+    catalog_hf_entries().contains_key(&(AtlasScale::Ism, raw_id.to_string()))
 }
 
 /// The 20 TNG300-1 halos whose 400 kpc `gas.cgs1` bundles are already live in
@@ -2431,7 +2440,7 @@ mod tests {
             suites.insert(o["suite"].as_str().unwrap().to_string());
             n += 1;
         }
-        assert_eq!(n, 507, "CGM catalog size changed; update this audit");
+        assert_eq!(n, 519, "CGM catalog size changed; update this audit");
         assert!(suites.len() >= 14, "suites in catalog: {suites:?}");
     }
 
@@ -2821,7 +2830,7 @@ mod tests {
             resolve_option_b_candidate_urls(&state, "m12w", "m12w", None, None, None).unwrap();
         assert_eq!(m12w_unprefixed, m12w_urls);
 
-        // Verify all 507 catalog CGM objects resolve to their expected HF bundle without base_url
+        // Verify all 519 catalog CGM objects resolve to their expected HF bundle without base_url
         let catalog: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../../ui/src/data/catalog_901.json"
         ))
@@ -2843,7 +2852,7 @@ mod tests {
                 assert_eq!(urls.first(), Some(&format!("{base}gas.cgs1")), "{id}: {urls:?}");
             }
         }
-        assert_eq!(cgm_checked, 507);
+        assert_eq!(cgm_checked, 519);
 
         // (b) icm-tngc_h0 & icm-tng300_sub1338052 still resolve cleanly with omitted base_url
         let tngc_urls =
@@ -3039,6 +3048,42 @@ mod tests {
             .unwrap();
             assert!(!urls.iter().any(|u| u.contains("ism-atlas-3d")), "{raw}: {urls:?}");
         }
+    }
+
+    /// ISM families hosted outside `ism-the-well-web-0` resolve first to their own repo through the catalog
+    /// `baseUrl` (prefixed or unprefixed id, with or without scale); the atlas default repo is only a later fallback.
+    /// DREAMS has no cell bundle: its only catalog candidate sits in its own repo (and answers 404).
+    #[test]
+    fn ism_families_in_other_repos_resolve_to_their_own_repo() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-ism-family-repos");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = allowed_hf_prefix(&state);
+        for (raw, repo) in [
+            ("tigress_r8_4pc_s0240_midplane", "ism-tigress-web-0"),
+            ("starforge_m2e4_r10_s0600", "ism-starforge-web-0"),
+            ("silcc_s10_ks_rand_s0500", "ism-silcc-web-0"),
+            ("fire2_m12i_solar_circle", "ism-fire2-web-0"),
+        ] {
+            let want = format!("{prefix}{repo}/resolve/main/{raw}/gas.cgs1");
+            let prefixed_id = format!("ism-{raw}");
+            for (obj_id, scale) in [
+                (prefixed_id.as_str(), Some("ISM")),
+                (prefixed_id.as_str(), None),
+                (raw, Some("ISM")),
+                (raw, None),
+            ] {
+                let urls = resolve_option_b_candidate_urls(&state, obj_id, raw, scale, None, None)
+                    .unwrap_or_else(|e| panic!("{obj_id}: {e}"));
+                assert_eq!(urls.first(), Some(&want), "{obj_id} ({scale:?}): {urls:?}");
+            }
+        }
+        let raw = "dreams_cdm_sb5_box_0000";
+        let urls = resolve_option_b_candidate_urls(&state, &format!("cgm-{raw}"), raw, Some("CGM"), None, None).unwrap();
+        assert_eq!(
+            urls.first(),
+            Some(&format!("{prefix}dreams-cdm-sb5-optb-0/resolve/main/{raw}/gas.cgs1")),
+            "{urls:?}"
+        );
     }
 
     #[tokio::test]
