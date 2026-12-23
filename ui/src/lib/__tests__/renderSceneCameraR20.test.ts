@@ -997,7 +997,7 @@ describe('R20 #1868 render.scene.camera behavioral verification', () => {
     // 1. unified3d tablist ArrowLeft/ArrowRight
     const unifiedSrc = readRepo('portals/unified3d/index.html');
     const tabStart = unifiedSrc.indexOf('drawerTabsEl?.addEventListener("keydown"');
-    const tabEnd = unifiedSrc.indexOf('function syncOverlaysRailBtn()', tabStart);
+    const tabEnd = unifiedSrc.indexOf('pillControlsBtn?.addEventListener(', tabStart);
     const keyStart = unifiedSrc.indexOf('window.addEventListener("keydown", (e) => {\n  if (e.isComposing)', tabEnd);
     const keyEnd = unifiedSrc.indexOf('let headObserver = null;', keyStart);
     assert.ok(tabStart > 0 && tabEnd > tabStart && keyStart > tabEnd && keyEnd > keyStart);

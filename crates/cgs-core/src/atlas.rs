@@ -1,8 +1,8 @@
 //! Unified 4-Scale Hugging Face Atlas Registry (ISM, CGM, ICM, IGM) + Local Disk Cache.
 //!
 //! Indexes all 4 public portals:
-//! - **ISM**: 10 real simulation volumes (`0.009 pc -- 40 kpc`)
-//! - **CGM**: 507 galaxies (`12 pc -- 400 kpc`)
+//! - **ISM**: 38 real simulation volumes (`0.009 pc -- 40 kpc`)
+//! - **CGM**: 519 galaxies (`12 pc -- 400 kpc`)
 //! - **ICM**: 382 clusters (`15 kpc -- 4 Mpc`)
 //! - **IGM**: 6 whole-box volumes (`25 kpc -- 303 Mpc`)
 
@@ -145,7 +145,7 @@ impl AtlasRegistry {
                     scale: AtlasScale::Ism,
                     slug: "ism".into(),
                     title: "Multiphase ISM Atlas".into(),
-                    object_count: 10,
+                    object_count: 38,
                     object_label: "ISM simulation volumes".into(),
                     // Smallest median cell (Dhandha+24 AREPO, 0.0085 pc) to the largest box (CosmicGrain II, 40 kpc).
                     spatial_range: "0.009 pc – 40 kpc".into(),
@@ -154,10 +154,17 @@ impl AtlasRegistry {
                     default_object_id: "supernova_explosion_64_t29".into(),
                     hf_repo_id: "tanmay-starslab/ism-the-well-web-0".into(),
                     hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main".into(),
-                    hf_shard_repos: vec!["tanmay-starslab/ism-the-well-web-0".into()],
+                    hf_shard_repos: vec![
+                        "tanmay-starslab/ism-the-well-web-0".into(),
+                        "tanmay-starslab/ism-tigress-web-0".into(),
+                        "tanmay-starslab/ism-starforge-web-0".into(),
+                        "tanmay-starslab/ism-silcc-web-0".into(),
+                        "tanmay-starslab/ism-fire2-web-0".into(),
+                    ],
                     portal_url: "https://ism.tanmaysingh.uk/".into(),
-                    // Real CC-BY-4.0 simulation outputs. The six synthetic presets of
-                    // `tanmay-starslab/ism-atlas-3d` were retired from the app on 2026-12-21.
+                    // Real simulation outputs; each family's data terms are quoted in USEOFDATA.md
+                    // Section 7. The six synthetic presets of `tanmay-starslab/ism-atlas-3d` were
+                    // retired from the app on 2026-12-21.
                     simulations: vec![
                         "TheWell-supernova_explosion_64".into(),
                         "TheWell-turbulence_gravity_cooling".into(),
@@ -166,13 +173,17 @@ impl AtlasRegistry {
                         "CosmicGrainII-GADGET4-CG10".into(),
                         "Dhandha2024-AREPO-M57".into(),
                         "Dhandha2024-AREPO-S57".into(),
+                        "TIGRESS-R8".into(),
+                        "STARFORGE".into(),
+                        "SILCC".into(),
+                        "FIRE-2".into(),
                     ],
                 },
                 AtlasEntry {
                     scale: AtlasScale::Cgm,
                     slug: "cgm".into(),
                     title: "Circumgalactic Medium (CGM) Atlas".into(),
-                    object_count: 507,
+                    object_count: 519,
                     object_label: "galaxies".into(),
                     spatial_range: "12 pc – 400 kpc".into(),
                     min_scale_kpc: 0.012,
@@ -194,6 +205,8 @@ impl AtlasRegistry {
                         "tanmay-starslab/simba-z0-web-0".into(),
                         "tanmay-starslab/tng-illustris-z0-web-0".into(),
                         "tanmay-starslab/public-sims-web-0".into(),
+                        "tanmay-starslab/dreams-cdm-sb5-optb-0".into(),
+                        "tanmay-starslab/dreams-wdm-sb4-optb-0".into(),
                     ],
                     portal_url: "https://galaxies.tanmaysingh.uk/".into(),
                     simulations: vec![
@@ -212,6 +225,8 @@ impl AtlasRegistry {
                         "CAMELS-IllustrisTNG".into(),
                         "CAMELS-SIMBA".into(),
                         "CAMELS-Swift-EAGLE".into(),
+                        "DREAMS-CDM_SB5".into(),
+                        "DREAMS-WDM_SB4".into(),
                     ],
                 },
                 AtlasEntry {
@@ -1326,7 +1341,7 @@ mod tests {
         let reg = AtlasRegistry::new();
         assert_eq!(reg.atlases.len(), 4);
         let (entry, rel, url) = reg.resolve_hf_url("cgm/catalog.json").unwrap();
-        assert_eq!(entry.object_count, 507);
+        assert_eq!(entry.object_count, 519);
         assert_eq!(rel, "catalog.json");
         assert!(url.starts_with("https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main"));
 

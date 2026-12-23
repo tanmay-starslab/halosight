@@ -593,7 +593,7 @@ export class ScaleRail {
                 type="button"
                 class="rail-dreams-btn"
                 data-action="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
+                data-tooltip="Browse DREAMS suites (Globus access per user) or open local DREAMS snapshots"
                 data-tip-placement="right"
               >${renderShellGlassIcon('status-orbit', 15)}<span>DREAMS Project</span></button>
             </div>
@@ -1210,15 +1210,26 @@ export class ScaleRail {
           <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.time)}">${escapeHtml(prov.time)}</span>`
       : `<span class="rail-metric-label">Redshift</span>
           <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>`;
+    // Seven digits do not fit the column (2,097,152 wrapped): millions are shown as 2.10 M, the exact count is in the tooltip.
+    const cellsExact = obj.cells.toLocaleString('en-US');
+    const cellsVal = obj.cells >= 1e6 ? `${(obj.cells / 1e6).toFixed(2)} M` : cellsExact;
+    // A 'LicenseRef-...' value marks a publisher that states no licence: say so in words, the terms are in USEOFDATA.md.
+    const noLicence = !!prov && prov.licence.startsWith('LicenseRef-');
+    const licenceVal = prov ? (noLicence ? 'None stated' : prov.licence) : '';
+    const licenceTip = prov
+      ? noLicence
+        ? `${prov.paper}. The publisher states no licence; its data terms are quoted in USEOFDATA.md.`
+        : prov.paper
+      : '';
     const provMetrics = prov
       ? `
         <div class="rail-metric">
           <span class="rail-metric-label">Cells</span>
-          <span class="rail-metric-val">${obj.cells.toLocaleString('en-US')}</span>
+          <span class="rail-metric-val" data-tooltip="${cellsExact} cells">${cellsVal}</span>
         </div>
         <div class="rail-metric">
           <span class="rail-metric-label">Licence</span>
-          <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.paper)}">${escapeHtml(prov.licence)}</span>
+          <span class="rail-metric-val" data-tooltip="${escapeHtml(licenceTip)}">${escapeHtml(licenceVal)}</span>
         </div>
         <div class="rail-metric rail-metric-wide">
           <span class="rail-metric-label">Code</span>

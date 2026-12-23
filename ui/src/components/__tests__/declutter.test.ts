@@ -55,7 +55,7 @@ it('status bar shows no invented telemetry', async () => {
       for (const ws of ['cgm', 'fits'] as const) {
         bar.setActiveWorkspace(ws);
         const text = bar.el.textContent ?? '';
-        for (const fake of ['256^3', '< 2 ms SSD', 'HF SSD Proxy', '905 objects', 'Cells:', 'Mem:']) {
+        for (const fake of ['256^3', '< 2 ms SSD', 'HF SSD Proxy', '945 objects', 'Cells:', 'Mem:']) {
           assert.ok(!text.includes(fake), `${ws}: status bar shows ${fake}`);
         }
       }

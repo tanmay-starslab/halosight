@@ -61,19 +61,13 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
     }
   });
 
-  it('A55B-03: enrichMounted3dTooltips() targets exact #v3-pivot, #v3-save-stage, #v3-fs-stage, and [data-v3d-proj]', () => {
+  it('A55B-03: the stage and projection buttons carry their own one-line tooltip, and the 3D page adds no second one', () => {
+    const viewerSrc = readRepoFile('../portals/cgm/js/viewer3d.js');
+    for (const id of ['v3-orbit', 'v3-pivot', 'v3-save-stage', 'v3-fs-stage', 'v3-proj-persp', 'v3-proj-ortho']) {
+      assert.match(viewerSrc, new RegExp(`id="${id}"[^>]*data-tooltip="[^"]+"`), id);
+    }
     const unifiedSrc = readRepoFile('../portals/unified3d/index.html');
-    const fnMatch = unifiedSrc.match(/function enrichMounted3dTooltips\(\)\s*\{[\s\S]*?\n\}/);
-    assert.ok(fnMatch, 'Expected enrichMounted3dTooltips() in portals/unified3d/index.html');
-    const body = fnMatch[0];
-    assert.ok(body.includes('setTip("#v3-pivot", "Re-centre on Galaxy"'), 'Must enrich #v3-pivot as Re-centre');
-    assert.ok(body.includes('setTip("#v3-save-stage", "Save 3D View (PNG)"'), 'Must enrich #v3-save-stage as Save');
-    assert.ok(body.includes('setTip("#v3-fs-stage", "Toggle 3D Fullscreen"'), 'Must enrich #v3-fs-stage as Fullscreen');
-    assert.ok(body.includes('setTip(\'[data-v3d-proj="ortho"]\''), 'Must target [data-v3d-proj="ortho"]');
-    assert.ok(body.includes('setTip(\'[data-v3d-proj="persp"]\''), 'Must target [data-v3d-proj="persp"]');
-    assert.ok(!body.includes('setTip(".v3d-pv"'), 'Must not target .v3d-pv for Save');
-    assert.ok(!body.includes('setTip(".v3d-fsb"'), 'Must not target ambiguous .v3d-fsb');
-    assert.ok(!body.includes('[data-proj='), 'Must not use wrong [data-proj=...] attribute');
+    assert.ok(!/setTip\(|data-tip-title|dataset\.tip/.test(unifiedSrc));
   });
 
   it('A55B-04: Viewport3D clears active Render Studio camera bookmark on manual camera motion', () => {

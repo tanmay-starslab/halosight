@@ -752,6 +752,13 @@ export interface EmbeddedServerConfig {
   docs_ready?: boolean;
   toolkits_ready?: boolean;
   scripts_ready?: boolean;
+  os_version?: string | null;
+}
+
+let desktopOsVersion = '';
+/** OS name and version from the desktop host, '' in a browser. */
+export function getDesktopOsVersion(): string {
+  return desktopOsVersion;
 }
 
 /**
@@ -792,6 +799,7 @@ export async function initDesktopBackend(
       const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
       if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
         configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
+        desktopOsVersion = typeof cfg.os_version === 'string' ? cfg.os_version.trim() : '';
         return cfg;
       }
       desktopBackendFailed = true;
@@ -2496,8 +2504,8 @@ function ensureSlash(u: string): string {
 }
 
 /**
- * Resolve the true hosted catalog/spectra base URL for any of the 905 objects across
- * ISM (10), CGM (507), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
+ * Resolve the true hosted catalog/spectra base URL for any of the 945 objects across
+ * ISM (38), CGM (519), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
  */
 export function resolveHostedBaseUrl(object: CosmicObject): string | null {
   if (object.hdf5Path || object.id.startsWith('native-')) return null;
@@ -3913,7 +3921,7 @@ export async function castLocalSimulationSurvey(
 
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
- * through `cgs-server`'s local SSD cache for all 905 hosted objects, or cast a live sightline
+ * through `cgs-server`'s local SSD cache for all 945 hosted objects, or cast a live sightline
  * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/spectrum` for
  * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
  */
