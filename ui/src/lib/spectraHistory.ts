@@ -5,6 +5,7 @@
  * Kept DOM-free so every state transition, deduplication rule, zoom/pan clamp,
  * and keyboard shortcut classification is unit-testable in isolation.
  */
+import { sameLineIds, sanitizeLineIds } from './lineSelection';
 
 export type SpectraBandFilterValue = 'ALL' | 'UV' | 'EUV' | 'X-ray';
 export type SpectraLayoutModeValue = 'grid' | 'stack';
@@ -24,6 +25,8 @@ export interface SpectraViewSnapshot {
   bandFilter: SpectraBandFilterValue;
   /** Active spectra layout mode. */
   layoutMode: SpectraLayoutModeValue;
+  /** Picked line ids (`lib/lineSelection.ts`). Absent or null shows every available line. */
+  selectedLineIds?: string[] | null;
 }
 
 export interface SpectraShortcutKeyLike {
@@ -87,6 +90,7 @@ export function createDefaultSpectraSnapshot(
     selectedIonId: ov.selectedIonId !== undefined ? ov.selectedIonId : null,
     bandFilter: ov.bandFilter !== undefined ? ov.bandFilter : 'ALL',
     layoutMode: ov.layoutMode !== undefined ? ov.layoutMode : 'grid',
+    selectedLineIds: ov.selectedLineIds,
   });
 }
 
@@ -138,6 +142,8 @@ export function normalizeSpectraSnapshot(snap: SpectraViewSnapshot): SpectraView
       ? snap.layoutMode
       : 'grid';
 
+  const selectedLineIds = sanitizeLineIds(snap.selectedLineIds);
+
   return {
     velMinKms: normalizeZero(lo),
     velMaxKms: normalizeZero(hi),
@@ -146,6 +152,8 @@ export function normalizeSpectraSnapshot(snap: SpectraViewSnapshot): SpectraView
     selectedIonId: normalizeNullableId(snap.selectedIonId),
     bandFilter,
     layoutMode,
+    // Left out when nothing is picked, so snapshots without a selection keep their old shape.
+    ...(selectedLineIds ? { selectedLineIds } : {}),
   };
 }
 
@@ -162,7 +170,8 @@ export function spectraSnapshotsEqual(
     a.sightlineId === b.sightlineId &&
     a.selectedIonId === b.selectedIonId &&
     a.bandFilter === b.bandFilter &&
-    a.layoutMode === b.layoutMode
+    a.layoutMode === b.layoutMode &&
+    sameLineIds(a.selectedLineIds, b.selectedLineIds)
   );
 }
 

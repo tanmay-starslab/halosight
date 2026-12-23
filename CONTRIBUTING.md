@@ -65,3 +65,20 @@ Timeout tests do not time the host. They let a child process hang for 60 s and c
 - [ ] New REST/WS endpoints are documented in [`docs/API.md`](docs/API.md).
 - [ ] New SVG assets parse cleanly with XML validation and respect `prefers-reduced-motion`.
 - [ ] Commit messages follow Conventional Commits (`feat(...)`, `fix(...)`, `docs(...)`, `perf(...)`, `test(...)`).
+
+---
+
+## 5. Changelog and Release Notes
+
+`scripts/release_notes.py` builds the GitHub release text and the in-app update notes from
+`CHANGELOG.md`. A release stops before building if its section breaks the rules for highlights.
+
+- **Highlights:** each version starts with a hand-written `### Highlights` block of at most 6
+  bullets. Each is one plain sentence of at most 140 characters about what a user can now do. No PR
+  numbers, file names, function names, code or nested bullets. Only list what is merged.
+- **Changes:** one bullet per change under `### Added`, `### Changed` or `### Fixed`, ending with
+  the PR number. Put the result in the first sentence, in at most 160 characters: the release page
+  shows only that. Detail belongs in the pull request.
+- **Bold** is only for a feature name at the start of a bullet.
+
+Check the block at any time with `python3 scripts/release_notes.py --version Unreleased --short`.

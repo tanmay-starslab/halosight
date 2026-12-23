@@ -509,6 +509,22 @@ export function menuOpenElsewhere(anchor: Element): boolean {
   return false;
 }
 
+/**
+ * True when the placed tooltip `tip` would lie over an open popover that asks to stay readable
+ * (`data-tip-clear`, the software update popover) and `anchor` is not inside that popover. The
+ * command palette returns focus to its opener, whose tooltip would otherwise cover the answer.
+ */
+export function coversClearPopover(tip: Element, anchor: Element, doc: ParentNode | null): boolean {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+  for (const pop of Array.from(doc.querySelectorAll('[data-tip-clear]'))) {
+    if (pop.contains(anchor)) continue;
+    const a = tip.getBoundingClientRect();
+    const b = pop.getBoundingClientRect();
+    if (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) return true;
+  }
+  return false;
+}
+
 function findTooltipAnchor(target: EventTarget | null): Element | null {
   if (!isElementLike(target)) return null;
   if (typeof target.closest !== 'function') return null;
@@ -1510,6 +1526,11 @@ export class UnifiedTooltipController {
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('visible');
     this.visible = true;
+    // The card has no box until it is visible. Hidden again in the same task, so nothing is painted.
+    if (coversClearPopover(this.el, anchor, doc)) {
+      this.hide();
+      return;
+    }
     this.linkDescribedBy(anchor);
     this.broadcastHideToChildFrames();
   }

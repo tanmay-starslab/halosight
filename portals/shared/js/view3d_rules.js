@@ -100,6 +100,7 @@ export function view3dControlRules(f) {
   const rawBackdrop = own(state, "backdrop");
   const backdrop = typeof rawBackdrop === "string" && rawBackdrop ? rawBackdrop : DEFAULT_BACKDROP;
   const webgpuSupported = own(state, "webgpuSupported");
+  const webgpuFallback = own(state, "webgpuFallback");
   const webgpuBricks = own(state, "webgpuBricks");
   const fields = own(state, "fields");
 
@@ -123,10 +124,12 @@ export function view3dControlRules(f) {
     compareDiff: !compareUnitsMatch ? "Fields A and B have different units"
       : backdrop !== DEFAULT_BACKDROP ? "Needs the default backdrop" : null,
     compareWait: orbitOn ? "Pause orbit to compare" : null,
-    webgpu: !webgpuSupported ? "WebGPU unavailable on this GPU"
-      : mode !== "integral" || vel ? "WebGPU renders integral scalar maps only"
-      : projection === "ortho" ? "WebGPU needs the perspective camera"
-      : !webgpuBricks ? "Turn on adaptive LOD bricks first" : null,
+    webgpu: !webgpuSupported ? "WebGPU is not available here"
+      : webgpuFallback ? "WebGPU needs a hardware GPU"
+      : mode !== "integral" ? "Switch to integral mode first"
+      : vel ? "Not available for velocity fields"
+      : projection === "ortho" ? "Switch to the perspective camera first"
+      : !webgpuBricks ? "Turn on 3D Brick Wireframe in Adaptive Spatial LOD first" : null,
   };
   for (const [layer, spec] of Object.entries(EXPLORER_LAYERS)) {
     rules[`explorer:${layer}`] = firstExplorerField(layer, fields) ? null : spec.missing;

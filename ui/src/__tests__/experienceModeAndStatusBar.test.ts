@@ -260,13 +260,13 @@ describe('Wave 89A: Global Guided/Advanced Experience Mode', () => {
     }
   });
 
-  it('wires SettingsModal Appearance & Experience toggle and CommandPalette mode switches cleanly', () => {
+  it('wires the SettingsModal General > Experience toggle and CommandPalette mode switches cleanly', () => {
     const settingsModalSrc = readUi('src/components/SettingsModal.ts');
     const paletteSrc = readUi('src/components/CommandPalette.ts');
     const studioCss = readUi('src/styles/studio.css');
 
-    // SettingsModal -> Appearance & Experience
-    assert.match(settingsModalSrc, /Appearance &amp; Experience/);
+    // SettingsModal -> General > Experience
+    assert.match(settingsModalSrc, /data-slot="experience-mode-group"/);
     assert.match(settingsModalSrc, /data-setting-seg="experienceMode" data-value="guided"/);
     assert.match(settingsModalSrc, /data-setting-seg="experienceMode" data-value="advanced"/);
     assert.match(settingsModalSrc, /case 'experienceMode':/);

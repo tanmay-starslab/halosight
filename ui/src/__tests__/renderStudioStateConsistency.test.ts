@@ -268,7 +268,7 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
       );
       assert.match(
         src,
-        /<option value="none" selected>none<\/option>/,
+        /<option value="none" selected>None<\/option>/,
         `${relPath} #v3-lines select must default to "none"`,
       );
       assert.match(
