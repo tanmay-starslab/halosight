@@ -24,6 +24,7 @@ xattr -cr "/Applications/HaloSight.app"
    ```
 2. Install missing packages (`pip install numpy h5py scipy`) or activate your conda environment. SciPy is needed for snapshots with more than 10,000 stars and no `StellarHsml` dataset.
 3. If using a specific conda/venv interpreter, point `PATH` to that environment before launching `cgs-server`.
+4. "Could not locate scripts/hdf5_mmap_bridge.py": `cgs-server` and the `cgs` CLI look in `CGS_HDF5_BRIDGE` (the script), `CGS_SCRIPTS_DIR` (its folder), `scripts/` under the working directory, `scripts/` beside the folder of the binary, and the checkout the binary was built from. Set one of the two variables for a binary moved away from its scripts.
 
 ---
 
