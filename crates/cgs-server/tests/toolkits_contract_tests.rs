@@ -1200,7 +1200,8 @@ use std::time::Duration;
 fn fuzz_app() -> Router {
     let tmp = std::env::temp_dir().join(format!("cgs-fuzz-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
-    build_router(AppState::new(tmp.join("no-ui"), tmp.clone()))
+    // `fuzz_call` has its own limit; the server's 300 s one is not under test here.
+    build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_http_request_timeout(None))
 }
 
 async fn fuzz_call(app: &Router, method: Method, uri: &str, body: Option<String>) -> (StatusCode, Value) {
