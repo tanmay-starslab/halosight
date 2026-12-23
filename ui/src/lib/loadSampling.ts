@@ -13,9 +13,10 @@ export function loadSamplingLabel(s: LoadSamplingInfo | null | undefined): strin
   if (!s || typeof s !== 'object') return '';
   const k = typeof s.stride_factor === 'number' && Number.isFinite(s.stride_factor) ? s.stride_factor : 0;
   if (k <= 1) return '';
-  const oneIn = `Subsampled 1 in ${k >= 10 ? Math.round(k) : Math.round(k * 10) / 10}`;
-  if (s.extensive_rescaled === true) return oneIn;
-  return `${oneIn}${s.sampling === 'blocks' ? ' in blocks' : ''}, totals not rescaled`;
+  const oneIn = `1 in ${k >= 10 ? Math.round(k) : Math.round(k * 10) / 10}`;
+  if (s.extensive_rescaled === true) return `Subsampled ${oneIn}`;
+  // the warning comes first and stays short: the map badge cuts the text after about 33 characters
+  return `Not rescaled, ${oneIn}${s.sampling === 'blocks' ? ' blocks' : ''}`;
 }
 
 /** The label for a map response: `provenance.load_sampling` of `/api/maps/render`. */
