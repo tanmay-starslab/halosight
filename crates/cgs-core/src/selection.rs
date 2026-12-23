@@ -1740,6 +1740,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: vec![-50.0, -20.0, -5.0, 5.0, 20.0, 45.0, 60.0, 80.0],
             y_kpc: vec![0.0, 10.0, 0.0, 0.0, -10.0, 15.0, -25.0, 30.0],

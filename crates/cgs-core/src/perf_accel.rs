@@ -276,6 +276,15 @@ impl MortonBvhIndex {
 
     /// Build a Morton Z-order sorted flat BVH with a custom leaf capacity.
     pub fn build_with_leaf_size(snap: &GasSnapshot, leaf_size: usize) -> Self {
+        Self::build_with_radius(snap, leaf_size, |i| snap.hsml_kpc[i].abs().max(1e-4))
+    }
+
+    /// [`Self::build_with_leaf_size`] with the support radius of cell `i` given by `radius_of(i)`.
+    pub fn build_with_radius(
+        snap: &GasSnapshot,
+        leaf_size: usize,
+        radius_of: impl Fn(usize) -> f32 + Sync,
+    ) -> Self {
         let t0 = Instant::now();
         let n = snap.len();
         let leaf_cap = leaf_size.clamp(4, 256);
@@ -314,7 +323,7 @@ impl MortonBvhIndex {
                     let x = snap.x_kpc[i];
                     let y = snap.y_kpc[i];
                     let z = snap.z_kpc[i];
-                    let r = snap.hsml_kpc[i].abs().max(1e-4);
+                    let r = radius_of(i);
                     cmin[0] = cmin[0].min(x);
                     cmin[1] = cmin[1].min(y);
                     cmin[2] = cmin[2].min(z);
@@ -401,7 +410,7 @@ impl MortonBvhIndex {
             pos_x.push(snap.x_kpc[i]);
             pos_y.push(snap.y_kpc[i]);
             pos_z.push(snap.z_kpc[i]);
-            radius.push(snap.hsml_kpc[i].abs().max(1e-4));
+            radius.push(radius_of(i));
             mass_msun.push(snap.mass_msun[i].max(0.0));
         }
 

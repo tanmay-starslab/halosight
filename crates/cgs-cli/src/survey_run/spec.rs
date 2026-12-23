@@ -295,6 +295,9 @@ pub struct ModelSpec {
     /// `snapshot`, `cloudy` or `eeos`.
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimator: Option<cgs_core::kernel_ray::RayEstimator>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

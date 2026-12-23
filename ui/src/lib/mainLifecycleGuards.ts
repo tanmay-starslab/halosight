@@ -459,6 +459,8 @@ export function sanitizeSpectraControlsImport(raw: unknown): Partial<SpectraCont
     }
   }
 
+  if (hasOwn(obj, 'estimator')) out.estimator = obj.estimator === 'nearest_cell' ? 'nearest_cell' : undefined;
+
   if (hasOwn(obj, 'showIntrinsic') && typeof obj.showIntrinsic === 'boolean') {
     out.showIntrinsic = obj.showIntrinsic;
   }

@@ -123,6 +123,7 @@ Azimuth is uniform in [0, 360).
 | --- | --- | --- |
 | `model.ionization` | server default (`c23-fg20`) | `c23-fg20` or `c17-fg11`. |
 | `model.hi_model` | server default | Source of the neutral hydrogen fraction: `snapshot`, `cloudy` or `eeos`. |
+| `model.estimator` | `auto` | Sightline estimator: `auto`, `kernel` or `nearest_cell` ([SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md)). The `estimator` column of `rays` holds the one used. |
 
 | `fit.enabled` | true | Automatic multi-component Voigt fit of every ion on every ray. |
 | `attribution.ion` | none | Trace this ion's optical depth back to ray cells. Must be in `observation.ions`. |

@@ -260,6 +260,7 @@ REAL_UPSTREAM_TOOLKIT_SLUGS: tuple[str, ...] = (
 )
 
 VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy", "eeos")
+VALID_ESTIMATORS: tuple[str, ...] = ("auto", "kernel", "nearest_cell")
 VALID_ENGINE_MODES: tuple[str, ...] = ("auto", "preview", "upstream")
 
 
@@ -285,6 +286,12 @@ def _validate_hi_model(hi_model: Any) -> str:
             f"Invalid hi_model {hi_model!r}: expected one of {', '.join(VALID_HI_MODELS)}"
         )
     return hi_model
+
+
+def _validate_estimator(estimator: Any) -> str:
+    if not isinstance(estimator, str) or estimator not in VALID_ESTIMATORS:
+        raise ValueError(f"Invalid estimator {estimator!r}: expected one of {', '.join(VALID_ESTIMATORS)}")
+    return estimator
 
 
 def _validate_engine_mode(engine_mode: Any) -> str:
@@ -1615,6 +1622,7 @@ class CgsClient:
         run_voigt_fit: bool = False,
         model: str | None = None,
         hi_model: str | None = None,
+        estimator: str | None = None,
         lines: Sequence[str] | None = None,
         line_list: str | None = None,
         include_samples: bool = False,
@@ -1626,7 +1634,10 @@ class CgsClient:
         """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`.
 
         ``hi_model`` selects the H I neutral-fraction source (``"snapshot"`` default or
-        ``"cloudy"``). ``salsa_compat=True`` opts into literal ``biboyd/SALSA`` SPICE
+        ``"cloudy"``). ``estimator`` is ``"auto"`` (default: the line integral of each particle's
+        smoothing kernel for particle data that records it, the nearest cell otherwise),
+        ``"kernel"`` or ``"nearest_cell"``; the reply's ``estimator`` says which one was used and
+        why. ``salsa_compat=True`` opts into literal ``biboyd/SALSA`` SPICE
         extraction via ``spice.salsa_compat`` (which also enables SPICE absorber extraction).
         ``binary=True`` fetches the arrays as lossless raw floats (about half the bytes of JSON);
         f64 values are bit-identical to the JSON response.
@@ -1673,6 +1684,8 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if estimator is not None:
+            body["estimator"] = _validate_estimator(estimator)
         if lines is not None:
             body["lines"] = _validate_line_ids(lines)
         if line_list is not None:
@@ -1708,6 +1721,7 @@ class CgsClient:
         run_voigt_fit: bool = False,
         model: str | None = None,
         hi_model: str | None = None,
+        estimator: str | None = None,
         lines: Sequence[str] | None = None,
         line_list: str | None = None,
         include_samples: bool = False,
@@ -1759,6 +1773,8 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if estimator is not None:
+            body["estimator"] = _validate_estimator(estimator)
         if lines is not None:
             body["lines"] = _validate_line_ids(lines)
         if line_list is not None:
@@ -1796,6 +1812,7 @@ class CgsClient:
         synthesis: dict[str, Any] | None = None,
         model: str | None = None,
         hi_model: str | None = None,
+        estimator: str | None = None,
         lines: Sequence[str] | None = None,
         line_list: str | None = None,
         include_samples: bool = False,
@@ -1917,6 +1934,8 @@ class CgsClient:
             body["model"] = model
         if hi_model is not None:
             body["hi_model"] = _validate_hi_model(hi_model)
+        if estimator is not None:
+            body["estimator"] = _validate_estimator(estimator)
         if lines is not None:
             body["lines"] = _validate_line_ids(lines)
         if line_list is not None:

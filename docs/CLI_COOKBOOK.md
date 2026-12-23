@@ -134,6 +134,11 @@ cgs raycast --demo-cells 2000 --csv
 cgs raycast --demo-cells 2000 --latex
 ```
 
+`--estimator auto|kernel|nearest_cell` chooses how the ray is integrated (`cgs raycast`, `cgs raycast hosted`, `cgs survey`). `auto` integrates the smoothing kernel of SPH and meshless particles and uses the nearest cell for moving-mesh and grid data. The JSON, CSV and FITS outputs name the one used. See [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
+```bash
+cgs raycast -s snapshot_600.hdf5 --origin="-300,0,0" --direction="1,0,0" --length 600 --estimator nearest_cell --json | jq .estimator
+```
+
 ### Hosted Option B Raycasting (`cgs raycast hosted`)
 Cast a live Rust `cgs-core` sightline against a hosted Hugging Face Option B (`.cgs1`) gas bundle (in-process via local confined SSD cache, or against a running `cgs serve` with `--url`). If no `.cgs1` bundle is published or cached for that galaxy, `cgs raycast hosted` prints honest `HostedRayCastUnavailable` diagnostics (including `fallback_reason` and `checked_urls`):
 

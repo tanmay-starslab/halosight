@@ -2772,6 +2772,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc,
         y_kpc,

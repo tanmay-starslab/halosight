@@ -124,6 +124,7 @@ export const SALSA_FIXED_REASON = 'Fixed by the SALSA spectrum (instrument, R); 
 export const LSF_OFF_REASON = 'LSF off in Settings';
 export const LSF_GAUSSIAN_REASON = 'Settings use a Gaussian LSF';
 export const HOSTED_COS_REASON = 'Tabulated COS LSF applies to live casts only';
+export const LIBRARY_RAY_REASON = 'Applies to new rays only';
 export const NOISE_OFF_REASON = 'Noise layer off';
 export const LIBRARY_TURB_REASON = 'Library spectra have thermal widths only; applies to new rays';
 export const OFFLINE_TURB_REASON = 'The offline preview sets its own line widths';
@@ -144,6 +145,12 @@ export interface SpectraFacts {
   /** Observatory short name and, per band, whether any line of that band falls in its window at z_obs (absent: unknown). */
   presetName?: string;
   bandObservable?: Readonly<Partial<Record<'UV' | 'EUV' | 'X-ray', boolean>>>;
+}
+
+/** Short name of a server estimator id, for the line that says how a sightline was made. */
+export function estimatorLabel(id: string | undefined): string {
+  if (id === 'kernel_integral') return 'Kernel integral';
+  return id?.startsWith('nearest_cell') ? 'Nearest cell' : '';
 }
 
 export function cosGratingReason(lsf: UvLsfId, zObs: number, uvLinesRestA: readonly number[]): string | null {
@@ -175,6 +182,7 @@ export function spectraControlRules(f: SpectraFacts): ControlRules {
   const rules: ControlRules = {
     preset: salsa,
     uvLsf,
+    estimator: salsa ?? (f?.hosted ? LIBRARY_RAY_REASON : null),
     rUV: salsa ?? lsfOff,
     rEUV: salsa ?? lsfOff,
     rXray: salsa ?? lsfOff,

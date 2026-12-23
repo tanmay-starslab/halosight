@@ -188,7 +188,7 @@ export function renderSightlineFinderRowsDom(
     const empty = document.createElement('div');
     empty.className = 'sf-empty';
     empty.textContent = !opts.hasHostedBaseUrl
-      ? 'Click Survey in the toolbar to cast 36–100 local SALSA rays.'
+      ? 'Click Survey in the toolbar to cast 36–100 local rays.'
       : 'Loading sightline catalog…';
     listEl.appendChild(empty);
     return;

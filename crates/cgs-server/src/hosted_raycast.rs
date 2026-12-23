@@ -20,6 +20,7 @@ use cgs_core::{
         flag_sightline_anomalies_with_model, partial_cutout_coverage_anomaly,
         spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
     },
+    kernel_ray::EstimatorRecord,
     kinematics::SpectrumKinematics,
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
@@ -35,7 +36,7 @@ use crate::{
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
-        build_ray_from_angles, default_ray_length_kpc, resolve_hi_model,
+        build_ray_from_angles, default_ray_length_kpc, parse_estimator, resolve_estimator, resolve_hi_model,
         resolve_ionization_model, trim_unrequested_flux_arrays, validate_attribution_request,
         validate_ray_spec, validate_synthesis_config, AttributionRequest,
         IonSpectrumWithKinematics, MAX_NUM_PIXELS,
@@ -99,6 +100,9 @@ pub struct HostedRayCastRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: Option<String>,
     /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
     #[serde(default)]
     pub lines: Option<Vec<String>>,
@@ -138,6 +142,8 @@ pub struct HostedRayCastResponse {
     pub model: &'static str,
     pub model_label: &'static str,
     pub hi_source: &'static str,
+    /// Estimator of the path elements, with the smoothing kernel of particle data.
+    pub estimator: EstimatorRecord,
     pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
@@ -446,6 +452,52 @@ pub(crate) fn is_icm_cells_live_raw_id(raw_id: &str) -> bool {
 struct CatalogHfEntry {
     base_url: Option<String>,
     cells_url: Option<String>,
+}
+
+/// Smoothing-kernel record of a hosted bundle or pack, by its URL. The files do not carry one, so
+/// it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
+/// moving-mesh and grid cells have none.
+pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
+    type Records = std::collections::HashMap<String, cgs_core::kernel_ray::GasKernel>;
+    static BY_ID: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
+    #[derive(Deserialize)]
+    struct Registry {
+        datasets: Vec<Dataset>,
+    }
+    #[derive(Deserialize)]
+    struct Dataset {
+        scale: String,
+        suite: String,
+        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Object {
+        scale: String,
+        suite: String,
+        raw_id: String,
+    }
+    let by_id = BY_ID.get_or_init(|| {
+        let registry: Registry = serde_json::from_str(include_str!("../../../data/dataset_registry.json"))
+            .expect("embedded dataset_registry.json must be valid JSON");
+        let objects: Vec<Object> = serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
+            .expect("embedded catalog_901.json must be valid JSON");
+        let kernels: std::collections::HashMap<_, _> = registry
+            .datasets
+            .into_iter()
+            .filter_map(|d| Some(((d.scale, d.suite), d.gas_kernel?)))
+            .collect();
+        objects
+            .into_iter()
+            .filter_map(|o| Some((o.raw_id, kernels.get(&(o.scale, o.suite))?.clone())))
+            .collect()
+    });
+    let folder = url.trim_end_matches('/');
+    let folder = match folder.rsplit_once('/') {
+        Some((dir, file)) if file.contains(".cgs") => dir,
+        _ => folder,
+    };
+    by_id.get(folder.rsplit('/').next()?).cloned()
 }
 
 fn catalog_hf_entries(
@@ -976,11 +1028,13 @@ pub(crate) fn hosted_limits(disk_quota_bytes: u64) -> HostedLimits {
 
 /// Resident estimate of a parsed bundle: the larger of the object-cache figure (112 B per gas
 /// cell) and file bytes plus a ~64 B/cell KD-tree, plus 28 B per star.
-pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64) -> u64 {
+pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64, kernel_tree: bool) -> u64 {
+    let tree = if kernel_tree { cells.saturating_mul(crate::KERNEL_TREE_BYTES as u64) } else { 0 };
     cells
         .saturating_mul(112)
         .max(file_bytes.saturating_add(cells.saturating_mul(64)))
         .saturating_add(stars.saturating_mul(28))
+        .saturating_add(tree)
 }
 
 /// Loads of bundles above this estimate run one at a time so two cannot add up to an OOM.
@@ -1122,7 +1176,7 @@ async fn load_or_fetch_hosted_bundle(
         })
         .await;
         let est = match probe {
-            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.is_usable())),
             Ok(Err((is_corrupt, e))) => {
                 let msg = format!("{url}: {e}");
                 if is_corrupt {
@@ -1162,8 +1216,9 @@ async fn load_or_fetch_hosted_bundle(
         let loaded_res = tokio::task::spawn_blocking(move || {
             let confined = ensure_confined_cache_file(&load_root, &load_path)
                 .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
-            let snap = GasSnapshot::load_cgs1_file(&confined)
+            let mut snap = GasSnapshot::load_cgs1_file(&confined)
                 .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))?;
+            snap.meta.gas_kernel = snap.meta.gas_kernel.or_else(|| hosted_gas_kernel(&source_label));
             if snap.is_empty() {
                 return Err((true, "Option B CGS1 bundle contains zero gas cells".to_string()));
             }
@@ -1319,6 +1374,10 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    let estimator = match parse_estimator(req.estimator.as_deref()) {
+        Ok(e) => e,
+        Err(msg) => return bad(msg),
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice.clone()) {
         Ok(s) => s,
         Err(resp) => return *resp,
@@ -1363,7 +1422,7 @@ pub(crate) async fn hosted_raycast_handler(
                 let bricked = if !prefer_local
                     && matches!(status, StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE)
                 {
-                    crate::bricked_cells::try_load(&state, &req, &candidates, hi_model).await
+                    crate::bricked_cells::try_load(&state, &req, &candidates, hi_model, estimator).await
                 } else {
                     Ok(None)
                 };
@@ -1415,6 +1474,10 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(r) => r,
         Err(msg) => return bad(msg),
     };
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    if let Err(resp) = resolve_estimator(req.estimator.as_deref(), gas_kernel, ray_spec.step_kpc.is_some()) {
+        return *resp;
+    }
     let requested_path_kpc = ray_spec.length_kpc;
     let support = loaded.index.support();
     let dir_norm = (ray_spec.direction[0].powi(2)
@@ -1460,7 +1523,7 @@ pub(crate) async fn hosted_raycast_handler(
         let mut rc: RayCastResult =
             loaded
                 .index
-                .cast_ray_with_hi_model(&loaded.snapshot, &ray_spec, hi_model);
+                .cast_ray_with_estimator(&loaded.snapshot, &ray_spec, hi_model, estimator);
         let covered_path_kpc = rc.multi_messenger.covered_path_kpc;
         if rc.samples.is_empty() || !covered_path_kpc.is_finite() || covered_path_kpc <= 0.0 {
             return Ok(None);
@@ -1498,7 +1561,7 @@ pub(crate) async fn hosted_raycast_handler(
         let mut spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> = spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -1506,6 +1569,7 @@ pub(crate) async fn hosted_raycast_handler(
             ray_spec.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = attribution_req.as_ref().map(|a| {
             a.run(&rc.samples, &synthesis)
         });
@@ -1556,6 +1620,7 @@ pub(crate) async fn hosted_raycast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            estimator: rc.estimator,
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
@@ -1678,10 +1743,10 @@ mod tests {
     #[test]
     fn resident_estimate_covers_the_largest_fire2_object() {
         // m10v: 101.8 M cells, 84 B/cell on disk: about 8.6 GB file, 15 GB resident with the KD-tree.
-        let est = resident_estimate(101_785_186, 0, 101_785_186 * 84);
+        let est = resident_estimate(101_785_186, 0, 101_785_186 * 84, false);
         assert!(est > 14_000_000_000 && est < 16_000_000_000, "{est}");
         // A TNG50 bundle (330 MB, 3.9 M cells) stays far below the old 512 MiB figure x2.
-        assert!(resident_estimate(3_937_260, 0, 330_730_112) < 700_000_000);
+        assert!(resident_estimate(3_937_260, 0, 330_730_112, false) < 700_000_000);
     }
 
     #[tokio::test]
@@ -2334,15 +2399,19 @@ mod tests {
             cgs_core::bricked::INDEX_FILE,
             cgs_core::bricked::META_FILE,
         ] {
+            for id in ["111", "m11i"] {
+                files.insert(
+                    format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/{f}"),
+                    Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+                );
+            }
+        }
+        for id in ["222", "m11e"] {
             files.insert(
-                format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/111/{f}"),
-                Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+                format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/gas.cgs1"),
+                Arc::new(snap.to_cgs1_bytes().unwrap()),
             );
         }
-        files.insert(
-            "/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/222/gas.cgs1".into(),
-            Arc::new(snap.to_cgs1_bytes().unwrap()),
-        );
         let files = Arc::new(files);
         let range_bytes = Arc::new(AtomicUsize::new(0));
         let (f2, rb2) = (Arc::clone(&files), Arc::clone(&range_bytes));
@@ -2408,6 +2477,19 @@ mod tests {
         let (_, again) = post_json(&app, "/api/hosted/raycast", ask("111")).await;
         assert_eq!(again["bricked"]["bytes_downloaded"], 0);
         assert_eq!(range_bytes.load(Ordering::SeqCst), before);
+        assert_eq!(full["estimator"]["id"], "nearest_cell");
+
+        // Under the id of a FIRE-2 object the same files take its kernel record from the registry.
+        let (_, full) = post_json(&app, "/api/hosted/raycast", ask("m11e")).await;
+        let (_, pack) = post_json(&app, "/api/hosted/raycast", ask("m11i")).await;
+        assert_eq!(pack["cache_status"], "BRICKED", "{pack}");
+        for reply in [&full, &pack] {
+            assert_eq!(reply["estimator"]["id"], "kernel_integral", "{reply}");
+            assert_eq!(reply["provenance"]["column_estimator"], "kernel_integral");
+        }
+        assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
+        let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
+        assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");
         srv.abort();
     }
 

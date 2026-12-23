@@ -8869,6 +8869,7 @@ export class IonZoomModal {
         resolving_power: finiteOr(this.activeR, 18000),
         snr: finiteOr(state.spectraControls.snr, 25),
         b_turb_kms: spec.bTurbKms,
+        estimator: spec.estimator,
         vel_kms: spec.velocity,
         flux: fluxArr,
         error: errArr,

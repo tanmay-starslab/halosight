@@ -386,6 +386,9 @@ pub enum MacroStepKind {
         /// Turbulent broadening [km/s]; absent in a step recorded before it was stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         b_turb_kms: Option<f64>,
+        /// Sightline estimator, when it was not the default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimator: Option<crate::kernel_ray::RayEstimator>,
     },
     FitVoigtMultiplet {
         ion: String,
@@ -1702,7 +1705,9 @@ fn emit_step_code(
             cloudy_model,
             lsf,
             b_turb_kms,
+            estimator,
         } => {
+            let est = estimator.map_or(String::new(), |e| format!("    estimator=\"{}\",\n", e.canonical_name()));
             let oid = param_expr_opt_str(use_params, param_keys, "object_id", object_id.as_deref());
             let b_e = param_expr_float(use_params, param_keys, "impact_kpc", *impact_kpc);
             let ion_e = param_expr_str(use_params, param_keys, "ion", ion);
@@ -1735,7 +1740,7 @@ fn emit_step_code(
                 .map(|b| format!("\n    b_turb_kms={},", py_float_literal(b)))
                 .unwrap_or_default();
             lines.push(format!(
-                "{var} = client.cast_ray(\n    origin_kpc=origin_kpc,\n    direction=direction,\n    length_kpc=360.0,\n    object_id={oid},\n    redshift={z_e},\n    resolving_power={},\n    snr={},\n    model={cmod},{turb}\n)",
+                "{var} = client.cast_ray(\n    origin_kpc=origin_kpc,\n    direction=direction,\n    length_kpc=360.0,\n    object_id={oid},\n    redshift={z_e},\n    resolving_power={},\n    snr={},\n    model={cmod},{turb}\n{est})",
                 py_float_literal(*resolving_power),
                 py_float_literal(*snr)
             ));
@@ -2798,6 +2803,7 @@ pub fn build_demo_cgm_pipeline() -> MacroPipeline {
                     cloudy_model: Some("c23-fg20".into()),
                     lsf: None,
                     b_turb_kms: None,
+                    estimator: None,
                 },
             },
             MacroStep {
@@ -3034,8 +3040,9 @@ mod tests {
 
         let mut p = build_demo_cgm_pipeline();
         for s in &mut p.steps {
-            if let MacroStepKind::CastSightline { lsf, .. } = &mut s.kind {
+            if let MacroStepKind::CastSightline { lsf, estimator, .. } = &mut s.kind {
                 *lsf = Some(crate::cos_lsf::CosLsf::CosG160mLp4);
+                *estimator = Some(crate::kernel_ray::RayEstimator::NearestCell);
             }
         }
         let py = compile_python(&p, &CompileOptions::default()).unwrap();
@@ -3043,6 +3050,7 @@ mod tests {
             py.python_script.contains("\"cos_g160m_lp4\" LSF"),
             "python export must name the LSF"
         );
+        assert!(py.python_script.contains("estimator=\"nearest_cell\","));
     }
 
     #[test]

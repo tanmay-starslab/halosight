@@ -1646,6 +1646,7 @@ def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> No
         c.cast_ray(hi_model="cloudy", include_absorbers=True, salsa_compat=True)
         assert calls[-1][1] == "/api/ray/cast"
         assert calls[-1][2]["hi_model"] == "cloudy"
+        assert "estimator" not in calls[-1][2]
         assert calls[-1][2]["include_absorbers"] is True
         assert calls[-1][2]["spice"] == {"salsa_compat": True}
 
@@ -1654,11 +1655,13 @@ def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> No
             [-100.0, 0.0, 0.0],
             [100.0, 0.0, 0.0],
             hi_model="snapshot",
+            estimator="nearest_cell",
             spice={"frac": 0.8},
             salsa_compat=True,
         )
         assert calls[-1][1] == "/api/raycast"
         assert calls[-1][2]["hi_model"] == "snapshot"
+        assert calls[-1][2]["estimator"] == "nearest_cell"
         assert calls[-1][2]["spice"] == {"frac": 0.8, "salsa_compat": True}
 
         # 3. survey_absorber_catalog with salsa_compat
@@ -1694,6 +1697,8 @@ def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> No
         # Validation errors
         with pytest.raises(ValueError, match="Invalid hi_model"):
             c.cast_ray(hi_model="bogus")
+        with pytest.raises(ValueError, match="Invalid estimator"):
+            c.cast_ray(estimator="sph")
         with pytest.raises(ValueError, match="salsa_compat must be a bool"):
             c.cast_ray(salsa_compat="yes")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="spice must be a dict"):

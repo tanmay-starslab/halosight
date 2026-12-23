@@ -16,6 +16,7 @@ Find the right guide by what you want to do.
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
 | Check or override the 3D quality tier (Mac "Apple GPU", low/mid/high, context loss) | **[docs/GPU_TIER.md](GPU_TIER.md)** |
 | See what WebGL2 and WebGPU each draw in the 3D view, and on which platforms | **[docs/GPU_BACKENDS.md](GPU_BACKENDS.md)** |
+| Choose how a sightline integrates particles or cells | **[docs/SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md)** |
 | Set 2D map pixel limits, nearest-bin method, kernel scale, and smoothing | **[docs/MAPS_API.md](MAPS_API.md)** |
 | Try native-resolution detail on zoom (pilot, one TNG50 subhalo) | **[docs/hybrid-zoom.md](hybrid-zoom.md)** |
 | Add a simulation or data set, or change one, without losing anything (registry, conformance check, upload order, rollback) | **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** |

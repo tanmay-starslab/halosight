@@ -383,7 +383,14 @@
       "time_myr=570.0 preserves the upstream snapshot-label convention (mhd_snapshot_570.hdf5); with GIZMO UnitLength=1 kpc and UnitVelocity=1 km/s (1 code_time = 977.79 Myr), Header.Time=0.57 corresponds physically to ~557 Myr (cited as ~556 Myr in Zenodo prose)"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
+   }
   },
   {
    "id": "ism-wibking-krumholz-2023-mw-hydro",
@@ -451,7 +458,14 @@
       "time_myr=1000.0 preserves the upstream snapshot-label convention (hydro_snapshot_1000.hdf5); with GIZMO UnitLength=1 kpc and UnitVelocity=1 km/s (1 code_time = 977.79 Myr), Header.Time=1.0 corresponds physically to 977.79 Myr (cited as ~976 Myr in Zenodo prose)"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
+   }
   },
   {
    "id": "ism-cosmicgrain-ii-cg10",
@@ -521,7 +535,13 @@
       "non-periodic 40.0 kpc face-on cube ([-20.0,+20.0]^3 kpc, rvir_kpc=20.0, periodic=false) centered on CG10 PartType4 stellar CoM (halo 441, FoF 1 / Subhalo 15), rotated via orthonormal FILE_BASIS matrix R (det=+1) with stellar bulk velocity vgal=[277.9114, -119.9594, 84.3596] km/s subtracted (vsys_kms=[0,0,0]); unmagnetized, PartType4 stars lack photometry (num_stars=0), primordial X_H=0.76"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GADGET-4 SPH",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel and reproduces the stored densities to 0.26 percent (median)"
+   }
   },
   {
    "id": "ism-dhandha-2024-arepo-m57",
@@ -1253,7 +1273,14 @@
       "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; header Kernel_Function_ID 3 (cubic spline) and Effective_Kernel_NeighborNumber 32 (Grudic et al. 2021, MNRAS 506, 2199)"
+   }
   },
   {
    "id": "ism-silcc",
@@ -1670,7 +1697,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.35 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.35 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.58 Zsun here",
       "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 123,082 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1740,7 +1767,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.13 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.13 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.55 Zsun here",
       "FIRE-2 run mhd/m12i_res7100 (Milky Way-mass galaxy, MHD+): 135,273 native GIZMO MFM cells, never resampled, from 55,633,181 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1810,7 +1837,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.50 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 1.50 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 1.59 Zsun here",
       "FIRE-2 run cosmic_ray/m12i_res7100 (Milky Way-mass galaxy, MHD+ with cosmic rays): 57,706 native GIZMO MFM cells, never resampled, from 65,046,705 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1880,7 +1907,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.32 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.32 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 4.48 Zsun here",
       "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 133,235 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -1949,7 +1976,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.21 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.21 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.72 Zsun here",
       "FIRE-2 run m12f_res7100 (Milky Way-mass galaxy, hydrodynamics): 72,529 native GIZMO MFM cells, never resampled, from 80,307,825 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -2041,7 +2068,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.22 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 2.22 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.79 Zsun here",
       "FIRE-2 run m12m_res7100 (Milky Way-mass galaxy, hydrodynamics): 107,766 native GIZMO MFM cells, never resampled, from 116,752,958 gas cells of the zoom-in region",
       "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -2092,7 +2119,7 @@
       "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
      ],
      "caveats": [
-      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.13 times the true mean density in this box (measured); column maps conserve mass",
+      "sightlines integrate the kernel of each particle; with the nearest-cell option they read high, its density averages 1.13 times the true mean density in this box (measured); column maps conserve mass",
       "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 0.10 Zsun here",
       "FIRE-2 run m11b_res2100 (dwarf galaxy, hydrodynamics): 74,238 native GIZMO MFM cells, never resampled, from 22,336,883 gas cells of the zoom-in region",
       "cubic 8 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",
@@ -2103,7 +2130,14 @@
       "the patch's mean motion (-2.2, -1.2, 0.1) km/s in the disc frame is subtracted; shear and turbulence are kept"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   }
   },
   {
    "id": "cgm-tng50-1",
@@ -2168,7 +2202,14 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 32.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   }
   },
   {
    "id": "cgm-simba-25",
@@ -2194,7 +2235,14 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   }
   },
   {
    "id": "cgm-simba-100",
@@ -2220,7 +2268,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   }
   },
   {
    "id": "cgm-agora-arepo",
@@ -2298,7 +2353,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   }
   },
   {
    "id": "cgm-camels-astrid",
@@ -2324,7 +2386,14 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "MP-Gadget SPH",
+    "kernel": "quintic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 113.1,
+    "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+   }
   },
   {
    "id": "cgm-camels-swift-eagle",
@@ -2350,7 +2419,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SWIFT SPHENIX SPH",
+    "kernel": "wendland_c2",
+    "radius": "from_volume",
+    "neighbour_number": 57.27,
+    "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.08 percent (median)"
+   }
   },
   {
    "id": "cgm-camels-crocodile",
@@ -2376,7 +2452,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GADGET4-OSAKA SPH",
+    "kernel": "wendland_c4",
+    "radius": "from_volume",
+    "neighbour_number": 120.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324); it reproduces the stored densities of hosted objects to 0.18 percent (median)"
+   }
   },
   {
    "id": "cgm-camels-gz28",
@@ -3712,6 +3795,13 @@
     "icm-simba100_c10_h12": {
      "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c10_h12/"
     }
+   },
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
    }
   },
   {

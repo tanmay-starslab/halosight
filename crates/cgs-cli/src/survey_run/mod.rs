@@ -643,6 +643,10 @@ fn collect_all(
                     .map(String::from)
             })
             .collect(),
+        estimators: recs
+            .iter()
+            .filter_map(|r| r["estimator"].as_str().filter(|e| !e.is_empty()).map(String::from))
+            .collect(),
         n_components,
         version: cgs_core::ENGINE_VERSION.to_string(),
         commit: GIT_COMMIT.to_string(),
@@ -682,13 +686,14 @@ fn collect_all(
         let id = r["object_id"].as_str().unwrap_or("").to_string();
         let e = data.entry(id.clone()).or_insert_with(|| {
             json!({"object_id": id, "source": r["source"], "suite": r["suite"], "provenance": r["provenance"],
-                   "data_provenance": r["data_provenance"], "bundle_urls": [], "cache_status": [], "hi_source": [],
+                   "data_provenance": r["data_provenance"], "bundle_urls": [], "cache_status": [], "hi_source": [], "estimator": [],
                    "abundance_source": [], "ionization_model": [], "n_rays": 0})
         });
         for (k, f) in [
             ("bundle_urls", "bundle_url"),
             ("cache_status", "cache_status"),
             ("hi_source", "hi_source"),
+            ("estimator", "estimator"),
             ("abundance_source", "abundance_source"),
             ("ionization_model", "model"),
         ] {

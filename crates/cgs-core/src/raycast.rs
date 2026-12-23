@@ -6,6 +6,7 @@
 
 use crate::cosmology::FlatLcdmCosmology;
 use crate::ionization::NUM_IONS;
+use crate::kernel_ray::{EstimatorRecord, KernelIndex, PathElements, RayEstimator};
 use crate::snapshot::GasSnapshot;
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use rayon::prelude::*;
@@ -159,6 +160,8 @@ pub struct SpatialIndex {
     /// ... intersected with the bounding sphere about its midpoint (tight for spherical cutouts).
     support_center: [f64; 3],
     support_radius: f64,
+    /// Support spheres of the particles' kernels, when the snapshot records one.
+    kernel: Option<KernelIndex>,
 }
 
 /// The data-dependent extents of a [`SpatialIndex`] (see [`SpatialIndex::support`]).
@@ -413,6 +416,7 @@ impl SpatialIndex {
             support_center,
             support_radius,
             center_kpc: snapshot.effective_center_kpc(),
+            kernel: KernelIndex::build(snapshot),
         }
     }
 
@@ -964,10 +968,26 @@ pub struct RayCastResult {
     /// Non-fatal diagnostics (e.g., fixed-step coarsening).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Estimator the path elements come from. With the kernel integral `dl_kpc` is the length that
+    /// turns a particle's density into its column (kernels overlap, so the elements do not tile
+    /// the ray) and `s_kpc` is its closest approach.
+    #[serde(default)]
+    pub estimator: EstimatorRecord,
+}
+
+/// Path elements that tile the ray, with their summed length.
+fn with_length(segments: PathElements) -> (PathElements, f64) {
+    let mut covered = 0.0_f64;
+    for s in &segments {
+        covered += if s.2.is_finite() && s.2 > 0.0 { s.2 } else { 0.0 };
+    }
+    (segments, covered)
 }
 
 impl SpatialIndex {
-    /// Trace a single 3D sightline through the unstructured gas cells.
+    /// Trace a single 3D sightline through the gas with [`RayEstimator::Auto`]: particle data that
+    /// records its smoothing kernel is integrated kernel by kernel ([`crate::kernel_ray`]); every
+    /// other source is traced cell by cell as follows.
     ///
     /// - When `spec.step_kpc` is `None` (default), uses **exact mesh-free Voronoi bisector
     ///   face-to-face ray-stepping** (SALSA; Nelson et al. 2025, arXiv:2510.19904, Appendix A),
@@ -976,7 +996,7 @@ impl SpatialIndex {
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, false, crate::snapshot::HiModel::Snapshot)
+        self.cast_ray_with_hi_model(snapshot, spec, crate::snapshot::HiModel::Snapshot)
     }
 
     /// Trace a single 3D sightline using an explicit [`crate::snapshot::HiModel`] (`Snapshot` or `Cloudy`).
@@ -986,35 +1006,98 @@ impl SpatialIndex {
         spec: &RaySpec,
         hi_model: crate::snapshot::HiModel,
     ) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, false, hi_model)
+        self.cast_ray_with_estimator(snapshot, spec, hi_model, RayEstimator::Auto)
+    }
+
+    /// [`Self::cast_ray_with_hi_model`] with an explicit estimator. Check the request with
+    /// [`EstimatorRecord::select`] first: an estimator the data cannot support is replaced by
+    /// [`RayEstimator::Auto`] here, and `RayCastResult::estimator` says which one was used.
+    pub fn cast_ray_with_estimator(
+        &self,
+        snapshot: &GasSnapshot,
+        spec: &RaySpec,
+        hi_model: crate::snapshot::HiModel,
+        estimator: RayEstimator,
+    ) -> RayCastResult {
+        self.cast_ray_with_options(snapshot, spec, false, hi_model, estimator, None, true)
     }
 
     /// Trace a single 3D sightline, wrapping across periodic box faces when [`verified_periodic_box`]
     /// succeeds (otherwise behaving identically to [`Self::cast_ray`]).
     pub fn cast_ray_periodic(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, true, crate::snapshot::HiModel::Snapshot)
+        let hi = crate::snapshot::HiModel::Snapshot;
+        self.cast_ray_with_options(snapshot, spec, true, hi, RayEstimator::Auto, None, true)
     }
 
-    fn cast_ray_impl(
+    /// Resolve `requested` against what this index holds.
+    pub(crate) fn resolve_estimator(
         &self,
         snapshot: &GasSnapshot,
-        spec: &RaySpec,
-        periodic: bool,
-        hi_model: crate::snapshot::HiModel,
-    ) -> RayCastResult {
-        self.cast_ray_with_options(snapshot, spec, periodic, hi_model, None, true)
+        requested: RayEstimator,
+        fixed_step: bool,
+    ) -> EstimatorRecord {
+        // A usable record without a tree (attached after the index was built) cannot be integrated.
+        let gas = match &self.kernel {
+            Some(k) => Some(&k.gas),
+            None => snapshot.meta.gas_kernel.as_ref().filter(|g| !g.is_usable()),
+        };
+        EstimatorRecord::select(requested, gas, fixed_step)
+            .or_else(|_| EstimatorRecord::select(RayEstimator::Auto, gas, fixed_step))
+            .unwrap_or_default()
     }
 
+    /// Path elements `(cell, s, dl)` of one ray under a resolved estimator, and the path length
+    /// with gas. `wrap` continues the ray through the faces of a verified periodic box.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trace(
+        &self,
+        snapshot: &GasSnapshot,
+        estimator: &EstimatorRecord,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+        wrap: bool,
+        period: Option<([f64; 3], f64)>,
+    ) -> (PathElements, f64) {
+        let kernel = self.kernel.as_ref().filter(|_| estimator.is_kernel());
+        if wrap {
+            return self.trace_periodic(snapshot, kernel, origin, dir, length_kpc, period);
+        }
+        let Some(kernel) = kernel else {
+            return with_length(self.trace_voronoi_bisector(snapshot, origin, dir, length_kpc));
+        };
+        // Without wrapping, the part of the ray inside a periodic box still sees the kernels that
+        // reach across its faces; outside the box there is no data.
+        let Some((lo, l_box)) = period else {
+            return kernel.trace(snapshot, origin, dir, length_kpc, None);
+        };
+        let hi = lo.map(|v| v + l_box);
+        let Some((t0, t1)) = crate::voronoi_render::intersect_aabb(origin, dir, lo, hi) else {
+            return (Vec::new(), 0.0);
+        };
+        let (t0, t1) = (t0.max(0.0), t1.min(length_kpc));
+        if t1 <= t0 {
+            return (Vec::new(), 0.0);
+        }
+        let start = std::array::from_fn(|a| origin[a] + dir[a] * t0);
+        let (mut hits, covered) = kernel.trace(snapshot, start, dir, t1 - t0, Some(l_box));
+        hits.iter_mut().for_each(|h| h.1 += t0);
+        (hits, covered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn cast_ray_with_options(
         &self,
         snapshot: &GasSnapshot,
         spec: &RaySpec,
         periodic: bool,
         hi_model: crate::snapshot::HiModel,
+        estimator: RayEstimator,
         shared_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
         parallel_samples: bool,
     ) -> RayCastResult {
         let t0 = Instant::now();
+        let estimator = self.resolve_estimator(snapshot, estimator, spec.step_kpc.is_some());
         let has_bfield = snapshot.has_bfield();
         let d = spec.direction;
         let dir_norm_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -1045,6 +1128,7 @@ impl SpatialIndex {
                 elapsed_ms: 0.0,
                 truncated: false,
                 warnings: Vec::new(),
+                estimator,
             };
         }
 
@@ -1064,7 +1148,7 @@ impl SpatialIndex {
         // Coalesced segments: (cell_idx, s_mid_kpc, dl_kpc)
         let mut truncated = false;
         let mut warnings: Vec<String> = Vec::new();
-        let coalesced: Vec<(usize, f64, f64)> = if let Some(ds_req) = spec.step_kpc {
+        let (coalesced, covered_path_kpc) = if let Some(ds_req) = spec.step_kpc {
             let mut fixed_truncated = false;
             let mut effective_ds = ds_req;
             let segs = self.trace_clipped(spec.origin_kpc, dir, spec.length_kpc, |o, len| {
@@ -1079,17 +1163,10 @@ impl SpatialIndex {
                     "Fixed-step sampling clamped at {MAX_FIXED_STEPS} steps: requested step {ds_req:.4e} kpc coarsened to {effective_ds:.4e} kpc"
                 ));
             }
-            segs
-        } else if periodic {
-            self.trace_voronoi_bisector_periodic(
-                snapshot,
-                spec.origin_kpc,
-                dir,
-                spec.length_kpc,
-                verified_periodic_box(snapshot, self),
-            )
+            with_length(segs)
         } else {
-            self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
+            let period = verified_periodic_box(snapshot, self);
+            self.trace(snapshot, &estimator, spec.origin_kpc, dir, spec.length_kpc, periodic, period)
         };
 
         // Reuse caller-provided batch LUT when available; otherwise pre-slice the 4D CLOUDY
@@ -1154,7 +1231,6 @@ impl SpatialIndex {
         let mut rm_acc = 0.0_f64;
         let mut y_acc = 0.0_f64;
         let mut ksz_b_acc = 0.0_f64;
-        let mut covered_path_kpc = 0.0_f64;
         let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
 
         for sample in &samples {
@@ -1164,7 +1240,6 @@ impl SpatialIndex {
                 0.0
             };
             let dl_cm = dl_kpc * KPC_TO_CM;
-            covered_path_kpc += dl_kpc;
             if sample.nh_cm3.is_finite() && sample.nh_cm3 > 0.0 {
                 total_nh_cm2 += sample.nh_cm3 * dl_cm;
             }
@@ -1245,6 +1320,7 @@ impl SpatialIndex {
             elapsed_ms,
             truncated,
             warnings,
+            estimator,
         }
     }
 
@@ -1321,6 +1397,7 @@ impl SpatialIndex {
     /// Exact Voronoi bisector ray-stepping that wraps across periodic cube faces when `period` is
     /// `Some((box_origin, l_box))` (from [`verified_periodic_box`]), and otherwise falls back to
     /// [`Self::trace_voronoi_bisector`].
+    #[cfg(test)]
     pub(crate) fn trace_voronoi_bisector_periodic(
         &self,
         snapshot: &GasSnapshot,
@@ -1329,8 +1406,25 @@ impl SpatialIndex {
         length_kpc: f64,
         period: Option<([f64; 3], f64)>,
     ) -> Vec<(usize, f64, f64)> {
+        self.trace_periodic(snapshot, None, origin, dir, length_kpc, period).0
+    }
+
+    /// Ray that wraps across the faces of `period`, traced with `kernel` or, without one, cell by
+    /// cell. Returns the path elements and the path length with gas.
+    fn trace_periodic(
+        &self,
+        snapshot: &GasSnapshot,
+        kernel: Option<&KernelIndex>,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+        period: Option<([f64; 3], f64)>,
+    ) -> (PathElements, f64) {
         let Some((box_origin, l_box)) = period else {
-            return self.trace_voronoi_bisector(snapshot, origin, dir, length_kpc);
+            return match kernel {
+                Some(k) => k.trace(snapshot, origin, dir, length_kpc, None),
+                None => with_length(self.trace_voronoi_bisector(snapshot, origin, dir, length_kpc)),
+            };
         };
         let dir_norm_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
         if !length_kpc.is_finite()
@@ -1343,13 +1437,13 @@ impl SpatialIndex {
             || dir_norm_sq <= 1e-24
             || !box_origin.iter().all(|&lo| lo.is_finite() && (lo + l_box).is_finite())
         {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         let mut pos: [f64; 3] = std::array::from_fn(|a| {
             box_origin[a] + (origin[a] - box_origin[a]).rem_euclid(l_box)
         });
         if !pos.iter().all(|v| v.is_finite()) {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         let max_wraps = (((length_kpc / l_box).ceil() as usize)
             .saturating_mul(4)
@@ -1358,6 +1452,7 @@ impl SpatialIndex {
         let rem_tol = (1e-12 * length_kpc).min(1e-12);
 
         let mut out: Vec<(usize, f64, f64)> = Vec::new();
+        let mut covered = 0.0_f64;
         let mut s_sum = 0.0_f64;
         let mut s_comp = 0.0_f64;
 
@@ -1377,21 +1472,44 @@ impl SpatialIndex {
             if s_end <= s_start && pos == pos_before {
                 break;
             }
-            let mut seg_cells =
-                self.trace_voronoi_bisector_unclipped(snapshot, seg_origin, dir, seg_len, period);
-            let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
-            if let Some(last) = seg_cells.last_mut() {
-                let resid = seg_len - seg_sum;
-                if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
-                    last.2 += resid;
-                    last.1 += 0.5 * resid;
-                }
-            }
+            let (seg_cells, seg_covered) =
+                self.trace_box_segment(snapshot, kernel, seg_origin, dir, seg_len, period);
+            covered += seg_covered;
             for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
                 out.push((cell_idx, s_start + (s_comp_before + local_s_mid), dl_kpc));
             }
         }
-        out
+        match kernel {
+            Some(_) => (out, covered),
+            None => with_length(out),
+        }
+    }
+
+    /// One box crossing of a periodic ray. Cells tile it, so the last one absorbs the rounding of
+    /// the sum; kernels that reach across a face are cut there and continue in the next crossing.
+    fn trace_box_segment(
+        &self,
+        snapshot: &GasSnapshot,
+        kernel: Option<&KernelIndex>,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+        period: Option<([f64; 3], f64)>,
+    ) -> (PathElements, f64) {
+        if let Some(k) = kernel {
+            return k.trace(snapshot, origin, dir, length_kpc, period.map(|p| p.1));
+        }
+        let mut seg_cells =
+            self.trace_voronoi_bisector_unclipped(snapshot, origin, dir, length_kpc, period);
+        let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
+        if let Some(last) = seg_cells.last_mut() {
+            let resid = length_kpc - seg_sum;
+            if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
+                last.2 += resid;
+                last.1 += 0.5 * resid;
+            }
+        }
+        with_length(seg_cells)
     }
 
     /// With `period = Some((box_origin, L))` the cell lookup also sees the periodic images of the
@@ -1797,6 +1915,7 @@ impl SpatialIndex {
                     spec,
                     false,
                     crate::snapshot::HiModel::Snapshot,
+                    RayEstimator::Auto,
                     shared_lut.as_ref(),
                     parallel_samples,
                 )
@@ -1813,7 +1932,7 @@ impl SpatialIndex {
 const C_LIGHT_KMS: f64 = 299_792.458;
 
 /// 16-point Gauss–Legendre positive nodes and weights on `[-1, 1]` (symmetric pairs).
-const GL16_HALF_NODES: [f64; 8] = [
+pub(crate) const GL16_HALF_NODES: [f64; 8] = [
     0.095_012_509_837_637_44,
     0.281_603_550_779_258_9,
     0.458_016_777_657_227_39,
@@ -1823,7 +1942,7 @@ const GL16_HALF_NODES: [f64; 8] = [
     0.944_575_023_073_232_6,
     0.989_400_934_991_649_9,
 ];
-const GL16_HALF_WEIGHTS: [f64; 8] = [
+pub(crate) const GL16_HALF_WEIGHTS: [f64; 8] = [
     0.189_450_610_455_068_5,
     0.182_603_415_044_923_59,
     0.169_156_519_395_002_54,
@@ -2461,6 +2580,7 @@ pub fn cast_compound_periodic_ray(
         total_length_kpc,
         z_start,
         hubble_flow,
+        RayEstimator::Auto,
         None,
     )
     .expect("uncancellable compound raycast should never return None")
@@ -2479,6 +2599,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     total_length_kpc: f64,
     z_start: f64,
     hubble_flow: bool,
+    estimator: RayEstimator,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<CompoundRayResult> {
     let is_cancelled = || {
@@ -2498,6 +2619,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     } else {
         0.0
     };
+    let estimator = index.resolve_estimator(snapshot, estimator, false);
     let verified_box = verified_periodic_box(snapshot, index);
     let (box_origin, l_box) = verified_box.unwrap_or_else(|| resolve_periodic_box(snapshot, index));
     let cosmo = snapshot.meta.cosmology_or_planck18();
@@ -2571,6 +2693,7 @@ pub fn cast_compound_periodic_ray_cancellable(
                 elapsed_ms: 0.0,
                 truncated: false,
                 warnings: Vec::new(),
+                estimator,
             },
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
@@ -2681,55 +2804,49 @@ pub fn cast_compound_periodic_ray_cancellable(
     let (z_lut, traced_opt) = rayon::join(
         || RedshiftLut::new(cosmo, z0, actual_length_kpc, chi_per_s),
         || {
+            let mut covered_path_kpc = 0.0_f64;
             let mut raw_cells: Vec<(usize, f64, f64)> = Vec::new();
             let mut wrap_cell_counts: Vec<usize> = Vec::with_capacity(wrap_specs.len());
             for batch in wrap_specs.chunks(WRAP_TRACE_BATCH_SIZE) {
                 if is_cancelled() {
                     return None;
                 }
-                let batch_traced: Vec<Vec<(usize, f64, f64)>> = batch
+                let batch_traced: Vec<(PathElements, f64)> = batch
                     .par_iter()
                     .map(|spec| {
                         if is_cancelled() {
-                            return Vec::new();
+                            return (Vec::new(), 0.0);
                         }
-                        let mut seg_cells = index.trace_voronoi_bisector_unclipped(
+                        let kernel = index.kernel.as_ref().filter(|_| estimator.is_kernel());
+                        index.trace_box_segment(
                             snapshot,
+                            kernel,
                             spec.origin_kpc,
                             dir,
                             spec.length_kpc,
                             verified_box,
-                        );
-                        // Absorb any sub-1e-12 FP residual on the final cell of the wrap so path conservation is exact
-                        let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
-                        if let Some(last) = seg_cells.last_mut() {
-                            let resid = spec.length_kpc - seg_sum;
-                            if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
-                                last.2 += resid;
-                                last.1 += 0.5 * resid;
-                            }
-                        }
-                        seg_cells
+                        )
                     })
                     .collect();
 
                 if is_cancelled() {
                     return None;
                 }
-                let batch_cells: usize = batch_traced.iter().map(Vec::len).sum();
+                let batch_cells: usize = batch_traced.iter().map(|t| t.0.len()).sum();
                 raw_cells.reserve(batch_cells);
-                for (spec, seg_cells) in batch.iter().zip(batch_traced) {
+                for (spec, (seg_cells, seg_covered)) in batch.iter().zip(batch_traced) {
+                    covered_path_kpc += seg_covered;
                     wrap_cell_counts.push(seg_cells.len());
                     for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
                         raw_cells.push((cell_idx, spec.s_start_kpc + local_s_mid, dl_kpc));
                     }
                 }
             }
-            Some((raw_cells, wrap_cell_counts))
+            Some((raw_cells, wrap_cell_counts, covered_path_kpc))
         },
     );
 
-    let (raw_cells, wrap_cell_counts) = traced_opt?;
+    let (raw_cells, wrap_cell_counts, traced_path_kpc) = traced_opt?;
     if is_cancelled() {
         return None;
     }
@@ -2923,7 +3040,7 @@ pub fn cast_compound_periodic_ray_cancellable(
         ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
         has_bfield,
         path_length_kpc: actual_length_kpc,
-        covered_path_kpc,
+        covered_path_kpc: if estimator.is_kernel() { traced_path_kpc } else { covered_path_kpc },
     };
 
     Some(CompoundRayResult {
@@ -2952,6 +3069,7 @@ pub fn cast_compound_periodic_ray_cancellable(
             elapsed_ms,
             truncated: false,
             warnings: Vec::new(),
+            estimator,
         },
         elapsed_ms,
     })
@@ -3037,6 +3155,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: x,
             y_kpc: y,
@@ -3267,6 +3386,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: x,
             y_kpc: y,
@@ -3454,6 +3574,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: x,
             y_kpc: y,
@@ -3569,6 +3690,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -3698,6 +3820,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -3833,6 +3956,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: vec![0.0; n],
             y_kpc: vec![0.0; n],
@@ -4302,6 +4426,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc: vec![0.0_f32; n_cells],
@@ -4451,6 +4576,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc: vec![0.0_f32; n_cells],
@@ -5306,10 +5432,10 @@ mod tests {
         let snap = periodic_demo(256, 100.0);
         let index = SpatialIndex::build(&snap);
         let flag = std::sync::atomic::AtomicBool::new(true);
-        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, Some(&flag));
+        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, RayEstimator::Auto, Some(&flag));
         assert!(res.is_none());
         flag.store(false, std::sync::atomic::Ordering::Release);
-        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, Some(&flag));
+        let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, RayEstimator::Auto, Some(&flag));
         assert!(res.is_some_and(|r| (r.covered_length_kpc - 2_000.0).abs() < 1e-6));
     }
 
@@ -5491,6 +5617,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: seeds.iter().map(|s| s.0[0]).collect(),
             y_kpc: seeds.iter().map(|s| s.0[1]).collect(),
@@ -5906,6 +6033,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: xs.iter().map(|&x| x as f32).collect(),
             y_kpc: vec![0.0_f32; n_cells],
@@ -6013,6 +6141,7 @@ mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: centers.iter().map(|&x| x as f32).collect(),
             y_kpc: vec![0.0_f32; n_cells],

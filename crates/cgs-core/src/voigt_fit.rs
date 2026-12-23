@@ -5391,6 +5391,7 @@ mod tests {
             resolving_power: 18_000.0,
             snr: 30.0,
             b_turb_kms: None,
+            estimator: String::new(),
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =

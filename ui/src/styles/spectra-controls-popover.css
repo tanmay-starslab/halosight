@@ -6,6 +6,10 @@
   right: 0;
   left: auto;
   width: min(372px, calc(100vw - 32px));
+  /* The toolbar above it and the status bar below take 186px; on a short window the rest scrolls. */
+  max-height: calc(var(--vh, 100vh) - 186px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 13px 14px 14px;
   border-radius: 12px;
   background: var(--bg-glass-strong);

@@ -25,6 +25,8 @@ import {
   cosGratingReason,
   effectiveMaps2DMode,
   effectiveUvLsf,
+  estimatorLabel,
+  LIBRARY_RAY_REASON,
   map2DFieldReason,
   maps2DControlRules,
   rayLabels,
@@ -130,7 +132,7 @@ describe('2D Maps rule table (audit c4 edge-2d-spectra)', () => {
 describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   it('the default live cast leaves every control on', () => {
     const r = spectraControlRules(spectra({ zObs: 0.1 }));
-    for (const k of ['preset', 'uvLsf', 'rUV', 'rEUV', 'rXray', 'snr', 'bTurb', 'frame', 'uvLsf:cos_g130m_lp4']) {
+    for (const k of ['preset', 'uvLsf', 'estimator', 'rUV', 'rEUV', 'rXray', 'snr', 'bTurb', 'frame', 'uvLsf:cos_g130m_lp4']) {
       assert.equal(r[k], null, k);
     }
   });
@@ -140,9 +142,17 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
     assert.equal(spectraControlRules(spectra({ hosted: true, generatedLines: true })).bTurb, null);
   });
 
+  it('a library ray keeps its estimator, and the shown name is the one the server used', () => {
+    assert.equal(spectraControlRules(spectra({ hosted: true })).estimator, LIBRARY_RAY_REASON);
+    assert.equal(estimatorLabel('kernel_integral'), 'Kernel integral');
+    assert.equal(estimatorLabel('nearest_cell'), 'Nearest cell');
+    assert.equal(estimatorLabel('nearest_cell_fixed_step'), 'Nearest cell');
+    assert.equal(estimatorLabel(undefined), '');
+  });
+
   it('finding 10: a SALSA spectrum fixes instrument, R, S/N and the preset, and wins over other reasons', () => {
     const r = spectraControlRules(spectra({ salsaFixed: true, lsfMode: 'none', showNoise: false, hosted: true }));
-    for (const k of ['preset', 'uvLsf', 'rUV', 'rEUV', 'rXray', 'snr']) assert.equal(r[k], SALSA_FIXED_REASON, k);
+    for (const k of ['preset', 'uvLsf', 'estimator', 'rUV', 'rEUV', 'rXray', 'snr']) assert.equal(r[k], SALSA_FIXED_REASON, k);
     assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000, salsa: { instrument: 'COS-G130M' } }), 'COS-G130M');
   });
 

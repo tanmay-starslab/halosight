@@ -33,6 +33,9 @@ pub struct SpectrumExportMeta {
     /// card, for a spectrum whose value is not known).
     #[serde(default)]
     pub b_turb_kms: Option<f64>,
+    /// Sightline estimator id (`ESTIMATR` card); empty when the caller does not say.
+    #[serde(default)]
+    pub estimator: String,
 }
 
 /// Astrophysical WCS & provenance metadata for an exported 2D projected sky map FITS file.
@@ -107,6 +110,7 @@ impl Default for SpectrumExportMeta {
             resolving_power: 18_000.0,
             snr: 25.0,
             b_turb_kms: None,
+            estimator: String::new(),
         }
     }
 }
@@ -455,6 +459,12 @@ pub fn write_spectrum_fits_1d(
         cards.insert(cards.len() - 1, card_float("BTURB", b, "[km/s] Turbulent broadening added in synthesis"));
     }
 
+    let estimator = sanitize_fits_ascii(&meta.estimator, 64);
+    if !estimator.is_empty() {
+        let end = cards.len() - 1;
+        cards.insert(end, card_string("ESTIMATR", &estimator, "Sightline estimator"));
+    }
+
     let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
     let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
@@ -766,6 +776,10 @@ pub fn format_spectrum_ascii(
     if let Some(b) = meta.b_turb_kms.filter(|b| b.is_finite()) {
         let _ = writeln!(out, "# BTURB_KMS: {b:.3}");
     }
+    let estimator = sanitize_fits_ascii(&meta.estimator, 64);
+    if !estimator.is_empty() {
+        let _ = writeln!(out, "# Sightline estimator: {estimator}");
+    }
     let _ = writeln!(out, "# NPIX: {n}");
     let _ = writeln!(
         out,
@@ -824,6 +838,7 @@ mod tests {
             resolving_power: 18_000.0,
             snr: 25.0,
             b_turb_kms: None,
+            estimator: String::new(),
         };
 
         let bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
@@ -890,6 +905,7 @@ mod tests {
             resolving_power: 20_000.0,
             snr: 33.3,
             b_turb_kms: None,
+            estimator: String::new(),
         };
 
         let text = format_spectrum_ascii(&vel, &flux, &err, &tau, &meta);
@@ -1028,6 +1044,7 @@ mod tests {
             resolving_power: f64::NEG_INFINITY,
             snr: f64::NAN,
             b_turb_kms: None,
+            estimator: String::new(),
         };
         let text = format_spectrum_ascii(
             &[f64::NAN, f64::INFINITY],
@@ -1094,6 +1111,7 @@ mod tests {
             resolving_power: 20000.0,
             snr: 10.0,
             b_turb_kms: None,
+            estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-10.0, 0.0, 10.0],
@@ -1313,6 +1331,7 @@ mod tests {
             resolving_power: f64::NAN,
             snr: -5.0,
             b_turb_kms: None,
+            estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-1e308, 0.0, 1e308],

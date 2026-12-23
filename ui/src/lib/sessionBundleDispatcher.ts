@@ -724,6 +724,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     suite: obj.suite,
     ionModel: host.spectra.getShownIonModel(),
     model: st.cloudyModel,
+    estimator: st.spectraControls.estimator,
     bKpc,
     rVirKpc,
     redshift: obj.redshift,
