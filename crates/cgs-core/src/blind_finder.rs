@@ -4350,7 +4350,8 @@ mod tests {
             hubble_flow: false,
         };
         let samples = idx.cast_ray(&snap, &ray).samples;
-        for (ion, line_id) in [(crate::ionization::IonId::CIV, "CIV_1548"), (crate::ionization::IonId::OVI, "OVI_1032")] {
+        // Not C IV: its doublet partner is 500 km/s away and falls in the same window.
+        for (ion, line_id) in [(crate::ionization::IonId::SiIV, "SiIV_1394"), (crate::ionization::IonId::OVI, "OVI_1032")] {
             let cfg = SynthesisConfig { v_min_kms: -400.0, v_max_kms: 400.0, snr: None, ..SynthesisConfig::default() };
             let want = synthesize_ion_spectrum(ion, &samples, &cfg).ew_angstrom;
             let lam = lookup_line(line_id).unwrap().lambda_rest_a;
