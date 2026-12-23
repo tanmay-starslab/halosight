@@ -11,10 +11,12 @@ import { CATALOG_OBJECTS, LIBRARY_SIIV_LINE, SPECTRA_LINE_CATALOG } from '../../
 import { getIonAtomicLine } from '../../lib/kinematics';
 import { findCatalogLine, lineProvenanceText, lineTags, parseLineCatalog, setLineCatalog } from '../../lib/lineCatalog';
 import { buildPickerLines, presetLineIds } from '../../lib/lineSelection';
+import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from '../../lib/observatories';
 import { settingsStore } from '../../state/settingsStore';
 import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
+import { IonZoomModal } from '../IonZoomModal';
 import { SpectraPane } from '../SpectraPane';
 import { buildSpectraLatexTable } from '../spectra/caliperExportTools';
 import { resolveIonAtomicConstants } from '../VoigtLabModal';
@@ -65,6 +67,8 @@ describe('line catalog', () => {
     // Lines of the built-in table are untouched.
     assert.equal(getIonAtomicLine('OVI_1032', 1031.9261).fOsc, 0.1325);
     assert.equal(getIonAtomicLine('SiIV_1403', 1402.77).fOsc, 0.254);
+    // Hosted Si IV can carry the 1394 id with the 1403 wavelength: the wavelength decides.
+    assert.equal(getIonAtomicLine('SiIV_1394', 1402.77).fOsc, 0.254);
     assert.equal(findCatalogLine('OVI', 1100), null);
   });
 
@@ -97,6 +101,39 @@ describe('line catalog', () => {
   });
 });
 
+describe('IonZoomModal curve of growth of a generated line', () => {
+  it("draws the line's own f, not the server curve of a blend 0.004 A away", async () => {
+    await withDom(async () => {
+      setLineCatalog(parsed());
+      const realFetch = globalThis.fetch;
+      const urls: string[] = [];
+      globalThis.fetch = (async (u: unknown) => {
+        urls.push(String(u));
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+      const modal = new IonZoomModal();
+      const inner = modal as unknown as { context: unknown; cogDataset: { fOsc: number }; ensureCogDataForActiveIon(): void };
+      const line = { ionModel: 'c23-fg20', atomicSource: '', abundanceSource: 'tracked', notes: [] };
+      const fOf = (id: string) => {
+        const l = parsed().lines.find((x) => x.id === id)!;
+        inner.context = { spec: { ...spectrum('OVIII_18.97'), ionId: id, label: l.label, wavelengthA: l.wavelengthA, line } };
+        inner.ensureCogDataForActiveIon();
+        return inner.cogDataset.fOsc;
+      };
+      try {
+        assert.equal(fOf('OVIII_18.967'), 0.277);
+        assert.equal(fOf('OVIII_18.972'), 0.139);
+        assert.equal(urls.length, 0);
+        assert.equal(fOf('OVIII_18.97'), 0.416);
+        assert.match(urls[0], /cog\?ion=OVIII/);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = realFetch;
+      }
+    });
+  });
+});
+
 type Inner = {
   spectra: IonSpectrum[];
   lastSource: string;
@@ -104,6 +141,8 @@ type Inner = {
   activeHosted: unknown;
   getVisibleSpectra(): IonSpectrum[];
   syncControls(st: unknown): void;
+  scheduleCast(): void;
+  castUvLsf(st: unknown): string | undefined;
 };
 
 interface Mock {
@@ -304,6 +343,61 @@ describe('SpectraPane lines on the fly', () => {
       } finally {
         settingsStore.update({ lsfMode: before });
       }
+    });
+  });
+
+  it('gives a line beside library panels their Gaussian R, not a stored COS LSF the label does not show', async () => {
+    await withLibraryPane(async (pane, inner, mock) => {
+      const preset = getObservatoryState().presetId;
+      inner.scheduleCast = () => {};
+      setObservatoryPreset('hst-cos');
+      store.updateSpectraControls({ uvLsf: 'cos_g130m_lp4' });
+      try {
+        assert.equal(inner.castUvLsf(store.get()), 'cos_g130m_lp4', 'a COS LSF is stored');
+        box(pane, 'NII_1083').click();
+        await tick();
+        assert.equal(mock.casts.at(-1)!.body.synthesis.lsf, undefined);
+      } finally {
+        store.updateSpectraControls({ uvLsf: undefined });
+        setObservatoryPreset(preset);
+      }
+    });
+  });
+
+  it('generates a live-cast line again when the redshift moves it in the COS grating', async () => {
+    await withLibraryPane(async (pane, inner, mock) => {
+      const { presetId, zObs } = getObservatoryState();
+      inner.scheduleCast = () => {};
+      setObservatoryPreset('hst-cos');
+      store.updateSpectraControls({ uvLsf: 'cos_g130m_lp4' });
+      Object.assign(inner, { lastSource: 'rust-local', lastServerSource: 'hosted_option_b', activeHosted: null });
+      try {
+        box(pane, 'SII_1259').click();
+        await tick();
+        const first = mock.casts.at(-1)!.body.synthesis;
+        assert.equal(first.lsf, 'cos_g130m_lp4');
+        const n = mock.casts.length;
+        setObservedRedshift(0.05);
+        await tick();
+        assert.equal(mock.casts.length, n + 1);
+        assert.equal(mock.casts.at(-1)!.body.synthesis.redshift, 0.05);
+      } finally {
+        store.updateSpectraControls({ uvLsf: undefined });
+        setObservedRedshift(zObs);
+        setObservatoryPreset(presetId);
+      }
+    });
+  });
+
+  it('offers no line on a cosmic-web volume, which publishes no gas cells', async () => {
+    await withLibraryPane(async (pane, inner) => {
+      const igm = CATALOG_OBJECTS.find((o) => o.scale === 'IGM')!;
+      Object.assign(inner.lastCastParams as object, { object: igm });
+      inner.syncControls(store.get());
+      const row = pane.el.querySelector('[data-lp-row="NII_1083"]')!;
+      assert.equal(row.querySelector('input')!.disabled, true);
+      assert.equal(row.querySelector('.line-picker-tag')!.textContent, 'not on this ray');
+      assert.equal(row.querySelector('label')!.dataset.tooltip, 'No gas cells are published for this object');
     });
   });
 

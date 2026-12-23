@@ -1830,6 +1830,8 @@ export class SpectraPane {
       this.syncDetectabilityIonRail();
       this.syncEmissionSbStrip(store.get());
       this.draw();
+      // The redshift decides where a tabulated COS LSF applies. A new object is cast anyway.
+      if (this.lastCastParams?.object.id === store.get().activeObject.id) this.syncGeneratedLines();
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
       if (this.destroyed) return;
@@ -9032,7 +9034,8 @@ export class SpectraPane {
     const st = store.get();
     const isLocal =
       args.engineMode === 'rust-local' || Boolean(args.object.hdf5Path) || args.object.id.startsWith('native-');
-    if (!isLocal && cast.source === 'rust-local' && cast.serverSource !== 'hosted_option_b') {
+    // The cosmic-web volumes publish sightlines and cubes but no gas cells.
+    if (!isLocal && (args.object.scale === 'IGM' || (cast.source === 'rust-local' && cast.serverSource !== 'hosted_option_b'))) {
       return 'No gas cells are published for this object';
     }
     let rayEndpoints = args.rayEndpoints;
@@ -9042,14 +9045,17 @@ export class SpectraPane {
       if (!entry?.p0 || !entry.p1) return 'This library sightline has no stored endpoints';
       rayEndpoints = { p0: entry.p0, p1: entry.p1 };
     }
+    // Beside library panels a line has their Gaussian R, which is what the LSF label shows.
+    const uvLsf = cast.source === 'hf-cloud' ? undefined : this.castUvLsf(st);
     return {
       ...args,
       rayEndpoints,
       boxFrame: cast.source === 'hf-cloud',
-      controls: { ...st.spectraControls, uvLsf: this.castUvLsf(st) },
+      controls: { ...st.spectraControls, uvLsf },
       model: this.getSelectedCloudyModel(),
       bypassLsf: settingsStore.get().lsfMode === 'none',
-      zObs: getObservatoryState().zObs || st.activeObject.redshift || 0,
+      // Only a tabulated LSF depends on it (grating coverage); the ion table uses the snapshot's redshift.
+      zObs: uvLsf ? getObservatoryState().zObs : undefined,
     };
   }
 
