@@ -43,6 +43,7 @@ VOLC = MSUN_G * XH / (PROTON_G * KPC_CM**3)  # kpc^3 per (Msun / (cm^-3))
 HGV = 3.0 / (4.0 * math.pi)
 DIRECT_SUPPORT_PIX = 48  # wider cells go through a coarse grid (docs/SPH_DEPOSITION.md, "Wide cells")
 COARSE_PEAK_ERR = 0.0041  # documented upsampling error of those cells, as a fraction of each cell's peak (same section)
+COARSE_P99_MAX = 5e-3  # dex; the summed per-cell bound can reach 0.1 dex, the worst of the 12 validated bundles is 4.4e-3
 
 
 def _parse_sizes(raw):
@@ -586,19 +587,20 @@ def same_grid(wide, tight):
     """Verdict for a 100 kpc, 2500 px map against a 20 kpc, 500 px map of its centre: same pixels, other framing.
 
     Equal to float rounding when neither map used coarse grids. Those are anchored to the view, so with them the maps
-    differ by the documented upsampling error, judged as a fraction of the peak."""
+    differ by the documented upsampling error, judged as a fraction of the peak, with no common offset (median)."""
     a, b = wide["vals"][1000:1500, 1000:1500].astype(np.float64), tight["vals"].astype(np.float64)
     both = np.isfinite(a) & np.isfinite(b)
     same_nan = bool((np.isnan(a) == np.isnan(b)).all())
     coarse = wide["map"]["coarse_cells"] + tight["map"]["coarse_cells"]
     if not both.any():
         return dict(ok=False, n=0, coarse_cells=coarse, nan_pattern_equal=same_nan)
-    max_dex = float(np.abs(a - b)[both].max())
+    p50, max_dex = (float(x) for x in np.percentile(np.abs(a - b)[both], [50, 100]))
     max_peak = float(np.abs(10.0 ** a[both] - 10.0 ** b[both]).max() / 10.0 ** np.nanmax(wide["vals"]))
-    ok = max_peak <= COARSE_PEAK_ERR if coarse else max_dex <= 1e-4
+    ok = (max_peak <= COARSE_PEAK_ERR and p50 < 1e-3) if coarse else max_dex <= 1e-4
     return dict(
         ok=ok and same_nan,
         n=int(both.sum()),
+        p50=p50,
         max_dex=max_dex,
         max_frac_of_peak=max_peak,
         coarse_cells=coarse,
@@ -608,11 +610,12 @@ def same_grid(wide, tight):
 
 def brute_verdict(vals, ref, allowed, mask):
     """dex_stats of map against reference, and the verdict: median under 1e-3 dex (no offset), and 99th percentile
-    under 1e-3 dex after the documented coarse-grid error. Without wide cells `allowed` is zero."""
+    under 1e-3 dex after the documented coarse-grid error and under COARSE_P99_MAX before it. Without wide cells
+    `allowed` is zero."""
     s = dex_stats(vals, ref, mask)
     over = np.maximum(np.abs(vals.astype(np.float64) - ref) - allowed, 0.0)
     u = dex_stats(over, np.zeros_like(over), mask)
-    ok = s["n"] > 0 and s["p50"] < 1e-3 and u["p99"] < 1e-3
+    ok = s["n"] > 0 and s["p50"] < 1e-3 and u["p99"] < 1e-3 and s["p99"] < COARSE_P99_MAX
     return ok, dict(s, p99_unexplained=u.get("p99"), max_unexplained=u.get("max"), max_allowed=float(allowed[mask].max(initial=0.0)))
 
 
