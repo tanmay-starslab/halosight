@@ -28,7 +28,7 @@ Also required per record: `hf_repos`, `object_count` (must equal the catalog), `
 `atlas_parity` (`fixture:<dir under scripts/tests/fixtures>` or `none: reason`), `decisions` (owner decision or issue links).
 
 A dataset of SPH or meshless particles also needs `gas_kernel`: `code`, `kernel`, `radius` (`stored`, `from_volume` or `unknown`), `neighbour_number` and `source` with the reference.
-It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the stored `hsml` against the raw snapshot; when the support radius cannot be recovered, write `unknown` and say why in `source`.
+It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the kernel and the radius with `scripts/validate_sightline_estimator.py density <object id>`, which recomputes the stored densities; when the support radius cannot be recovered, write `unknown` and say why in `source`.
 
 A capability declared `yes` that fails is an error. A `no` that turns out to be present is a warning: update the record.
 `SKIP` (needs `--server`) is never counted as a pass.

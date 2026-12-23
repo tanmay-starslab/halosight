@@ -46,7 +46,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 
 ### Sightline estimator
 
-Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`.
+Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`. `provenance.column_estimator` repeats the id.
 `auto` integrates the smoothing kernel of each particle when the data records one and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.

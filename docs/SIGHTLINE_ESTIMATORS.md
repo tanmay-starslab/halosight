@@ -36,17 +36,19 @@ where `W` is the simulation's own 3-D kernel for unit support radius. Since `n_i
 
 | Code | Kernel | Support radius `H` | Source |
 |---|---|---|---|
-| GIZMO, native | `Kernel_Function_ID` of the header, else cubic spline | `SmoothingLength` | GIZMO `src/mesh/kernel.h` (3 is the default) |
+| GIZMO, native | `Kernel_Function_ID` of the header; without it cubic spline is assumed and the record says so | `SmoothingLength` | GIZMO `src/mesh/kernel.h` (3 is the default) |
 | SIMBA, native | cubic spline | `SmoothingLength` | Dave et al. (2016), Section 2.1 |
 | SWIFT | `HydroScheme` `Kernel function` | `SmoothingLengths` times `Kernel gamma` | SWIFT `kernel_hydro.h` |
-| Gadget | cubic spline, or the Wendland kernel named in `Config` | `SmoothingLength` | Springel (2005) |
+| Gadget | cubic spline (assumed), or the Wendland kernel named in `Config` | `SmoothingLength` | Springel (2005) |
 | EAGLE | Wendland C2 | `SmoothingLength` | Schaye et al. (2015), Appendix A |
+| Gadget-3 with the EAGLE element tables but no EAGLE mark (OWLS) | cubic spline (assumed) | `SmoothingLength` | Springel (2005); measured, below |
 | Tipsy (Gasoline, ChaNGa) | cubic spline | distance to neighbour 32, computed by yt: the file holds none | not the simulation's own radius |
 | Hosted FIRE-2 galaxies | cubic spline | from the cell volume, `N_ngb` = 32 | measured, below |
 | Hosted FIRE-2 and STARFORGE patches | cubic spline | stored | measured, below |
-| Hosted SIMBA | cubic spline | from the cell volume, `N_ngb` = 64 | cited, not measured on a raw snapshot |
-| Hosted CAMELS-CROCODILE | Wendland C4 | from the cell volume, `N_ngb` = 120 | Oku and Nagamine (2024), not measured |
-| Hosted CAMELS-Astrid, CAMELS-Swift-EAGLE | - | unknown | nearest cell |
+| Hosted SIMBA | cubic spline | from the cell volume, `N_ngb` = 64 | Dave et al. (2016); measured, below |
+| Hosted CAMELS-CROCODILE | Wendland C4 | from the cell volume, `N_ngb` = 120 | Oku and Nagamine (2024); measured, below |
+| Hosted CAMELS-Astrid | quintic spline | from the cell volume, `N_ngb` = 113.1 | Bird et al. (2022), MP-Gadget default; measured, below |
+| Hosted CAMELS-Swift-EAGLE | Wendland C2 | from the cell volume, `N_ngb` = 57.27 | SWIFT with eta = 1.2348; measured, below |
 
 Many hosted bundles store `hsml = 2 (3 V / 4 pi)^(1/3)`, a volume-equivalent size. For those `V = (4 pi / 3)(hsml / 2)^3` exactly and `H = (hsml / 2) N_ngb^(1/3)` from the code's own neighbour definition `(4 pi / 3) H^3 = N_ngb V`.
 In 14 raw GIZMO snapshots the median of `(4 pi / 3) H^3 rho / m` is 32.0 to 32.05. For FIRE-2 the 1st and 99th percentiles are 31.5 and 32.5 (0.5 percent in `H`); for STARFORGE 31.95 and 32.07 in five of eight snapshots, with a tail up to 39 in the others (`benchmarks/results/sightline_estimator_radius.json`).
@@ -117,7 +119,43 @@ The spread of the kernel column on the FIRE-2 patches (up to 4 percent) comes fr
 
 Two things must hold for `H = (hsml / 2) N_ngb^(1/3)`.
 - The stored size is twice the volume-equivalent radius. `(4 pi / 3)(hsml / 2)^3 n_H m_p / (X_H m)` is 1 to six digits in all 141 hosted objects with such a record (23 FIRE-2, 110 SIMBA of which 10 are packs, 4 CAMELS-SIMBA, 4 CAMELS-CROCODILE), on about 24,000 cells each.
-- The code keeps `N_ngb`. This is measured for GIZMO at 32 in the 14 raw snapshots. For SIMBA and CROCODILE it is the published number.
+- The code keeps `N_ngb`. This is measured for GIZMO at 32 in the 14 raw snapshots. For the other suites the densities give it, next section.
+
+### The kernel itself, from the densities
+
+A code computes each density from its own kernel, `rho_i = sum_j m_j W(r_ij, H_i)` (SPH) or `m_i sum_j W(r_ij, H_i)` (MFM). Only the right kernel with the right `H` gives the stored density back, so this measures both without the paper.
+`scripts/validate_sightline_estimator.py density` does it with 500 particles per object, six kernels and, where `H` is not stored, nine neighbour numbers. Median deviation from the stored density:
+
+| Object | recorded kernel, `N_ngb` | deviation | best of all tried | deviation |
+|---|---|---|---|---|
+| `cgm-m11i` | cubic spline, 32 | 0.04 percent | same | 0.04 percent |
+| `cgm-simba25_g6` | cubic spline, 64 | 0.06 percent | same | 0.06 percent |
+| `cgm-simba100_g723` | cubic spline, 64 | 0.05 percent | same | 0.05 percent |
+| `cgm-camels_simba_mw30` | cubic spline, 64 | 0.11 percent | same | 0.11 percent |
+| `cgm-camels_crocodile_mw29` | Wendland C4, 120 | 0.04 percent | same | 0.04 percent |
+| `cgm-camels_astrid_mw26` | quintic spline, 113.1 | 0.32 percent | same | 0.32 percent |
+| `cgm-camels_astrid_mw63` | quintic spline, 113.1 | 0.60 percent | Wendland C6, 150 | 0.45 percent |
+| `cgm-camels_astrid_mw46` | quintic spline, 113.1 | 0.25 percent | same | 0.25 percent |
+| `cgm-camels_astrid_mw35` | quintic spline, 113.1 | 0.53 percent | cubic spline, 57.27 | 0.51 percent |
+| `cgm-camels_eagle_mw27` | Wendland C2, 57.27 | 0.05 percent | same | 0.05 percent |
+| `cgm-camels_eagle_mw67` | Wendland C2, 57.27 | 0.05 percent | same | 0.05 percent |
+| `cgm-camels_eagle_mw56` | Wendland C2, 57.27 | 0.05 percent | same | 0.05 percent |
+| `cgm-camels_eagle_mw35` | Wendland C2, 57.27 | 0.07 percent | same | 0.07 percent |
+| `ism-fire2_m12i_centre` | cubic spline | 3.56 percent | same | 3.56 percent |
+| `ism-starforge_m2e4_r10_s0600` | cubic spline | 0.00 percent | same | 0.00 percent |
+| `ism-wibking_mhd570_solar_circle` | cubic spline | 0.20 percent | same | 0.20 percent |
+| `ism-wibking_hydro1000_solar_circle` | cubic spline | 0.29 percent | same | 0.29 percent |
+| `ism-cosmicgrain_cg10_z0` | cubic spline | 0.25 percent | same | 0.25 percent |
+| `snapshot_600.hdf5` | cubic spline | 0.01 percent | same | 0.01 percent |
+| `gizmo_mhd_mwdisk.hdf5` | cubic spline | 0.00 percent | same | 0.00 percent |
+| `snap_N64L16_127.hdf5` | cubic spline | 0.01 percent | same | 0.01 percent |
+| `snapshot_200.hdf5` | cubic spline | 3.65 percent | quintic spline | 0.00 percent |
+| `eagle_0005.hdf5` | cubic spline | 0.03 percent | same | 0.03 percent |
+| `snap_033.0.hdf5` | cubic spline | 0.04 percent | same | 0.04 percent |
+
+The deviation is the median distance from the median ratio: a constant factor is the hydrogen fraction the bundle does not store (the FIRE-2 and STARFORGE patches), not a kernel. A row without a neighbour number has a stored `H`.
+The densities single out one kernel everywhere except CAMELS-Astrid, where two other choices fit two of the four objects as well (scatter 0.45 against 0.60, and 0.51 against 0.53 percent). There the paper names the kernel and the densities confirm the radius.
+`GadgetDiskGalaxy` was run with a quintic spline its file does not mention, see Limits.
 
 ### Against yt 4.4.1, 15 rays per snapshot
 
@@ -138,7 +176,7 @@ Two larger values have a cause. `snap_N64L16_127` is periodic and this compariso
 
 The exact-cubic map column at a 10 pc pixel equals the ray through its centre to 2.3e-5 dex on 15 rays in three snapshots, once both use the same hydrogen fraction (see Limits). At 1 kpc pixels the difference reaches 0.14 dex.
 
-On bundles with a volume-equivalent size the two do not use the same support radius: the map takes `H = hsml`, the ray 1.59 times that for FIRE-2, 2 times for SIMBA, 2.47 times with another kernel for CROCODILE. Map minus ray, 25 rays, 10 pc pixel:
+On bundles with a volume-equivalent size the two do not use the same support radius: the map takes `H = hsml`, the ray 1.59 times that for FIRE-2, 2 times for SIMBA, and with another kernel 2.47 times for CROCODILE, 2.42 for Astrid and 1.93 for Swift-EAGLE. Map minus ray, 25 rays, 10 pc pixel:
 
 | Object | map at its default | map with `hsml_fac` set to the ray's radius |
 |---|---|---|
@@ -157,6 +195,21 @@ The conserved mass is the same in both, so only the smoothing differs. With `hsm
 | fire2_m12i_centre | 133,235 | 0.999993 |
 
 1200 by 1200 rays over the whole patch. The mass is the sum of `n_H V`; it equals the hydrogen mass from particle masses and the mean hydrogen fraction to 0.1 percent. The nearest cell has no such property: the area-weighted mean of 25 rays is 1.1 to 2.4 times the reference on the FIRE-2 patches.
+
+### CAMELS-Astrid and CAMELS-Swift-EAGLE
+
+`N_H` of the nearest cell over a kernel integral written separately for this check, 25 random directions per object (24 for `mw27`), median (16th to 84th percentile). The server's kernel columns equal it to 1e-6 on every ray. Equivalent widths in milliangstrom, median, nearest cell then kernel.
+
+| Object | nearest cell | H I 1216 | C IV 1548 | O VI 1032 |
+|---|---|---|---|---|
+| `cgm-camels_astrid_mw26` | 1.08 (1.05 to 1.17) | 472, 728 | 54, 42 | 131, 152 |
+| `cgm-camels_astrid_mw63` | 1.08 (1.05 to 1.11) | 1035, 1777 | 190, 218 | 406, 557 |
+| `cgm-camels_astrid_mw46` | 1.07 (1.05 to 1.11) | 480, 618 | 30, 68 | 274, 348 |
+| `cgm-camels_astrid_mw35` | 1.05 (1.03 to 1.07) | 586, 854 | 58, 55 | 412, 432 |
+| `cgm-camels_eagle_mw27` | 1.28 (1.21 to 1.74) | 136, 76 | 0.6, 0.8 | 10.8, 6.3 |
+| `cgm-camels_eagle_mw67` | 1.41 (1.20 to 1.88) | 67, 55 | 0.2, 0.2 | 8.2, 8.3 |
+| `cgm-camels_eagle_mw56` | 1.57 (1.37 to 2.17) | 66, 44 | 0.7, 0.7 | 12.2, 9.9 |
+| `cgm-camels_eagle_mw35` | 1.27 (1.19 to 1.85) | 80, 81 | 0.5, 6.3 | 27.7, 19.5 |
 
 ### Particle subsampling
 
@@ -205,5 +258,6 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
 - The 2D maps assume a hydrogen fraction of 0.76 for every cell volume. Where a snapshot records another value, `N_H` maps differ from rays by the factor `X_H / 0.76`.
 - At the edge of a cut-out, kernels of particles outside it are missing.
-- Hosted SIMBA and CAMELS-CROCODILE neighbour numbers are cited, not measured.
-- Internal users of a ray that have no estimator option use `auto`: the beam integrals of the X-ray synthesis, the VOTable and SSA exports (both name it) and the mock quasar of the blind line finder.
+- A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.
+- A particle whose recorded neutral fraction is exactly 0 is treated as having none recorded, with either estimator.
+- Internal users of a ray that have no estimator option use `auto`: the beam integrals of the X-ray synthesis, the VOTable and SSA exports, the region spectra grid (all three name it) and the mock quasar of the blind line finder.

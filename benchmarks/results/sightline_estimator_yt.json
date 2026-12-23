@@ -2,10 +2,10 @@
  "snapshot_600.hdf5": {
   "particles": 753678,
   "record": {
-   "code": "GIZMO/FIRE-2",
+   "code": "GIZMO or Gadget",
    "kernel": "cubic_spline",
    "radius": "stored",
-   "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
   },
   "rays": [
    {
@@ -254,10 +254,10 @@
  "gizmo_mhd_mwdisk.hdf5": {
   "particles": 409013,
   "record": {
-   "code": "GIZMO/FIRE-2",
+   "code": "GIZMO or Gadget",
    "kernel": "cubic_spline",
    "radius": "stored",
-   "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
   },
   "rays": [
    {
@@ -509,7 +509,7 @@
    "code": "SIMBA (GIZMO MFM)",
    "kernel": "cubic_spline",
    "radius": "stored",
-   "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
   },
   "rays": [
    {
@@ -753,10 +753,10 @@
  "snapshot_200.hdf5": {
   "particles": 4334546,
   "record": {
-   "code": "GIZMO/STARFORGE",
+   "code": "GIZMO or Gadget",
    "kernel": "cubic_spline",
    "radius": "stored",
-   "source": "SmoothingLength of the snapshot; cubic spline is GIZMO's default kernel (Hopkins 2015)"
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
   },
   "rays": [
    {
