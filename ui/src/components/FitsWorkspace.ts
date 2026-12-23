@@ -4,6 +4,10 @@ import {
   describeMapHttpError,
   fetchMapsLimits,
   hasCap,
+  HSML_PRESETS,
+  hsmlPresetOf,
+  mapOptionTags,
+  type MapCellSet,
   hostedMapLimits,
   histogramCounts,
   LEGACY_MAP_LIMITS,
@@ -612,6 +616,10 @@ interface BackendFieldMapResponse {
   hi_source?: string;
   /** Real-cell maps: what the server drew from (see `lib/hostedCells.ts`). */
   provenance?: unknown;
+  /** `halosight`, `temet`, `custom` or `none`, with the factor used. */
+  smoothing_preset?: string;
+  hsml_fac?: number;
+  cell_set_label?: string;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */
@@ -1994,6 +2002,11 @@ export class FitsWorkspace {
             </select>
             <select class="cgs-fits-select" data-slot="particle-field-select" aria-label="Star map field" data-tooltip="What the star map shows" hidden></select>
             <p class="cgs-fits-set-note" data-slot="particle-note" role="status" aria-live="polite"></p>
+            <select class="cgs-fits-select" data-slot="cell-set-select" aria-label="Cell set" data-tooltip="Which cells are mapped">
+              <option value="all">All loaded cells</option>
+              <option value="fof">FoF halo</option>
+              <option value="subhalo">Bound to subhalo</option>
+            </select>
           </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Projection</summary>
@@ -2011,6 +2024,8 @@ export class FitsWorkspace {
               <option value="maxip">Maximum</option>
               <option value="minip">Minimum</option>
               <option value="histo">Nearest bin</option>
+              <option value="histo_maxip">Nearest bin maximum</option>
+              <option value="histo_minip">Nearest bin minimum</option>
               <option value="voronoi_slice">Voronoi slice</option>
             </select>
             <select class="cgs-fits-select" data-slot="weight-select" aria-label="Weight field" data-tooltip="Weight of a weighted or slice map"></select>
@@ -2022,6 +2037,11 @@ export class FitsWorkspace {
               <option value="fast">Fast</option>
               <option value="exact_cubic">Exact cubic</option>
               <option value="exact_wendland">Exact Wendland</option>
+            </select>
+            <select class="cgs-fits-select" data-slot="hsml-preset-select" aria-label="Smoothing preset" data-tooltip="Cell size used for smoothing: HaloSight 2 cell radii, temet 2.5">
+              <option value="halosight">HaloSight smoothing</option>
+              <option value="temet">temet smoothing</option>
+              <option value="custom" disabled>Custom smoothing</option>
             </select>
             <div class="cgs-fits-set-pair">
               <label class="cgs-fits-field"><span>Size factor</span><input type="number" class="cgs-fits-num" data-slot="hsml-input" step="any" min="0.01" aria-label="Smoothing length factor" data-tooltip="Smoothing length factor, 1 keeps the stored sizes" /></label>
@@ -4347,6 +4367,10 @@ export class FitsWorkspace {
                 ? 'Min'
                 : reqBody.method === 'histo'
                   ? 'Nearest Bin'
+                  : reqBody.method === 'histo_maxip'
+                    ? 'Nearest Bin Max'
+                    : reqBody.method === 'histo_minip'
+                      ? 'Nearest Bin Min'
                   : reqBody.method === 'voronoi_slice'
                     ? 'Voronoi Slice'
                     : 'Column';
@@ -4362,7 +4386,9 @@ export class FitsWorkspace {
         : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
-      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
+      // the smoothing preset and the cell set, as the server reports them (nothing for the defaults)
+      const optionTags = [ionTag, ...mapOptionTags(resp)].filter(Boolean);
+      const backendProvenance = optionTags.length > 0 ? joinInlineParts([baseBadge, ...optionTags]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
@@ -5600,6 +5626,14 @@ export class FitsWorkspace {
       if (v === 'fast' || v === 'exact_cubic' || v === 'exact_wendland') this.commitPrefs({ deposition: v }, true);
     }, { signal: sig });
     numberInput('hsml-input', parseHsmlFac, 'hsmlFac');
+    q<HTMLSelectElement>('hsml-preset-select').addEventListener('change', (e) => {
+      const fac = HSML_PRESETS.find((h) => h.id === (e.target as HTMLSelectElement).value)?.fac;
+      if (fac !== undefined && fac !== this.prefs.hsmlFac) this.commitPrefs({ hsmlFac: fac }, true);
+    }, { signal: sig });
+    q<HTMLSelectElement>('cell-set-select').addEventListener('change', (e) => {
+      const v = (e.target as HTMLSelectElement).value;
+      if (v === 'all' || v === 'fof' || v === 'subhalo') this.commitPrefs({ cellSet: v }, true);
+    }, { signal: sig });
     numberInput('smooth-input', parseSmoothFwhm, 'smoothFwhmKpc');
     q<HTMLInputElement>('width-input').addEventListener('change', (e) => {
       const el = e.target as HTMLInputElement;
@@ -5902,7 +5936,11 @@ export class FitsWorkspace {
       o.disabled = !lim.projections.includes(o.value);
     });
     val('projection-select', p.projection);
-    gate('method-select', lim.legacy ? 'This server is older and lacks this option' : null, 'How cells combine along the line of sight');
+    gate(
+      'method-select',
+      lim.legacy ? 'This server is older and lacks this option' : null,
+      p.method.startsWith('histo') ? 'Cells binned by centre with no smoothing, pixels finer than the cells stay empty' : 'How cells combine along the line of sight',
+    );
     q<HTMLSelectElement>('method-select')?.querySelectorAll('option').forEach((o) => {
       const v = o.value;
       o.disabled = v !== 'auto' && (!lim.methods.includes(v) || (sky && v !== 'column' && v !== 'weighted'));
@@ -5922,6 +5960,8 @@ export class FitsWorkspace {
     val('kernel-select', p.deposition);
     gate('hsml-input', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Smoothing length factor, 1 keeps the stored sizes');
     val('hsml-input', String(p.hsmlFac));
+    gate('hsml-preset-select', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Cell size used for smoothing: HaloSight 2 cell radii, temet 2.5');
+    val('hsml-preset-select', hsmlPresetOf(p.hsmlFac));
     gate('smooth-input', ap.smooth ? legacyWhy('smooth_fwhm') : 'Sky maps cannot be smoothed', 'Gaussian smoothing FWHM in kpc, 0 for none');
     val('smooth-input', String(p.smoothFwhmKpc));
 
@@ -5983,6 +6023,16 @@ export class FitsWorkspace {
       });
       part.value = this.activeParticle();
       gate('particle-select', null, tips.length > 0 ? tips.join('. ') : 'Which particles the map is made from');
+      // Cell set: FoF halo and subhalo only where the loaded data carries halo membership
+      const sets = q<HTMLSelectElement>('cell-set-select');
+      if (sets) {
+        const have = hasCap(lim, 'cell_sets') ? lim.cellSets : [];
+        sets.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
+          o.disabled = o.value !== 'all' && !have.includes(o.value as MapCellSet);
+        });
+        sets.value = have.includes(p.cellSet) ? p.cellSet : 'all';
+        gate('cell-set-select', null, have.length > 0 ? 'Which cells are mapped' : 'FoF halo and subhalo sets are not available for this data');
+      }
       const pf = q<HTMLSelectElement>('particle-field-select');
       if (pf) {
         const star = this.activeParticle() === 'star';
