@@ -184,7 +184,8 @@ def grid_interpolation_error(table: StageTable) -> list[dict]:
 
 def cloudy_midpoints(table: StageTable, jobs: int) -> dict:
     """Direct CLOUDY c23.01 runs at `MIDPOINTS` (the grid's own deck) against the interpolated
-    table, for every atomic stage CLOUDY gives more than 0.1% of its element."""
+    table, for every atomic stage of `grid.ELEMENTS` (ten elements) CLOUDY gives more than 0.1% of
+    its element."""
     from concurrent.futures import ThreadPoolExecutor
     import importlib.util
 
@@ -582,8 +583,8 @@ def write_outputs(report: dict, out: Path) -> None:
         md += [
             "", "## Direct CLOUDY runs between nodes", "",
             f"{len(mid['points'])} CLOUDY {mid['cloudy']} models with the grid's deck, each halfway "
-            "between nodes in log nH, [Z] and log T, against the interpolated table; stages above "
-            "0.1% of their element.", "",
+            "between nodes in log nH, [Z] and log T, against the interpolated table; stages of H, He, C, "
+            "N, O, Ne, Mg, Si, S and Fe above 0.1% of their element.", "",
             "| Models | Values | Median [dex] | 95% [dex] | Largest [dex] |",
             "| :-- | --: | --: | --: | --: |",
         ]
