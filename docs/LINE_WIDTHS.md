@@ -81,8 +81,8 @@ equivalent width to 0.05%; at the 0.1 km/s floor the equivalent width is kept to
 The Voigt fitter averages its model over each pixel in the same way. On single, noiseless Fe II lines with
 log N = 12.8 (peak optical depth 0.6 to 3.5) it recovers b from 1.7 to 10 km/s to 5% and log N to 0.03 dex, on
 5 km/s pixels at R = 18,000 and on 2 km/s pixels at R = 45,000. Stronger lines that narrow can still fail: at
-R = 18,000 on 5 km/s pixels, b = 1.7 km/s with log N = 13.5 came out 0.44 dex low at one pixel phase of two, and
-b = 3 km/s with log N = 14.5 came out 0.8 dex low.
+R = 18,000 on 5 km/s pixels, log N came out up to 1.4 dex low for b = 1.7 km/s with log N = 14.5, and up to
+0.8 dex low for b = 3 km/s with log N = 14.5, depending on where the line falls on the pixels.
 
 An unresolved, saturated line has no unique answer: a narrow line with a large column and a broader one with
 a small column give the same profile. The fit then returns a warning that b is not constrained. A fitted b of
