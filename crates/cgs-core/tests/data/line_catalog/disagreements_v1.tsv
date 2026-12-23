@@ -1,0 +1,244 @@
+# Lines where Trident 1.4.2 or temet 0.9.3 differ from halosight-v1: wavelength by more than
+# 1 km/s, f by more than 5%, gamma by more than 20%. difference = listed against catalog.
+# Written by crates/cgs-core/tests/line_catalog.rs (HALOSIGHT_BLESS_LINE_CATALOG=1); do not edit.
+list	listed_line	catalog_id	quantity	listed	catalog	difference	note
+trident	H I 1215.670000	HI_1215	gamma_s	4.690000e+08	626500000	-25.1%	catalog gamma is the total
+trident	H I 1025.722200	HI_1025	gamma_s	5.570000e+07	189700000	-70.6%	catalog gamma is the total
+trident	H I 972.536740	HI_972	gamma_s	1.280000e+07	81270000	-84.3%	catalog gamma is the total
+trident	H I 949.742980	HI_949	gamma_s	4.120000e+06	42040000	-90.2%	catalog gamma is the total
+trident	H I 937.803400	HI_937	gamma_s	1.640000e+06	24500000	-93.3%	catalog gamma is the total
+trident	H I 930.748200	HI_930	gamma_s	7.560000e+05	12360000	-93.9%	catalog gamma is A_ki
+trident	H I 926.225640	HI_926	gamma_s	3.870000e+05	8255000	-95.3%	catalog gamma is A_ki
+trident	H I 923.150300	HI_923	gamma_s	2.140000e+05	5785000	-96.3%	catalog gamma is A_ki
+trident	H I 920.963026	HI_920	gamma_s	1.260000e+05	4210000	-97.0%	catalog gamma is A_ki
+trident	H I 919.351351	HI_919	gamma_s	7.830000e+04	3160000	-97.5%	catalog gamma is A_ki
+trident	H I 918.129312	HI_918	gamma_s	5.060000e+04	2432000	-97.9%	catalog gamma is A_ki
+trident	H I 917.180525	HI_917	gamma_s	3.390000e+04	1911000	-98.2%	catalog gamma is A_ki
+trident	H I 916.429085	HI_916	gamma_s	2.340000e+04	1529000	-98.5%	catalog gamma is A_ki
+trident	H I 915.823759	HI_915.8	gamma_s	1.660000e+04	1243000	-98.7%	catalog gamma is A_ki
+trident	H I 915.328939	HI_915.3	gamma_s	1.200000e+04	1024000	-98.8%	catalog gamma is A_ki
+trident	H I 914.919249	HI_914.9	gamma_s	8.850000e+03	853300	-99.0%	catalog gamma is A_ki
+trident	H I 914.576207	HI_914.5	gamma_s	6.650000e+03	718600	-99.1%	catalog gamma is A_ki
+trident	H I 914.286092	HI_914.2	gamma_s	5.070000e+03	610900	-99.2%	catalog gamma is A_ki
+trident	H I 914.038542	HI_914.0	gamma_s	3.920000e+03	523700	-99.3%	catalog gamma is A_ki
+trident	H I 913.825614	HI_913.8	gamma_s	3.070000e+03	452300	-99.3%	catalog gamma is A_ki
+trident	H I 913.641137	HI_913.6	gamma_s	2.440000e+03	393300	-99.4%	catalog gamma is A_ki
+trident	H I 913.480256	HI_913.4	gamma_s	1.950000e+03	344400	-99.4%	catalog gamma is A_ki
+trident	H I 913.339110	HI_913.3	gamma_s	1.580000e+03	303100	-99.5%	catalog gamma is A_ki
+trident	H I 913.214596	HI_913.2	gamma_s	1.280000e+03	268100	-99.5%	catalog gamma is A_ki
+trident	H I 913.104199	HI_913.1	gamma_s	1.060000e+03	238300	-99.6%	catalog gamma is A_ki
+trident	H I 913.005863	HI_913.0	gamma_s	8.740000e+02	212800	-99.6%	catalog gamma is A_ki
+trident	H I 912.917891	HI_912.91	gamma_s	7.290000e+02	190700	-99.6%	catalog gamma is A_ki
+trident	H I 912.838877	HI_912.83	gamma_s	6.120000e+02	171700	-99.6%	catalog gamma is A_ki
+trident	H I 912.767643	HI_912.76	gamma_s	5.160000e+02	155100	-99.7%	catalog gamma is A_ki
+trident	H I 912.703200	HI_912.70	gamma_s	4.380000e+02	140500	-99.7%	catalog gamma is A_ki
+trident	C I 1656.929000	CI_1656	gamma_s	1.160000e+08	360000000	-67.8%	catalog gamma is the total
+trident	C I 1560.309000	CI_1560	f	7.160000e-02	0.0774	-7.5%	
+trident	C I 1560.309000	CI_1560	gamma_s	6.540000e+07	127000000	-48.5%	catalog gamma is the total
+trident	C I 1328.834000	CI_1328	f	5.800000e-02	0.0758	-23.5%	
+trident	C I 1328.834000	CI_1328	gamma_s	7.310000e+07	288000000	-74.6%	catalog gamma is the total
+trident	C I 1280.135000	CI_1280	gamma_s	3.550000e+07	106000000	-66.5%	catalog gamma is the total
+trident	C I 1277.245000	CI_1277	f	9.230000e-02	0.0853	+8.2%	
+trident	C I 1277.245000	CI_1277	gamma_s	1.260000e+08	232000000	-45.7%	catalog gamma is the total
+trident	C I 1260.735000	CI_1260	f	3.940000e-02	0.0507	-22.3%	
+trident	C I 1260.735000	CI_1260	gamma_s	5.510000e+07	240000000	-77.0%	catalog gamma is the total
+trident	C II 1335.663000	CII_1335	gamma_s	4.760000e+07	288000000	-83.5%	catalog gamma is the total
+trident	C II 1037.018000	CII_1037	gamma_s	1.460000e+09	2200000000	-33.6%	catalog gamma is the total
+trident	C II 1036.337000	CII_1036	gamma_s	7.380000e+08	2200000000	-66.5%	catalog gamma is the total
+trident	C IV 1550.772000	CIV_1550	lambda_A	1550.772	1550.781	-1.7 km/s	
+trident	C IV 1548.187000	CIV_1548	lambda_A	1548.187	1548.204	-3.3 km/s	
+trident	N I 1200.710000	NI_1200.7	f	8.690000e-02	0.0432	+101.2%	
+trident	N I 1200.223000	NI_1200.2	f	1.320000e-01	0.0869	+51.9%	
+trident	N I 1199.550000	NI_1199.5	f	3.870000e-03	0.132	-97.1%	
+trident	N I 1199.550000	NI_1199.5	gamma_s	1.820000e+07	407000000	-95.5%	catalog gamma is the total
+trident	N I 1134.980000	NI_1134.9	f	2.870000e-02	0.0416	-31.0%	
+trident	N I 1134.415000	NI_1134.4	f	1.460000e-02	0.0287	-49.1%	
+trident	N I 1134.165000	NI_1134.1	f	9.690000e-04	0.0146	-93.4%	
+trident	N I 1134.165000	NI_1134.1	gamma_s	3.520000e+06	151000000	-97.7%	catalog gamma is the total
+trident	N I 965.041000	NI_965	gamma_s	5.520000e+07	81600000	-32.4%	catalog gamma is the total
+trident	N I 964.626000	NI_964	gamma_s	5.660000e+07	83100000	-31.9%	catalog gamma is the total
+trident	N I 963.990000	NI_963	gamma_s	5.940000e+07	85500000	-30.5%	catalog gamma is the total
+trident	N I 954.104000	NI_954	gamma_s	1.950000e+07	141000000	-86.2%	catalog gamma is the total
+trident	N I 953.970000	NI_953.9	gamma_s	1.620000e+08	203000000	-20.2%	catalog gamma is the total
+trident	N I 952.415000	NI_952.4	gamma_s	1.450000e+07	51300000	-71.7%	catalog gamma is the total
+trident	N I 952.303000	NI_952.3	gamma_s	1.120000e+07	48100000	-76.7%	catalog gamma is the total
+trident	N II 1083.990000	NII_1083	lambda_A	1083.99	1083.9937	-1.0 km/s	
+trident	N II 1083.990000	NII_1083	gamma_s	2.100000e+08	374000000	-43.9%	catalog gamma is the total
+trident	N II 915.612000	NII_915	gamma_s	4.230000e+08	1270000000	-66.7%	catalog gamma is the total
+trident	O I 1306.029000	OI_1306	f	5.190000e-02	0.0478	+8.6%	excited lower level
+trident	O I 1306.029000	OI_1306	gamma_s	6.760000e+07	565000000	-88.0%	catalog gamma is the total
+trident	O I 1304.858000	OI_1304	f	5.180000e-02	0.0478	+8.4%	excited lower level
+trident	O I 1304.858000	OI_1304	gamma_s	2.030000e+08	565000000	-64.1%	catalog gamma is the total
+trident	O I 1302.168000	OI_1302	f	5.200000e-02	0.048	+8.3%	
+trident	O I 1302.168000	OI_1302	gamma_s	3.410000e+08	565000000	-39.6%	catalog gamma is the total
+trident	O I 1039.230000	OI_1039	gamma_s	9.430000e+07	187000000	-49.6%	catalog gamma is the total
+trident	O I 936.629000	OI_936	f	3.060000e-03	0.00365	-16.2%	
+trident	O I 929.517000	OI_929	f	1.920000e-03	0.00229	-16.2%	
+trident	O I 924.950000	OI_924	f	1.300000e-03	0.00154	-15.6%	
+trident	O VI 1037.613000	OVI_1037	lambda_A	1037.613	1037.6167	-1.1 km/s	
+trident	O VI 1031.912000	OVI_1031	lambda_A	1031.912	1031.9261	-4.1 km/s	
+trident	Ne V 572.335000	NeV_572	lambda_A	572.335	572.338	-1.6 km/s	
+trident	Ne V 572.335000	NeV_572	f	9.600000e-02	0.0774	+24.0%	excited lower level
+trident	Ne V 572.335000	NeV_572	gamma_s	1.400000e+09	1130000000	+23.9%	catalog gamma is A_ki
+trident	Ne V 569.828000	NeV_569	lambda_A	569.828	569.83	-1.1 km/s	
+trident	Ne V 569.828000	NeV_569	f	8.100000e-02	0.0694	+16.7%	excited lower level
+trident	Ne V 568.424000	NeV_568	lambda_A	568.424	568.418	+3.2 km/s	
+trident	Ne V 568.424000	NeV_568	f	1.100000e-01	0.0928	+18.5%	
+trident	Ne V 568.424000	NeV_568	gamma_s	7.700000e+08	639000000	+20.5%	catalog gamma is A_ki
+trident	Ne VI 562.805000	NeVI_562	lambda_A	562.805	562.803	+1.1 km/s	
+trident	Ne VI 562.805000	NeVI_562	f	1.200000e-01	0.081	+48.1%	excited lower level
+trident	Ne VI 562.805000	NeVI_562	gamma_s	1.700000e+09	1140000000	+49.1%	catalog gamma is A_ki
+trident	Ne VI 558.603000	NeVI_558	lambda_A	558.603	558.594	+4.8 km/s	
+trident	Ne VI 558.603000	NeVI_558	f	1.400000e-01	0.0907	+54.4%	
+trident	Ne VI 558.603000	NeVI_558	gamma_s	1.500000e+09	969000000	+54.8%	catalog gamma is A_ki
+trident	Ne VII 465.221000	NeVII_465	f	5.600000e-02	0.389	-85.6%	
+trident	Ne VII 465.221000	NeVII_465	gamma_s	5.800000e+08	4000000000	-85.5%	catalog gamma is A_ki
+trident	Na IX 694.150000	NaIX_694	lambda_A	694.15	694.146	+1.7 km/s	
+trident	Al II 1670.787400	AlII_1670	f	1.830000e+00	1.74	+5.2%	
+trident	Si II 1816.928000	SiII_1816	f	1.970000e-03	0.00166	+18.7%	excited lower level
+trident	Si II 1808.013000	SiII_1808	f	2.490000e-03	0.00208	+19.7%	
+trident	Si II 1309.276000	SiII_1309	f	1.130000e-01	0.086	+31.4%	excited lower level
+trident	Si II 1309.276000	SiII_1309	gamma_s	4.730000e+08	1010000000	-53.2%	catalog gamma is the total
+trident	Si II 1304.370000	SiII_1304	f	1.090000e+00	0.0863	+1163.0%	
+trident	Si II 1304.370000	SiII_1304	gamma_s	3.040000e+09	1010000000	+201.0%	catalog gamma is the total
+trident	Si II 1264.738000	SiII_1264	f	1.940000e-01	1.05	-81.5%	excited lower level
+trident	Si II 1264.738000	SiII_1264	gamma_s	8.300000e+08	2930000000	-71.7%	catalog gamma is the total
+trident	Si II 1197.394000	SiII_1197	gamma_s	1.400000e+09	4070000000	-65.6%	catalog gamma is the total
+trident	Si II 1193.290000	SiII_1193	gamma_s	2.690000e+09	4070000000	-33.9%	catalog gamma is the total
+trident	Si II 1190.416000	SiII_1190	f	2.770000e-01	0.292	-5.1%	
+trident	Si II 1190.416000	SiII_1190	gamma_s	6.530000e+08	4080000000	-84.0%	catalog gamma is the total
+trident	Si II 1023.700000	SiII_1023	f	1.390000e-02	0.0168	-17.3%	excited lower level
+trident	Si II 1020.699000	SiII_1020	f	1.390000e-02	0.0168	-17.3%	
+trident	Si II 989.873000	SiII_989	f	2.000000e-01	0.171	+17.0%	
+trident	P IV 950.657000	PIV_950	f	1.600000e+00	1.49	+7.4%	
+trident	P V 1128.008000	PV_1128	f	2.210000e-01	0.233	-5.2%	
+trident	S II 1259.519000	SII_1259	f	1.820000e-02	0.0166	+9.6%	
+trident	S II 1253.811000	SII_1253	lambda_A	1253.811	1253.805	+1.4 km/s	
+trident	S II 1253.811000	SII_1253	f	1.210000e-02	0.0109	+11.0%	
+trident	S II 1250.584000	SII_1250	lambda_A	1250.584	1250.578	+1.4 km/s	
+trident	S II 1250.584000	SII_1250	f	6.020000e-03	0.00543	+10.9%	
+trident	S II 912.736000	SII_912	f	6.530000e-02	0.0697	-6.3%	
+trident	S II 910.485000	SII_910	f	1.320000e-01	0.14	-5.7%	
+trident	S II 906.876000	SII_906	lambda_A	906.876	906.885	-3.0 km/s	
+trident	S II 765.684000	SII_765	f	1.250000e+00	1.19	+5.0%	
+trident	S II 764.416000	SII_764	f	8.360000e-01	0.795	+5.2%	
+trident	S II 763.656000	SII_763	f	4.190000e-01	0.398	+5.3%	
+trident	S III 1194.058000	SIII_1194	f	1.920000e-02	0.0177	+8.5%	excited lower level
+trident	S III 1190.203000	SIII_1190	f	2.580000e-02	0.0237	+8.9%	
+trident	S III 1190.203000	SIII_1190	gamma_s	4.050000e+07	66500000	-39.1%	catalog gamma is the total
+trident	S III 1021.323000	SIII_1021.3	gamma_s	2.090000e+08	279000000	-25.1%	catalog gamma is the total
+trident	S III 1021.108000	SIII_1021.1	f	1.020000e-02	0.0109	-6.4%	excited lower level
+trident	S III 1021.108000	SIII_1021.1	gamma_s	1.090000e+08	281000000	-61.2%	catalog gamma is the total
+trident	S III 1015.779000	SIII_1015.77	f	1.680000e-02	0.0182	-7.7%	excited lower level
+trident	S III 1015.779000	SIII_1015.77	gamma_s	6.530000e+07	279000000	-76.6%	catalog gamma is the total
+trident	S III 1015.567000	SIII_1015.56	f	1.210000e-02	0.0109	+11.0%	excited lower level
+trident	S III 1015.567000	SIII_1015.56	gamma_s	7.800000e+07	281000000	-72.2%	catalog gamma is the total
+trident	S III 1012.495000	SIII_1012	gamma_s	9.560000e+07	281000000	-66.0%	catalog gamma is the total
+trident	S III 728.685000	SIII_728	f	3.090000e-01	0.35	-11.7%	excited lower level
+trident	S III 724.288000	SIII_724	f	3.780000e-01	0.352	+7.4%	
+trident	S III 700.150000	SIII_700.1	f	4.290000e-01	0.326	+31.6%	excited lower level
+trident	S III 700.150000	SIII_700.1	gamma_s	3.500000e+09	2660000000	+31.6%	catalog gamma is A_ki
+trident	S III 698.727000	SIII_698	f	8.500000e-01	0.783	+8.6%	
+trident	S III 680.925000	SIII_680.9	f	2.780000e-01	0.245	+13.5%	excited lower level
+trident	S III 678.456000	SIII_678	f	9.170000e-01	1.23	-25.4%	excited lower level
+trident	S III 678.456000	SIII_678	gamma_s	7.970000e+09	10700000000	-25.5%	catalog gamma is A_ki
+trident	S III 677.729000	SIII_677	f	1.430000e+00	1.64	-12.8%	
+trident	S IV 815.941000	SIV_815	f	8.500000e-02	0.103	-17.5%	excited lower level
+trident	S IV 809.656000	SIV_809	f	1.180000e-01	0.104	+13.5%	
+trident	S IV 753.760000	SIV_753	f	1.310000e-01	0.124	+5.6%	excited lower level
+trident	S IV 748.393000	SIV_748	f	4.590000e-01	0.5	-8.2%	
+trident	Ar I 1066.660000	ArI_1066	f	6.090000e-02	0.0675	-9.8%	
+trident	Ar VII 585.748000	ArVII_585	lambda_A	585.748	585.754	-3.1 km/s	
+trident	Fe II 1608.450830	FeII_1608	gamma_s	1.910000e+08	274000000	-30.3%	catalog gamma is the total
+trident	Fe II 937.651330	FeII_937	f	7.000000e-03	0.00000169	+414101.2%	
+trident	Fe II 937.651330	FeII_937	gamma_s	4.400000e+07	10700	+411115.0%	catalog gamma is A_ki
+trident	Fe II 926.896870	FeII_926.8	f	3.300000e-03	0.00566	-41.7%	
+trident	Fe II 926.896870	FeII_926.8	gamma_s	3.200000e+07	55000000	-41.8%	catalog gamma is A_ki
+trident	Fe II 926.212010	FeII_926.2	f	3.300000e-02	0.0552	-40.2%	
+trident	Fe II 926.212010	FeII_926.2	gamma_s	2.600000e+08	429000000	-39.4%	catalog gamma is A_ki
+trident	Fe II 923.878210	FeII_923	f	2.900000e-03	0.00373	-22.3%	
+trident	Fe II 923.878210	FeII_923	gamma_s	2.800000e+07	36500000	-23.3%	catalog gamma is A_ki
+temet	CI 1656	CI_1656	f	6.21e-2	0.149	-58.3%	
+temet	CI 1656	CI_1656	gamma_s	9.06e7	360000000	-74.8%	catalog gamma is the total
+temet	CI 1560	CI_1560	gamma_s	7.07e7	127000000	-44.3%	catalog gamma is the total
+temet	CI 1328	CI_1328	gamma_s	9.54e7	288000000	-66.9%	catalog gamma is the total
+temet	CI 1280	CI_1280	gamma_s	3.56e7	106000000	-66.4%	catalog gamma is the total
+temet	CI 1277	CI_1277	gamma_s	1.16e8	232000000	-50.0%	catalog gamma is the total
+temet	CI 1260	CI_1260	gamma_s	7.09e7	240000000	-70.5%	catalog gamma is the total
+temet	CII 1036	CII_1036	gamma_s	7.58e8	2200000000	-65.5%	catalog gamma is the total
+temet	CIV 1548	CIV_1548	lambda_A	1548.195	1548.204	-1.7 km/s	
+temet	CIV 1550	CIV_1550	lambda_A	1550.77	1550.781	-2.1 km/s	
+temet	NI 1199	NI_1199.9	f	3.25e-1	0.262	+24.0%	
+temet	NI 1199	NI_1199.9	gamma_s	5.02e8	404000000	+24.3%	catalog gamma is A_ki
+temet	NI 1134	NI_1134.6	f	2.31e-2	0.0849	-72.8%	
+temet	NI 1134	NI_1134.6	gamma_s	3.99e7	147000000	-72.9%	catalog gamma is A_ki
+temet	NII 915	NII_915	gamma_s	1.27e8	1270000000	-90.0%	catalog gamma is the total
+temet	OI 1302	OI_1302	f	5.04e-2	0.048	+5.0%	
+temet	OI 1302	OI_1302	gamma_s	3.30e8	565000000	-41.6%	catalog gamma is the total
+temet	OI 1039	OI_1039	gamma_s	9.34e7	187000000	-50.1%	catalog gamma is the total
+temet	OI 1025	OI_1025	gamma_s	7.40e7	102000000	-27.5%	catalog gamma is the total
+temet	OI 998	OI_988.7	lambda_A	998.7734	988.7734	+3032.0 km/s	typo in temet (998 for 988)
+temet	MgI 2852	MgI_2852	f	1.73	1.83	-5.5%	
+temet	MgI 2026	MgI_2026	f	0.122	0.113	+8.0%	
+temet	MgII 1239	MgII_1239	f	2.675e-4	0.000632	-57.7%	
+temet	MgII 1239	MgII_1239	gamma_s	5.802e5	1370000	-57.6%	catalog gamma is A_ki
+temet	MgII 1240	MgII_1240	f	1.337e-4	0.000356	-62.4%	
+temet	MgII 1240	MgII_1240	gamma_s	5.796e5	1540000	-62.4%	catalog gamma is A_ki
+temet	AlI 3945	AlI_3945	f	1.23e-1	0.116	+6.0%	
+temet	AlI 3945	AlI_3945	gamma_s	5.27e7	148000000	-64.4%	catalog gamma is the total
+temet	AlI 3083	AlI_3083	f	1.62e-1	0.177	-8.5%	
+temet	AlI 3083	AlI_3083	gamma_s	5.68e7	74500000	-23.8%	catalog gamma is the total
+temet	AlI 2653	AlI_2653	gamma_s	1.39e7	50500000	-72.5%	catalog gamma is the total
+temet	AlI 2568	AlI_2568	gamma_s	1.90e7	33900000	-44.0%	catalog gamma is the total
+temet	AlI 2264	AlI_2264	lambda_A	2364.1647	2264.1647	+13240.8 km/s	typo in temet (2364 for 2264)
+temet	AlI 2205	AlI_2205	gamma_s	3.73e7	47000000	-20.6%	catalog gamma is the total
+temet	AlII 1670	AlII_1670	f	1.880	1.74	+8.0%	
+temet	AlIII 1854	AlIII_1854	gamma_s	2.00e8	542000000	-63.1%	catalog gamma is the total
+temet	AlIII 1862	AlIII_1862	gamma_s	2.00e8	534000000	-62.5%	catalog gamma is the total
+temet	SiI 2515	SiI_2515	f	2.36e-1	0.211	+11.8%	
+temet	SiI 2515	SiI_2515	gamma_s	8.29e7	222000000	-62.7%	catalog gamma is the total
+temet	SiI 2208	SiI_2208	gamma_s	2.62e7	45500000	-42.4%	catalog gamma is the total
+temet	SiI 1977	SiI_1977	gamma_s	2.79e7	85500000	-67.4%	catalog gamma is the total
+temet	SiI 1873	SiI_1873	gamma_s	1.65e6	118000000	-98.6%	catalog gamma is the total
+temet	SiII 1526	SiII_1526	gamma_s	3.78e8	1130000000	-66.5%	catalog gamma is the total
+temet	SiII 1304	SiII_1304	gamma_s	3.41e8	1010000000	-66.2%	catalog gamma is the total
+temet	SiII 1193	SiII_1193	gamma_s	2.74e9	4070000000	-32.7%	catalog gamma is the total
+temet	SiII 1190	SiII_1190	gamma_s	6.90e8	4080000000	-83.1%	catalog gamma is the total
+temet	SiIV 1393	SiIV_1393	lambda_A	1393.755	1393.7602	-1.1 km/s	
+temet	SI 1807	SI_1807	gamma_s	3.08e8	533000000	-42.2%	catalog gamma is the total
+temet	SI 1401	SI_1401	gamma_s	7.22e7	141000000	-48.8%	catalog gamma is the total
+temet	SII 1259	SII_1259	f	1.55e-2	0.0166	-6.6%	
+temet	SII 1253	SII_1253	lambda_A	1253.811	1253.805	+1.4 km/s	
+temet	SII 1253	SII_1253	f	1.03e-2	0.0109	-5.5%	
+temet	SII 1250	SII_1250	lambda_A	1250.584	1250.578	+1.4 km/s	
+temet	SIII 1190	SIII_1190	gamma_s	3.71e7	66500000	-44.2%	catalog gamma is the total
+temet	SIII 1012	SIII_1012	gamma_s	9.50e7	281000000	-66.2%	catalog gamma is the total
+temet	ArI 1048	ArI_1048	f	2.44e-1	0.263	-7.2%	
+temet	TiII 3384	TiII_3384	gamma_s	1.39e8	175000000	-20.6%	catalog gamma is the total
+temet	TiII 3229	TiII_3230	gamma_s	2.93e7	244000000	-88.0%	catalog gamma is the total
+temet	TiII 3073	TiII_3073	gamma_s	1.71e8	256000000	-33.2%	catalog gamma is the total
+temet	TiII 3067	TiII_3067	gamma_s	3.47e7	250000000	-86.1%	catalog gamma is the total
+temet	CrII 2066	CrII_2066	gamma_s	1.20e8	417000000	-71.2%	catalog gamma is the total
+temet	CrII 2062	CrII_2062	gamma_s	1.19e8	406000000	-70.7%	catalog gamma is the total
+temet	CrII 2056	CrII_2056	gamma_s	1.22e8	407000000	-70.0%	catalog gamma is the total
+temet	FeI 3021	FeI_3021	gamma_s	7.58e7	169000000	-55.1%	catalog gamma is the total
+temet	FeI 2984	FeI_2984	gamma_s	2.79e7	175000000	-84.1%	catalog gamma is the total
+temet	FeI 2967	FeI_2967	gamma_s	2.72e7	127000000	-78.6%	catalog gamma is the total
+temet	FeI 2936	FeI_2937	gamma_s	1.40e7	130000000	-89.2%	catalog gamma is the total
+temet	FeI 2719	FeI_2719	gamma_s	1.38e8	175000000	-21.1%	catalog gamma is the total
+temet	FeI 2523	FeI_2523	f	2.79e-1	0.203	+37.4%	
+temet	FeI 2523	FeI_2523	gamma_s	2.92e8	385000000	-24.2%	catalog gamma is the total
+temet	FeI 2501	FeI_2501	gamma_s	6.76e7	385000000	-82.4%	catalog gamma is the total
+temet	FeI 2298	FeI_2298	gamma_s	3.09e7	135000000	-77.1%	catalog gamma is the total
+temet	FeII 1144	FeII_1144	gamma_s	5.65e8	352000000	+60.5%	catalog gamma is A_ki
+temet	FeII 1143	FeII_1143	gamma_s	3.52e8	98100000	+258.8%	catalog gamma is A_ki
+temet	FeII 1063b	FeII_1063.1	gamma_s	4.00e8	323000000	+23.8%	catalog gamma is A_ki
+temet	FeXVII 15	FeXVII_15	f	2.95	2.31	+27.7%	
+temet	FeXVII 15	FeXVII_15	gamma_s	2.91e13	22800000000000	+27.6%	catalog gamma is A_ki
+temet	NiII 1751	NiII_1751	gamma_s	4.52e7	370000000	-87.8%	catalog gamma is the total
+temet	NiII 1709	NiII_1709	gamma_s	7.39e7	435000000	-83.0%	catalog gamma is the total
+temet	NiII 1741	NiII_1741	gamma_s	9.39e7	500000000	-81.2%	catalog gamma is the total
+temet	NiII 1703	NiII_1703	gamma_s	2.07e7	500000000	-95.9%	catalog gamma is the total
+temet	ZnI 2138	ZnI_2139	lambda_A	2138.5735	2139.2477	-94.5 km/s	temet lists the air wavelength
+temet	ZnII 2062	ZnII_2062	lambda_A	2062.0012	2062.6604	-95.8 km/s	temet lists the air wavelength
+temet	ZnII 2025	ZnII_2026	lambda_A	2025.4845	2026.137	-96.5 km/s	temet lists the air wavelength
