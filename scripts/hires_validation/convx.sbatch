@@ -5,7 +5,7 @@
 #SBATCH -t 90
 #SBATCH -J hv-convx
 #SBATCH -o /scratch/tsingh65/cgm_work/hires_validation/logs/convx_%j.log
-# Is the missing resolution convergence of Fast caused by the 24-pixel support cap? Compare with Exact (no cap) on real bundles.
+# Resolution convergence of Fast, with Exact as the reference, on real bundles.
 set -u; source /scratch/tsingh65/cgm_work/hires_validation/scripts/common.sh
 OUT=$V/out/${HV_TAG:-B}; BIN=$V/bin/cgs-server-${HV_BIN:-B}
 start_server convx $BIN ${SLURM_CPUS_PER_TASK} 8896 || exit 1

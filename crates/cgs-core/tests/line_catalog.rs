@@ -10,6 +10,7 @@ use cgs_core::ionization::ION_SPECS;
 use cgs_core::line_catalog::{
     find_line, line_catalog, GammaKind, LineSource, LineSpec, LINE_LIST_ID,
 };
+use cgs_core::stage_table::stage_table;
 use std::collections::{BTreeMap, BTreeSet};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/line_catalog");
@@ -20,19 +21,6 @@ const ROMAN: [&str; 28] = [
     "", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV",
     "XV", "XVI", "XVII", "XVIII", "XIX", "XX", "XXI", "XXII", "XXIII", "XXIV", "XXV", "XXVI",
     "XXVII",
-];
-/// The 112 atomic stages of the CLOUDY c23.01 / FG20 grid: every stage of ten elements.
-const GRID: [(&str, u8); 10] = [
-    ("H", 2),
-    ("He", 3),
-    ("C", 7),
-    ("N", 8),
-    ("O", 9),
-    ("Ne", 11),
-    ("Mg", 13),
-    ("Si", 15),
-    ("S", 17),
-    ("Fe", 27),
 ];
 
 /// Listed wavelengths that are not the line's vacuum wavelength: (list, ion, listed, meant, why).
@@ -79,7 +67,6 @@ struct Listed {
     /// The entry as the list names it (`O VI 1031.912000`, `OVI 1031`).
     name: String,
     ion: String,
-    in_grid: bool,
     lambda: f64,
     /// (text, value) as listed, so the report quotes the list exactly.
     f: (String, f64),
@@ -106,7 +93,6 @@ fn listed(
     Listed {
         list,
         ion: format!("{element}{}", ROMAN[stage as usize]),
-        in_grid: GRID.iter().any(|(el, max)| *el == element && stage <= *max),
         lambda: num(lambda),
         f: (f.to_string(), num(f)),
         gamma: (gamma.to_string(), num(gamma)),
@@ -395,22 +381,24 @@ fn engine_lines_are_in_the_list() {
 fn covers_trident_and_temet() {
     let all = both_lists();
     let mut used = BTreeSet::new();
-    for (list, total, distinct, in_grid) in [("trident", 213, 212, 197), ("temet", 174, 174, 123)] {
+    for (list, total, distinct) in [("trident", 213, 212), ("temet", 174, 174)] {
         let lines: Vec<&Listed> = all.iter().filter(|l| l.list == list).collect();
         let ids: Vec<&str> = lines.iter().map(|l| row_for(l).0.id).collect();
         used.extend(ids.iter().copied());
         assert_eq!(lines.len(), total, "{list} lines");
-        assert_eq!(
-            lines.iter().filter(|l| l.in_grid).count(),
-            in_grid,
-            "{list} lines of the 112 grid stages"
-        );
         assert_eq!(
             ids.iter().collect::<BTreeSet<_>>().len(),
             distinct,
             "{list}: distinct catalog lines"
         );
     }
+    // Every line of the list, so every Trident and temet line, has an ion fraction.
+    let without_fraction: Vec<&str> = line_catalog()
+        .iter()
+        .filter(|l| stage_table().row(l.element, l.stage).is_none())
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(without_fraction, [""; 0]);
     // Trident repeats O III 835.289 (rows 95 and 96 of lines.txt).
     let trident: Vec<&Listed> = all.iter().filter(|l| l.list == "trident").collect();
     assert_eq!(

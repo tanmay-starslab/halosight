@@ -26,7 +26,7 @@ export interface MapUiState {
 
 export interface MapRenderBody {
   field: string;
-  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'voronoi_slice';
+  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'maxip_temet' | 'minip_temet' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
   /** `mass`, `volume`, `none` or any volume field name. */
   weight: MapWeightUi | string;
   view: MapViewUi;
@@ -59,6 +59,8 @@ export interface MapRenderBody {
   /** `hosted_cells` renders the real cells of `object_id`; absent means the loaded or demo snapshot. */
   source?: 'cube' | 'hosted_cells' | 'auto';
   object_id?: string;
+  /** Cells of the FoF halo or bound to the subhalo; absent means every loaded cell. */
+  cell_set?: 'fof' | 'subhalo';
 }
 
 /** Server-side map cap, as for projections. */

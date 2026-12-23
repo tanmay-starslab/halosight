@@ -6,7 +6,7 @@
 #SBATCH -J hv-holes
 #SBATCH --array=0-39%8
 #SBATCH -o /scratch/tsingh65/cgm_work/hires_validation/logs/holes_%A_%a.log
-# Empty pixels of Fast vs Exact nH maps on every sampled bundle (is a hole real or from the 24 pixel cap?).
+# Empty pixels of Fast vs Exact nH maps on every sampled bundle (Exact is the reference: its holes are real voids).
 set -u; source /scratch/tsingh65/cgm_work/hires_validation/scripts/common.sh
 OUT=$V/out/${HV_TAG:-B}; BIN=$V/bin/cgs-server-${HV_BIN:-B}
 OID=$($PY -c "import json; print(json.load(open('$V/sample40.json'))[${SLURM_ARRAY_TASK_ID}]['oid'])")

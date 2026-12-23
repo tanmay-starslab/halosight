@@ -1,11 +1,15 @@
 //! General TNG/temet-style 2D map engine: any gas field, any weighting, projection, slice or
 //! min/max intensity projection, from any camera (face-on, edge-on, xy/xz/yz or custom basis).
 //!
-//! Cells are splatted with the same normalised 2D M4 kernel as [`crate::projections`]
-//! (`sum_p W_i(p) = 1`), so:
+//! Cells are splatted with the line-of-sight projection of the 3D cubic spline (M4), sampled at pixel
+//! centres and normalised per cell (`sum_p W_i(p) = 1`), as in [`crate::projections`]. temet's
+//! `sphMap` samples the unprojected spline profile at the projected radius instead; the two agree
+//! to about 0.001 dex in the median (docs/MAPS_API.md, "Agreement with temet"). So:
 //! - `Column` maps conserve `sum_i f_i V_i` exactly (column density / surface brightness),
 //! - `Weighted` and `Slice` maps return `sum(w f W) / sum(w W)` per pixel (mass-weighted T, Z, ...),
-//! - `MaxIp` / `MinIp` keep the extreme cell value over every pixel a cell's kernel covers.
+//! - `MaxIp` / `MinIp` keep the extreme cell value over every pixel a cell's kernel covers (the true
+//!   extremum; temet instead reports the cell with the largest `kernel x mass x value`),
+//! - `Histo`, `HistoMaxIp`, `HistoMinIp` bin cell centres with no kernel, as temet's `histo`.
 //!
 //! Log-valued fields (n_H, T, Z, ions, ...) are averaged in linear space and reported as log10,
 //! matching temet's `sphMap` convention.
@@ -53,6 +57,9 @@ pub enum MapField {
     XrayHardSb,
     /// A star-particle quantity; only valid on a [`crate::particle_maps::star_cells`] view.
     Particle(crate::particle_maps::PartQty),
+    /// Gas mass density whose column is the mass surface density (temet `coldens_msunkpc2`):
+    /// `cgs = false` in Msun kpc^-2 (Msun kpc^-3 per cell), `cgs = true` in g cm^-2 (g cm^-3).
+    GasMass { cgs: bool },
 }
 
 impl MapField {
@@ -69,6 +76,9 @@ impl MapField {
             "velsigma_los" | "vel_sigma_los" | "sigma_los" | "vdisp_los" => Some(Self::VelSigmaLos),
             "xray_sb" | "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
             "xray_hard" | "xray_hard_sb" | "sx_hard" => Some(Self::XrayHardSb),
+            "sigma_gas" | "coldens_msunkpc2" | "gas_surface_density" => Some(Self::GasMass { cgs: false }),
+            // not temet's `coldens`: that one is mass over the proton mass [cm^-2]
+            "sigma_gas_cgs" | "gas_surface_density_cgs" => Some(Self::GasMass { cgs: true }),
             _ => VolumeField::from_name(name)
                 .filter(|f| *f != VolumeField::StarsGri)
                 .map(Self::Cell),
@@ -84,6 +94,8 @@ impl MapField {
             Self::XraySoftSb => "xray_sb".to_string(),
             Self::XrayHardSb => "xray_hard_sb".to_string(),
             Self::Particle(q) => q.name().to_string(),
+            Self::GasMass { cgs: false } => "sigma_gas".to_string(),
+            Self::GasMass { cgs: true } => "sigma_gas_cgs".to_string(),
         }
     }
 
@@ -101,7 +113,7 @@ impl MapField {
             Self::Cell(f) => {
                 !(f.is_linear_velocity() || matches!(f, VolumeField::Mach | VolumeField::SbLine(_)))
             }
-            Self::XraySoftSb | Self::XrayHardSb => true,
+            Self::XraySoftSb | Self::XrayHardSb | Self::GasMass { .. } => true,
             Self::Particle(q) => *q != crate::particle_maps::PartQty::Age,
             _ => false,
         }
@@ -111,6 +123,8 @@ impl MapField {
         match self {
             Self::Cell(f) => f.units(),
             Self::XraySoftSb | Self::XrayHardSb => "erg s^-1 cm^-3",
+            Self::GasMass { cgs: false } => "log10(Msun kpc^-3)",
+            Self::GasMass { cgs: true } => "log10(g cm^-3)",
             Self::Particle(q) => match q {
                 crate::particle_maps::PartQty::Age => "Gyr",
                 crate::particle_maps::PartQty::Metallicity => "log10(Zsun)",
@@ -141,6 +155,8 @@ impl MapField {
             }
             Self::Cell(VolumeField::ComptonY) => Some((1.0, "log10(y)")),
             Self::Cell(VolumeField::Sfr) => Some((1.0, "log10(Msun yr^-1 kpc^-2)")),
+            Self::GasMass { cgs: false } => Some((1.0, "log10(Msun kpc^-2)")),
+            Self::GasMass { cgs: true } => Some((KPC_TO_CM, "log10(g cm^-2)")),
             Self::Particle(crate::particle_maps::PartQty::Mass) => Some((1.0, "log10(Msun kpc^-2)")),
             Self::Particle(crate::particle_maps::PartQty::Luminosity) => {
                 Some((1.0, "log10(i-band luminosity kpc^-2, snapshot units)"))
@@ -195,6 +211,14 @@ pub enum MapMethod {
     /// Nearest-bin deposition (temet `histo`): each cell lands in the one pixel holding its centre.
     /// Extensive fields sum as a column, others as a weighted mean.
     Histo,
+    /// Largest / smallest value among the cells whose centre falls in the pixel (temet
+    /// `histo_maxIP` / `histo_minIP`).
+    HistoMaxIp,
+    HistoMinIp,
+    /// temet `sphMap_maxIP` / `sphMap_minIP`: value of the cell with the largest (smallest)
+    /// `kernel x mass x value` in the pixel, not the true extremum.
+    TemetMaxIp,
+    TemetMinIp,
     /// Value of the native (Voronoi) cell containing each pixel of the plane through the view
     /// centre (nearest-cell lookup, k-d tree). Reports the field's local value, not a column.
     VoronoiSlice,
@@ -211,6 +235,10 @@ impl MapMethod {
             "maxip" | "max_ip" | "max" | "sphmap_maxip" => Some(Self::MaxIp),
             "minip" | "min_ip" | "min" | "sphmap_minip" => Some(Self::MinIp),
             "histo" | "nearest" | "nearest_bin" => Some(Self::Histo),
+            "histo_maxip" | "histo_max" => Some(Self::HistoMaxIp),
+            "histo_minip" | "histo_min" => Some(Self::HistoMinIp),
+            "maxip_temet" => Some(Self::TemetMaxIp),
+            "minip_temet" => Some(Self::TemetMinIp),
             "voronoi_slice" | "voronoi" | "native_slice" => Some(Self::VoronoiSlice),
             _ => None,
         }
@@ -224,6 +252,10 @@ impl MapMethod {
             Self::MaxIp => "maxip",
             Self::MinIp => "minip",
             Self::Histo => "histo",
+            Self::HistoMaxIp => "histo_maxip",
+            Self::HistoMinIp => "histo_minip",
+            Self::TemetMaxIp => "maxip_temet",
+            Self::TemetMinIp => "minip_temet",
             Self::VoronoiSlice => "voronoi_slice",
         }
     }
@@ -270,6 +302,9 @@ pub struct MapOpts {
     /// View centre in the snapshot frame; `None` = the snapshot's own effective centre. A particle
     /// view passes the gas snapshot's centre so every particle type shares one frame.
     pub center_kpc: Option<[f64; 3]>,
+    /// Map only the cells `[start, end)` of the snapshot (one halo's cells of a group-ordered file);
+    /// `None` = every cell. Velocities stay relative to the bulk motion of the whole snapshot.
+    pub cell_range: Option<[usize; 2]>,
 }
 
 impl Default for MapOpts {
@@ -283,8 +318,20 @@ impl Default for MapOpts {
             shift_kpc: [0.0; 3],
             projection: Projection::Ortho,
             center_kpc: None,
+            cell_range: None,
         }
     }
+}
+
+/// Widest support temet's `sphMap` draws [pixels] (`hsmlMax`).
+const TEMET_MAX_H_PIX: f64 = 500.0;
+
+/// temet's `sphMap` kernel: the 3D cubic spline profile at the projected radius `u = r / h < 1`.
+/// Keeps its `8 / pi`, which matters against the unit weight of cells inside one pixel.
+#[inline]
+fn temet_kernel(u: f64) -> f64 {
+    let w = if u < 0.5 { 1.0 + 6.0 * (u - 1.0) * u * u } else { 2.0 * (1.0 - u).powi(3) };
+    8.0 / std::f64::consts::PI * w
 }
 
 /// Rotate `v` about unit `axis` by `deg` degrees (Rodrigues).
@@ -335,6 +382,7 @@ pub fn map_mem_budget_bytes() -> u64 {
 fn grids_per_accumulator(method: MapMethod, sigma: bool) -> u64 {
     match method {
         MapMethod::Column => 1,
+        MapMethod::TemetMaxIp | MapMethod::TemetMinIp => 3,
         _ if sigma => 3,
         _ => 2,
     }
@@ -503,6 +551,23 @@ struct Grids {
 /// Loaders keep box-frame velocities, so kinematic maps subtract this to work in the halo frame.
 pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
     snap.bulk_velocity_kms()
+}
+
+/// The field a map draws: `rho` asked as a column is the gas mass surface density.
+fn column_field(field: MapField, method: MapMethod) -> MapField {
+    if field == MapField::Cell(VolumeField::Rho) && method == MapMethod::Column {
+        MapField::GasMass { cgs: false }
+    } else {
+        field
+    }
+}
+
+/// Cell mass over cell volume [Msun kpc^-3, or g cm^-3], so `value x volume` is the cell mass exactly.
+#[inline]
+fn gas_mass_density(snap: &GasSnapshot, i: usize, cgs: bool) -> f64 {
+    let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+    let rho = snap.mass_msun[i] as f64 / vol;
+    if cgs { rho * crate::xray::MSUN_G / crate::xray::KPC3_TO_CM3 } else { rho }
 }
 
 /// Render one map. Errors describe invalid field/method combinations.
@@ -743,12 +808,12 @@ fn render_field_map_opts_impl(
         ));
     }
     let hsml_fac = opts.hsml_fac;
-    let nearest = req.method == MapMethod::Histo;
-    let field = req.field;
+    let nearest = matches!(req.method, MapMethod::Histo | MapMethod::HistoMaxIp | MapMethod::HistoMinIp);
+    let field = column_field(req.field, req.method);
     let column = match req.method {
         MapMethod::Column => Some(field.column().ok_or_else(|| {
             format!(
-                "column needs a density field (nH, an ion, H2, SFR, Compton-y or SB_<line>), not '{}'",
+                "column needs a density field (nH, rho, sigma_gas, an ion, H2, SFR, Compton-y or SB_<line>), not '{}'",
                 field.name()
             )
         })?),
@@ -757,9 +822,17 @@ fn render_field_map_opts_impl(
     };
     // Voronoi slices fill the grid directly with per-pixel values, read back like an extremum map.
     let acc = match req.method {
-        MapMethod::MaxIp | MapMethod::VoronoiSlice => Acc::Max,
-        MapMethod::MinIp => Acc::Min,
+        MapMethod::MaxIp | MapMethod::HistoMaxIp | MapMethod::TemetMaxIp | MapMethod::VoronoiSlice => Acc::Max,
+        MapMethod::MinIp | MapMethod::HistoMinIp | MapMethod::TemetMinIp => Acc::Min,
         _ => Acc::Sum,
+    };
+    // `a` holds the chosen cell's value and `c` its `kernel x mass x value`
+    let by_weight = matches!(req.method, MapMethod::TemetMaxIp | MapMethod::TemetMinIp);
+    let beats = move |new: f64, old: f64| if acc == Acc::Max { new > old } else { new < old };
+    let cells = match opts.cell_range {
+        Some([a, b]) if a < b && b <= snap.len() => a..b,
+        Some([a, b]) => return Err(format!("cell range [{a}, {b}) is empty or outside the {} loaded cells", snap.len())),
+        None => 0..snap.len(),
     };
     let voronoi = req.method == MapMethod::VoronoiSlice;
     let proj = opts.projection;
@@ -822,7 +895,7 @@ fn render_field_map_opts_impl(
     let make = || Grids {
         a: vec![init_a; n_pix],
         b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
-        c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
+        c: if sigma { vec![0.0; n_pix] } else if by_weight { vec![init_a; n_pix] } else { Vec::new() },
         cells: 0,
         coarse_cells: 0,
         capped_cells: 0,
@@ -890,6 +963,7 @@ fn render_field_map_opts_impl(
                 }
             }
             MapField::VelLos | MapField::VelSigmaLos => v_los,
+            MapField::GasMass { cgs } => gas_mass_density(snap, i, cgs),
             MapField::Particle(q) => {
                 use crate::particle_maps::PartQty;
                 let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
@@ -932,8 +1006,10 @@ fn render_field_map_opts_impl(
         .max(1);
     let min_len = (snap.len() / max_acc).max(4096);
 
-    if exact.is_some() {
-        let evals: u64 = (0..snap.len())
+    // temet's rule weighs every pixel a cell covers, with no coarse levels: same work limit as Exact
+    if exact.is_some() || by_weight {
+        let evals: u64 = cells
+            .clone()
             .into_par_iter()
             .with_min_len(min_len)
             .map(|i| {
@@ -963,18 +1039,22 @@ fn render_field_map_opts_impl(
                 crate::sph_deposit::exact_2d_pixel_evals_rect(
                     (u + half) * inv_pix,
                     (v + half_y) * inv_pix,
-                    h_kpc * inv_pix,
+                    if by_weight { (h_kpc * inv_pix).min(TEMET_MAX_H_PIX) } else { h_kpc * inv_pix },
                     gx,
                     gy,
                 )
             })
             .reduce(|| 0u64, u64::saturating_add);
-        crate::sph_deposit::check_exact_2d_time_budget(evals)?;
+        crate::sph_deposit::check_exact_2d_time_budget(evals).map_err(|e| {
+            // `fast` does not apply to temet's rule
+            if by_weight { e.replace("deposition='fast'", "method maxip or minip") } else { e }
+        })?;
     }
 
     let voronoi_grid = if !voronoi { None } else { Some({
         // nearest-cell lookup: k-d tree over the shifted cell centres (f32), one query per pixel
-        let pts: Vec<[f32; 3]> = (0..snap.len())
+        let pts: Vec<[f32; 3]> = cells
+            .clone()
             .into_par_iter()
             .map(|i| {
                 let d = shifted(snap.delta_kpc(
@@ -992,7 +1072,7 @@ fn render_field_map_opts_impl(
                 let u = ((p % gx) as f64 + 0.5) * pix - half;
                 let v = ((p / gx) as f64 + 0.5) * pix - half_y;
                 let q = [0, 1, 2].map(|k| (u * right[k] + v * up[k]) as f32);
-                let hit = tree.query(&q).nearest_one::<kiddo::SquaredEuclidean<f32>>().execute().item as usize;
+                let hit = cells.start + tree.query(&q).nearest_one::<kiddo::SquaredEuclidean<f32>>().execute().item as usize;
                 let d0 = snap.delta_kpc(
                     [snap.x_kpc[hit] as f64, snap.y_kpc[hit] as f64, snap.z_kpc[hit] as f64],
                     center,
@@ -1003,19 +1083,19 @@ fn render_field_map_opts_impl(
             .unzip();
         g.a = a;
         g.b = b;
-        g.cells = snap.len();
+        g.cells = cells.len();
         g
     }) };
 
-    let (n_cells, stride) = (snap.len(), exact_stride(snap.len()));
-    let g = if let Some(g) = voronoi_grid { g } else { (0..snap.len())
+    let (n_cells, stride) = (cells.len(), exact_stride(cells.len()));
+    let g = if let Some(g) = voronoi_grid { g } else { (0..n_cells)
         .into_par_iter()
         .with_min_len(min_len)
         .fold(make, |mut g, k| {
             // Exact: cells in snapshot order are spatially clustered, so a zoom puts every big-footprint
             // cell in a few chunks. A coprime stride spreads them over all chunks (work balance only;
             // sums are reordered, results agree to rounding).
-            let i = if exact.is_some() { (k as u64 * stride % n_cells as u64) as usize } else { k };
+            let i = cells.start + if exact.is_some() { (k as u64 * stride % n_cells as u64) as usize } else { k };
             let d0 = snap.delta_kpc(
                 [
                     snap.x_kpc[i] as f64,
@@ -1035,7 +1115,9 @@ fn render_field_map_opts_impl(
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
             // sky maps: `depth` is the largest distance from the observer
             // shortcut: cells straddling the depth edge count fully; fine while depth >> hsml.
-            if (if sky { r3 - h_kpc } else { d_los.abs() - h_kpc }) > half_depth {
+            // histo has no kernel: a cell is in when its centre is within depth/2, as in temet.
+            let reach = if nearest { 0.0 } else { h_kpc };
+            if (if sky { r3 } else { d_los.abs() }) - reach > half_depth {
                 return g;
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
@@ -1046,14 +1128,15 @@ fn render_field_map_opts_impl(
             // Sum, MaxIp and MinIp maps never cut a cell: wide ones go to a coarse level. Only
             // velocity-dispersion (sigma) maps keep the `MAX_KERNEL_RADIUS_PIX` cap.
             let r_floor = h_kpc.max(1.35 * pix);
-            let coarse_ok = !old_cap && exact.is_none() && !nearest && !sky && !sigma;
+            let coarse_ok = !old_cap && exact.is_none() && !nearest && !sky && !sigma && !by_weight;
             let level_k = if coarse_ok { coarse_level(r_floor * inv_pix) } else { 0 };
             let capped_kpc = MAX_KERNEL_RADIUS_PIX as f64 * pix;
-            let is_capped = !coarse_ok && !nearest && !sky && exact.is_none() && r_floor > capped_kpc;
+            let is_capped = !coarse_ok && !nearest && !sky && !by_weight && exact.is_none() && r_floor > capped_kpc;
             let r_max = if coarse_ok { r_floor } else { r_floor.min(capped_kpc) };
             let r_cull = match exact {
                 _ if nearest => 0.0,
                 Some(_) => h_kpc,
+                None if by_weight => h_kpc,
                 // Keep wide capped cells whose uncapped support meets the view so
                 // `support_capped_cells` counts boundary cells cut past the view edge.
                 None if is_capped => r_floor,
@@ -1122,6 +1205,58 @@ fn render_field_map_opts_impl(
             // so we can skip Pass 1 (w_sum) and all sqrt/m4 evaluations completely.
             // Since (cx, cy) = (px.round(), py.round()) is the closest integer pixel to (px, py),
             // support exists iff (cx, cy) itself satisfies q^2 < 1.0 (O(1) instead of O(r_pix^2)).
+            if acc != Acc::Sum && nearest {
+                let (qx, qy) = ((u + half) * inv_pix, (v + half_y) * inv_pix);
+                if qx >= 0.0 && qy >= 0.0 && (qx as usize) < gx && (qy as usize) < gy {
+                    let p = qy as usize * gx + qx as usize;
+                    g.a[p] = if acc == Acc::Max { g.a[p].max(val) } else { g.a[p].min(val) };
+                    g.b[p] = 1.0;
+                    g.cells += 1;
+                    if uses_cloudy_lut {
+                        g.lut_acc.push(h_kpc, z, snap.nh_cm3[i] as f64, snap.temp_k[i] as f64, snap.metallicity_zsun[i] as f64);
+                    }
+                }
+                return g;
+            }
+            if by_weight {
+                // temet `_calcSphMap`: the support has no pixel floor and ends at 500 pixels; a cell
+                // narrower than one pixel goes to the pixel of its centre with kernel weight 1
+                let (qx, qy) = ((u + half) * inv_pix, (v + half_y) * inv_pix);
+                let h = (h_kpc * inv_pix).min(TEMET_MAX_H_PIX);
+                let mv = snap.mass_msun[i] as f64 * val;
+                let mut hit = false;
+                let mut put = |p: usize, score: f64| {
+                    if beats(score, g.c[p]) {
+                        (g.a[p], g.b[p], g.c[p]) = (val, 1.0, score);
+                    }
+                    hit = true;
+                };
+                let span = |q: f64, r: f64, n: usize| {
+                    ((q - r - 0.5).ceil().max(0.0) as usize)..((q + r + 0.5).floor().clamp(0.0, n as f64) as usize)
+                };
+                if h < 1.0 {
+                    if qx >= 0.0 && qy >= 0.0 && (qx as usize) < gx && (qy as usize) < gy {
+                        put(qy as usize * gx + qx as usize, mv);
+                    }
+                } else {
+                    for iy in span(qy, h, gy) {
+                        let dy2 = (iy as f64 + 0.5 - qy).powi(2);
+                        for ix in span(qx, h, gx) {
+                            let r2 = (ix as f64 + 0.5 - qx).powi(2) + dy2;
+                            if r2 < h * h {
+                                put(iy * gx + ix, temet_kernel(r2.sqrt() / h) * mv);
+                            }
+                        }
+                    }
+                }
+                if hit {
+                    g.cells += 1;
+                    if uses_cloudy_lut {
+                        g.lut_acc.push(h_kpc, z, snap.nh_cm3[i] as f64, snap.temp_k[i] as f64, snap.metallicity_zsun[i] as f64);
+                    }
+                }
+                return g;
+            }
             if acc != Acc::Sum {
                 let dcx = cx as f64 - px;
                 let dcy = cy as f64 - py;
@@ -1310,6 +1445,12 @@ fn render_field_map_opts_impl(
             } else if is_column {
                 for p in 0..n_pix {
                     x.a[p] += y.a[p];
+                }
+            } else if by_weight {
+                for p in 0..n_pix {
+                    if beats(y.c[p], x.c[p]) {
+                        (x.a[p], x.b[p], x.c[p]) = (y.a[p], y.b[p], y.c[p]);
+                    }
                 }
             } else {
                 for p in 0..n_pix {
@@ -2079,6 +2220,7 @@ fn eval_map_field_cell(
         MapField::VelSigmaLos => v_los_raw,
         // particle maps are single-field renders; panel grids are gas only
         MapField::Particle(_) => f64::NAN,
+        MapField::GasMass { cgs } => gas_mass_density(snap, i, cgs),
         MapField::XraySoftSb => {
             let t_raw = snap.temp_k[i] as f64;
             let nh_raw = snap.nh_cm3[i] as f64;
@@ -2477,10 +2619,14 @@ pub fn render_panel_grid(
                 weight,
                 method,
             } => {
+                if !matches!(method, MapMethod::Column | MapMethod::Weighted | MapMethod::Slice { .. } | MapMethod::MaxIp | MapMethod::MinIp) {
+                    return Err(format!("panel grids draw column, weighted, slice, maxip and minip maps, not '{}'", method.name()));
+                }
+                let field = &column_field(*field, *method);
                 let column = match *method {
                     MapMethod::Column => Some(field.column().ok_or_else(|| {
                         format!(
-                            "column needs a density field (nH, an ion, H2, SFR, Compton-y or SB_<line>), not '{}'",
+                            "column needs a density field (nH, rho, sigma_gas, an ion, H2, SFR, Compton-y or SB_<line>), not '{}'",
                             field.name()
                         )
                     })?),
@@ -6166,14 +6312,17 @@ mod view_option_tests {
     fn sky_maps_refuse_unsupported_combinations() {
         let snap = slab(4, 4, 40.0, 40.0, |_| 1.0e5);
         let sky = MapOpts { projection: Projection::Mollweide, ..opts() };
-        assert!(render_field_map_opts(&snap, &req(&snap, "T", MapMethod::MaxIp), &sky).is_err());
+        for m in [MapMethod::MaxIp, MapMethod::TemetMaxIp, MapMethod::HistoMaxIp, MapMethod::HistoMinIp] {
+            assert!(render_field_map_opts(&snap, &req(&snap, "T", m), &sky).is_err(), "{m:?}");
+        }
         let blur = MapOpts { smooth_fwhm_kpc: 2.0, ..sky };
         assert!(render_field_map_opts(&snap, &req(&snap, "nH", MapMethod::Column), &blur).is_err());
     }
 
     /// Parity with temet's `sphMap` (PyPI temet 0.9.2) on a fixed 2016-cell cloud.
-    /// The kernels differ slightly (temet projects the 3D cubic spline, HaloSight deposits a
-    /// normalised 2D M4 kernel), so this bounds the shape difference rather than testing equality.
+    /// The kernels differ slightly (HaloSight deposits the line-of-sight projection of the 3D cubic
+    /// spline, temet samples the unprojected spline profile at the projected radius), so this
+    /// bounds the shape difference rather than testing equality.
     #[test]
     fn matches_temet_sphmap_within_kernel_differences() {
         let fx: serde_json::Value =
@@ -6210,8 +6359,9 @@ mod view_option_tests {
         let (mean_w, max_w) = compare(MapMethod::Weighted, "weighted_T");
         eprintln!("weighted: mean |dlog10 T| {mean_w:.4}, max {max_w:.4}");
         assert!(mean_w < 0.01 && max_w < 0.06, "weighted differs: {mean_w} {max_w}");
-        // Max-IP is not asserted: temet's support convention for it differs (mean 0.2 dex on this
-        // cloud), see docs/MAPS_API.md. The fixture keeps temet's `maxip_T` for future work.
+        // Max-IP is not asserted: the definitions differ (mean 0.2 dex on this cloud). temet keeps the
+        // cell with the largest `kernel x mass x value` and reports its value; HaloSight reports the
+        // largest value among the cells covering the pixel. See docs/MAPS_API.md.
     }
 
     /// `cargo test -p cgs-core --release --lib bench_maps_vs_temet -- --ignored --nocapture`
@@ -6788,5 +6938,291 @@ mod wide_cells {
             assert_eq!(gm.cells_used, single.cells_used);
             assert_eq!(gm.support_capped_cells, single.support_capped_cells);
         }
+    }
+}
+
+/// temet semantics: histo depth cut and extremes, gas mass surface density, and the agreement with
+/// temet 0.9.3 `sphMap` / `histo` on a committed fixture (`scripts/validate_maps_vs_temet.py fixture`).
+#[cfg(test)]
+mod temet_parity_tests {
+    use super::tests::{req, slab};
+    use super::*;
+    use crate::xray::{KPC_TO_CM, MSUN_G, M_P_G, X_HYDROGEN};
+
+    fn render(snap: &GasSnapshot, field: &str, method: MapMethod, depth: Option<f64>, hsml_fac: f64) -> FieldMap {
+        let mut r = req(snap, field, method);
+        r.camera = ProjectionCamera::from_view_name(snap, "xy");
+        r.depth_kpc = depth;
+        render_field_map_opts(snap, &r, &MapOpts { hsml_fac, ..Default::default() }).unwrap()
+    }
+
+    /// The 2016-cell cloud of `temet_sphmap_2016.json` and temet's grids on it.
+    fn cloud() -> (GasSnapshot, serde_json::Value) {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/temet_sphmap_2016.json")).unwrap();
+        let col = |k: &str| -> Vec<f64> { fx[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+        let (pos, hsml, mass, temp) = (col("pos"), col("hsml"), col("mass"), col("T"));
+        let mut snap = slab(12, 14, 50.0, 40.0, |_| 1.0);
+        assert_eq!(snap.len(), hsml.len());
+        for i in 0..snap.len() {
+            snap.x_kpc[i] = pos[3 * i] as f32;
+            snap.y_kpc[i] = pos[3 * i + 1] as f32;
+            snap.z_kpc[i] = pos[3 * i + 2] as f32;
+            snap.hsml_kpc[i] = hsml[i] as f32;
+            snap.mass_msun[i] = mass[i] as f32;
+            snap.temp_k[i] = temp[i] as f32;
+        }
+        (snap, serde_json::from_str(include_str!("../tests/fixtures/temet_maps_parity_2016.json")).unwrap())
+    }
+
+    /// `(median, p99, max)` of `|map - log10(want)|`; the two must fill the same pixels.
+    fn dex(m: &FieldMap, fx: &serde_json::Value, key: &str) -> (f64, f64, f64) {
+        let want: Vec<f64> = fx[key].as_array().unwrap().iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
+        assert_eq!(want.len(), m.values.len());
+        let mut d = Vec::new();
+        for (p, w) in want.iter().enumerate() {
+            let a = m.values[p] as f64;
+            assert_eq!(a.is_finite(), w.is_finite(), "{key}: pixel {p} is filled in one map only");
+            if a.is_finite() {
+                d.push((a - w.log10()).abs());
+            }
+        }
+        d.sort_by(f64::total_cmp);
+        (d[d.len() / 2], d[d.len() * 99 / 100], d[d.len() - 1])
+    }
+
+    #[test]
+    fn histo_with_a_depth_cut_equals_temet_histo() {
+        let (snap, fx) = cloud();
+        let depth = fx["depth_kpc"].as_f64();
+        for (field, method, key) in [
+            ("sigma_gas", MapMethod::Histo, "histo_sigma_depth"),
+            ("T", MapMethod::Histo, "histo_T_depth"),
+            ("T", MapMethod::HistoMaxIp, "histo_max_T_depth"),
+            ("T", MapMethod::HistoMinIp, "histo_min_T_depth"),
+        ] {
+            let (_, _, worst) = dex(&render(&snap, field, method, depth, 1.0), &fx, key);
+            assert!(worst < 1e-5, "{key}: worst pixel {worst} dex");
+        }
+    }
+
+    /// Needs no fixture: cells are chosen by `|z| <= depth/2` on the centre alone, and binned by centre.
+    #[test]
+    fn histo_depth_cut_ignores_the_kernel_radius() {
+        let snap = slab(12, 14, 50.0, 40.0, |z| 1.0e5 * (2.0 + z / 40.0));
+        let (n, depth) = (64usize, 30.0);
+        let pix = 100.0 / n as f64;
+        let (mut m, mut mt) = (vec![0.0f64; n * n], vec![0.0f64; n * n]);
+        let (mut hi, mut lo) = (vec![f64::NEG_INFINITY; n * n], vec![f64::INFINITY; n * n]);
+        let mut kept = 0;
+        for i in 0..snap.len() {
+            if (snap.z_kpc[i] as f64).abs() > 0.5 * depth {
+                continue;
+            }
+            kept += 1;
+            let p = ((snap.y_kpc[i] as f64 + 50.0) / pix) as usize * n + ((snap.x_kpc[i] as f64 + 50.0) / pix) as usize;
+            let (w, t) = (snap.mass_msun[i] as f64, snap.temp_k[i] as f64);
+            m[p] += w;
+            mt[p] += w * t;
+            hi[p] = hi[p].max(t);
+            lo[p] = lo[p].min(t);
+        }
+        // the kernel radius (13.7 kpc) of two more layers on each side reaches into the window
+        assert_eq!(kept, 12 * 12 * 6);
+        let check = |field: &str, method: MapMethod, want: &dyn Fn(usize) -> f64| {
+            let got = render(&snap, field, method, Some(depth), 1.0);
+            assert_eq!(got.cells_used, kept, "{field} {method:?}");
+            for p in 0..n * n {
+                let (a, b) = (got.values[p] as f64, want(p));
+                assert!(
+                    if m[p] > 0.0 { (a - b.log10()).abs() < 1e-5 } else { a.is_nan() },
+                    "{field} {method:?} pixel {p}: {a} vs {b}"
+                );
+            }
+        };
+        check("sigma_gas", MapMethod::Histo, &|p| m[p] / (pix * pix));
+        check("T", MapMethod::Histo, &|p| mt[p] / m[p]);
+        check("T", MapMethod::HistoMaxIp, &|p| hi[p]);
+        check("T", MapMethod::HistoMinIp, &|p| lo[p]);
+    }
+
+    /// temet's own maximum and minimum rule, reproduced to rounding; the true extremum bounds it.
+    #[test]
+    fn temet_extremum_rule_equals_temet() {
+        let (snap, fx) = cloud();
+        for (method, bound, key) in [
+            (MapMethod::TemetMaxIp, MapMethod::MaxIp, "max_T"),
+            (MapMethod::TemetMinIp, MapMethod::MinIp, "min_T"),
+        ] {
+            let m = render(&snap, "T", method, None, 1.0);
+            let (_, p99, worst) = dex(&m, &fx, key);
+            assert!(p99 < 1e-5 && worst < 1e-5, "{key}: p99 {p99}, worst {worst} dex");
+            let e = render(&snap, "T", bound, None, 1.0);
+            let sign = if method == MapMethod::TemetMaxIp { 1.0 } else { -1.0 };
+            assert!(e.values.iter().zip(&m.values).all(|(e, t)| sign * (e - t) >= 0.0), "{key} beyond the true extremum");
+            assert!(e.values != m.values, "{key}: the two rules must differ on this cloud");
+        }
+        // pixels wider than some cells: those cells have kernel weight 1; and supports past 500 pixels, cut there
+        let mut r = req(&snap, "T", MapMethod::TemetMaxIp);
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        r.n_pix = 16;
+        for (hsml_fac, half, key) in [(0.5, 50.0, "max_T_16_hsml_fac_0p5"), (20.0, 0.5, "max_T_16_width_1_hsml_fac_20")] {
+            r.half_extent_kpc = half;
+            let m = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac, ..Default::default() }).unwrap();
+            let (_, _, worst) = dex(&m, &fx, key);
+            assert!(worst < 1e-5, "{key}: worst {worst} dex");
+        }
+        // above 4096 cells the work is split and merged: one accumulator and many give the same map
+        let mut big = slab(32, 20, 50.0, 40.0, |_| 1.0);
+        for (i, t) in big.temp_k.iter_mut().enumerate() {
+            *t = 1.0e4 * (1.0 + (i * 7919 % 1009) as f32);
+        }
+        for method in [MapMethod::TemetMaxIp, MapMethod::TemetMinIp] {
+            let split = |n: usize| {
+                render_field_map_opts(&big, &req(&big, "T", method), &MapOpts { max_accumulators: Some(n), ..Default::default() }).unwrap().values
+            };
+            let (one, many) = (split(1), split(16));
+            assert!(one.iter().zip(&many).all(|(a, b)| a.to_bits() == b.to_bits()), "{method:?}");
+        }
+        // refused where it has no meaning
+        assert!(render_field_map_opts(&snap, &req(&snap, "T", MapMethod::TemetMaxIp), &MapOpts { smooth_fwhm_kpc: 2.0, ..Default::default() }).is_err());
+        assert_eq!(MapMethod::from_name("maxip_temet", None), Some(MapMethod::TemetMaxIp));
+    }
+
+    /// A cell range draws exactly the map of a snapshot that holds only those cells.
+    #[test]
+    fn a_cell_range_maps_only_those_cells() {
+        let (snap, _) = cloud();
+        let [a, b] = [300usize, 1100];
+        let mut part = snap.clone();
+        for v in [
+            &mut part.x_kpc, &mut part.y_kpc, &mut part.z_kpc, &mut part.vx_kms, &mut part.vy_kms, &mut part.vz_kms,
+            &mut part.nh_cm3, &mut part.temp_k, &mut part.metallicity_zsun, &mut part.hsml_kpc, &mut part.mass_msun, &mut part.x_hi,
+        ] {
+            *v = v[a..b].to_vec();
+        }
+        let center_kpc = Some(snap.effective_center_kpc());
+        let cubic = Deposition::from_name("exact_cubic").unwrap();
+        for (field, method, deposition) in [
+            ("sigma_gas", MapMethod::Column, Deposition::Fast),
+            ("nH", MapMethod::Column, cubic),
+            ("T", MapMethod::Weighted, Deposition::Fast),
+            ("T", MapMethod::MaxIp, Deposition::Fast),
+            ("T", MapMethod::TemetMaxIp, Deposition::Fast),
+            ("T", MapMethod::Histo, Deposition::Fast),
+            ("T", MapMethod::HistoMinIp, Deposition::Fast),
+            ("T", MapMethod::VoronoiSlice, Deposition::Fast),
+        ] {
+            let mut r = req(&snap, field, method);
+            r.deposition = deposition;
+            let ranged = render_field_map_opts(&snap, &r, &MapOpts { cell_range: Some([a, b]), center_kpc, ..Default::default() }).unwrap();
+            let alone = render_field_map_opts(&part, &r, &MapOpts { center_kpc, ..Default::default() }).unwrap();
+            let whole = render_field_map_opts(&snap, &r, &MapOpts { center_kpc, ..Default::default() }).unwrap();
+            assert_eq!(ranged.cells_used, alone.cells_used, "{field} {method:?}");
+            for (p, (x, y)) in ranged.values.iter().zip(&alone.values).enumerate() {
+                assert!(x.is_nan() && y.is_nan() || (x - y).abs() < 1e-5, "{field} {method:?} pixel {p}: {x} vs {y}");
+            }
+            assert!(ranged.values.iter().zip(&whole.values).any(|(x, w)| x.is_nan() != w.is_nan() || (x - w).abs() > 1e-3), "{field} {method:?}: the range changed nothing");
+        }
+        for bad in [[5, 5], [0, snap.len() + 1]] {
+            assert!(render_field_map_opts(&snap, &req(&snap, "T", MapMethod::Weighted), &MapOpts { cell_range: Some(bad), ..Default::default() }).is_err());
+        }
+    }
+
+    /// Panel grids draw `rho` as a column like single maps, and refuse methods they do not implement
+    /// (`histo` used to come back as a kernel-smoothed map labelled `histo`).
+    #[test]
+    fn panel_grids_match_single_maps_or_refuse() {
+        let (snap, _) = cloud();
+        let grid = |field: &str, method: MapMethod| {
+            render_panel_grid(&snap, &PanelGridRequest {
+                panels: vec![PanelKind::Field { field: MapField::from_name(field).unwrap(), weight: MapWeight::Mass, method }],
+                camera: ProjectionCamera::from_view_name(&snap, "xy"),
+                half_extent_kpc: 50.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 64,
+                deposition: Deposition::Fast,
+                model: Default::default(),
+            })
+        };
+        let rho = serde_json::to_value(grid("rho", MapMethod::Column).unwrap()).unwrap();
+        let sigma = serde_json::to_value(grid("sigma_gas", MapMethod::Column).unwrap()).unwrap();
+        for key in ["field", "unit", "values"] {
+            assert!(!rho["panels"][0][key].is_null(), "{key}");
+            assert_eq!(rho["panels"][0][key], sigma["panels"][0][key], "{key}");
+        }
+        for m in [MapMethod::Histo, MapMethod::HistoMaxIp, MapMethod::TemetMinIp, MapMethod::VoronoiSlice] {
+            assert!(grid("T", m).unwrap_err().contains(m.name()), "{m:?}");
+        }
+    }
+
+    /// Pins the agreement with temet 0.9.3 on the fixture (64 px over 100 kpc), each bound about 1.5 times
+    /// the measured value. The figures for a real halo (619,251 cells in view) are in
+    /// `benchmarks/results/` and docs/MAPS_API.md; this test does not stand for them.
+    #[test]
+    fn column_and_weighted_maps_agree_with_temet_sphmap() {
+        let (snap, fx) = cloud();
+        let column = |fac: f64, key: &str| {
+            let m = render(&snap, "sigma_gas", MapMethod::Column, None, fac);
+            let want: f64 = fx[key].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).sum();
+            let ratio = m.values.iter().map(|v| 10f64.powf(*v as f64)).sum::<f64>() / want;
+            (dex(&m, &fx, key), ratio)
+        };
+        let (same, same_total) = column(1.0, "sigma");
+        let (preset, preset_total) = column(1.25, "sigma_hsml_fac_1p25");
+        // HaloSight at its default against temet at its own (1.25 times the support)
+        let (mixed, _) = column(1.0, "sigma_hsml_fac_1p25");
+        let mut r = req(&snap, "T", MapMethod::Weighted);
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        let weighted = dex(&render_field_map(&snap, &r).unwrap(), &fx, "weighted_T");
+        eprintln!("PARITY column same support {same:?} total {same_total:.6}");
+        eprintln!("PARITY column temet preset {preset:?} total {preset_total:.6}");
+        eprintln!("PARITY column each at its default {mixed:?}");
+        eprintln!("PARITY weighted T {weighted:?}");
+        let within = |d: (f64, f64, f64), pin: [f64; 3]| d.0 < pin[0] && d.1 < pin[1] && d.2 < pin[2];
+        assert!(within(same, PIN_COLUMN_DEX), "column, same support: {same:?}");
+        assert!(within(preset, PIN_COLUMN_DEX), "column, temet preset: {preset:?}");
+        // the cloud fills the map, so kernels cut by the map edge move mass by 0.1 to 0.2 percent
+        assert!((same_total - 1.0).abs() < 3e-3 && (preset_total - 1.0).abs() < 3e-3, "totals {same_total} {preset_total}");
+        assert!(mixed.0 > 2.0 * same.0.max(preset.0), "the presets do not differ: {mixed:?}");
+        assert!(within(weighted, PIN_WEIGHTED_DEX), "weighted T: {weighted:?}");
+    }
+    // `[median, p99, max]` of |difference| in dex. Measured on 2026-12-22: column, same support
+    // 0.00233, 0.0229, 0.0479 (total ratio 1.00113); column, temet preset 0.00214, 0.0161, 0.0374
+    // (1.00183); column, each tool at its default 0.0212; weighted T 0.00248, 0.0227, 0.0375.
+    const PIN_COLUMN_DEX: [f64; 3] = [0.0035, 0.035, 0.072];
+    const PIN_WEIGHTED_DEX: [f64; 3] = [0.0037, 0.034, 0.056];
+
+    #[test]
+    fn gas_surface_density_is_mass_per_area_in_both_units() {
+        // the whole slab and every kernel lie inside the 100 kpc map
+        let snap = slab(10, 6, 20.0, 20.0, |_| 1.0e5);
+        let mass: f64 = snap.mass_msun.iter().map(|m| *m as f64).sum();
+        let sigma = render(&snap, "sigma_gas", MapMethod::Column, None, 1.0);
+        assert_eq!(sigma.unit, "log10(Msun kpc^-2)");
+        let pix2 = sigma.pixel_scale_kpc * sigma.pixel_scale_kpc;
+        let got: f64 = sigma.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(*v as f64) * pix2).sum();
+        assert!((got / mass - 1.0).abs() < 1e-5, "map holds {got} Msun, cells {mass}");
+        let offset = |other: &FieldMap, want: f64| {
+            for (a, b) in other.values.iter().zip(&sigma.values) {
+                assert!(a.is_nan() && b.is_nan() || ((a - b) as f64 - want).abs() < 1e-5, "{}: {a} vs {b}", other.field);
+            }
+        };
+        let cgs = render(&snap, "sigma_gas_cgs", MapMethod::Column, None, 1.0);
+        assert_eq!(cgs.unit, "log10(g cm^-2)");
+        offset(&cgs, (MSUN_G / (KPC_TO_CM * KPC_TO_CM)).log10());
+        // N_H is the same mass with a hydrogen fraction of 0.76
+        let n_h = render(&snap, "nH", MapMethod::Column, None, 1.0);
+        offset(&n_h, (X_HYDROGEN * MSUN_G / (M_P_G * KPC_TO_CM * KPC_TO_CM)).log10());
+        // `rho` asked as a column is this map; its default method and its histo stay a mean density
+        let rho = render(&snap, "rho", MapMethod::Column, None, 1.0);
+        assert_eq!(rho.field, "sigma_gas");
+        assert!(rho.values.iter().zip(&sigma.values).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(MapField::from_name("rho").unwrap().default_method(), MapMethod::Weighted);
+        assert_eq!(render(&snap, "rho", MapMethod::Histo, None, 1.0).unit, "log10(Msun kpc^-3)");
+        assert_eq!(MapField::from_name("coldens_msunkpc2"), Some(MapField::GasMass { cgs: false }));
+        assert_eq!(MapField::from_name("coldens"), None, "temet's `coldens` is a number column [cm^-2], not g cm^-2");
+        assert_eq!(MapField::from_name("sigma_gas").unwrap().default_method(), MapMethod::Column);
     }
 }

@@ -5,7 +5,7 @@ Nothing here imports product code. The reference is the CGS1 bundle on disk, rea
 re-implementation of the Fast deposition (projected cubic spline, pixel-centre sampling, renormalised) used only on small views.
 
   run       one bundle: face/edge x nH,T,Z x 512,2048,4096 px x 400,100,20 kpc; mass bounds, provenance vs brute force,
-            resolution convergence, kernel truncation, NaN and inf
+            resolution convergence, no kernel cut by the server, NaN and inf
   extra     one bundle: same-grid and cross-resolution zoom, orientation, edge cases and error codes, Exact deposition,
             determinism, brute-force pixels, hosted map vs the 256 cube (--cube)
   cmp       the same requests on two servers (thread counts): bit equality
@@ -41,7 +41,9 @@ KPC_TO_CM = 3.085677581491367e21  # maps.rs column unit
 MSUN_G, PROTON_G, XH = 1.988409870698051e33, 1.67262192369e-24, 0.76
 VOLC = MSUN_G * XH / (PROTON_G * KPC_CM**3)  # kpc^3 per (Msun / (cm^-3))
 HGV = 3.0 / (4.0 * math.pi)
-MAXR = 24  # MAX_KERNEL_RADIUS_PIX
+DIRECT_SUPPORT_PIX = 48  # wider cells go through a coarse grid (docs/SPH_DEPOSITION.md, "Wide cells")
+COARSE_PEAK_ERR = 0.0041  # documented upsampling error of those cells, as a fraction of each cell's peak (same section)
+COARSE_P99_MAX = 5e-3  # dex; the summed per-cell bound can reach 0.1 dex, the worst of the 12 validated bundles is 4.4e-3
 
 
 def _parse_sizes(raw):
@@ -375,11 +377,11 @@ def find_bundle(cache, oid):
 
 def ref_mass_bounds(B, view, half, n):
     """Gas mass [Msun] (X_H=0.76 bookkeeping used by the kernels) the map must hold: cells wholly inside the
-    view box (lower) and every cell whose support reaches it (upper). Support is the one the deposit uses."""
+    view box (lower) and every cell whose support reaches it (upper). Support is never cut, only floored."""
     half, n = _require_positive_box(half, n)
     pix = 2 * half / n
     u, v, _ = B.uvw(view)
-    r = np.clip(B.h, 1.35 * pix, MAXR * pix)
+    r = np.maximum(B.h, 1.35 * pix)
     inside = (np.abs(u) + r <= half) & (np.abs(v) + r <= half)
     reach = (np.abs(u) - r < half) & (np.abs(v) - r < half)
     fallback_ok = np.isfinite(B.nh) & np.isfinite(B.vol) & (B.nh > 0) & (B.vol > 0)
@@ -388,15 +390,15 @@ def ref_mass_bounds(B, view, half, n):
     return float(w[inside].sum()), float(w[reach].sum())
 
 
-def capped_mass_frac(B, view, half, n):
-    """Mass fraction in cells whose kernel support exceeds the deposit's 24-pixel cap (their footprint is truncated)."""
+def coarse_mass_frac(B, view, half, n):
+    """Mass fraction in cells wide enough for the coarse-grid path of the Fast deposit (their profile is upsampled)."""
     half, n = _require_positive_box(half, n)
     pix = 2 * half / n
     u, v, _ = B.uvw(view)
     inview = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half)
     w = np.where(B.ok, B.m, 0.0)
     tot = w[inview].sum()
-    return float(w[inview & (B.h > MAXR * pix)].sum() / tot) if tot > 0 else 0.0
+    return float(w[inview & (B.h > DIRECT_SUPPORT_PIX * pix)].sum() / tot) if tot > 0 else 0.0
 
 
 def map_mass(vals, half, n):
@@ -469,10 +471,23 @@ def kern(q):
     return np.where(np.isnan(q_arr), np.nan, res)
 
 
-def brute_fast(B, view, half, n, fields, shift=(0, 0)):
+_AREA = None
+
+
+def _kern_area():
+    """Integral of `kern` over the unit disk."""
+    global _AREA
+    if _AREA is None:
+        q = (np.arange(200_000) + 0.5) / 200_000
+        _AREA = float(2 * math.pi * (kern(q) * q).mean())
+    return _AREA
+
+
+def brute_fast(B, view, half, n, fields, shift=(0, 0), allowance=False):
     """Independent numpy Fast deposition for views with a modest number of cells. Returns {field: log10 map}.
-    nH column in cm^-2 and mass-weighted T, Z; follows the documented rules (support floor 1.35 px, cap 24 px,
-    pixel-centre sampling, renormalise by the full stencil weight)."""
+    nH column in cm^-2 and mass-weighted T, Z; follows the documented rules (support floor 1.35 px, no upper limit,
+    pixel-centre sampling, renormalise by the full stencil weight). With `allowance`, returns (maps, {field: dex}):
+    how far a coarse-grid server map may be off in each pixel, from the documented error of every wide cell on it."""
     half, n = _require_positive_box(half, n)
     if (
         not isinstance(shift, (tuple, list, np.ndarray))
@@ -491,35 +506,33 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
         raise ValueError(f"unsupported field(s): {unknown!r}")
     pix = 2 * half / n
     u, v, _ = B.uvw(view, (float(shift[0]), float(shift[1]), 0.0))
-    r = np.clip(B.h, 1.35 * pix, MAXR * pix)
+    r = np.maximum(B.h, 1.35 * pix)
     sel = (u + r >= -half) & (u - r <= half) & (v + r >= -half) & (v - r <= half) & B.ok
     u, v, r = u[sel], v[sel], r[sel]
     px, py = (u + half) / pix - 0.5, (v + half) / pix - 0.5
     rp = r / pix
-    cx, cy = np.round(px).astype(int), np.round(py).astype(int)
-    rmax = int(np.ceil(rp.max())) if len(rp) else 0
-    wsum = np.zeros(len(u))
-    for oy in range(-rmax, rmax + 1):
-        for ox in range(-rmax, rmax + 1):
-            q = np.hypot(cx + ox - px, cy + oy - py) / rp
-            wsum += kern(q) * (q < 1)
-    num = {
-        "nH": B.nh[sel] * B.vol[sel] / (pix * pix),
-        "m": B.m[sel],
-        "T": B.m[sel] * B.T[sel],
-        "Z": B.m[sel] * B.Z[sel],
-    }
-    acc = {k: np.zeros(n * n) for k in num}
-    inv = np.where(wsum > 1e-18, 1.0 / np.maximum(wsum, 1e-300), 0.0)
-    for oy in range(-rmax, rmax + 1):
-        for ox in range(-rmax, rmax + 1):
-            ix, iy = cx + ox, cy + oy
-            q = np.hypot(ix - px, iy - py) / rp
-            k = kern(q) * (q < 1) * inv
-            ok = (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n) & (k > 0)
-            idx = (iy * n + ix)[ok]
-            for key, a in num.items():
-                acc[key] += np.bincount(idx, weights=(a * k)[ok], minlength=n * n)
+    num = np.stack([B.nh[sel] * B.vol[sel] / (pix * pix), B.m[sel], B.m[sel] * B.T[sel], B.m[sel] * B.Z[sel]])
+    acc = np.zeros((4, n, n))
+    err = np.zeros((4, n, n))
+    for i in range(len(rp)):
+        # every pixel centre the kernel covers, whether or not it is in the view: the weights must sum to one
+        x = np.arange(math.ceil(px[i] - rp[i]), math.floor(px[i] + rp[i]) + 1)
+        y = np.arange(math.ceil(py[i] - rp[i]), math.floor(py[i] + rp[i]) + 1)
+        in_x, in_y = (x >= 0) & (x < n), (y >= 0) & (y < n)
+        if rp[i] > DIRECT_SUPPORT_PIX:
+            wsum = _kern_area() * rp[i] ** 2  # the pixel sum has converged to the integral
+            x, y = x[in_x], y[in_y]
+            q = np.hypot(x[None, :] - px[i], y[:, None] - py[i]) / rp[i]
+            k = kern(q)
+            if allowance and x.size and y.size:
+                err[:, y[0] : y[-1] + 1, x[0] : x[-1] + 1] += num[:, i, None, None] * (q < 1) * (COARSE_PEAK_ERR / wsum)
+        else:
+            k = kern(np.hypot(x[None, :] - px[i], y[:, None] - py[i]) / rp[i])
+            wsum = k.sum()
+            x, y, k = x[in_x], y[in_y], k[in_y][:, in_x]
+        if x.size and y.size and wsum > 1e-18:
+            acc[:, y[0] : y[-1] + 1, x[0] : x[-1] + 1] += num[:, i, None, None] * (k / wsum)
+    acc = dict(zip(("nH", "m", "T", "Z"), acc))
     out = {}
     for f in field_list:
         if f == "nH":
@@ -528,7 +541,12 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
             lin = np.where(acc["m"] > 0, acc[f] / np.maximum(acc["m"], 1e-300), np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
             out[f] = np.where(lin > 0, np.log10(lin), np.nan).reshape(n, n)
-    return out
+    if not allowance:
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = {k: np.nan_to_num(e / a) for k, e, a in zip(acc, err, acc.values())}
+    # T and Z are a ratio of two upsampled sums, so both errors count
+    return out, {f: np.log10(1.0 + rel[f] + (0.0 if f == "nH" else rel["m"])) for f in field_list}
 
 
 def blockmean(a, f):
@@ -563,6 +581,52 @@ def dex_stats(a, b, mask):
         max=float(d.max()),
         rms=float(np.sqrt((d**2).mean())),
     )
+
+
+def same_grid(wide, tight):
+    """Verdict for a 100 kpc, 2500 px map against a 20 kpc, 500 px map of its centre: same pixels, other framing.
+
+    Equal to float rounding when neither map used coarse grids. Those are anchored to the view, so with them the maps
+    differ by the documented upsampling error, judged as a fraction of the peak, with no common offset (median)."""
+    a, b = wide["vals"][1000:1500, 1000:1500].astype(np.float64), tight["vals"].astype(np.float64)
+    both = np.isfinite(a) & np.isfinite(b)
+    same_nan = bool((np.isnan(a) == np.isnan(b)).all())
+    coarse = wide["map"]["coarse_cells"] + tight["map"]["coarse_cells"]
+    if not both.any():
+        return dict(ok=False, n=0, coarse_cells=coarse, nan_pattern_equal=same_nan)
+    p50, max_dex = (float(x) for x in np.percentile(np.abs(a - b)[both], [50, 100]))
+    max_peak = float(np.abs(10.0 ** a[both] - 10.0 ** b[both]).max() / 10.0 ** np.nanmax(wide["vals"]))
+    ok = (max_peak <= COARSE_PEAK_ERR and p50 < 1e-3) if coarse else max_dex <= 1e-4
+    return dict(
+        ok=ok and same_nan,
+        n=int(both.sum()),
+        p50=p50,
+        max_dex=max_dex,
+        max_frac_of_peak=max_peak,
+        coarse_cells=coarse,
+        nan_pattern_equal=same_nan,
+    )
+
+
+def brute_verdict(vals, ref, allowed, mask):
+    """dex_stats of map against reference, and the verdict: median under 1e-3 dex (no offset), and 99th percentile
+    under 1e-3 dex after the documented coarse-grid error and under COARSE_P99_MAX before it. Without wide cells
+    `allowed` is zero."""
+    s = dex_stats(vals, ref, mask)
+    over = np.maximum(np.abs(vals.astype(np.float64) - ref) - allowed, 0.0)
+    u = dex_stats(over, np.zeros_like(over), mask)
+    ok = s["n"] > 0 and s["p50"] < 1e-3 and u["p99"] < 1e-3 and s["p99"] < COARSE_P99_MAX
+    return ok, dict(s, p99_unexplained=u.get("p99"), max_unexplained=u.get("max"), max_allowed=float(allowed[mask].max(initial=0.0)))
+
+
+def coverage_mismatch(vals, ref):
+    """(painted, holes): pixels with real signal in one map (over 1e-3 of the reference peak) and nothing in the other.
+
+    The rim of a kernel is left out: there the column is negligible and a coarse grid moves the edge by a pixel."""
+    floor = np.nanmax(ref) - 3.0
+    painted = int((np.isnan(ref) & (np.nan_to_num(vals, nan=-np.inf) > floor)).sum())
+    holes = int((np.isnan(vals) & (np.nan_to_num(ref, nan=-np.inf) > floor)).sum())
+    return painted, holes
 
 
 # ---------------------------------------------------------------- run: the main matrix
@@ -643,6 +707,7 @@ def cmd_run(a):
                     )
                     if r["status"] == 200:
                         rec["prov"] = r["prov"]
+                        rec["coarse_cells"] = r["map"]["coarse_cells"]
                         rec["nan_frac"] = float(np.isnan(r["vals"]).mean())
                         rec["has_inf"] = bool(np.isinf(r["vals"]).any())
                         rec["vmin"] = float(np.nanmin(r["vals"])) if np.isfinite(r["vals"]).any() else None
@@ -685,15 +750,18 @@ def cmd_run(a):
                     exact_rel=(M / hi - 1) if tight else None,
                     cover=(M / hi if hi > 0 else None),
                 )
-    for view in VIEWS:
-        for fov in FOVS:
-            for n in SIZES:
-                add(
-                    "kernel_truncation",
-                    capped_mass_frac(B, view, fov / 2, n) < 0.01,
-                    key=(view, "nH", fov, n),
-                    capped_mass_frac=capped_mass_frac(B, view, fov / 2, n),
-                )
+    # the server cuts no kernel of a column or weighted map (docs/MAPS_API.md, "Wide cells")
+    for k, m in rec_by.items():
+        if m["status"] == 200:
+            view, _, fov, n = k
+            add(
+                "kernel_truncation",
+                m["prov"]["support_capped_cells"] == 0,
+                key=k,
+                support_capped_cells=m["prov"]["support_capped_cells"],
+                coarse_cells=m["coarse_cells"],
+                coarse_mass_frac=coarse_mass_frac(B, view, fov / 2, n),
+            )
     # 2 provenance vs brute force on the bundle
     for k, m in rec_by.items():
         if m["status"] != 200:
@@ -778,8 +846,8 @@ def cmd_run(a):
                     entry.update(
                         resolved=resolved,
                         support_pix=(sup / (fov / 512) if sup else None),
-                        capped_mass_frac_coarse=capped_mass_frac(B, view, fov / 2, 512),
-                        capped_mass_frac_fine=capped_mass_frac(B, view, fov / 2, big),
+                        coarse_mass_frac_coarse=coarse_mass_frac(B, view, fov / 2, 512),
+                        coarse_mass_frac_fine=coarse_mass_frac(B, view, fov / 2, big),
                     )
                     ok_pix = s.get("n", 0) > 0 and s["p50"] <= 0.02
                     ok_mass = field != "nH" or abs(entry["mass_rel"]) < 2e-3
@@ -852,16 +920,18 @@ def cmd_extra(a):
                 )
                 continue
             crop = A["vals"][1000:1500, 1000:1500]
-            both = np.isfinite(crop) & np.isfinite(Z1["vals"])
-            d = np.abs(crop - Z1["vals"])[both]
-            add(
-                "zoom_same_grid",
-                bool(both.any() and d.max() <= 1e-4 and (np.isnan(crop) == np.isnan(Z1["vals"])).all()),
-                key=(view, field),
-                n=int(both.sum()),
-                max_dex=float(d.max()) if d.size else None,
-                nan_pattern_equal=bool((np.isnan(crop) == np.isnan(Z1["vals"])).all()),
-            )
+            add("zoom_same_grid", **same_grid(A, Z1), key=(view, field))
+            # Exact has no coarse grids, so there the two framings must agree whatever the cells
+            ex = [
+                S.map(body(oid, view, field, method, n, fov, deposition="exact_cubic"))
+                for n, fov in ((2500, 100.0), (500, 20.0))
+            ]
+            if all(x["status"] == 200 for x in ex):
+                add("zoom_same_grid_exact", **same_grid(*ex), key=(view, field))
+            elif any(x.get("code") == "exact_budget_exceeded" for x in ex):
+                res["notes"].append(f"zoom_same_grid_exact {view} {field}: not run, over the server's Exact budget")
+            else:
+                add("zoom_same_grid_exact", False, key=(view, field), why=[x["status"] for x in ex])
             pc = np.where(np.isfinite(crop), 10.0 ** crop.astype(np.float64), 0.0)
             if field == "nH":
                 bz = blockmean(Z4["vals"], 8)  # 500 x 500 at 0.04 kpc (4000/8)
@@ -872,12 +942,12 @@ def cmd_extra(a):
                 cmp_ = np.where(bz > 0, np.log10(np.maximum(bz, 1e-300)), np.nan)
                 m = np.isfinite(crop) & np.isfinite(cmp_)
             s_ = dex_stats(crop, cmp_, m)
-            pu = capped_mass_frac(B, view, 10.0, 4000)
+            pu = coarse_mass_frac(B, view, 10.0, 4000)
             add(
                 "zoom_cross_res",
                 s_.get("n", 0) > 0 and s_["p50"] <= 0.03,
                 key=(view, field),
-                capped_mass_frac_fine=pu,
+                coarse_mass_frac_fine=pu,
                 **s_,
             )
     # orientation: a view that contains every cell holds the same mass whatever the angle
@@ -915,13 +985,22 @@ def cmd_extra(a):
         status=far["status"],
         code=far.get("code"),
     )
+    # a view partly outside the cutout holds exactly what the cells inside it paint; a wide cell may cover all of it
     part = S.map(body(oid, "face", "nH", "column", 256, 200.0, center_shift_kpc=[330.0, 0.0]))
     if part["status"] == 200:
+        ref, allowed = (d["nH"] for d in brute_fast(B, "face", 100.0, 256, ["nH"], (330.0, 0.0), allowance=True))
+        painted, holes = coverage_mismatch(part["vals"], ref)
+        ok_, s_ = brute_verdict(part["vals"], ref, allowed, ref > np.nanmax(ref) - 3.0)
         add(
             "edge_partial",
             part["prov"]["region"]["outside_bundle"] is True
-            and np.isnan(part["vals"]).any()
-            and not np.isinf(part["vals"]).any(),
+            and not np.isinf(part["vals"]).any()
+            and painted == holes == 0
+            and ok_,
+            painted=painted,
+            holes=holes,
+            ref_nan_frac=float(np.isnan(ref).mean()),
+            **s_,
             nan_frac=float(np.isnan(part["vals"]).mean()),
             prov_region=part["prov"]["region"],
         )
@@ -1012,7 +1091,7 @@ def cmd_extra(a):
                 fov /= 2  # keep numpy cost bounded
             half = fov / 2
             fields = ["nH", "T", "Z"]
-            ref = brute_fast(B, view, half, n, fields)
+            ref, allowed = brute_fast(B, view, half, n, fields, allowance=True)
             for f, meth in FIELDS:
                 r = S.map(body(oid, view, f, meth, n, fov))
                 if r["status"] != 200:
@@ -1024,12 +1103,13 @@ def cmd_extra(a):
                     mask &= np.isfinite(ref[f]) & np.isfinite(r["vals"])
                 # NaN pattern: server NaN where reference has no weight
                 nan_mismatch = int((np.isnan(r["vals"]) != np.isnan(ref[f])).sum())
-                s = dex_stats(r["vals"], ref[f], mask)
+                ok_, s = brute_verdict(r["vals"], ref[f], allowed[f], mask)
                 add(
                     "pixel_bruteforce",
-                    s.get("n", 0) > 0 and s["p99"] < 1e-3 and nan_mismatch <= max(5, 0.001 * n * n),
+                    ok_ and nan_mismatch <= max(5, 0.001 * n * n),
                     key=(view, f, fov, n),
                     nan_mismatch=nan_mismatch,
+                    coarse_cells=r["map"]["coarse_cells"],
                     **s,
                 )
     # hosted vs 256 cube (UI preview): local cube pack only exists for 488530
@@ -1134,7 +1214,7 @@ def cmd_prov(a):
 
 
 def cmd_cap(a):
-    """Quantify the 24-pixel kernel-support cap of the Fast deposit on real cells: Fast vs Exact (no cap) and vs temet,
+    """Fast deposit on real cells: Fast vs Exact (no cap) and vs temet,
     for the views where pixels are much finer than the cells. Writes <obj>.cap.json."""
     S = Srv(a.server)
     oid = a.object
@@ -1160,7 +1240,8 @@ def cmd_cap(a):
                 fov=fov,
                 n=n,
                 pix_kpc=pix,
-                capped_mass_frac=capped_mass_frac(B, view, half, n),
+                coarse_mass_frac=coarse_mass_frac(B, view, half, n),
+                coarse_cells=f["map"]["coarse_cells"] if f["status"] == 200 else None,
                 fast_status=f["status"],
                 exact_status=e["status"],
                 exact_code=e.get("code"),
@@ -1173,7 +1254,6 @@ def cmd_cap(a):
                 mask = lin > 1e-2 * lin.max()
                 row["fast_vs_exact"] = dex_stats(f["vals"], e["vals"], mask)
                 row["mass_rel_fast_vs_exact"] = map_mass(f["vals"], half, n) / map_mass(e["vals"], half, n) - 1
-                # peak column: capped cells are packed into a smaller area, so peaks are too bright
                 row["peak_dex_fast_minus_exact"] = float(np.nanmax(f["vals"]) - np.nanmax(e["vals"]))
             if sphMap is not None and f["status"] == 200:
                 sel = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half) & B.ok
@@ -1314,7 +1394,7 @@ def cmd_convx(a):
                 hi_status=hi["status"],
                 hi_code=hi.get("code"),
                 hi_wall_s=hi["wall_s"],
-                capped_mass_frac_2048=capped_mass_frac(B, "face", fov / 2, 2048),
+                coarse_mass_frac_2048=coarse_mass_frac(B, "face", fov / 2, 2048),
             )
             if hi["status"] == 200:
                 row["nan_frac_2048"] = float(np.isnan(hi["vals"]).mean())

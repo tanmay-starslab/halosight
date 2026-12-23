@@ -30,8 +30,8 @@ everywhere a model is chosen; CLOUDY c17.03 / FG11 (`c17-fg11`, 16 ions) stays s
 
 ## 2. Why CLOUDY c23.01 and the FG20 background
 
-**One table for every line.** The c23.01 / FG20 grid stores every ionization stage of ten
-elements (H, He, C, N, O, Ne, Mg, Si, S, Fe: 112 stages, plus H2), so O VI 1031, N III 989 and
+**One table for every line.** The c23.01 / FG20 grid stores every ionization stage of the
+30 elements CLOUDY solves (H to Zn: 495 stages, plus H2), so O VI 1031, N III 989 and
 Mg X 609 in one spectrum come from the same CLOUDY runs. The c17.03 / FG11 table holds 16 ions
 and no others exist for it. The 20 stages the two c23 files share are byte-identical
 (`crates/cgs-core/tests/stage_table.rs::rows_the_app_already_ships_are_byte_identical`).
@@ -90,12 +90,15 @@ the c17.03 / FG11 table, so the two tables differ by CLOUDY version and backgrou
 
 Axes: z = 0, 0.5, 1, 2, 3; log nH from -7 to 4 in steps of 0.2 (56); [Z/Zsun] from -3 to 1 in
 steps of 0.8 (6); log T from 3 to 9 in steps of 0.1 (61). 102,480 models, 453.97 hours of model run time.
+The all-stage table comes from a second run of the same deck that kept all 30 elements (580.67 hours);
+it gave the same bytes for every stage of the first ten
+(`stage_table.rs::the_first_ten_elements_are_byte_identical_to_the_table_they_shipped_in`).
 Stored as log10 f in one byte over 12 dex (0.047 dex per step, floor at -12) and interpolated
 linearly in log f along all four axes; queries outside an axis take the edge value.
 
-**At the nodes** the table is the CLOUDY result to half a storage step: 17 direct single-model
-runs, 1,154 values above the floor, worst difference 0.0235 dex, all 93 stages the app did not
-ship before included (`stage_table.rs::the_table_reproduces_direct_single_model_cloudy_runs`;
+**At the nodes** the table is the CLOUDY result to half a storage step: 18 direct single-model
+runs, 4,770 values above the floor, worst difference 0.0235 dex, every stage outside the 16-ion
+and extra tables included (`stage_table.rs::the_table_reproduces_direct_single_model_cloudy_runs`;
 for the 16 ions `ionization.rs::test_cloudy23_fg20_matches_direct_cloudy_c2301_runs`). Stage
 fractions sum to one outside the molecular corner
 (`stage_table.rs::stage_fractions_sum_to_one_outside_the_molecular_corner`). CLOUDY's ion
@@ -106,7 +109,8 @@ to direct runs, which gave the same digits with `set trim -30`
 **Between the nodes** (measured: `validate_ions_lines.py --cloudy-midpoints`). 24 direct CLOUDY
 c23.01 models with the grid's own deck, each halfway between nodes in log nH, [Z] and log T
 (log nH = -4.9, -3.9, -2.9, -1.9; log T = 4.25, 5.05, 5.55; [Z] = -0.2), compared with the
-interpolated table for every stage above 0.1% of its element:
+interpolated table for every stage of the first ten elements (H, He, C, N, O, Ne, Mg, Si, S, Fe)
+above 0.1% of its element. The 20 other elements were not run between nodes:
 
 | Models | Values | Median [dex] | 95% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: |
@@ -128,10 +132,10 @@ inside one interval (by about four on a uniform axis).
 
 | Axis | Nodes | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: | --: |
-| redshift | 5 | 0.000 | 0.518 | 0.776 | 1.694 |
-| log nH | 56 | 0.000 | 0.071 | 0.141 | 0.376 |
-| log Z | 6 | 0.000 | 0.024 | 0.047 | 0.847 |
-| log T | 61 | 0.024 | 0.235 | 0.376 | 1.176 |
+| redshift | 5 | 0.000 | 0.588 | 0.863 | 2.329 |
+| log nH | 56 | 0.000 | 0.094 | 0.188 | 0.424 |
+| log Z | 6 | 0.000 | 0.024 | 0.047 | 1.129 |
+| log T | 61 | 0.024 | 0.259 | 0.400 | 1.176 |
 
 Redshift is the coarsest axis by a wide margin; metallicity, with six nodes, is benign because
 stage fractions depend on it weakly.
@@ -144,7 +148,7 @@ stage fractions depend on it weakly.
 | C, N, O, Ne, Mg, Si, Fe | the cell's own mass fraction (TNG `GFM_Metals`, FIRE-2 and EAGLE element fractions): `n_X / n_H = (X_el / X_H) (m_H / m_X)` | `tracked` |
 | S | GASS10 solar ratio (log S/H = -4.88) times the cell's Z / Zsun | `solar_scaled` |
 | He | in the table, no line in the list, never scaled with Z | refused |
-| Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni, Zn | not in the table | refused with the reason |
+| Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni, Zn | in the table, no solar abundance on file | refused with the reason |
 
 Solar ratios are Grevesse et al. (2010, GASS10), the set CLOUDY's `abundances GASS10` uses, so
 the table and the scaling share one solar mixture. A snapshot without element fractions falls
@@ -189,8 +193,8 @@ list covers both (`::covers_trident_and_temet`), the NIST rows match the saved q
 (`::engine_lines_are_in_the_list`).
 
 **What can be synthesized.** 219 lines under `c23-fg20`, 114 under `c17-fg11`. Of the rest,
-40 absorb from an excited level (level populations are not modeled) and 61 belong to the ten
-elements the table does not hold. A line of one of the 16 engine ions reuses that ion's
+40 absorb from an excited level (level populations are not modeled) and 61 belong to ten
+elements that have ion fractions but no solar abundance on file. A line of one of the 16 engine ions reuses that ion's
 density, so a doublet partner has exactly the column of the engine line
 (`line_synthesis.rs::a_line_of_an_engine_ion_has_the_column_of_that_ion_under_either_model`,
 `::doublet_partners_share_the_column_and_obey_the_curve_of_growth`).
@@ -216,8 +220,8 @@ No LSF, no noise, thermal broadening only, 0.5 km/s pixels over 1200 km/s in bot
 
 The lines: H I 1215, 1025; C II 1334; C III 977; C IV 1548; N II 1083; N V 1238; O I 1302;
 O IV 787; O VI 1031; Ne VII 465; Ne VIII 770; Mg II 2796; Mg X 609; Si II 1260; Si III 1206;
-Si IV 1402; S II 1259; S VI 933; Fe II 1608. Nine elements, not ten: helium is the table's
-tenth and neither list has a helium line.
+Si IV 1402; S II 1259; S VI 933; Fe II 1608. Nine elements: neither list
+has a line of helium.
 
 ![Top: HaloSight minus Trident column density. Bottom: equivalent-width difference with the same densities.](../benchmarks/results/ions_lines_validation.png)
 
@@ -284,6 +288,8 @@ python scripts/validate_ions_lines.py --replot                     # tables and 
 Results: `benchmarks/results/ions_lines_validation.{json,md,tsv,png,pdf}` and
 `ions_lines_validation_grid_midpoints.json`. The JSON records the engine commit, the sha256 of
 the cutout, of Trident's table and of the stage table, and the yt, Trident and numpy versions.
+The rays were computed with the 10-element table, whose rows the shipped table holds unchanged; the
+interpolation error along one axis (section 4) is of all 30 elements.
 
 ## 8. Known limits
 
@@ -294,8 +300,8 @@ the cutout, of Trident's table and of the stage table, and the yt, Trident and n
 | Equilibrium: steady-state collisional and photoionization | Rapidly cooling or shocked gas is not followed | same |
 | Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
-| Molecules | At log nH >= 1.2 and log T <= 4.0 the stages of C, N, O, Si and S sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node): the rest is in molecules the table does not list | `stage_table.rs` module comment |
-| Ten elements in the table | 61 ground-state lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused | 400 response with the reason |
+| Molecules | At log nH >= 1.0 and log T <= 4.0 the stages of C, N, O, F, Si, S and Cl sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node; fluorine and chlorine below 0.001): the rest is in molecules the table does not list | `stage_table.rs` module comment |
+| No solar abundance for ten elements | 61 ground-state lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused | 400 response with the reason |
 | Excited levels not modeled | 40 lines refused | 400 response with the reason |
 | One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
 | Self-shielding fit made for hydrogen, with FG09 coefficients | Section 3 | this page |

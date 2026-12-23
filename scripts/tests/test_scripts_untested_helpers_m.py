@@ -525,7 +525,7 @@ def test_vhm_reference_math_edge_cases(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             vhm.ref_mass_bounds(bundle, "face", bad_half, 16)
         with pytest.raises(ValueError):
-            vhm.capped_mass_frac(bundle, "face", bad_half, 16)
+            vhm.coarse_mass_frac(bundle, "face", bad_half, 16)
         with pytest.raises(ValueError):
             vhm.map_mass(np.zeros((16, 16)), bad_half, 16)
         with pytest.raises(ValueError):

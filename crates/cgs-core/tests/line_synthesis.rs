@@ -646,7 +646,7 @@ fn a_line_the_model_cannot_provide_is_refused_with_the_reason() {
     }
     // An element no table holds.
     let err = resolve_lines(&ids(&["NaI_5891"]), None, C23).unwrap_err();
-    assert!(err.contains("no shipped table"), "{err}");
+    assert!(err.contains("no solar abundance on file for Na"), "{err}");
     // Unknown ids name the ion's real lines; nothing is guessed.
     let err = resolve_lines(&ids(&["OVI_1038"]), None, C23).unwrap_err();
     assert!(err.contains("OVI_1031") && err.contains("OVI_1037"), "{err}");
