@@ -6,9 +6,9 @@
 //! wait on the same download and parse, and a client that goes away does not stop it.
 
 use crate::routes_hosted::{
-    apply_hf_token_if_hub, cached_etag, confined_file_len, confined_upstream_url,
-    ensure_confined_cache_file, fetch_and_cache_to_disk_capped_with_client, part_paths_for_dest,
-    remove_confined_if_exists, safe_join_relative,
+    apply_hf_token_if_hub, cached_sha256, confined_file_len, confined_upstream_url,
+    ensure_confined_cache_file, fetch_and_cache_to_disk_capped_with_client, is_sha256_hex,
+    part_paths_for_dest, record_cached_sha256, remove_confined_if_exists, safe_join_relative,
 };
 use crate::{hosted_raycast, maps_api::MapRenderRequest, AppState, LoadedSnapshot};
 use axum::{
@@ -619,7 +619,7 @@ async fn head(state: &AppState, url: &str) -> Head {
                 let h = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
                 let n = |name: &str| h(name).and_then(|v| v.parse::<u64>().ok());
                 let sha = h("x-linked-etag").map(|e| e.trim_start_matches("W/").trim_matches('"').to_ascii_lowercase());
-                let sha = sha.filter(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit()));
+                let sha = sha.filter(|e| is_sha256_hex(e));
                 let size = n("x-linked-size").or_else(|| if s.is_success() { n("content-length") } else { None });
                 return Head::Found(size.filter(|n| *n > 0), sha);
             }
@@ -775,13 +775,16 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     if resident > hosted_raycast::hosted_limits(state.cache.max_bytes()).max_resident_bytes as u64 {
         return Err(HostedErr::too_large(object_id, bytes));
     }
-    // checksum of the bytes served; checked against the server's ETag when that is a SHA-256
+    // checksum of the bytes served, and the one recorded beside a file that was already on disk
+    // (after a download the old record, if its rewrite failed, would describe other bytes)
+    let fresh = cache_header == "MISS";
     let sum_root = cache_root.clone();
     let sum_path = cache_path.clone();
-    let sha256 = match tokio::task::spawn_blocking(move || {
+    let (sha256, recorded) = match tokio::task::spawn_blocking(move || {
         let confined = ensure_confined_cache_file(&sum_root, &sum_path)
             .map_err(|e| (false, format!("unsafe cache path: {e}")))?;
-        cgs_core::derived_cache::sha256_file_hex(&confined).map_err(|e| (true, e.to_string()))
+        let sum = cgs_core::derived_cache::sha256_file_hex(&confined).map_err(|e| (true, e.to_string()))?;
+        Ok((sum, if fresh { None } else { cached_sha256(&sum_root, &sum_path) }))
     })
     .await
     {
@@ -790,10 +793,21 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         Ok(Err((false, e))) => return Err(HostedErr::download_failed(object_id, StatusCode::FORBIDDEN.as_u16(), "unsafe_cache_path", format!("Refusing unsafe cache path for {object_id}: {e}"))),
         Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
     };
-    // the host's own statement of the hash: the HEAD answer, else the ETag stored with the file
-    let published = expect_sha.or_else(|| cached_etag(state.cache.root(), &cache_path).filter(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit())));
-    if published.is_some_and(|p| !p.eq_ignore_ascii_case(&sha256)) {
-        return Err(discard("sha256_mismatch", format!("The downloaded cells of {object_id} do not match their published SHA-256")));
+    // What the bytes must hash to: the host's own statement (the HEAD answer), else the recorded
+    // hash. The stored ETag is never read as one: on Hugging Face it is the Xet storage key. A file
+    // on disk without a matching record (cached by an older version or by the raycast route) is
+    // checked with the host once; when the host cannot say, a missing record is not a mismatch.
+    // So is a file that was on disk past the cache TTL and has just been downloaded again.
+    let unchanged = recorded.as_deref() == Some(sha256.as_str());
+    if local.is_some() && !unchanged {
+        if let Head::Found(_, sha) = head(state, url).await {
+            expect_sha = sha;
+        }
+    }
+    // record what was just downloaded or what the host confirmed, once the bundle has parsed
+    let record = (!unchanged && (fresh || expect_sha.is_some())).then(|| sha256.clone());
+    if expect_sha.or(recorded).is_some_and(|p| !p.eq_ignore_ascii_case(&sha256)) {
+        return Err(discard("sha256_mismatch", format!("The cells of {object_id} do not match their SHA-256")));
     }
     let (load_root, load_path, label) = (cache_root.clone(), cache_path.clone(), format!("hf-option-b:{url}"));
     let parsed = tokio::task::spawn_blocking(move || {
@@ -805,6 +819,9 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         }
         if snap.meta.format == SimFormat::Synthetic {
             return Err((true, "the bundle is marked synthetic, not real simulation cells".to_string()));
+        }
+        if let Some(sha256) = record {
+            record_cached_sha256(&load_root, &load_path, &sha256);
         }
         let index = SpatialIndex::build(&snap);
         Ok::<_, (bool, String)>(Arc::new(LoadedSnapshot { snapshot: snap, index, source: label, version: 0 }))
