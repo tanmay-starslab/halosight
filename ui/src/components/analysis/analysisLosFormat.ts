@@ -331,7 +331,7 @@ export function formatLosToolbarMeta(opts: {
       if (localSurveyMeta && u && localSurveyObjectId === u.state.activeObject.id) {
         const ms = localSurveyMeta.elapsedMs;
         const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
-        countPillText = `${localSurveyMeta.nRays} SALSA rays (${timeStr})`;
+        countPillText = `${localSurveyMeta.nRays} rays (${timeStr})`;
       } else {
         const suffix = radialIsEstimated ? ' (CLOUDY est.)' : '';
         countPillText = `${radialPointCount} sightlines${suffix}`;

@@ -3653,7 +3653,7 @@ export class AnalysisView {
         if (this.localSurveyMeta && this.localSurveyObjectId === obj.id) {
           const ms = this.localSurveyMeta.elapsedMs;
           const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
-          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
+          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} rays (${timeStr})`;
         } else {
           const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
           this.countPillEl.textContent = `${built.points.length} sightlines${suffix}`;
