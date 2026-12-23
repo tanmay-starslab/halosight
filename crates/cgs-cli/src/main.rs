@@ -12351,6 +12351,21 @@ mod tests {
     }
 
     #[test]
+    fn raycast_csv_names_turbulence_and_estimator_in_their_columns() {
+        let cfg = SynthesisConfig { b_turb_kms: 5.0, num_pixels: 65, ..SynthesisConfig::default() };
+        let spectra = synthesize_all_16_ions(&[], &cfg);
+        let kinematics = vec![SpectrumKinematics::default(); spectra.len()];
+        let csv = format_raycast_csv(&spectra, &kinematics, "kernel_integral");
+        let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
+        assert_eq!(rows.len(), spectra.len() + 1);
+        for row in &rows[1..] {
+            assert_eq!(row.len(), rows[0].len(), "{row:?}");
+            let get = |name: &str| row[rows[0].iter().position(|c| *c == name).unwrap()];
+            assert_eq!((get("b_turb_kms"), get("estimator")), ("5", "kernel_integral"));
+        }
+    }
+
+    #[test]
     fn b_turb_is_zero_unless_given_on_both_raycasts() {
         let local = |args: &[&str]| match Cli::try_parse_from(args).expect("parse").command {
             Commands::Raycast { b_turb_kms, subcommand, .. } => match subcommand {
