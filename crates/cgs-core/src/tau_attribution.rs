@@ -470,7 +470,8 @@ mod tests {
         // Above MAX_SYNTHESIS_PIXELS fine points a strong line is split into a core and a wing.
         let split = SynthesisConfig { v_min_kms: -5000.0, v_max_kms: 5000.0, num_pixels: 5500, ..coarse.clone() };
         assert!(oversample_factor(ion, &samples, &split) * 5500 > crate::voigt::MAX_SYNTHESIS_PIXELS);
-        for cfg in [coarse, split] {
+        // The wing is evaluated one point at a time there, by the scalar profile (equal to about 1e-12).
+        for (cfg, tol) in [(coarse, 1e-12), (split, 1e-11)] {
             let cell_cfg = SynthesisConfig {
                 resolving_power: None,
                 resolving_power_euv: None,
@@ -506,7 +507,7 @@ mod tests {
                 assert_eq!(actual.tau.len(), ref_tau.len());
                 for i in 0..ref_tau.len() {
                     assert!(
-                        (actual.tau[i] - ref_tau[i]).abs() <= 1e-12 * ref_tau[i].abs().max(1e-30),
+                        (actual.tau[i] - ref_tau[i]).abs() <= tol * ref_tau[i].abs().max(1e-30),
                         "window=({v_lo},{v_hi}) pix={i}: {} vs {}",
                         actual.tau[i],
                         ref_tau[i]
@@ -515,7 +516,7 @@ mod tests {
                         let exp_lt = ref_wt[i] / ref_tau[i];
                         let act_lt = actual.log_t[i].unwrap();
                         assert!(
-                            (act_lt - exp_lt).abs() <= 1e-12 * exp_lt.abs().max(1.0),
+                            (act_lt - exp_lt).abs() <= tol * exp_lt.abs().max(1.0),
                             "window=({v_lo},{v_hi}) log_t pix={i}: {act_lt} vs {exp_lt}"
                         );
                     } else {
