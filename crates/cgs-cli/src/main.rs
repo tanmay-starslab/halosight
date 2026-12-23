@@ -4236,8 +4236,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     write_raycast_spectrum_output(
                         out_path,
                         &export_ion,
-                        &snap.meta.name,
-                        snap.meta.redshift,
+                        &snap.meta,
                         resolving_power,
                         snr,
                         &rc.estimator.id,
@@ -9428,8 +9427,7 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
 async fn write_raycast_spectrum_output(
     path: &Path,
     export_ion: &str,
-    object_name: &str,
-    redshift: f64,
+    meta: &cgs_core::SnapshotMeta,
     resolving_power: f64,
     snr: f64,
     estimator: &str,
@@ -9477,10 +9475,10 @@ async fn write_raycast_spectrum_output(
     };
     let payload = serde_json::json!({
         "format": fmt,
-        "object": object_name,
+        "object": meta.name,
         "ion": sp.label,
         "lambda_rest_a": sp.lambda_a,
-        "redshift": redshift,
+        "redshift": meta.redshift,
         "resolving_power": resolving_power,
         "snr": snr,
         "estimator": estimator,
