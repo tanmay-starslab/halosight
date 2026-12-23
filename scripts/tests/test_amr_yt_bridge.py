@@ -397,6 +397,24 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertEqual(stats_full["sampling"], "full")
         self.assertIsNone(stats_full["stride_factor"])
 
+    def test_stride_conserves_mass_and_the_local_frame_is_marked(self):
+        ds, _ = self._uniform_ds(nprocs=8)
+        meta_full, full, _, stats_full = bridge.amr_cells_from_yt(ds, code_type=6)
+        meta, sub, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=50)
+        self.assertFalse(stats_full["extensive_rescaled"])
+        self.assertTrue(stats["extensive_rescaled"])
+        self.assertAlmostEqual(stats["stride_factor"], 512 / meta["num_cells"])
+        # Equal cells: the scaled subset has the full mass (it had 1/stride of it).
+        np.testing.assert_allclose(
+            sub["mass_msun"].sum(dtype=np.float64), full["mass_msun"].sum(dtype=np.float64), rtol=1e-5
+        )
+        np.testing.assert_allclose(sub["hsml_kpc"], full["hsml_kpc"][: meta["num_cells"]], rtol=1e-6)
+        np.testing.assert_allclose(sub["nh_cm3"], full["nh_cm3"][: meta["num_cells"]], rtol=1e-6)
+        # Cells are recentred on the origin and keep the file axes; center_kpc stays a box coordinate.
+        for m in (meta_full, meta):
+            self.assertEqual(m["file_to_local_basis"], ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
+            np.testing.assert_allclose(m["center_kpc"], (40.0, 40.0, 40.0))
+
     def test_subkpc_ism_box_and_invalid_radius_or_bbox_validation(self):
         n = 8
         shape = (n, n, n)

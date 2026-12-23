@@ -555,6 +555,8 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
+    /// How the last opened snapshot was subsampled, if it was (see [`LoadSamplingNote`]).
+    pub load_sampling: Arc<RwLock<Option<LoadSamplingNote>>>,
     pub superres_seq: Arc<AtomicU64>,
     pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
@@ -691,7 +693,77 @@ pub struct AppState {
     _test_temp_guards: Vec<test_temp::TestTempDir>,
 }
 
+/// How the snapshot opened last under a cell budget was subsampled, gas and stars apart.
+// shortcut: matched to the loaded snapshot by source and cell count, because `LoadedSnapshot`
+// (46 literal sites) and `SnapshotMeta` (81) carry no load record; move it there when they do.
+#[derive(Clone, Debug)]
+pub struct LoadSamplingNote {
+    source: String,
+    cells_loaded: usize,
+    gas: Option<LoadSampling>,
+    stars: Option<LoadSampling>,
+}
+
+/// `load_sampling` of map and sightline responses: how the particles they were made from were
+/// thinned (the stars for a star map, the gas otherwise).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LoadSampling {
+    /// `"stride"` (every k-th cell) or `"blocks"` (contiguous blocks, patchy coverage).
+    pub sampling: String,
+    /// Cells (stars) in the selection per one loaded.
+    pub stride_factor: f64,
+    /// True when the extensive fields of each kept cell (star) were multiplied by the stride, so
+    /// totals and mean columns are those of the full set. False: they are the subset's.
+    pub extensive_rescaled: bool,
+}
+
+impl LoadSampling {
+    /// One line for the COMMENT cards of exported files.
+    pub(crate) fn comment(&self) -> String {
+        format!(
+            "Subsampled load ({}, 1 in {:.2}): masses {}",
+            self.sampling,
+            self.stride_factor,
+            if self.extensive_rescaled { "rescaled, totals conserved" } else { "NOT RESCALED" }
+        )
+    }
+}
+
 impl AppState {
+    /// Record (or clear) how the snapshot just published as `source` was subsampled.
+    pub fn note_load_sampling(
+        &self,
+        source: &str,
+        cells_loaded: usize,
+        stats: Option<&cgs_core::io::StreamingLoadStats>,
+    ) {
+        let block = |sampling: &Option<String>, factor: Option<f64>, rescaled: bool| {
+            Some(LoadSampling {
+                sampling: sampling.clone().unwrap_or_else(|| "stride".to_string()),
+                stride_factor: factor.filter(|f| *f > 1.0)?,
+                extensive_rescaled: rescaled,
+            })
+        };
+        let note = stats.map(|s| LoadSamplingNote {
+            source: source.to_string(),
+            cells_loaded,
+            gas: block(&s.sampling, s.stride_factor, s.extensive_rescaled),
+            stars: block(&s.star_sampling, s.star_stride_factor, s.star_sampling.as_deref() == Some("stride")),
+        });
+        if let Ok(mut g) = self.load_sampling.write() {
+            *g = note;
+        }
+    }
+
+    /// The subsampling record of `loaded` for its gas or its stars, when the note was made for it.
+    pub fn load_sampling_of(&self, loaded: &LoadedSnapshot, stars: bool) -> Option<LoadSampling> {
+        let g = self.load_sampling.read().ok()?;
+        let n = g
+            .as_ref()
+            .filter(|n| n.source == loaded.source && n.cells_loaded == loaded.snapshot.len())?;
+        if stars { n.stars.clone() } else { n.gas.clone() }
+    }
+
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         Self::new_inner(Some(ui_dir.into()), cache_dir.into())
     }
@@ -762,6 +834,7 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
+            load_sampling: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             superres_streams: Arc::new(Mutex::new(HashMap::new())),
             superres_render_sem: Arc::new(tokio::sync::Semaphore::new(

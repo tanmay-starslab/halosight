@@ -1064,7 +1064,10 @@ fn load_blocking(
         let _no_fills = state.star_hsml.hold_fills();
         bail_if_cancelled(cancelled)?;
         state.star_hsml.set(None);
-        state.install_indexed_snapshot(snapshot, index, source.clone())
+        let resp = state.install_indexed_snapshot(snapshot, index, source.clone());
+        // maps and rays of a capped import say that it was subsampled, as after `/api/simulation/open`
+        state.note_load_sampling(&resp.source, resp.meta.num_cells, diagnostics.load_stats.as_ref());
+        resp
     };
     let snapshot_version = state.current_snapshot_version();
 
@@ -2013,6 +2016,15 @@ mod tests {
         let (st, json) = post_json(&app, "/api/import/load", body.to_string()).await;
         assert_eq!(st, StatusCode::OK, "{json}");
         assert!(json["meta"]["num_cells"].as_u64().unwrap() <= 64);
+        assert_eq!(json["diagnostics"]["load_stats"]["extensive_rescaled"], true);
+        // The capped import keeps the file's gas mass, and a map made from it says it was thinned.
+        let m_file: f64 = snap.mass_msun.iter().map(|&m| f64::from(m)).sum();
+        let m_import = json["diagnostics"]["total_gas_mass_msun"].as_f64().unwrap();
+        assert!((m_import / m_file - 1.0).abs() < 0.2, "{m_import} vs {m_file}, was 1/4 of it");
+        let map = serde_json::json!({ "field": "nH", "method": "column", "n_pix": 16 });
+        let (st, map) = post_json(&app, "/api/maps/render", map.to_string()).await;
+        assert_eq!(st, StatusCode::OK, "{map}");
+        assert_eq!(map["provenance"]["load_sampling"]["stride_factor"], 4.0);
 
         let guard = state.loaded.read().unwrap();
         let loaded = &guard.as_ref().unwrap().snapshot;
