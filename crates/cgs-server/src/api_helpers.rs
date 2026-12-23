@@ -1746,6 +1746,9 @@ pub mod toolkit_guard {
             if let Some((field, msg)) = wrong_type_field(err, &sent) {
                 return field_error(status, &field, msg);
             }
+            if !sent.values().any(Value::is_number) {
+                return Response::from_parts(rparts, axum::body::Body::from(rbytes));
+            }
             let words: Vec<&str> = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
             if let Some(k) = sent.keys().find(|k| words.contains(&k.as_str())) {
                 if rjson.is_none() {
