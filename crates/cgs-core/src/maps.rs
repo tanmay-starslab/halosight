@@ -6021,7 +6021,7 @@ mod view_option_tests {
         r.depth_kpc = Some(l);
         (r.n_pix, r.half_extent_kpc) = (32, 0.5 * l);
         let o = opts();
-        let moved = MapOpts { shift_kpc: [12.0 * 2.0, 7.0 * 2.0, 0.3 * l], ..o.clone() };
+        let moved = MapOpts { shift_kpc: [12.0 * 2.0, 7.0 * 2.0, 0.3 * l], ..o };
         let sum = |m: &FieldMap| m.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(f64::from(*v))).sum::<f64>();
         let mut ratio = |periodic: bool| {
             snap.meta.periodic = periodic;
