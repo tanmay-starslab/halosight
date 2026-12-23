@@ -2766,13 +2766,24 @@ fn format_raycast_csv(
 ) -> String {
     let mut lines = Vec::with_capacity(spectra.len() + 1);
     lines.push(
-        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,b_turb_kms,estimator"
+            "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,fit_log10_n,fit_status,fit_log10_n_limit,fit_minus_gas_dex,b_turb_kms,estimator"
             .to_string(),
     );
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
+        let column = sp.voigt_fit.as_ref().and_then(|f| f.column.as_ref());
+        let fit = match column {
+            Some(c) => format!(
+                "{:.4},{},{},{}",
+                c.log10_n_fit,
+                c.status.id(),
+                c.log10_n_limit.map_or(String::new(), |v| format!("{v:.4}")),
+                sp.voigt_fit.as_ref().and_then(|f| f.gas).map_or(String::new(), |g| format!("{:.4}", g.offset_dex))
+            ),
+            None => ",,,".to_string(),
+        };
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{estimator}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{fit},{},{estimator}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -4357,6 +4368,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         kin.dv90_kms,
                         n_fit
                     );
+                }
+                for (sp, f) in spectra.iter().filter_map(|sp| sp.voigt_fit.as_ref().map(|f| (sp, f))) {
+                    let Some(c) = &f.column else { continue };
+                    let limit = c.log10_n_limit.map_or(String::new(), |v| format!(", at least {v:.2}"));
+                    let gas = f.gas.filter(|g| g.disagrees).map_or(String::new(), |g| format!(" Gas {:.2}.", g.log10_n_gas));
+                    if c.status != cgs_core::fit_check::ColumnStatus::Measured || !gas.is_empty() {
+                        println!("{}: fitted log10(N) {:.2}, {}{limit}.{gas} {}", sp.label, c.log10_n_fit, c.status.id().replace('_', " "), f.warnings.join(" "));
+                    }
                 }
                 if let Some(ref list) = line_spectra {
                     println!(

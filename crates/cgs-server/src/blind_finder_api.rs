@@ -139,7 +139,7 @@ fn validate_blind_find_request(req: &BlindFindRequest) -> Result<(), String> {
 }
 
 fn validate_auto_deblend_request(req: &AutoDeblendRequest) -> Result<(), String> {
-    let n_transitions = req.line_ids.len().max(req.transitions.len());
+    let n_transitions = req.line_ids.len().max(req.transitions.len()).max(req.weaker_lines.len());
     if n_transitions > cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS {
         return Err(format!(
             "Too many transitions ({n_transitions}, maximum allowed is {})",
@@ -221,7 +221,7 @@ fn validate_auto_deblend_request(req: &AutoDeblendRequest) -> Result<(), String>
         validate_finite_slice(&req.flux_norm_err, "flux_norm_err", true)?;
     }
 
-    for (idx, t) in req.transitions.iter().enumerate() {
+    for (idx, t) in req.transitions.iter().chain(&req.weaker_lines).enumerate() {
         validate_opt_str_len(t.line_id.as_deref(), MAX_BLIND_LINE_ID_BYTES, "transition.line_id")?;
         validate_opt_str_len(t.label.as_deref(), MAX_BLIND_LABEL_BYTES, "transition.label")?;
         if t.vel_kms.len() > MAX_BLIND_SPECTRUM_PIXELS
@@ -807,6 +807,7 @@ mod tests {
         use super::*;
 
         let base_req = || AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: Vec::new(),
             flux_norm: Vec::new(),
             flux_norm_err: Vec::new(),

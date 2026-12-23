@@ -214,6 +214,11 @@ pub fn build_record(
             "saturated": kin.get("saturated").and_then(Value::as_bool),
             "fit_run": spec.fit.enabled,
             "fit_red_chi2": fit.map(|v| f(v, "reduced_chi2")).unwrap_or(Value::Null),
+            "fit_log_n": fit.map(|v| f(&v["column"], "log10_n_fit")).unwrap_or(Value::Null),
+            "fit_status": fit.map(|v| v["column"]["status"].clone()).unwrap_or(Value::Null),
+            "fit_log_n_limit": fit.map(|v| f(&v["column"], "log10_n_limit")).unwrap_or(Value::Null),
+            "fit_minus_gas_dex": fit.map(|v| f(&v["gas"], "offset_dex")).unwrap_or(Value::Null),
+            "fit_warnings": fit.and_then(|v| v["warnings"].as_array()).map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
             "components": comps,
             "flux_observed": farr(s, "flux_observed"),
             "flux_err": farr(s, "flux_err"),
@@ -324,7 +329,9 @@ snr = 20
                 "flux_observed": [1.0, 0.5, 0.4, 1.0], "flux_err": [0.05, 0.05, 0.05, 0.05],
                 "log10_n_cm2": 14.2,
                 "voigt_fit": {"components": [{"log10_n_cm2": 14.1, "b_kms": 20.0, "v_center_kms": 0.0}],
-                              "model_flux": [1.0, 0.5, 0.45, 1.0], "reduced_chi2": 1.1},
+                              "model_flux": [1.0, 0.5, 0.45, 1.0], "reduced_chi2": 1.1,
+                              "column": {"status": "lower_limit", "log10_n_fit": 14.1, "log10_n_limit": 13.9, "reasons": ["Saturated, narrow."]},
+                              "gas": {"log10_n_gas": 14.2, "offset_dex": -0.1, "disagrees": false}, "warnings": ["Saturated, narrow."]},
                 "kinematics": {"ew_ma": 120.0, "ew_err_ma": 10.0, "log_n_aod": 14.0, "log_n_aod_err": 0.05,
                                "dv90_kms": 40.0, "v_centroid_kms": 1.0, "saturated": false}
             }]
@@ -340,6 +347,10 @@ snr = 20
         assert_eq!(rec["estimator"], "kernel_integral");
         assert_eq!(rec["estimator_kernel"]["kernel"], "cubic_spline");
         assert_eq!(rec["ions"][0]["components"][0]["b_kms"], 20.0);
+        let io = &rec["ions"][0];
+        assert_eq!((io["fit_status"].as_str(), io["fit_log_n_limit"].as_f64(), io["fit_minus_gas_dex"].as_f64()), (Some("lower_limit"), Some(13.9), Some(-0.1)));
+        let table = super::super::collect::build_tables(&spec, &[rec.clone()]).rays.to_csv();
+        assert!(table.contains(",lower_limit,13.9,-0.1,\"Saturated, narrow.\","), "{table}");
         assert_eq!(rec["ions"][0]["flux_observed"].as_array().unwrap().len(), 4);
         assert_eq!(rec["velocity_kms"].as_array().unwrap().len(), 4);
     }

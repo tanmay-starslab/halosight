@@ -4,6 +4,7 @@
 //! Uses Weideman (1994) 40-term rational expansion of the Faddeeva function $w(z)$
 //! achieving $< 10^{-12}$ accuracy across the entire upper half-plane $a \ge 0$, $u \in \mathbb{R}$.
 
+use crate::fit_check::{check_column, weaker_lines, ColumnCheck, GasComparison};
 use crate::ionization::{band_of_wavelength, IonId, IonSpec, IonizationModel, ALL_IONS};
 use crate::line_catalog::{GammaKind, LineSpec, LINE_LIST_ID};
 use crate::raycast::RayCellSample;
@@ -649,7 +650,7 @@ pub struct VoigtComponent {
 }
 
 /// Output of fast multi-component Voigt fitting.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VoigtFitResult {
     pub components: Vec<VoigtComponent>,
     pub model_flux: Vec<f64>,
@@ -657,6 +658,12 @@ pub struct VoigtFitResult {
     /// What the fit could not establish, e.g. the b of an unresolved line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Whether the summed column is a measurement or a lower limit, from the spectra alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<ColumnCheck>,
+    /// The fit against the true column of the gas. Synthetic spectra only; never used by the fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas: Option<GasComparison>,
 }
 
 /// Synthesized absorption spectrum and summary observables for one ion.
@@ -1197,7 +1204,7 @@ fn synthesize_ion_spectrum_impl(
         k_fixed,
     );
     let voigt_fit = if cfg.run_voigt_fit && s.ew_angstrom > 1e-4 {
-        Some(fit_voigt_components_with_lsf_at_z(
+        let mut fit = fit_voigt_components_with_lsf_at_z(
             ion,
             &s.velocity_kms,
             &s.flux_observed,
@@ -1206,7 +1213,9 @@ fn synthesize_ion_spectrum_impl(
             s.cos_lsf,
             cfg.redshift,
             6,
-        ))
+        );
+        check_fit(&mut fit, ion, samples, &s, cfg);
+        Some(fit)
     } else {
         None
     };
@@ -1230,6 +1239,45 @@ fn synthesize_ion_spectrum_impl(
         voigt_fit,
         lsf_warning: s.lsf_warning,
     }
+}
+
+/// Fill in what the fitted column is worth ([`crate::fit_check`]) and how it compares with the gas.
+/// The weaker line is the one [`synthesize_lines`] would give for the same ray, noise included.
+fn check_fit(
+    fit: &mut VoigtFitResult,
+    ion: IonId,
+    samples: &[RayCellSample],
+    s: &SynthesizedLine,
+    cfg: &SynthesisConfig,
+) {
+    if fit.components.is_empty() {
+        return;
+    }
+    let spectrum = |atom: LineAtom, id: Option<&str>, s: &SynthesizedLine| crate::voigt_fit::TransitionSpectrumInput {
+        line_id: id.map(String::from),
+        label: id.map(|i| i.replace('_', " ")),
+        lambda_rest_a: Some(atom.lambda_a),
+        f_osc: Some(atom.f_osc),
+        gamma_s: Some(atom.gamma_s),
+        vel_kms: s.velocity_kms.clone(),
+        flux: s.flux_observed.clone(),
+        flux_err: s.flux_err.clone(),
+        resolving_power: s.r_line,
+        lsf: s.cos_lsf,
+        redshift: Some(cfg.redshift),
+    };
+    let spec = ion.spec();
+    let weaker = weaker_lines(spec.name, spec.lambda_a, spec.f_osc).into_iter().map(|line| {
+        let atom = LineAtom::from(line);
+        let (lines, total) = line_params(atom, samples, |_, cell| cell.ion_densities[ion.index()], cfg);
+        let seed = cfg.noise_seed.wrapping_add(fnv1a64(line.id));
+        spectrum(atom, Some(line.id), &synthesize_from_lines(atom.lambda_a, lines, total, seed, cfg, true, None))
+    });
+    let components: Vec<_> = fit.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+    let column = check_column(&spectrum(spec.into(), None, s), &components, weaker);
+    fit.warnings.splice(0..0, column.reasons.iter().cloned());
+    fit.gas = GasComparison::new(column.log10_n_fit, s.log10_n_cm2);
+    fit.column = Some(column);
 }
 
 /// What [`synthesize_from_lines`] returns: the arrays and observables of one transition.
@@ -2587,7 +2635,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: flux_obs[..n].to_vec(),
             reduced_chi2: 0.0,
-            warnings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -2623,7 +2671,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: vec![1.0; n],
             reduced_chi2: 0.0,
-            warnings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -2654,7 +2702,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: vec![1.0; n],
             reduced_chi2: continuum_reduced_chi2(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -2771,7 +2819,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components,
             model_flux: vec![1.0; n],
             reduced_chi2: continuum_reduced_chi2(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -2849,6 +2897,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                     model_flux,
                     reduced_chi2: lm_res.chi2_red,
                     warnings: lm_res.warnings,
+                    ..Default::default()
                 };
             }
         }
@@ -3103,7 +3152,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
         components,
         model_flux: best_model,
         reduced_chi2: best_chi2 / dof,
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 
