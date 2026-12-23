@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""ISM picker: the ten real CC-BY-4.0 bundles of ism-the-well-web-0 are the picker objects; the six synthetic presets are retired."""
+"""ISM picker: the ten real CC-BY-4.0 bundles of ism-the-well-web-0 open the picker; the six synthetic presets are retired.
+
+The families hosted in their own repos (TIGRESS, STARFORGE, SILCC, FIRE-2) are checked in test_ism_portal_families.py."""
 from __future__ import annotations
 
 import json
@@ -72,7 +74,9 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
     def test_picker_lists_only_real_bundles_and_presets_are_retired(self) -> None:
         catalog = json.loads((ROOT / "ui" / "src" / "data" / "catalog_901.json").read_text(encoding="utf-8"))
         ism = {o["rawId"]: o for o in catalog if o["scale"] == "ISM"}
-        self.assertEqual(list(ism), EXPECTED_WELL_IDS)
+        n_well = len(EXPECTED_WELL_IDS)
+        self.assertEqual(list(ism)[:n_well], EXPECTED_WELL_IDS)
+        repo_of = {b["object_id"]: r["hf_repos"][0] for r in self.registry["datasets"] if r["scale"] == "ISM" for b in r["bundles"]}
         for src_name, gx in (("galaxies.json", self.galaxies_json), ("index.html", self.portal_data["galaxies"])):
             self.assertEqual(gx["default"], EXPECTED_WELL_IDS[0], src_name)
             self.assertEqual(
@@ -80,7 +84,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/",
                 src_name,
             )
-            self.assertEqual([e["id"] for e in gx["list"]], EXPECTED_WELL_IDS, src_name)
+            self.assertEqual([e["id"] for e in gx["list"]], list(ism), src_name)
             self.assertEqual(gx["retired_presets"]["ids"], RETIRED_PRESET_IDS, src_name)
             self.assertIn("they were not simulation outputs", gx["retired_presets"]["note"])
             for entry in gx["list"]:
@@ -90,11 +94,13 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 for fake in ("Mstar", "M200c", "SFR", "central", "mw", "m31"):
                     self.assertNotIn(fake, entry, (src_name, entry["id"]))
                 self.assertEqual(entry["src"], "cgs1")
-                self.assertEqual(entry["base"], f"https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{entry['id']}/")
+                self.assertEqual(entry["base"], f"https://huggingface.co/datasets/{repo_of[entry['id']]}/resolve/main/{entry['id']}/")
+                # only the ten bundles of ism-the-well-web-0 use the list-level viz_base; every other entry carries its own
+                self.assertEqual("viz_base" in entry, repo_of[entry["id"]] != "tanmay-starslab/ism-the-well-web-0", entry["id"])
                 # the app catalog says the same thing as the portal entry
                 c = ism[entry["id"]]
                 self.assertEqual(c["id"], "ism-" + entry["id"])
-                self.assertEqual((c["name"], c["suite"], c["baseUrl"], c["vizUrl"]), (entry["label"], entry["sim"], entry["base"], gx["viz_base"]))
+                self.assertEqual((c["name"], c["suite"], c["baseUrl"], c["vizUrl"]), (entry["label"], entry["sim"], entry["base"], entry.get("viz_base", gx["viz_base"])))
                 self.assertEqual((c["boxSize"], c["unit"], c["cells"], c["nRays"]), (entry["box_size_pc"], "pc", entry["num_cells"], 0))
                 self.assertEqual(c["r200c"], entry["R200c"])
                 self.assertAlmostEqual(entry["R200c"] * 2000.0, entry["box_size_pc"], delta=1e-3 * entry["box_size_pc"])  # half box in kpc
@@ -133,7 +139,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         rcb_html = self.portal_data["galaxies"]["real_cell_bundles"]
         self.assertEqual(rcb_json, rcb_html)
         self.assertNotIn("list", rcb_json, "the bundles live in galaxies.list now")
-        bundle_list = self.galaxies_json["list"]
+        bundle_list = self.galaxies_json["list"][: len(EXPECTED_WELL_IDS)]
         # A size or checksum pinned in both the registry and the picker must be the same value.
         by_id = {b["id"]: b for b in bundle_list}
         for rec in self.standalone_records.values():
@@ -421,7 +427,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "import fs from 'node:fs';"
             "const g = JSON.parse(fs.readFileSync('./portals/ism/data/galaxies.json', 'utf8'));"
             "const ix = galaxyIndex({ galaxies: g });"
-            "if (!ix || ix.default !== 'supernova_explosion_64_t29' || ix.list.length !== 10) process.exit(1);"
+            "if (!ix || ix.default !== 'supernova_explosion_64_t29' || ix.list.length !== 38) process.exit(1);"
             # every listed id (up to 48 characters) is accepted, and every entry names its own simulation
             "if (ix.list.some(e => !e.sim || !e.simKey || e.simKey === 'tng50')) process.exit(2);"
             "import { packFor, resolveGalaxy, unlistedGalaxy } from './portals/ism/js/galaxies.js';"

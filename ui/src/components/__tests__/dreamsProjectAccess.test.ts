@@ -331,7 +331,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(accessNotice, 'visible private access notice must render');
       assert.equal(
         accessNotice.textContent?.trim(),
-        'Private datasets (per-user Globus access). HaloSight hosts no public DREAMS data.',
+        'Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies in the CGM tab, not the snapshots.',
       );
 
       const openLocalFolderBtn = tab.el.querySelector<HTMLButtonElement>(
@@ -363,7 +363,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.deepEqual(browsedPaths, [undefined], 'clicking Open Local DREAMS Folder triggers local file browsing');
 
       const note = tab.el.querySelector('[data-slot="dreams-info-popover"]')!.textContent ?? '';
-      for (const s of ['snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES', 'hosts no DREAMS data']) {
+      for (const s of ['snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES', 'hosts no DREAMS snapshots']) {
         assert.ok(note.includes(s), `importer note mentions ${s}`);
       }
       assert.ok(!/copy-ready/i.test(tab.el.textContent ?? ''), 'no copy-ready claim');
@@ -493,7 +493,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
         assert.ok(railBtn, 'ScaleRail renders DREAMS Project entry');
         assert.equal(
           railBtn.dataset.tooltip,
-          'Browse DREAMS suites (private Globus access) or open local DREAMS snapshots',
+          'Browse DREAMS suites (Globus access per user) or open local DREAMS snapshots',
         );
         assert.equal(railBtn.hasAttribute('title'), false, 'ScaleRail DREAMS entry has no native title=');
         assert.equal(railBtn.hasAttribute('data-tip'), false, 'ScaleRail DREAMS entry uses data-tooltip only');
@@ -709,7 +709,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(hrefs.includes(DREAMS_DATA_ACCESS_URL), 'links the ReadTheDocs data access page');
       assert.ok(hrefs.includes(DREAMS_MASS_VARIED_ARXIV_URL), 'links arXiv:2612.02576');
       const text = section.textContent ?? '';
-      for (const s of ['Garcia, Torrey et al. 2026', 'h-peak/k-peak', 'Atomic DM', 'globus transfer', 'datasets are private', 'hosts no DREAMS data', 'snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES']) {
+      for (const s of ['Garcia, Torrey et al. 2026', 'h-peak/k-peak', 'Atomic DM', 'globus transfer', 'snapshots are not public', 'hosts no DREAMS snapshots', 'snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES']) {
         assert.ok(text.includes(s), `docs section mentions ${s}`);
       }
       assert.ok(!text.includes('/DREAMS/') && !text.includes('DREAMS_GLOBUS_ENDPOINT_ID'), 'no invented endpoints');

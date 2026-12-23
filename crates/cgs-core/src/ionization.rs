@@ -705,7 +705,7 @@ fn decode_u8_logf(q: u8) -> f64 {
 
 /// Precomputed 4D quadrilinear interpolation coordinates for `(z, log10 nH, log10 Z/Zsun, log10 T)`.
 #[derive(Debug, Clone, Copy)]
-struct InterpCoords4D {
+pub(crate) struct InterpCoords4D {
     iz_r0: usize,
     fz_r: f64,
     i_nh0: usize,
@@ -768,7 +768,7 @@ impl InterpCoords4D {
     }
 
     #[inline]
-    fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Option<Self> {
+    pub(crate) fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Option<Self> {
         if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
             return None;
         }
@@ -784,7 +784,7 @@ impl InterpCoords4D {
     }
 
     #[inline]
-    fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64) -> Self {
+    pub(crate) fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64) -> Self {
         let (iz_r0, fz_r) = Self::redshift_coords(redshift);
         let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
         let log_z_safe = if log_z.is_finite() { log_z } else { Z_MIN };
@@ -820,7 +820,7 @@ impl InterpCoords4D {
 
     /// [`Self::eval_log10_fraction`] against an explicit embedded LUT (`IonizationModel::lut`).
     #[inline]
-    fn eval_log10_fraction_in(&self, lut: &[u8], ion_idx: usize) -> Option<f64> {
+    pub(crate) fn eval_log10_fraction_in(&self, lut: &[u8], ion_idx: usize) -> Option<f64> {
         let base0 = ion_idx * LUT_ION_STRIDE
             + self.iz_r0 * LUT_Z_RED_STRIDE
             + self.i_nh0 * LUT_NH_STRIDE
@@ -936,7 +936,7 @@ impl InterpCoords4D {
     }
 
     #[inline]
-    fn eval_fraction_in(&self, lut: &[u8], ion_idx: usize) -> f64 {
+    pub(crate) fn eval_fraction_in(&self, lut: &[u8], ion_idx: usize) -> f64 {
         match self.eval_log10_fraction_in(lut, ion_idx) {
             None => 0.0,
             Some(log_f) if log_f <= LOGF_MIN + 1e-12 => 0.0,

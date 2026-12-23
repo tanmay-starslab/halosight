@@ -1508,7 +1508,7 @@ impl GasSnapshot {
     }
 
     /// Generate a distinct, deterministic, physically scaled 3D gas snapshot for any catalog object
-    /// (supporting all 905 objects across ISM, CGM, ICM, and IGM scales).
+    /// (supporting all 945 objects across ISM, CGM, ICM, and IGM scales).
     pub fn generate_for_object(
         object_id: &str,
         scale: Option<&str>,

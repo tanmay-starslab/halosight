@@ -403,7 +403,7 @@ def build_states(ctx, base, auth_token: Optional[str] = None):
     states += [(f"settings:{sec}", "/", ['[data-rail-util="open-settings"]', f"#cgs-settings-tab-{sec}"]) for sec in SETTINGS_SECTIONS]
     states.append(("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"]))
     states.append(("ask", "/", ['[data-action="toggle-ask"]']))
-    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("render", "field", "overlays", "camera")]
+    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("field", "render", "overlays", "camera", "rays")]
     states += [("render-studio", "/", ["[data-rs-toggle]"]), ("split-view", "/", ['[data-action="toggle-split-view"]']),
                ("explorer-mode", "/", ['[data-ui-mode-btn="explorer"]'])]
     states.append(("popout:workspace", "/", ['[data-action="popout-workspace"]']))

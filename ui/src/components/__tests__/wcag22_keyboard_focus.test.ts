@@ -305,9 +305,9 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
   it('wires id, aria-controls, roving tabindex, and tabpanel aria-labelledby on 3D drawer tabs', () => {
     const u3dSrc = repoSrc('portals/unified3d/index.html');
 
-    for (const tab of ['render', 'field', 'overlays', 'camera'] as const) {
-      const expectedSelected = tab === 'render' ? 'true' : 'false';
-      const expectedTabindex = tab === 'render' ? '0' : '-1';
+    for (const tab of ['field', 'render', 'overlays', 'camera', 'rays'] as const) {
+      const expectedSelected = tab === 'field' ? 'true' : 'false';
+      const expectedTabindex = tab === 'field' ? '0' : '-1';
       const re = new RegExp(
         `<button[^>]*id="v3d-tab-${tab}"[^>]*role="tab"[^>]*aria-selected="${expectedSelected}"[^>]*aria-controls="v3d-controls-scroll"[^>]*tabindex="${expectedTabindex}"[^>]*data-drawer-tab-btn="${tab}"`,
       );
@@ -315,10 +315,10 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
     }
 
     assert.ok(
-      /<div[^>]*id="v3d-controls-scroll"[^>]*role="tabpanel"[^>]*aria-labelledby="v3d-tab-render"/.test(
+      /<div[^>]*id="v3d-controls-scroll"[^>]*role="tabpanel"[^>]*aria-labelledby="v3d-tab-field"/.test(
         u3dSrc,
       ),
-      '#v3d-controls-scroll must declare role="tabpanel" and initial aria-labelledby="v3d-tab-render"',
+      '#v3d-controls-scroll must declare role="tabpanel" and initial aria-labelledby="v3d-tab-field"',
     );
 
     const setDrawerTabMatch = u3dSrc.match(/function setDrawerTab\([\s\S]*?\n\}/);

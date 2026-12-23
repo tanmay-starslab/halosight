@@ -2513,8 +2513,8 @@ function ensureSlash(u: string): string {
 }
 
 /**
- * Resolve the true hosted catalog/spectra base URL for any of the 905 objects across
- * ISM (10), CGM (507), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
+ * Resolve the true hosted catalog/spectra base URL for any of the 945 objects across
+ * ISM (38), CGM (519), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
  */
 export function resolveHostedBaseUrl(object: CosmicObject): string | null {
   if (object.hdf5Path || object.id.startsWith('native-')) return null;
@@ -3930,7 +3930,7 @@ export async function castLocalSimulationSurvey(
 
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
- * through `cgs-server`'s local SSD cache for all 905 hosted objects, or cast a live sightline
+ * through `cgs-server`'s local SSD cache for all 945 hosted objects, or cast a live sightline
  * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/spectrum` for
  * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
  */
