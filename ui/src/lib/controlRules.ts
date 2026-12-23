@@ -50,16 +50,6 @@ const VALID_RENDERER_PREFS: ReadonlySet<string> = new Set(['auto', 'webgpu', 'we
 // ---------------------------------------------------------------------------
 
 /**
- * Renderer options that the governor can honour. 'cpu' was dropped: classifyDeviceTier
- * treats it exactly like 'webgl2' (adaptiveFpsGovernor.ts, `pref === 'webgl2' || pref === 'cpu'`).
- */
-export const RENDERER_OPTIONS = [
-  { value: 'auto', label: 'Auto WebGPU' },
-  { value: 'webgpu', label: 'WebGPU' },
-  { value: 'webgl2', label: 'WebGL2' },
-] as const;
-
-/**
  * Frame caps that map to distinct governor tiers. 120 and Uncapped were dropped:
  * clampFpsCapToTier returns the device max tier (60 at most) for both, same as 60.
  */

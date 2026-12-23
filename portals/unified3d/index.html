@@ -10560,7 +10560,7 @@ var webgpuFallback = false;
 var view3dRulesNow = null;
 var webgpuAllowed = true; // Settings > 3D and GPU > Allow WebGPU Overlay
 var view3dRulesPosted = "";
-var view3dRulesRaf = 0;
+var view3dRulesTimer = 0;
 var studioBackdrop = DEFAULT_BACKDROP;
 var splatPackReady = null;
 
@@ -10657,7 +10657,7 @@ function view3dFacts() {
 }
 
 function applyView3dRules() {
-  view3dRulesRaf = 0;
+  view3dRulesTimer = 0;
   if (cancelled || !viewer) return;
   const facts = view3dFacts();
   const rules = view3dControlRules(facts);
@@ -10723,7 +10723,8 @@ function applyView3dRules() {
 window.__cgsView3dRules = () => ({ facts: view3dFacts(), rules: view3dRulesNow });
 
 function scheduleView3dRules() {
-  if (!view3dRulesRaf) view3dRulesRaf = requestAnimationFrame(applyView3dRules);
+  // A timer, not a frame: a busy 3D view can hold frames back for seconds, and the app would act on old drawer values.
+  if (!view3dRulesTimer) view3dRulesTimer = setTimeout(applyView3dRules);
 }
 
 function probeSplatPack() {

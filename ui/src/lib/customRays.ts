@@ -57,19 +57,17 @@ const isLocalObject = (obj: CosmicObject): boolean =>
  */
 export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells | null): CustomRaySupport {
   if (/synthetic|demo/i.test(obj.suite ?? '')) {
-    return { ok: false, text: 'This snapshot is a synthetic demo; custom rays need real cell data.' };
+    return { ok: false, text: 'Synthetic demo: custom rays need real cell data.' };
   }
   if (obj.scale !== 'CGM' || obj.unit !== 'kpc') {
-    return { ok: false, text: 'Two-point rays use the CGM kpc frame (L 20 to 800 kpc); not available at this scale.' };
+    return { ok: false, text: 'Two-point rays need a CGM object (20 to 800 kpc).' };
   }
   const hosted = !isLocalObject(obj);
   if (lastCells === 'procedural') {
     return {
       ok: true,
       hosted,
-      text: hosted
-        ? `Last ray on ${obj.name}: procedural stand-in, not simulation cells (no Hosted Option B (HF) gas cells were available).`
-        : `Last ray on ${obj.name}: procedural stand-in, not simulation cells.`,
+      text: 'Last ray: procedural stand-in, not simulation cells.',
     };
   }
   if (hosted) {
@@ -78,11 +76,11 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
       hosted,
       text:
         lastCells === 'simulation'
-          ? `Last ray on ${obj.name}: cast on Hosted Option B (HF) gas cells.`
-          : `Rays on ${obj.name} use Hosted Option B (HF) gas cells only if a bundle is published, otherwise a procedural stand-in; each result says which.`,
+          ? 'Last ray: hosted simulation cells.'
+          : 'Uses simulation cells if hosted, else a procedural stand-in. Each result says which.',
     };
   }
-  return { ok: true, text: `Rays are cast on the cells of ${obj.name} (local ${obj.suite} snapshot).` };
+  return { ok: true, text: `Rays use the cells of ${obj.name}.` };
 }
 
 const finite3 = (p: unknown): p is Vec3 =>

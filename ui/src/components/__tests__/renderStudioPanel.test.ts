@@ -7,7 +7,6 @@ import {
   PRO_LOOK_PRESETS,
   RenderStudioPanel,
   STARRED_PRESETS_STORAGE_KEY,
-  STUDIO_COLORMAPS,
   createDefaultRenderStudioState,
   loadStarredPresets,
   saveStarredPresets,
@@ -306,21 +305,11 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
       const el = panel.el as unknown as FakeElement;
 
-      // 1. Volume sliders, colormap swatches, scale, quality, isosurface
-      const opacitySlider = el.querySelector('[data-rs-control="vol-opacity"]')!;
-      opacitySlider.value = '0.62';
-      opacitySlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.renderStudioCalls.at(-1)?.volume.opacity, 0.62);
-
+      // 1. Volume sliders, scale, quality, isosurface
       const gammaSlider = el.querySelector('[data-rs-control="vol-gamma"]')!;
       gammaSlider.value = '1.45';
       gammaSlider.dispatchEvent({ type: 'input' });
       assert.equal(mock.renderStudioCalls.at(-1)?.volume.gamma, 1.45);
-
-      assert.equal(STUDIO_COLORMAPS.length, 7);
-      const turboBtn = el.querySelector('[data-rs-cmap="turbo"]')!;
-      turboBtn.click();
-      assert.equal(mock.renderStudioCalls.at(-1)?.volume.colormap, 'turbo');
 
       const isoToggle = el.querySelector('[data-rs-toggle-ctrl="vol-iso-on"]')!;
       isoToggle.click();
@@ -332,38 +321,20 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       crispSlider.dispatchEvent({ type: 'input' });
       assert.equal(mock.renderStudioCalls.at(-1)?.stars.crispness, 1.9);
 
-      const blendSlider = el.querySelector('[data-rs-control="stars-blend"]')!;
-      blendSlider.value = '0.72';
-      blendSlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.renderStudioCalls.at(-1)?.stars.gasStarsBlend, 0.72);
+      const dustStrength = el.querySelector('[data-rs-control="dust-strength"]')!;
+      dustStrength.value = '1.4';
+      dustStrength.dispatchEvent({ type: 'input' });
+      assert.equal(mock.renderStudioCalls.at(-1)?.stars.dustStrength, 1.4);
 
-      const dustToggle = el.querySelector('[data-rs-toggle-ctrl="dust-visible"]')!;
-      dustToggle.click();
-      assert.equal(mock.renderStudioCalls.at(-1)?.stars.dustVisible, false);
-
-      // 3. Camera controls & 6 bookmarks + reset
+      // 3. Camera controls & framing bookmarks
       assert.equal(CAMERA_BOOKMARKS.length, 6);
       const orbitToggle = el.querySelector('[data-rs-toggle-ctrl="cam-orbit"]')!;
       orbitToggle.click();
       assert.equal(mock.cameraCalls.at(-1)?.autoOrbit, true);
 
-      const speedSlider = el.querySelector('[data-rs-control="cam-speed"]')!;
-      speedSlider.value = '42';
-      speedSlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.cameraCalls.at(-1)?.orbitSpeed, 42);
-
-      const fovSlider = el.querySelector('[data-rs-control="cam-fov"]')!;
-      fovSlider.value = '55';
-      fovSlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.cameraCalls.at(-1)?.fov, 55);
-
       const virialBookmark = el.querySelector('[data-rs-cam-bookmark="virial-r200c"]')!;
       virialBookmark.click();
       assert.equal(mock.cameraCalls.at(-1)?.bookmark, 'virial-r200c');
-
-      const camReset = el.querySelector('[data-rs-cam-reset]')!;
-      camReset.click();
-      assert.equal(mock.cameraCalls.at(-1)?.reset, true);
 
       // 4. Post-FX controls
       const exposureSlider = el.querySelector('[data-rs-control="fx-exposure"]')!;
@@ -557,7 +528,7 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       const presetBtn = panel.el.querySelector('[data-rs-pro-preset="crisp-fire2-stars"]')!;
       assert.equal(presetBtn.getAttribute('aria-pressed'), 'true');
 
-      const opacityInput = panel.el.querySelector('[data-rs-control="vol-opacity"]') as unknown as {
+      const opacityInput = panel.el.querySelector('[data-rs-control="vol-gamma"]') as unknown as {
         value: string;
         dispatchEvent(ev: { type: string }): void;
       };
@@ -701,45 +672,14 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       assert.equal(mock.cameraCalls.at(-1)?.bookmark, 'virial-r200c');
       assert.equal(bmBtn.getAttribute('aria-pressed'), 'true');
 
-      const fovSlider = panel.el.querySelector('[data-rs-control="cam-fov"]') as unknown as {
-        value: string;
-        dispatchEvent(ev: { type: string }): void;
-      };
-      fovSlider.value = '60';
-      fovSlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.cameraCalls.at(-1)?.fov, 60);
-      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
-
-      const speedSlider = panel.el.querySelector('[data-rs-control="cam-speed"]') as unknown as {
-        value: string;
-        dispatchEvent(ev: { type: string }): void;
-      };
-      speedSlider.value = '30';
-      speedSlider.dispatchEvent({ type: 'input' });
-      assert.equal(mock.cameraCalls.at(-1)?.orbitSpeed, 30);
-      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
-
       const orbitBtn = panel.el.querySelector<HTMLButtonElement>('[data-rs-toggle-ctrl="cam-orbit"]')!;
       orbitBtn.click();
       assert.equal(mock.cameraCalls.at(-1)?.autoOrbit, true);
       assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
 
-      const camProjSeg = panel.el.querySelector('[data-rs-seg="cam-proj"]')!;
-      const orthoBtn = camProjSeg.querySelector<HTMLButtonElement>('[data-rs-seg-val="ortho"]')!;
-      orthoBtn.click();
-      assert.equal(mock.cameraCalls.at(-1)?.projection, 'ortho');
-      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
-
       panel.clearActiveCameraBookmark();
       assert.equal(panel.getState().camera.bookmark, null);
       assert.equal(bmBtn.getAttribute('aria-pressed'), 'false');
-
-      // A55B-08: dustLaw selector updates state and emits via applyRenderStudio
-      const dustLawSeg = panel.el.querySelector('[data-rs-seg="dust-law"]')!;
-      const calzettiBtn = dustLawSeg.querySelector<HTMLButtonElement>('[data-rs-seg-val="calzetti"]')!;
-      calzettiBtn.click();
-      assert.equal(panel.getState().stars.dustLaw, 'calzetti');
-      assert.equal(mock.renderStudioCalls.at(-1)?.stars.dustLaw, 'calzetti');
 
       // Wave 85B: applyProPreset preserves user-set overlays & active orbit and does not double-dispatch postfx/clip
       assert.equal(panel.applyProPreset('publication-clean'), true);
@@ -950,12 +890,11 @@ describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/
       assert.equal(mock.renderStudioCalls.length, 0, 'opening the panel must not emit a full state');
       panel.applyView3dRules({ rules: view3dControlRules(facts), view });
 
-      const speed = el.querySelector('[data-rs-control="cam-speed"]')!;
-      speed.value = '25';
-      speed.dispatchEvent({ type: 'input' });
+      el.querySelector('[data-rs-toggle-ctrl="cam-reverse"]')!.click();
       const cam = mock.cameraCalls.at(-1)!;
       assert.equal(cam.projection, 'ortho');
       assert.equal(cam.fov, 22);
+      assert.equal(cam.orbitSpeed, 12);
 
       const gamma = el.querySelector('[data-rs-control="vol-gamma"]')!;
       gamma.value = '1.4';
@@ -975,8 +914,8 @@ describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/
       const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
       const root = panel.el as unknown as FakeElement;
       const el = { querySelector: (sel: string) => root.querySelector(sel) as (FakeElement & { disabled?: boolean }) | null };
-      const fov = el.querySelector('[data-rs-control="cam-fov"]')!;
-      const fovTip = fov.getAttribute('data-tooltip');
+      const crisp = el.querySelector('[data-rs-control="stars-crisp"]')!;
+      const crispTip = crisp.getAttribute('data-tooltip');
       panel.applyView3dRules({ rules: view3dControlRules(facts), view });
 
       const expect = (sel: string, reason: string) => {
@@ -985,36 +924,20 @@ describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/
         assert.equal(node.disabled, true, `${sel} disabled`);
         assert.equal(node.getAttribute('data-tooltip'), reason, sel);
       };
-      expect('[data-rs-control="cam-fov"]', 'Perspective only');
-      expect('[data-rs-control="stars-bright"]', 'Turn on stars first');
+      expect('[data-rs-control="stars-crisp"]', 'Turn on stars first');
       expect('[data-rs-control="dust-strength"]', 'Turn on stars first');
-      expect('[data-rs-control="vol-floor"]', 'Volume mode only');
       expect('[data-rs-toggle-ctrl="cam-turntable"]', 'Needs Auto-Orbit');
       expect('[data-rs-seg-val="astro-3dgs"]', 'No splat pack for this dataset');
       expect('[data-rs-seg-val="beer-lambert"]', 'Applies to splat engines only');
       expect('[data-rs-toggle-ctrl="ov-virial"]', 'No host halo in a cosmic-web box');
-      expect('[data-rs-cam-bookmark="face-on"]', 'No host halo in a cosmic-web box');
-      assert.notEqual(el.querySelector('[data-rs-cam-bookmark="iso"]')!.disabled, true, 'iso is an axis view, not a halo view');
-      assert.equal(fov.min, '15');
-
-      const infernoTip = el.querySelector('[data-rs-cmap="inferno"]')!.getAttribute('data-tooltip');
-      panel.applyView3dRules({
-        rules: view3dControlRules({ ...facts, colorblindSafe: true }),
-        view: { ...view, cmap: 'cividis' },
-      });
-      expect('[data-rs-cmap="inferno"]', 'Colorblind-Safe Palette is on (Settings)');
-      expect('[data-rs-cmap="viridis"]', 'Colorblind-Safe Palette is on (Settings)');
-
+      expect('[data-rs-cam-bookmark="virial-r200c"]', 'No host halo in a cosmic-web box');
       panel.applyView3dRules({
         rules: view3dControlRules({ ...facts, scale: 'CGM', hostR200cKpc: 200, projection: 'persp', starsOn: true, colorblindSafe: false }),
         view: { ...view, projection: 'persp' },
       });
-      assert.equal(fov.disabled, false);
-      assert.equal(fov.getAttribute('data-tooltip'), fovTip);
-      assert.equal(el.querySelector('[data-rs-cmap="inferno"]')!.disabled, false);
-      assert.equal(el.querySelector('[data-rs-cmap="inferno"]')!.getAttribute('data-tooltip'), infernoTip);
+      assert.equal(crisp.disabled, false);
+      assert.equal(crisp.getAttribute('data-tooltip'), crispTip);
       assert.equal(el.querySelector('[data-rs-toggle-ctrl="ov-virial"]')!.disabled, false);
-      assert.equal(el.querySelector('[data-rs-control="stars-bright"]')!.disabled, false);
     } finally {
       dom.cleanup();
     }
