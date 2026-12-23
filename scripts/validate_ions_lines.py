@@ -68,6 +68,9 @@ CLOSURE_TOL_DEX = 0.01
 # Largest |EW_HaloSight / EW_Trident - 1| allowed in arm B for lines above EW_FLOOR_MA.
 SYNTH_TOL = 0.02
 EW_FLOOR_MA = 1.0
+# A line that is black across the whole velocity window has the window's width as its equivalent
+# width in any code, so it cannot test the synthesis and is left out of arm B.
+WINDOW_FILL_MAX = 0.99
 
 # Off-node models for `--cloudy-midpoints`: halfway between nodes in log nH, [Z] and log T at
 # z = 0, and the same points halfway between the z = 0 and z = 0.5 nodes.
@@ -341,8 +344,8 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
         return client.cast_ray(
             origin_kpc=origin, direction=[0.0, 0.0, 1.0], length_kpc=RAY_LENGTH_KPC,
             redshift=args.redshift, resolving_power=None, snr=None, b_turb_kms=0.0,
-            v_min_kms=-V_MAX_KMS, v_max_kms=V_MAX_KMS, num_pixels=PIXELS, model="c23-fg20",
-            **{"lines": LINES, "include_samples": True, **more})
+            v_min_kms=-V_MAX_KMS, v_max_kms=V_MAX_KMS, num_pixels=PIXELS,
+            **{"model": "c23-fg20", "lines": LINES, "include_samples": True, **more})
 
     # Loaders either recentre the cells on the halo or keep box coordinates.
     centre = client._request_json("GET", "/api/catalogs")["active_snapshot"]["center_kpc"]
@@ -408,6 +411,13 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
             r["ew_mA_trident_synthesis"] = b["ew_mA"]
             if b["ew_mA"] > 0:
                 r["ew_synthesis_ratio"] = r["ew_mA_halosight"] / b["ew_mA"]
+    # The same cells under the other selectable model, for the lines it can provide.
+    old = cast(origin, model="c17-fg11", include_samples=False,
+               lines=[r["line_id"] for r in rows if r["density_source"] == "engine_ion"])
+    old_n = {x["line_id"]: x["log10_n_cm2"] for x in old["line_spectra"]}
+    for r in rows:
+        if r["line_id"] in old_n:
+            r["logN_halosight_c17_fg11"] = old_n[r["line_id"]]
     # H I by default is the snapshot's own neutral fraction; this second cast takes it from the
     # FG20 table instead, which is the like-for-like partner of Trident's table value.
     table_hi = cast(origin, lines=["HI_1215"], include_samples=False, hi_model="cloudy")
@@ -423,13 +433,26 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
     }
 
 
+def window_ma(lam: float) -> float:
+    """Equivalent width [mA] of a line that is black in every pixel of the window."""
+    return 1e3 * lam * (2 * V_MAX_KMS * PIXELS / (PIXELS - 1)) / C_KMS
+
+
+def tests_synthesis(r: dict) -> bool:
+    """True where arm B compares two profiles: above the floor, not black across the window."""
+    return ("ew_synthesis_ratio" in r and r["ew_mA_halosight"] >= EW_FLOOR_MA
+            and r["ew_mA_halosight"] < WINDOW_FILL_MAX * window_ma(r["lambda_a"]))
+
+
 def summarize(rays: list[dict]) -> dict:
     rows = [r for ray in rays for r in ray["rows"]]
     metal = [r for r in rows if r["element"] != "H" and r["logN_halosight"] > 11.0]
-    synth = [r for r in rows if "ew_synthesis_ratio" in r and r["ew_mA_halosight"] >= EW_FLOOR_MA]
+    synth = [r for r in rows if tests_synthesis(r)]
     stage = [r for r in rows if r["density_source"] == "stage_table"]
     d = np.array([r["dlogN"] for r in metal])
     e = np.array([abs(r["ew_synthesis_ratio"] - 1) for r in synth])
+    c17 = np.array([abs(r["logN_halosight"] - r["logN_halosight_c17_fg11"]) for r in metal
+                    if "logN_halosight_c17_fg11" in r])
     worst = max(synth, key=lambda r: abs(r["ew_synthesis_ratio"] - 1))
     return {
         "lines": len(LINES), "elements": len({r["element"] for r in rows}), "rays": len(rays),
@@ -445,6 +468,12 @@ def summarize(rays: list[dict]) -> dict:
         "closure_stage_table_comparisons": len(stage),
         "closure_stage_table_max_abs_dex": float(max(abs(r["closure_dex"]) for r in stage)),
         "closure_all_max_abs_dex": float(max(abs(r["closure_dex"]) for r in rows)),
+        "arm_b_window_filled": [f"{r['line_id']} at {ray['impact_kpc']:g} kpc" for ray in rays
+                                for r in ray["rows"]
+                                if r["ew_mA_halosight"] >= WINDOW_FILL_MAX * window_ma(r["lambda_a"])],
+        "c17_comparisons": len(c17),
+        "c17_median_abs_dlogN": float(np.median(c17)),
+        "c17_max_abs_dlogN": float(np.max(c17)),
         "arm_b_not_feasible": sorted({r["line_id"] for r in rows
                                       if "ew_mA_trident_synthesis" not in r}),
     }
@@ -463,7 +492,8 @@ def write_outputs(report: dict, out: Path) -> None:
     (out / f"{STEM}.json").write_text(json.dumps(report, indent=1) + "\n")
     cols = ["impact_kpc", "line_id", "density_source", "abundance_source", "logN_halosight",
             "logN_trident_hm2012", "dlogN", "ew_mA_halosight", "ew_mA_trident_hm2012", "f",
-            "f_trident", "closure_dex", "ew_mA_trident_synthesis", "ew_synthesis_ratio"]
+            "f_trident", "closure_dex", "ew_mA_trident_synthesis", "ew_synthesis_ratio",
+            "logN_halosight_c17_fg11"]
     tsv = ["\t".join(cols)]
     s, p = report["summary"], report["provenance"]
     md = [
@@ -478,7 +508,8 @@ def write_outputs(report: dict, out: Path) -> None:
         "Closure is this script's own sum of HaloSight's per-cell density against the server's "
         "column. H I follows the snapshot's neutral fraction in HaloSight and the table in "
         "Trident, so its arm A rows compare two H I sources (open markers in the figure; "
-        "the table-to-table H I columns are listed below).", "",
+        "the table-to-table H I columns are listed below). A line that is black across the whole "
+        "velocity window has no arm B entry: its equivalent width is the window's in any code.", "",
     ]
     for ray in report["rays"]:
         md += [
@@ -491,7 +522,7 @@ def write_outputs(report: dict, out: Path) -> None:
         ]
         for r in ray["rows"]:
             diff = (f"{100 * (r['ew_synthesis_ratio'] - 1):+.2f}%"
-                    if "ew_synthesis_ratio" in r and r["ew_mA_halosight"] >= EW_FLOOR_MA else "")
+                    if tests_synthesis(r) else "")
             md.append(
                 f"| {label(r)} | {r['density_source']} | {r['abundance_source']} | "
                 f"{r['logN_halosight']:.2f} | {fmt(r, 'logN_trident_hm2012', '.2f')} | "
@@ -509,6 +540,9 @@ def write_outputs(report: dict, out: Path) -> None:
         f"- Arm A, metal lines with log N above 11 ({s['arm_a_metal_comparisons']} comparisons): "
         f"median |difference| {s['arm_a_median_abs_dlogN']:.2f} dex, largest "
         f"{s['arm_a_max_abs_dlogN']:.2f} dex, {s['arm_a_within_0p3_dex']} within 0.3 dex.",
+        f"- The same columns under `c17-fg11` ({s['c17_comparisons']} comparisons, lines of the 16 "
+        f"engine ions): median |difference| {s['c17_median_abs_dlogN']:.2f} dex, largest "
+        f"{s['c17_max_abs_dlogN']:.2f} dex.",
         f"- Arm B ({s['arm_b_comparisons']} comparisons above {EW_FLOOR_MA:g} mA): median "
         f"|EW difference| {100 * s['arm_b_median_abs_ew_diff']:.2f}%, largest "
         f"{100 * s['arm_b_max_abs_ew_diff']:.2f}% ({s['arm_b_worst_line']}).",
@@ -579,7 +613,7 @@ def figure(report: dict, out: Path) -> None:
                          color=colors[k], mfc="none" if hydrogen else colors[k], lw=0,
                          label=None if hydrogen else rf"$b = {ray['impact_kpc']:g}$ kpc")
             rs = [(i, r) for i, r in enumerate(ray["rows"])
-                  if "ew_synthesis_ratio" in r and r["ew_mA_halosight"] >= EW_FLOOR_MA]
+                  if tests_synthesis(r)]
             low.plot([i + dx for i, _ in rs],
                      [100 * (r["ew_synthesis_ratio"] - 1) for _, r in rs], marks[k], ms=4,
                      color=colors[k], lw=0)
@@ -673,12 +707,14 @@ def main() -> int:
             "trident_table": args.trident_table.name,
             "trident_table_sha256": sha256(args.trident_table),
             "stage_table_raw_sha256": table.meta["raw_sha256"],
+            "trident_solar_abundance": {k: float(trident.ion_balance.solar_abundance[k])
+                                        for k in ("N", "Ne", "S")},
             "trident": trident.__version__, "yt": yt.__version__, "numpy": np.__version__,
             "python": sys.version.split()[0],
             "settings": {"model": "c23-fg20", "b_turb_kms": 0.0, "resolving_power": None,
                          "snr": None, "v_window_kms": V_MAX_KMS, "pixels": PIXELS,
                          "closure_tol_dex": CLOSURE_TOL_DEX, "synth_tol": SYNTH_TOL,
-                         "ew_floor_mA": EW_FLOOR_MA},
+                         "ew_floor_mA": EW_FLOOR_MA, "window_fill_max": WINDOW_FILL_MAX},
         },
         "rays": rays,
         "grid_interpolation": grid_interpolation_error(table),
