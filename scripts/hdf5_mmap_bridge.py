@@ -2847,6 +2847,27 @@ def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
     return out
 
 
+def _loaded_gas_center(coords, nh_cm3, masses_msun, periodic_box: float):
+    """Centre of a loaded gas set: shrinking sphere on the densest 0.5%, started at the peak (the
+    rule of the radius-crop centre). Median when there are too few cells or no density contrast."""
+    import numpy as np
+
+    n = coords.shape[0]
+    if n < 100:
+        return _periodic_median_center(coords, masses_msun, periodic_box)
+    finite_idx = np.flatnonzero(np.isfinite(nh_cm3))
+    if finite_idx.size < 16:
+        return np.median(coords[finite_idx] if finite_idx.size > 0 else coords, axis=0)
+    nh_fin = nh_cm3[finite_idx]
+    if not float(np.max(nh_fin)) > float(np.min(nh_fin)):
+        # Uniform density has no peak; avoid arbitrary argpartition tie-breaking.
+        return _periodic_median_center(coords[finite_idx], masses_msun[finite_idx], periodic_box)
+    k_top = min(finite_idx.size, max(16, int(0.005 * n)))
+    top_idx = finite_idx[np.argpartition(nh_fin, -k_top)[-k_top:]]
+    peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
+    return _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
+
+
 def _estimate_dense_center(
     shards: list[str],
     active_shard_indices: list[int],
@@ -4327,26 +4348,8 @@ def load_parttype0_multifile(
         center = np.array(center_kpc, dtype=np.float64)
     elif cutout_center is not None:
         center = cutout_center
-    elif n >= 100:
-        # Same rule as the radius-crop centre: shrinking sphere on the densest 0.5%, from the peak.
-        finite_idx = np.flatnonzero(np.isfinite(nh_cm3))
-        if finite_idx.size >= 16:
-            nh_fin = nh_cm3[finite_idx]
-            if float(np.max(nh_fin)) > float(np.min(nh_fin)):
-                k_top = min(finite_idx.size, max(16, int(0.005 * n)))
-                top_local = np.argpartition(nh_fin, -k_top)[-k_top:]
-                top_idx = finite_idx[top_local]
-                peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
-                center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
-            else:
-                # Uniform density has no peak; avoid arbitrary argpartition tie-breaking.
-                center = _periodic_median_center(coords[finite_idx], masses_msun[finite_idx], periodic_box)
-        elif finite_idx.size > 0:
-            center = np.median(coords[finite_idx], axis=0)
-        else:
-            center = np.median(coords, axis=0)
     else:
-        center = _periodic_median_center(coords, masses_msun, periodic_box)
+        center = _loaded_gas_center(coords, nh_cm3, masses_msun, periodic_box)
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
@@ -5197,8 +5200,8 @@ def amr_cells_from_yt(
     else:
         center = ds.domain_center.to("kpc").d.astype(np.float64)
 
-    # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
-    # halo guess; add a density-peak pass if users crop AMR runs without a center.
+    # shortcut: with no center a radius crop uses the domain centre, not the HDF5 path's dense-gas
+    # halo guess; add a density-peak pass if users crop yt-read runs without a center.
     # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
     crop_radius_kpc: Optional[float] = None
     domain_max_kpc = float(np.max(domain_kpc))
@@ -5324,6 +5327,11 @@ def amr_cells_from_yt(
     else:
         hsml_kpc = np.maximum(cols["cell_volume"], 1e-3)  # SmoothingLength, as in the HDF5 path
     masses_msun = cols["mass"]
+
+    # An isolated SPH run (Tipsy, Gadget binary) can sit anywhere in its domain, so a full load is
+    # centred on its gas as in the HDF5 path. Grids and periodic boxes keep the domain centre.
+    if ptype is not None and center_kpc is None and bbox is None and not has_radius and not np.any(per):
+        center = np.asarray(_loaded_gas_center(coords, nh_cm3, masses_msun, 0.0), dtype=np.float64)
 
     # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
     coords = coords - center
