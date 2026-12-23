@@ -409,15 +409,18 @@ describe('SpectraPane lines on the fly', () => {
     });
   });
 
-  it('offers no line on a cosmic-web volume, which publishes no gas cells', async () => {
+  it('offers no line on objects that publish no gas cells: cosmic-web volumes and DREAMS', async () => {
     await withLibraryPane(async (pane, inner) => {
-      const igm = CATALOG_OBJECTS.find((o) => o.scale === 'IGM')!;
-      Object.assign(inner.lastCastParams as object, { object: igm });
-      inner.syncControls(store.get());
-      const row = pane.el.querySelector('[data-lp-row="NII_1083"]')!;
-      assert.equal(row.querySelector('input')!.disabled, true);
-      assert.equal(row.querySelector('.line-picker-tag')!.textContent, 'not on this ray');
-      assert.equal(row.querySelector('label')!.dataset.tooltip, 'No gas cells are published for this object');
+      const without = CATALOG_OBJECTS.filter((o) => o.scale === 'IGM' || o.id.startsWith('cgm-dreams_'));
+      assert.equal(without.length, 18);
+      for (const object of without) {
+        Object.assign(inner.lastCastParams as object, { object });
+        inner.syncControls(store.get());
+        const row = pane.el.querySelector('[data-lp-row="NII_1083"]')!;
+        assert.equal(row.querySelector('input')!.disabled, true, object.id);
+        assert.equal(row.querySelector('.line-picker-tag')!.textContent, 'not on this ray');
+        assert.equal(row.querySelector('label')!.dataset.tooltip, 'No gas cells are published for this object');
+      }
     });
   });
 

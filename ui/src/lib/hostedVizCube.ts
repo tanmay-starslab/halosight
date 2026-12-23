@@ -632,6 +632,15 @@ function readRows(m: HostedVizManifest): Rows {
 }
 
 /**
+ * Whether rays can be cast through a hosted object. The cosmic-web volumes and the DREAMS zooms
+ * publish sightlines and cubes but no `gas.cgs1`.
+ * shortcut: checked against the hosted folders by hand, read it from the catalog once that records it.
+ */
+export function publishesGasCells(obj: CosmicObject): boolean {
+  return obj.scale !== 'IGM' && !obj.suite.startsWith('DREAMS-');
+}
+
+/**
  * A library ray as a cast through the object's hosted gas cells: endpoints rotated into the disk
  * frame, and swapped. The library's velocities run opposite to `p0` to `p1` (measured in all 16
  * families whose cells are published), and a cast's velocity is positive along its direction.

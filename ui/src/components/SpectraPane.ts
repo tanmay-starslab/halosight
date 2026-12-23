@@ -235,7 +235,7 @@ import {
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
-import { formatHostedImpactKpc, libraryRayForCast } from '../lib/hostedVizCube';
+import { formatHostedImpactKpc, libraryRayForCast, publishesGasCells } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
@@ -9052,8 +9052,7 @@ export class SpectraPane {
     const st = store.get();
     const isLocal =
       args.engineMode === 'rust-local' || Boolean(args.object.hdf5Path) || args.object.id.startsWith('native-');
-    // The cosmic-web volumes publish sightlines and cubes but no gas cells.
-    if (!isLocal && (args.object.scale === 'IGM' || (cast.source === 'rust-local' && cast.serverSource !== 'hosted_option_b'))) {
+    if (!isLocal && (!publishesGasCells(args.object) || (cast.source === 'rust-local' && cast.serverSource !== 'hosted_option_b'))) {
       return 'No gas cells are published for this object';
     }
     let rayEndpoints = args.rayEndpoints;
