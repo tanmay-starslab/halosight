@@ -16,6 +16,7 @@ Anything but exactly one fails the run (zero is reported as missing; --allow-mis
   python scripts/tooltip_sweep.py --server-bin target/release/cgs-server --port 8800
 
 Needs: pip install playwright && playwright install chromium-headless-shell
+The 3d-panel states also need numpy and Pillow, and take three.js from CGS_E2E_THREE_DIR (npm three@0.169.0) or its CDN.
 Off-host requests are aborted unless --live-3d is given (then only Hugging Face volumes are).
 """
 
@@ -72,8 +73,11 @@ PORTAL_PAGES = [
     "/portals/learn/how-a-spectrum-is-made/index.html",
     "/docs/",
 ]
+DRAWER_TABS = ("field", "render", "overlays", "camera", "rays")
 WORKSPACES = ["cgm", "fits", "spectra", "studio"]
 SETTINGS_SECTIONS = ["general", "appearance", "rendering", "spectra", "data_hpc", "terminal", "scientific_backends", "ai_providers", "shortcuts"]
+# (scale, catalog object) whose hosted pack scripts/e2e_hosted_fixtures.py can build offline.
+PANEL_OBJECTS = (("CGM", "cgm-342447"), ("ICM", "icm-tngc_h252455"), ("IGM", "igm-tng100_cosmic_web"), ("ISM", "ism-supernova_explosion_64_t58"))
 # Off-host requests are aborted by default: the 3D frame then shows its controls without a live
 # WebGL scene, which keeps each hover fast. --live-3d only blocks the multi-GB Hugging Face volumes.
 OFFHOST = r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"
@@ -117,8 +121,9 @@ FRAME_JS = r"""
     return out;
   };
   window.__ts = {
-    collect() {
-      window.__tsEls = [...document.querySelectorAll(ANCHORS)].filter((e) => !SKIP.has(e.tagName) && shown(e, false) && text(e));
+    // a chip's radio or checkbox is transparent and fills its label: it is on screen when the label is
+    collect(within) {
+      window.__tsEls = [...document.querySelectorAll(ANCHORS)].filter((e) => (!within || e.closest(within)) && !SKIP.has(e.tagName) && shown(e.matches('label > input') ? e.parentElement : e, false) && text(e));
       return window.__tsEls.map(desc);
     },
     // drop the focus a click left behind, so a focus tooltip is not mistaken for a static surface
@@ -218,13 +223,13 @@ def anchor_box(f, i):
         return None
 
 
-def sweep_state(page, name, max_anchors, wait_ms):
+def sweep_state(page, name, max_anchors, wait_ms, within=None):
     """Hover each anchor of the current page state. Returns (checked, duplicates, missing).
 
     Anchors are visited in reading order straight from one to the next, the way a user moves, so
     a tooltip left behind by the previous anchor (in this frame or another one) counts as a
     duplicate. When the next anchor is covered (for example by the current tooltip), the pointer
-    rests on an empty spot first.
+    rests on an empty spot first. within is a selector that limits the anchors to one panel.
     """
     fs = frames(page)
     for f in fs:
@@ -236,7 +241,7 @@ def sweep_state(page, name, max_anchors, wait_ms):
     targets = []
     for f in fs:
         try:
-            targets += [(f, i, d) for i, d in enumerate(f.evaluate("window.__ts.collect()"))]
+            targets += [(f, i, d) for i, d in enumerate(f.evaluate("(w) => window.__ts.collect(w)", within))]
         except Exception:
             pass
     boxes = {(id(f), i): anchor_box(f, i) for f, i, _ in targets}
@@ -256,7 +261,7 @@ def sweep_state(page, name, max_anchors, wait_ms):
             if not f.evaluate("i => !!window.__tsEls[i] && window.__tsEls[i].isConnected", i):
                 # the panel re-rendered (the Labs Hub does): re-collect and remap the rest of this frame by description
                 fresh = collections.defaultdict(list)
-                for j, dd in enumerate(f.evaluate("window.__ts.collect()")):
+                for j, dd in enumerate(f.evaluate("(w) => window.__ts.collect(w)", within)):
                     fresh[dd].append(j)
                 used = collections.Counter()
                 rest = []
@@ -403,7 +408,7 @@ def build_states(ctx, base, auth_token: Optional[str] = None):
     states += [(f"settings:{sec}", "/", ['[data-rail-util="open-settings"]', f"#cgs-settings-tab-{sec}"]) for sec in SETTINGS_SECTIONS]
     states.append(("labs-hub", "/", [".menu-trigger[data-cmd=open-labs-hub]"]))
     states.append(("ask", "/", ['[data-action="toggle-ask"]']))
-    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in ("field", "render", "overlays", "camera", "rays")]
+    states += [(f"3d-controls:{t}", "/", ["#pill-controls", f"#v3d-tab-{t}"]) for t in DRAWER_TABS]
     states += [("render-studio", "/", ["[data-rs-toggle]"]), ("split-view", "/", ['[data-action="toggle-split-view"]']),
                ("explorer-mode", "/", ['[data-ui-mode-btn="explorer"]'])]
     states.append(("popout:workspace", "/", ['[data-action="popout-workspace"]']))
@@ -416,7 +421,41 @@ def build_states(ctx, base, auth_token: Optional[str] = None):
         code = _probe_url_status(base + path, base, auth_token=auth_token, timeout=10)
         if code == 200:
             states.append((f"page:{path}", path, []))
+    # Off-host is aborted above, so three.js never loads and the 3D-controls states hold only the page's own controls.
+    # These mount each viewer3d.js copy on the offline packs of the hosted-galaxy smoke, with its cards in the drawer.
+    states += [(f"3d-panel:{scale}", f"/#scale={scale}&obj={obj}", []) for scale, obj in PANEL_OBJECTS]
     return states
+
+
+def sweep_3d_panel(browser, base, name, path, max_anchors, wait_ms, auth_token: Optional[str] = None):
+    """All five drawer tabs of one viewer copy, folded sections open. Returns (checked, duplicates, missing)."""
+    import e2e_hosted_galaxy_smoke as hosted
+
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        if auth_token:
+            attach_origin_scoped_auth(ctx, base, auth_token)
+        ctx.add_init_script(hosted.INIT_JS)
+        offline = hosted.Run(ctx, hosted.Router(), os.environ.get("CGS_E2E_THREE_DIR"))
+        page = open_page(ctx, base, path)
+        offline.mounted(page, name)
+        if offline.problems:
+            raise RuntimeError(f"{name}: {offline.problems}")
+        js_click(page, "#pill-controls")
+        checked, dups, missing = 0, [], []
+        for tab in DRAWER_TABS:
+            js_click(page, f"#v3d-tab-{tab}")
+            each_frame(page, "(document.querySelectorAll('#v3d-controls-drawer details').forEach((d) => { d.open = true; }), [])")
+            if tab == "render":  # the transfer function is locked in the other modes
+                js_click(page, '[data-testid="v3-mode-volume"]')
+            c, d, m = sweep_state(page, f"{name}:{tab}", max_anchors, wait_ms, within="#v3d-controls-drawer")
+            print(f"  {name}:{tab}: {c} hovered", flush=True)
+            if not c:
+                raise RuntimeError(f"{name}:{tab}: no control could be hovered")
+            checked, dups, missing = checked + c, dups + d, missing + m
+        return checked, dups, missing
+    finally:
+        ctx.close()
 
 
 def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False, auth_token: Optional[str] = None):
@@ -441,9 +480,12 @@ def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False, aut
         print(f"{len(states)} states", flush=True)
         for name, path, clicks in states:
             t0 = time.time()
-            page = open_page(ctx, base, path)
-            target = page
+            page = target = None
             try:
+                if name.startswith("3d-panel:"):
+                    checked, dups, missing = sweep_3d_panel(browser, base, name, path, max_anchors, wait_ms, auth_token)
+                else:
+                    page = target = open_page(ctx, base, path)
                 if name.startswith("popout:"):  # the pop-out window is a second page with its own tooltip engine
                     with ctx.expect_page(timeout=15000) as popup:
                         js_click(page, clicks[0])
@@ -453,9 +495,10 @@ def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False, aut
                 elif not all(js_click(page, sel) for sel in clicks):
                     print(f"SKIP {name}: control not found", flush=True)
                     continue
-                checked, dups, missing = sweep_state(target, name, max_anchors, wait_ms)
+                if page:
+                    checked, dups, missing = sweep_state(target, name, max_anchors, wait_ms)
             finally:
-                for pg in {page, target}:
+                for pg in {page, target} - {None}:
                     pg.close()
             total += checked
             all_dups += dups

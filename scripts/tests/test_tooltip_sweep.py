@@ -18,6 +18,8 @@ spec.loader.exec_module(sweep)
 # One styled tooltip engine, plus the three ways a second tooltip sneaks in.
 PAGE = """<!doctype html><style>
 button { display:block; margin:30px; width:120px; height:30px }
+label { position:relative; display:inline-block; width:80px; height:26px }
+label input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0 }
 #pseudo { position:relative }
 #pseudo:hover::after { content: attr(data-tooltip); position:absolute; left:0; top:100% }
 </style>
@@ -25,6 +27,7 @@ button { display:block; margin:30px; width:120px; height:30px }
 <button id="native" data-tooltip="Styled" title="Native">native</button>
 <button id="pseudo" data-tooltip="Pseudo">pseudo</button>
 <svg id="svg" width="120" height="30" data-tooltip="Svg"><rect width="120" height="30"><title>Svg native</title></rect></svg>
+<div id="panel"><label><input id="chip" type="radio" data-tooltip="Chip"><span>T</span></label></div>
 <div id="tt" role="tooltip" hidden></div>
 <script>
 const tt = document.getElementById('tt');
@@ -45,14 +48,16 @@ def test_counter_flags_each_duplicate_kind():
         page = browser.new_page()
         page.set_content(PAGE)
         page.evaluate(sweep.FRAME_JS)
-        assert len(page.evaluate("window.__ts.collect()")) == 4
+        assert len(page.evaluate("window.__ts.collect()")) == 5
+        assert page.evaluate("window.__ts.collect('#panel')") == ['input#chip "Chip"']
         page.evaluate("window.__ts.baseline()")
         counts = {}
-        for el in ("one", "native", "pseudo", "svg"):
+        for el in ("one", "native", "pseudo", "svg", "chip"):
             page.hover(f"#{el}")
             counts[el] = page.evaluate("window.__ts.count()")
         browser.close()
     assert len(counts["one"]) == 1, counts["one"]
+    assert len(counts["chip"]) == 1, counts["chip"]
     assert len(counts["native"]) == 2 and any("native title" in c for c in counts["native"])
     assert len(counts["pseudo"]) == 2 and any("pseudo ::after" in c for c in counts["pseudo"])
     assert len(counts["svg"]) == 2 and any("svg <title>" in c for c in counts["svg"])
@@ -121,6 +126,19 @@ def test_build_states_attaches_auth_only_to_same_origin() -> None:
     with mock.patch.object(sweep.urllib.request, "urlopen", side_effect=_fake_urlopen):
         sweep._probe_url_status("http://127.0.0.1:8801/docs/", "http://127.0.0.1:8800", auth_token="tok-sweep")
     assert seen_reqs == [("http://127.0.0.1:8801/docs/", None)]
+
+
+def test_panel_states_open_the_objects_that_have_offline_packs() -> None:
+    """One 3d-panel state per viewer3d.js copy, on the hosted-galaxy smoke's own object of that scale."""
+    pytest.importorskip("PIL")
+    pytest.importorskip("numpy")
+    import e2e_hosted_galaxy_smoke as hosted
+
+    assert sorted(sweep.PANEL_OBJECTS) == sorted((scale, obj) for scale, obj, _ in hosted.OBJECTS)
+    page = types.SimpleNamespace(goto=lambda *a, **k: None, wait_for_timeout=lambda *a: None, evaluate=lambda *a: [], close=lambda: None, frames=[])
+    with mock.patch.object(sweep, "_probe_url_status", return_value=404):
+        states = sweep.build_states(types.SimpleNamespace(new_page=lambda: page), "http://127.0.0.1:8800")
+    assert [s[0] for s in states if s[0].startswith("3d-panel:")] == [f"3d-panel:{s}" for s in ("CGM", "ICM", "IGM", "ISM")]
 
 
 def test_main_validates_url_token_and_server_bin_sigkill_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

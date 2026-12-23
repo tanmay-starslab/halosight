@@ -148,6 +148,7 @@ describe('3D page: drawer functions run from source', () => {
     assert.deepEqual(life(location, history, 'emission', 128), ['local', 256]);
     assert.deepEqual(life(location, history, 'emission', 256), ['local', 128]);
     assert.deepEqual(life(location, history, 'integral', 256), ['local', 256]);
+    assert.equal(new URLSearchParams(location.search).get('mode'), 'local', 'a plain browser reload stays local too');
   });
 
   it('names the star source on the Stars checkbox and never guesses the grid', async () => {
