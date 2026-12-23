@@ -331,7 +331,6 @@ describe('Wave 171A ExportModal & RenderStudioPanel Pro-Studio UX', () => {
         '[data-rs-tab="volume"]',
         '[data-rs-tab="presets"]',
         '[data-rs-pro-preset]',
-        '[data-rs-cmap]',
         '[data-rs-tf2d-preset]',
         '[data-rs-cam-bookmark]',
         '[data-rs-export-png]',

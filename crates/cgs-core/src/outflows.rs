@@ -2112,22 +2112,22 @@ fn synthesize_down_the_barrel_with_meta(
     let cloudy_lut = match ion {
         DtbIonId::MgII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::MgII],
         )),
         DtbIonId::SiII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::SiII],
         )),
         DtbIonId::CIV => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::CIV],
         )),
         DtbIonId::OVI => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::OVI],
         )),
         DtbIonId::NaID => None,
@@ -3022,7 +3022,10 @@ pub fn analyze_outflows(
         bernoulli,
         dtb,
         benchmarks,
-        provenance: "HaloSight Wave 44B Multiphase Outflows Engine (CLOUDY c17.03 / Nelson+19 TNG50 / Kim+20 TIGRESS / Xu+22 CLASSY / Heckman+15)".to_string(),
+        provenance: format!(
+            "HaloSight Wave 44B Multiphase Outflows Engine (CLOUDY {} / Nelson+19 TNG50 / Kim+20 TIGRESS / Xu+22 CLASSY / Heckman+15)",
+            crate::ionization::IonizationModel::default().info().cloudy_version
+        ),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         csv: String::new(),
         apj_latex: String::new(),

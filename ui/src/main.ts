@@ -521,7 +521,7 @@ function readAnalysisSessionState(spectraEl: HTMLElement): Record<string, unknow
     ionX: ionXSel?.value ?? 'CIV',
     fcThreshold: threshSlider ? Number(threshSlider.value) : null,
     phaseColor: phaseColorBtn?.dataset.phaseColor ?? 'metallicity',
-    cloudyModel: cloudyModelSel?.value ?? 'c17-fg11',
+    cloudyModel: cloudyModelSel?.value ?? 'c23-fg20',
   };
 }
 
@@ -2086,6 +2086,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.RoiBundlePanel({
         getActiveObject: () => store.get().activeObject,
+        getCloudyModel: () => store.get().cloudyModel,
         getEngineMode: () => store.get().engineMode,
         onClose: () => {
           roiModeActive = false;

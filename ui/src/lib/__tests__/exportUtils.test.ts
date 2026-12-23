@@ -122,6 +122,7 @@ describe('exportUtils — Python & shell script escaping', () => {
         azimuthDeg: 30,
         rUV: 20000,
         snr: 30,
+        model: 'c17-fg11',
         activeTab: 'radial',
       },
       'http://127.0.0.1:8790/path?q=\'$(id)"',
@@ -138,6 +139,10 @@ describe('exportUtils — Python & shell script escaping', () => {
     assert.ok(python.includes('scale="cgm\\"\\nimport os",'));
     assert.ok(python.includes('suite="TNG\\\\50 \\"test\\"",'));
     assert.ok(python.includes('with CgsClient("http://127.0.0.1:8790/path?q=\'$(id)\\"") as cgs:'));
+
+    // The scripts name the selected model: the server's default may be another one
+    assert.ok(python.includes('model="c17-fg11",'));
+    assert.ok(cli.includes('"model":"c17-fg11"'));
 
     // Shell command must single-quote both URL and payload with '\'' escaping
     assert.ok(cli.includes("-X POST 'http://127.0.0.1:8790/path?q='\\''$(id)\"/api/ray/cast'"));

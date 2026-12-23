@@ -86,10 +86,11 @@ fn without_x_hi_maps_follow_the_selected_cloudy_model() {
         let cell = |lut| {
             evaluate_cell_linear_snapshot_with_lut(VolumeField::Ion(IonId::HI), &snap, s.cell_index, z, Some(lut))
         };
-        // the ray caster is c17; the map with the c17 table gives the same H I
-        assert!(rel(cell(&lut17), s.ion_densities[HI].max(1e-30)) < 1e-9);
-        let want23 = all_16_ion_densities_with_model(s.nh_cm3, s.temp_k, s.z_zsun, z, IonizationModel::Cloudy23Fg20)[HI];
-        assert!(rel(cell(&lut23), want23.max(1e-30)) < 1e-9);
+        // the ray caster uses the default model (c23); the map with that table gives the same H I
+        assert_eq!(IonizationModel::default(), IonizationModel::Cloudy23Fg20);
+        assert!(rel(cell(&lut23), s.ion_densities[HI].max(1e-30)) < 1e-9);
+        let want17 = all_16_ion_densities_with_model(s.nh_cm3, s.temp_k, s.z_zsun, z, IonizationModel::Cloudy17Fg11)[HI];
+        assert!(rel(cell(&lut17), want17.max(1e-30)) < 1e-9);
         differs |= rel(cell(&lut23), cell(&lut17)) > 1e-3;
     }
     assert!(differs, "c23.01/FG20 and c17.03/FG11 H I must differ somewhere on the ray");
@@ -473,7 +474,7 @@ fn hi_model_cloudy_overrides_snapshot_x_hi_and_reports_source() {
             s_cloudy.temp_k,
             s_cloudy.z_zsun,
             z,
-            IonizationModel::Cloudy17Fg11,
+            IonizationModel::default(),
         )[HI];
         assert!(rel(s_cloudy.ion_densities[HI], want_cloudy) < 1e-9);
         // Metal ions must be identical under Snapshot vs Cloudy HiModel.

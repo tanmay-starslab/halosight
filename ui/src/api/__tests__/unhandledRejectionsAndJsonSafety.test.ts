@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import type { CosmicObject } from '../../types';
 import { fetchHostedCatalog } from '../client';
 import { liveRpcClient } from '../liveRpc';
@@ -54,6 +55,25 @@ describe('Finding 2: LiveRpcClient handleMessage() JSON.parse & state payload sa
     for (const frame of malformedFrames) {
       handler(frame);
     }
+  });
+});
+
+describe('LiveRpcClient: echo of a change made in the app', () => {
+  it('sets the projection but not the FOV, which the server only knows from set_camera', async () => {
+    await withDom(({ window }) => {
+      const client = liveRpcClient as unknown as { handleMessage: (raw: string) => void };
+      const seen: unknown[] = [];
+      const on = (ev: Event) => seen.push((ev as CustomEvent).detail);
+      window.addEventListener('cgs:set-projection', on as never);
+      const send = (change: string) =>
+        client.handleMessage(
+          JSON.stringify({ method: 'state_updated', params: { change, state: { projection: 'ortho', camera: { projection: 'ortho', fov: 45 } } } }),
+        );
+      send('field');
+      assert.deepEqual(seen, [{ mode: 'ortho' }]);
+      send('camera');
+      assert.deepEqual(seen[1], { mode: 'ortho', fov: 45 });
+    });
   });
 });
 

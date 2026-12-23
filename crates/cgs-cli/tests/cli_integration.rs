@@ -582,6 +582,76 @@ fn test_cli_health_local_remote_auth_and_errors() {
 }
 
 #[test]
+fn raycast_lines_synthesises_named_lines_and_refuses_what_the_model_lacks() {
+    let run = |args: &[&str]| {
+        Command::new(cgs_bin())
+            .args(["raycast", "--demo-cells", "4096"])
+            .args(args)
+            .output()
+            .expect("run cgs raycast --lines")
+    };
+    let ok = run(&["--model", "c23-fg20", "--lines", "OVI_1037, SII_1259", "--json"]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&ok.stdout).expect("json");
+    let lines = v["line_spectra"].as_array().expect("line_spectra");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["line_id"], "OVI_1037");
+    assert_eq!(lines[0]["density_source"], "engine_ion");
+    assert_eq!(lines[1]["line_id"], "SII_1259");
+    assert_eq!(lines[1]["density_source"], "stage_table");
+    assert_eq!(lines[1]["abundance_source"], "solar_scaled");
+    assert_eq!(lines[1]["ion_model"], "c23-fg20");
+    assert!(lines[1]["atomic_source"].as_str().unwrap().contains("Morton 2003"));
+    // O VI 1037 has the column of the engine's O VI 1032.
+    let ovi = v["spectra"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "OVI")
+        .expect("OVI in spectra");
+    assert_eq!(lines[0]["log10_n_cm2"], ovi["log10_n_cm2"]);
+
+    // The table lists the lines with their labels.
+    let table = run(&["--model", "c23-fg20", "--lines", "SII_1259"]);
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("SII_1259") && text.contains("solar_scaled"), "{text}");
+
+    // Without --lines the JSON has no line_spectra key.
+    let plain = run(&["--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&plain.stdout).expect("json");
+    assert!(v.get("line_spectra").is_none());
+
+    // No --model is c23-fg20; --model c17-fg11 gives the c17 numbers, not the cast's.
+    let columns = |args: &[&str]| -> (String, Vec<serde_json::Value>) {
+        let out = run(args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        let cols = v["spectra"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["log10_n_cm2"].clone())
+            .collect();
+        (v["model"].as_str().unwrap().to_string(), cols)
+    };
+    let (default_model, default_cols) = columns(&["--json"]);
+    let (c23_model, c23_cols) = columns(&["--model", "c23-fg20", "--json"]);
+    let (c17_model, c17_cols) = columns(&["--model", "c17-fg11", "--json"]);
+    assert_eq!((default_model.as_str(), c23_model.as_str(), c17_model.as_str()), ("c23-fg20", "c23-fg20", "c17-fg11"));
+    assert_eq!(default_cols, c23_cols);
+    assert_ne!(c17_cols, c23_cols, "c17-fg11 must not return the c23-fg20 columns");
+
+    // A stage the c17 table lacks is a usage error that names the model that has it.
+    let refused = run(&["--model", "c17-fg11", "--lines", "SII_1259", "--json"]);
+    assert!(!refused.status.success());
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("SII_1259") && err.contains("model=c23-fg20"), "{err}");
+    let unknown = run(&["--lines", "OVI_1038"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("OVI_1037"));
+}
+
+#[test]
 fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
     // 1. Raycast with --hi-model cloudy and --salsa-compat (implies absorber extraction)
     let rc_compat = Command::new(cgs_bin())
