@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Highlights
+
+- The ISM picker lists ten real, openly licensed simulations in place of the synthetic presets.
+- Real ISM simulations open in 3D, and four of them have a sharper inner zoom.
+- 362 galaxy clusters from TNG-Cluster and SIMBA open with their real gas cells.
+- 2D maps of hosted objects finish on slow connections: a download stops only when no data arrives.
+- Every toolkit has a Your data tab for your own files; some need the original code installed first.
+- Dialogs handle bad input, keyboard focus and closing in the middle of a request more reliably.
+
 ### Added
 
 - DREAMS Project discoverability and local Option B access: added direct `DREAMS Project` entry points in `ScaleRail`, `TopHeader` File menu, and `CommandPalette` opening `Hdf5Modal` on the `'dreams'` tab ([#2960](https://github.com/tanmay-starslab/halosight/pull/2960)).
