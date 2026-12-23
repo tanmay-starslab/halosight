@@ -191,10 +191,13 @@ off. The other 20 ions move by at most 0.15 dex (Cr III).
 | Same deck, slab 100 pc deep | -2.50 |
 | Trident `hm2012_ss_hr` | -2.48 |
 
-Without charge exchange CLOUDY and CHIANTI agree, so the ionization and recombination rates are not
-the cause. Trident's shielded table is the far side of a slab one Jeans length deep, at most 100 pc
-(Li et al. 2021), where less neutral hydrogen is left (log f(H I) = -4.46 against -2.54) and charge
-exchange stops. It is not the local balance of a thin cell. Other singly ionized species share part
+For a thin cell, charge exchange is the difference between CLOUDY and CHIANTI: without it they
+agree. The two published equilibria differ by 0.9 dex themselves. The Trident value has another
+cause. Its shielded table is a slab one Jeans length deep, at most 100 pc (Li et al. 2021), and the
+same deck run as such a slab reproduces it. Deep in the slab the Ni II ionization rate is 1.11e-8
+s^-1 against 1.82e-10 s^-1 in the thin cell, and H I drops as well (log f = -4.46 in Trident's table,
+-2.54 here). The background only weakens with depth, so the added ionizing radiation is that of the
+slab's own warm gas. It is not the local balance of a thin cell. Other singly ionized species share part
 of that offset. Against CHIANTI at this node Ti II, Cr II and Zn II are 0.85, 2.21 and 0.74 dex lower
 here; only part of the Cr II difference is charge exchange, and the rest was not traced.
 

@@ -268,7 +268,9 @@ def test_the_document_quotes_the_solar_scaled_and_nickel_results():
         f"Mazzotta et al. (1998) collisional equilibrium | {node['Mazzotta et al. 1998, collisional']['Ni II']:.2f} |",
         f"slab 100 pc deep | {node['c23.01, 100 pc slab']['Ni II']:.2f} |",
         f"| Trident `hm2012_ss_hr` | {node['Trident hm2012_ss_hr']['Ni II']:.2f} |",
-        f"(log f(H I) = {node['Trident hm2012_ss_hr']['H I']:.2f} against {node['shipped table']['H I']:.2f})",
+        f"(log f = {node['Trident hm2012_ss_hr']['H I']:.2f} in Trident's table, {node['shipped table']['H I']:.2f} here)",
+        "{:.2e} s^-1 against {:.2e} s^-1".format(*(ni["ni2_ionization_rate_s"][k] for k in
+                                                  ("c23.01, 100 pc slab", "c23.01"))).replace("e-08", "e-8"),
         f"Ti II, Cr II and Zn II are {ti:.2f}, {cr:.2f} and {zn:.2f} dex lower",
     ):
         assert quoted in doc, quoted

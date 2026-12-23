@@ -6,7 +6,8 @@
    slab 1, 10 and 100 pc deep. Beside them: CHIANTI and Mazzotta et al. (1998) collisional
    equilibrium (neither has charge exchange) and Trident's table. Li et al. (2021, arXiv
    2010.13606) describe Trident's shielded tables as the far side of a slab one Jeans length deep,
-   at most 100 pc, so in dense gas they are not the local balance of a thin cell.
+   at most 100 pc, so in dense gas they are not the local balance of a thin cell. The total Ni II
+   ionization rate in the last zone (`save ionization rates`) shows what the depth changes.
 2. For every ion of the ten solar-scaled elements in the line list (and Fe II as the control), the
    cells that carry the top 99% of its column on the validation rays, run directly: as the grid,
    without charge exchange, and with the elements' charge-exchange fits (Kingdon & Ferland 1996,
@@ -70,7 +71,7 @@ def scaled_rates(name: str, factor: float) -> str:
 
 
 def run(job: tuple[str, float]) -> np.ndarray:
-    """log10 stage fractions [element, stage] of one CLOUDY run (last zone); `job` is the deck and
+    """log10 stage fractions [element, stage] of one CLOUDY run (mean over depth); `job` is the deck and
     the factor on the charge-exchange fits. CLOUDY prefers a data file in its working directory."""
     text, factor = job
     with tempfile.TemporaryDirectory(prefix="ni2_") as d:
@@ -82,6 +83,15 @@ def run(job: tuple[str, float]) -> np.ndarray:
         if "Cloudy exited OK" not in Path(d, "m.out").read_text(errors="replace"):
             raise SystemExit(f"CLOUDY failed:\n{text[:300]}")
         return grid.parse_ion_means(Path(d, "ion.txt").read_text(), grid.ELEMENTS_30, strict=True)
+
+
+def ni2_ionization_rate(text: str) -> float:
+    """Total Ni II ionization rate [s^-1] in the last zone of one CLOUDY run."""
+    with tempfile.TemporaryDirectory(prefix="ni2_") as d:
+        Path(d, "m.in").write_text(text + 'save ionization rates nickel last "ni.txt"\n')
+        subprocess.run([str(grid.CLOUDY_EXE), "-r", "m"], cwd=d, capture_output=True, timeout=3000)
+        row = [x for x in Path(d, "ni.txt").read_text().splitlines() if not x.startswith("#")][-1].split()
+        return float(row[3 + 4 + 1])  # depth, n_e, advection rate; then density, ionization, ... per stage
 
 
 def pick(fractions: np.ndarray) -> dict[str, float]:
@@ -155,6 +165,7 @@ def main() -> None:
             *((deck(p, ce), f) for ce, f in variants.values() for p in points)]
     with ThreadPoolExecutor(a.jobs) as pool:
         res = list(pool.map(run, jobs))
+        rates = dict(zip(node_decks, pool.map(ni2_ionization_rate, node_decks.values())))
     node = {k: pick(r) for k, r in zip(node_decks, res)}
     node |= {"CHIANTI ioneq, collisional": chianti(a.chianti, NODE[3]),
              "Mazzotta et al. 1998, collisional": mazzotta(a.mazzotta, NODE[3]),
@@ -178,7 +189,7 @@ def main() -> None:
         rays[b] = {"cells": len(c), "cells_total": len(cells[b]), "logN": ray}
     OUT.write_text(json.dumps({
         "node": {"redshift": NODE[0], "log_nh": NODE[1], "log_z": NODE[2], "log_t": NODE[3]},
-        "log_fractions": node, "rate_factor": SCALE, "max_shift_dex": MAX_SHIFT_DEX,
+        "log_fractions": node, "ni2_ionization_rate_s": rates, "rate_factor": SCALE, "max_shift_dex": MAX_SHIFT_DEX,
         "largest_shift_dex": {k: round(v, 3) for k, v in worst.items()}, "rays": rays,
         "sha256": {p.name: vil.sha256(p) for p in (a.chianti, a.mazzotta, a.trident_table)}}, indent=1) + "\n")
     print(json.dumps(worst, indent=1))

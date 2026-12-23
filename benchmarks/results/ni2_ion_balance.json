@@ -133,6 +133,13 @@
    "Zn II": -0.941
   }
  },
+ "ni2_ionization_rate_s": {
+  "c23.01": 1.8163e-10,
+  "c23.01, no charge exchange": 1.8168e-10,
+  "c23.01, 1 pc slab": 2.8891e-10,
+  "c23.01, 10 pc slab": 1.2379e-09,
+  "c23.01, 100 pc slab": 1.1112e-08
+ },
  "rate_factor": 3.0,
  "max_shift_dex": 0.3,
  "largest_shift_dex": {
