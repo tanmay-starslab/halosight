@@ -16,6 +16,30 @@ any b_turb is an assumption added to the data. HaloSight does not make that assu
 Two floors remain, both for very cold gas: temperatures below 10 K are treated as 10 K, and b is never
 below 0.1 km/s. The second acts only on Mg, Si and Fe, below about 15, 17 and 34 K.
 
+## What the default does not fix: velocity steps between cells
+
+Each cell absorbs at one velocity. In cold gas the thermal width is small (1 to 3 km/s for metals), and the
+velocity can jump by more than that from one cell to the next. The profile is then a comb of separate lines,
+and its equivalent width depends on the cell size. On 19 real rays through TNG50, AGORA-AREPO, TIGRESS,
+SILCC and FIRE-2 gas (±600 km/s, no instrument profile, Fe II 2600 above 5 mÅ), the column-weighted median
+jump between neighbouring cells is above twice the thermal b of Fe II on 9 rays.
+
+To see how much this matters, the same rays were computed again with the velocity changing linearly from cell
+to cell. Median ratios of equivalent width over the rays:
+
+| Line | b_turb = 0, against 5 km/s | Linear velocity, against one velocity per cell (range) |
+| :-- | --: | --: |
+| Fe II 2600 | 0.77 | 1.24 (0.99 to 2.45) |
+| Mg II 2796 | 0.87 | 1.10 (0.99 to 2.00) |
+| Si III 1207 | 0.81 | 1.28 (0.97 to 2.21) |
+| Si II 1260 | 0.94 | 1.04 (0.99 to 1.77) |
+| C II 1335 | 0.90 | 1.03 (0.98 to 1.72) |
+
+So for saturated lines of cold gas the equivalent width at b_turb = 0 tends to be a low estimate, by an amount
+set by the resolution of the simulation. The linear case is a test, not a better answer: at the edge of a cloud
+or in a shock the jump is real. HaloSight uses one velocity per cell, as Trident does. Columns do not depend on
+this. Compare the equivalent widths at 0 and at 5 km/s before you rest a conclusion on a saturated low-ion line.
+
 ## When to turn it on
 
 Set `b_turb_kms` when you compare with observed line widths and want to test how much unresolved motion

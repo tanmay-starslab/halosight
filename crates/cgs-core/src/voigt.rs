@@ -847,8 +847,8 @@ fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize 
 enum LineSpan {
     /// Fine points `lo..=hi`.
     Fine(usize, usize),
-    /// Every fine point of the pixels `core`, and one point at the centre of the other pixels in `all`.
-    Split { core: std::ops::Range<usize>, all: std::ops::Range<usize> },
+    /// Every fine point of the pixels `core`, and one point at the centre of every other pixel.
+    Split { core: std::ops::Range<usize> },
 }
 
 /// Pixel grid (`n_pix` pixels of `dv` from `v_min`) with `k` fine points per pixel.
@@ -875,7 +875,7 @@ impl FineGrid {
     /// [`MAX_SYNTHESIS_PIXELS`] fine points that would cost up to 16 times an un-sampled grid, so there a
     /// strong line has only its core on the fine points (12 b, at least 8 pixels). Its damping wing is
     /// smooth across a pixel (to 1/(4 * 8^2) = 0.4% at the join, falling as 1/v^2) and takes one point
-    /// per pixel, out to tau = 4e-7, the depth at which a weak line is cut. `None`: outside the grid.
+    /// per pixel. The wing is not cut: the tails of a hundred cells add up. `None`: outside the grid.
     fn span(&self, v0: f64, b_kms: f64, a_damp: f64, tau_0: f64) -> Option<LineSpan> {
         let n_fine = self.n_fine();
         let strong = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
@@ -887,16 +887,10 @@ impl FineGrid {
             return voigt_window_bounds(v0, 12.0 * b_kms, self.v_min, inv_dv_f, n_fine)
                 .map(|(lo, hi)| LineSpan::Fine(lo, hi));
         }
-        let pixels = |half: f64| {
-            let at = |v: f64| ((v - self.v_min) / self.dv).clamp(0.0, self.n_pix as f64);
-            at(v0 - half).ceil() as usize..(at(v0 + half) + 1.0).floor().min(self.n_pix as f64) as usize
-        };
-        let all = pixels(wing_half_width(b_kms, a_damp, tau_0).max(8.0 * self.dv));
-        if all.is_empty() {
-            return None;
-        }
-        let core = pixels((12.0 * b_kms).max(8.0 * self.dv));
-        Some(LineSpan::Split { core: if core.is_empty() { all.start..all.start } else { core }, all })
+        let half = (12.0 * b_kms).max(8.0 * self.dv);
+        let at = |v: f64| ((v - self.v_min) / self.dv).clamp(0.0, self.n_pix as f64);
+        let end = (at(v0 + half) + 1.0).floor().min(self.n_pix as f64) as usize;
+        Some(LineSpan::Split { core: (at(v0 - half).ceil() as usize).min(end)..end })
     }
 }
 
@@ -1068,8 +1062,9 @@ impl CellTauEvaluator {
         let (p_start, p_end) = match self.fine.span(v0, b_kms, a_damp, tau_0) {
             None => return false,
             Some(LineSpan::Fine(lo, hi)) => (lo, hi),
-            Some(LineSpan::Split { core, all }) => {
-                return self.eval_split_into(v0, inv_b_kms, a_damp, tau_0, core, all, out_tau);
+            Some(LineSpan::Split { core }) => {
+                self.eval_split_into(v0, inv_b_kms, a_damp, tau_0, core, out_tau);
+                return true;
             }
         };
 
@@ -1126,7 +1121,6 @@ impl CellTauEvaluator {
 
 impl CellTauEvaluator {
     /// [`LineSpan::Split`] for [`Self::eval_cell_into`].
-    #[allow(clippy::too_many_arguments)]
     fn eval_split_into(
         &mut self,
         v0: f64,
@@ -1134,12 +1128,9 @@ impl CellTauEvaluator {
         a_damp: f64,
         tau_0: f64,
         core: std::ops::Range<usize>,
-        all: std::ops::Range<usize>,
         out_tau: &mut [f64],
-    ) -> bool {
-        let mut hit = false;
+    ) {
         for (out, &p) in out_tau.iter_mut().zip(&self.pix) {
-            *out = 0.0;
             if core.contains(&p) {
                 let (lo, hi) = self.fine.fine_of(p);
                 let n = hi - lo + 1;
@@ -1149,15 +1140,12 @@ impl CellTauEvaluator {
                 }
                 voigt_profile_slice(&self.u_buf[..n], a_damp, &mut self.h_buf[..n]);
                 *out = tau_0 * self.h_buf[..n].iter().sum::<f64>() / n as f64;
-                hit = true;
-            } else if all.contains(&p) {
+            } else {
                 let mut h = [0.0];
                 voigt_profile_slice(&[(self.grid[p] - v0) * inv_b_kms], a_damp, &mut h);
                 *out = tau_0 * h[0];
-                hit = true;
             }
         }
-        hit
     }
 }
 
@@ -1305,12 +1293,12 @@ fn synthesize_from_lines(
         match grid.span(v0, b_kms, a_damp, tau_0) {
             None => {}
             Some(LineSpan::Fine(lo, hi)) => add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]),
-            Some(LineSpan::Split { core, all }) => {
+            Some(LineSpan::Split { core }) => {
                 if !core.is_empty() {
                     let (lo, hi) = (grid.fine_of(core.start).0, grid.fine_of(core.end - 1).1);
                     add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]);
                 }
-                for side in [all.start..core.start, core.end.max(all.start)..all.end] {
+                for side in [0..core.start, core.end..n_pix] {
                     if !side.is_empty() {
                         add(&velocity_kms[side.clone()], &mut wing[side]);
                     }

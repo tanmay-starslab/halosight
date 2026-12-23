@@ -98,6 +98,17 @@ fn optical_depth_and_equivalent_width_are_conserved_on_every_grid() {
     }
 }
 
+/// The damping wings of many strong cells add up: a grid fine enough to split each line into a core and
+/// a wing gives the equivalent width of one that evaluates every line everywhere.
+#[test]
+fn many_strong_cells_keep_their_damping_wings_on_the_finest_grids() {
+    let ion = IonId::MgII;
+    let cells: Vec<_> = (0..150).map(|i| cell(ion, 14.3, 2.2, -30.0 + 0.6 * i as f64)).collect();
+    let ew = |n: usize| synthesize_ion_spectrum(ion, &cells, &clean(-5000.0, 5000.0, n, 0.0)).ew_angstrom;
+    let (whole, split) = (ew(3000), ew(5500));
+    assert!((split / whole - 1.0).abs() < 3e-4, "{split} A vs {whole} A");
+}
+
 /// Through each instrument profile the equivalent width is kept, and a thin line gives back its column
 /// from the apparent optical depth. (A saturated unresolved line does not: that loss is physical.)
 #[test]
