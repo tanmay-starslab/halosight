@@ -18,7 +18,7 @@ describe('fitsFieldMeta', () => {
     assert.equal('toString' in MAP_2D_FIELD_BY_ID, false);
     assert.equal(MAP_2D_FIELD_BY_ID['toString' as keyof typeof MAP_2D_FIELD_BY_ID], undefined);
 
-    assert.equal(MAP_2D_FIELDS.length, 13);
+    assert.equal(MAP_2D_FIELDS.length, 15);
     for (const meta of MAP_2D_FIELDS) {
       assert.equal(Object.isFrozen(meta), true);
       assert.equal(MAP_2D_FIELD_BY_ID[meta.id], meta);

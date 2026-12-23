@@ -84,7 +84,7 @@ describe('line catalog', () => {
     assert.deepEqual([row('OVI_1032').availability, row('OVI_1032').tag], ['available', 'library']);
     assert.deepEqual([row('NII_1083').availability, row('NII_1083').tag], ['on-the-fly', 'on the fly']);
     assert.equal(row('AlII_1670').availability, 'unavailable');
-    assert.match(row('AlII_1670').reason!, /no shipped table holds/);
+    assert.match(row('AlII_1670').reason!, /no solar abundance on file/);
     const c17 = buildPickerLines(base, SPECTRA_LINE_CATALOG, { ...opts, model: 'c17-fg11' });
     assert.deepEqual([row('NII_1083', c17).availability, row('NII_1083', c17).tag], ['unavailable', 'not in this model']);
     assert.equal(row('OVI_1037', c17).availability, 'on-the-fly');
