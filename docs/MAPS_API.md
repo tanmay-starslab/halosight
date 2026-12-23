@@ -11,7 +11,7 @@
 | `fov_width`, `fov_unit` | full field-of-view width in `rvir`, `kpc`, `pc`, `arcsec` or `arcmin`; wins over `box_rvir`, `half_extent_kpc`, `width_rvir`. Angles use the snapshot cosmology and need redshift above 0 | `width_rvir` 2 |
 | `depth_kpc` | LOS depth (or slice thickness) in kpc; wins over `depth_fac` | whole snapshot |
 | `inclination_deg`, `azimuth_deg` | view direction relative to `view`: azimuth turns about the base line of sight, then inclination tilts away from it (`face` plus 90 is edge-on) | 0, 0 |
-| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer | 0 |
+| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer. A periodic box wraps about the shifted centre | 0 |
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
 | `smooth_fwhm_kpc` | Gaussian post-smoothing FWHM in kpc (temet `smoothFWHM`), 0 is off | 0 |
@@ -128,6 +128,8 @@ When the bundle is over the in-memory limit, or the object has no `gas.cgs1` at 
 ### `provenance`
 
 Present in the map answer, in a finished job's `result` and `settings`, and in export headers whenever the request carried `source`. For `cube` it is `{"source": "server_snapshot"}`.
+
+A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` to it, with or without `source`: `sampling` (`"stride"` or `"blocks"`), `stride_factor` (cells in the selection per cell loaded), and `extensive_rescaled`. It describes the particles the map is made of: stars are thinned on their own, so a star map can differ from a gas map. With `extensive_rescaled: true` every kept cell carries `stride_factor` times its mass, SFR and dust, so totals and mean columns are those of the full set and the map is noisier. With `false` (block samples of chunked files) the map covers patches only and its totals are those of the loaded subset.
 
 | Key | Meaning |
 |---|---|

@@ -744,6 +744,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         st.begin(2);
     }
 
+    // a map of a budget-thinned local snapshot says so (hosted bundles are never thinned here)
+    let load_sampling = if hosted { None } else { state.load_sampling_of(&loaded, particle == ParticleType::Star) };
     let res = tokio::task::spawn_blocking(move || {
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {
@@ -833,6 +835,14 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 }
                 _ if req.source.is_some() => Some(serde_json::json!({ "source": "server_snapshot" })),
                 _ => None,
+            };
+            let provenance = match (provenance, load_sampling) {
+                (p, None) => p,
+                (p, Some(ls)) => {
+                    let mut p = p.unwrap_or_else(|| serde_json::json!({ "source": "server_snapshot" }));
+                    p["load_sampling"] = serde_json::json!(ls);
+                    Some(p)
+                }
             };
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();

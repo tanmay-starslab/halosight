@@ -5676,6 +5676,107 @@ with h5py.File(path, "w") as f:
         );
     }
 
+    /// Native-load audit D2: a snapshot opened under a cell budget keeps its gas mass (each
+    /// kept cell carries the stride), and maps and sightlines made from it say it was subsampled
+    /// until another snapshot is opened.
+    #[tokio::test]
+    async fn budget_open_conserves_mass_and_labels_maps_and_rays() {
+        let dir = crate::test_temp::unique_test_dir("cgs-load-sampling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("halo.cgs-snap");
+        let snap = cgs_core::GasSnapshot::generate_synthetic_cgm(4_000, 17);
+        std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+        let total = |v: &[f32]| v.iter().map(|&m| f64::from(m)).sum::<f64>();
+        let state = AppState::new("nonexistent-ui-dir", &dir);
+        let app = build_router(state.clone());
+        let post = |uri: &'static str, body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, json)
+            }
+        };
+        let map_body = serde_json::json!({ "field": "nH", "method": "column", "n_pix": 16 });
+        let ray_body = serde_json::json!({
+            "include_samples": false,
+            "ray": { "origin_kpc": [-200.0, 15.0, 0.0], "direction": [1.0, 0.0, 0.0], "length_kpc": 400.0 }
+        });
+
+        let (status, opened) = post(
+            "/api/simulation/open",
+            serde_json::json!({ "path": path.to_string_lossy(), "max_cells": 500 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let stats = &opened["streaming_stats"];
+        assert_eq!(stats["sampling"], "stride");
+        assert_eq!(stats["extensive_rescaled"], true);
+        assert_eq!(stats["stride_factor"], 8.0);
+        let loaded = state.loaded.read().unwrap().clone().unwrap();
+        assert_eq!(loaded.snapshot.len(), 500);
+        let ratio = total(&loaded.snapshot.mass_msun) / total(&snap.mass_msun);
+        assert!((ratio - 1.0).abs() < 0.1, "gas mass ratio {ratio}, was 1/8 before the rescale");
+
+        let (status, map) = post("/api/maps/render", map_body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{map}");
+        let ls = &map["provenance"]["load_sampling"];
+        assert_eq!(ls["sampling"], "stride");
+        assert_eq!(ls["stride_factor"], 8.0);
+        assert_eq!(ls["extensive_rescaled"], true);
+        let (status, ray) = post("/api/ray/cast", ray_body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{ray}");
+        assert_eq!(ray["load_sampling"]["stride_factor"], 8.0);
+        assert_eq!(ray["provenance"]["column_estimator"], "nearest_cell");
+
+        // Stars are thinned on their own: a star map carries their record, not the gas one.
+        let mut stats = cgs_core::io::StreamingLoadStats {
+            stride_factor: Some(8.0),
+            extensive_rescaled: true,
+            star_stride_factor: Some(24.0),
+            star_sampling: Some("blocks".into()),
+            ..Default::default()
+        };
+        let star_map = serde_json::json!({ "particle": "star", "field": "mass", "method": "column", "n_pix": 16 });
+        state.note_load_sampling(&loaded.source, loaded.snapshot.len(), Some(&stats));
+        let (status, map) = post("/api/maps/render", star_map.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{map}");
+        let want = serde_json::json!({ "sampling": "blocks", "stride_factor": 24.0, "extensive_rescaled": false });
+        assert_eq!(map["provenance"]["load_sampling"], want);
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
+        assert_eq!(map["provenance"]["load_sampling"]["extensive_rescaled"], true);
+        // Only the stars were over the budget: the gas map has no record, the star map keeps its own.
+        (stats.stride_factor, stats.extensive_rescaled) = (None, false);
+        state.note_load_sampling(&loaded.source, loaded.snapshot.len(), Some(&stats));
+        let (_, map) = post("/api/maps/render", star_map).await;
+        assert_eq!(map["provenance"]["load_sampling"], want);
+        let (_, map) = post("/api/maps/render", map_body.clone()).await;
+        assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
+
+        // The same file opened in full carries no sampling record.
+        let (status, full) =
+            post("/api/simulation/open", serde_json::json!({ "path": path.to_string_lossy() })).await;
+        assert_eq!(status, StatusCode::OK, "{full}");
+        assert_eq!(full["streaming_stats"]["extensive_rescaled"], false);
+        let (_, map) = post("/api/maps/render", map_body).await;
+        assert!(map["provenance"].get("load_sampling").is_none(), "{}", map["provenance"]);
+        let (_, ray) = post("/api/ray/cast", ray_body).await;
+        assert!(ray.get("load_sampling").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn test_issue_1612_procedural_provenance_on_spectrum_and_ray_cast() {
         let tmp_cache = std::env::temp_dir().join(format!(
