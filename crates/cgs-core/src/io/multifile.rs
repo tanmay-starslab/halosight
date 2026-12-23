@@ -1804,6 +1804,12 @@ impl SubvolumeChunkAccumulator {
         } else {
             None
         };
+        // The kept cells are recentred on `shift_center`; record that frame as the bridge does, so
+        // `effective_center_kpc` takes the origin and not the crop centre in the parent frame.
+        if shift_center.is_some_and(|c| c != [0.0; 3]) {
+            meta.file_to_local_basis
+                .get_or_insert([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        }
 
         let mut star_stride_factor = None;
         let filtered_stars = stars.and_then(|st| {
@@ -3910,6 +3916,26 @@ mod tests {
             .sqrt();
             assert!(r <= 80.0 + 1e-3, "cell {i} at r={r} exceeds 80 kpc");
         }
+    }
+
+    /// Native-load audit D1, Rust crop path: the crop centre is a parent-frame coordinate that can
+    /// fall inside the recentred cells, and was then returned as the view centre.
+    #[test]
+    fn an_off_centre_crop_is_viewed_at_its_own_centre() {
+        let snap = GasSnapshot::generate_synthetic_cgm(4_000, 99);
+        let filter = SubvolumeFilter {
+            center_kpc: Some([60.0, 0.0, 0.0]),
+            radius_kpc: Some(80.0),
+            max_cells: None,
+        };
+        let (cropped, _) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(!cropped.is_empty());
+        assert_eq!(cropped.meta.center_kpc, [60.0, 0.0, 0.0]);
+        assert_eq!(cropped.effective_center_kpc(), [0.0; 3]);
+        let bbox = Some([20.0, -40.0, -40.0, 100.0, 40.0, 40.0]);
+        let (boxed, _) = filter_snapshot_subvolume_with_bbox(&snap, &SubvolumeFilter::default(), bbox).unwrap();
+        assert!(!boxed.is_empty());
+        assert_eq!(boxed.effective_center_kpc(), [0.0; 3]);
     }
 
     #[test]

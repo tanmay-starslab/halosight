@@ -11,7 +11,7 @@
 | `fov_width`, `fov_unit` | full field-of-view width in `rvir`, `kpc`, `pc`, `arcsec` or `arcmin`; wins over `box_rvir`, `half_extent_kpc`, `width_rvir`. Angles use the snapshot cosmology and need redshift above 0 | `width_rvir` 2 |
 | `depth_kpc` | LOS depth (or slice thickness) in kpc; wins over `depth_fac` | whole snapshot |
 | `inclination_deg`, `azimuth_deg` | view direction relative to `view`: azimuth turns about the base line of sight, then inclination tilts away from it (`face` plus 90 is edge-on) | 0, 0 |
-| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer | 0 |
+| `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer. A periodic box wraps about the shifted centre | 0 |
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
 | `smooth_fwhm_kpc` | Gaussian post-smoothing FWHM in kpc (temet `smoothFWHM`), 0 is off | 0 |
