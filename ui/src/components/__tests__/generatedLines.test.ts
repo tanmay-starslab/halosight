@@ -411,7 +411,8 @@ describe('SpectraPane lines on the fly', () => {
 
   it('offers no line on objects that publish no gas cells: cosmic-web volumes and DREAMS', async () => {
     await withLibraryPane(async (pane, inner) => {
-      const without = CATALOG_OBJECTS.filter((o) => o.scale === 'IGM' || o.id.startsWith('cgm-dreams_'));
+      const all = JSON.parse(readFileSync(resolve('src/data/catalog_901.json'), 'utf8')) as Array<typeof CGM>;
+      const without = all.filter((o) => o.scale === 'IGM' || o.id.startsWith('cgm-dreams_'));
       assert.equal(without.length, 18);
       for (const object of without) {
         Object.assign(inner.lastCastParams as object, { object });
