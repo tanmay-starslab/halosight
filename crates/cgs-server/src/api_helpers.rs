@@ -231,7 +231,9 @@ pub mod cosmo_igm_upstream {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    /// A probe that runs out of time reports Python as missing. It takes 0.3 s idle and took up to
+    /// 6.2 s with 8 busy processes per core.
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
     const WORKER_TIMEOUT: Duration = Duration::from_secs(180); // cold import from a network filesystem takes over 60 s
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 

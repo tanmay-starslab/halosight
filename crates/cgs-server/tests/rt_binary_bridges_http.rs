@@ -236,3 +236,22 @@ async fn slow_python_worker_starts_are_waited_for() {
         status("/api/upstream-sed/status"),
     );
 }
+
+/// Python that takes 5 s to start is still reported as available.
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_python_is_not_reported_as_missing() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("slow-python");
+    let app = build_router(AppState::new(work.path().join("ui"), work.path().join("cache")));
+    let python = write_mock_binary(work.path(), "slow_python", "sleep 5\nexec python3 \"$@\"", "");
+    let _python = EnvGuard::set("CGS_PYTHON", &python);
+    let resp = app
+        .oneshot(Request::get("/api/toolkit-engines?slug=radex").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["toolkits"][0]["python_available"], true, "{v}");
+}
