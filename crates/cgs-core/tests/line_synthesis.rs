@@ -663,7 +663,7 @@ fn a_line_the_model_cannot_provide_is_refused_with_the_reason() {
     }
     // Ten elements scaled from the solar ratio: c23 only.
     assert!(resolve_lines(&ids(&["NaI_5891", "ZnII_2026"]), None, C23).is_ok());
-    // Ni II is in the table but CLOUDY lacks its reverse charge-exchange rate: refused under either model.
+    // Ni II is in the table but rests on one estimated rate: refused under either model.
     for model in ALL_IONIZATION_MODELS {
         let err = resolve_lines(&ids(&["NiII_1741"]), None, model).unwrap_err();
         assert!(err.contains("charge exchange of Ni III with H"), "{err}");

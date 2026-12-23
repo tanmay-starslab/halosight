@@ -70,7 +70,7 @@ Rules:
 - Without `lines` the response is what it was before the field existed: no `line_spectra` key. `spectra` (16 ions) and `column_densities_cm2` are never changed by `lines`.
 - A line the requested model cannot provide is `400` with the reason in `error`; the server never switches model. Stages outside the 16 ions exist only under `c23-fg20`.
 - Lines that absorb from an excited level (`e_lower_cm1 > 0`, 40 of the list) are refused: an ion-fraction table gives no level populations.
-- Ni II lines are refused: CLOUDY c23.01 lacks the reverse of the charge-exchange rate that sets the ion fraction ([IONS_AND_LINES.md](IONS_AND_LINES.md), section 5). Lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn assume solar element ratios.
+- Ni II lines are refused: the ion fraction rests on one estimated charge-exchange rate, and CLOUDY c23.01 has no reverse rate ([IONS_AND_LINES.md](IONS_AND_LINES.md), section 5). Lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn assume solar element ratios.
 - An unknown id is `400` and names the ion's real ids; a repeated id, an unknown `line_list` or more than 64 ids is `400`.
 - One velocity panel per line: a blend with a different line is not modeled, and no Voigt fit is run on `line_spectra`.
 - CLI: `cgs raycast --lines OVI_1037,SII_1259 --model c23-fg20` (local snapshot) and `cgs raycast hosted <id> --lines ...`. Python: `CgsClient.lines()` and `cast_ray(lines=[...])`, `raycast_two_point(lines=[...])`, `hosted_raycast(lines=[...])`.

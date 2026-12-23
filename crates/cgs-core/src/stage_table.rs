@@ -33,10 +33,11 @@
 //!   for Cl, 13 for Zn) and uses a mean over elements at the same charge
 //!   (`ion_recomb_Badnell.cpp`, source `mean`; for five stages of Fe that mean plus Arnaud &
 //!   Raymond 1992, source `mean+`), so those fractions are less certain.
-//! - Ni II is not used for lines. CLOUDY has the charge exchange Ni III + H -> Ni II + H+
-//!   (Kingdon & Ferland 1996) without its reverse, so the fraction is too high in warm ionized gas.
-//!   At log nH = 1, log T = 4.5, z = 0, solar, log f is -0.33 here and -2.50 with the reverse rate
-//!   from detailed balance; columns fall by up to 0.95 dex (`scripts/trace_ni2_ion_balance.py`).
+//! - Ni II is not used for lines. Where hydrogen is partly neutral its balance is set by one
+//!   estimated rate, Ni III + H -> Ni II + H+ (Kingdon & Ferland 1996), and CLOUDY has no reverse
+//!   rate: a factor of 3 moves columns by up to 0.56 dex. At log nH = 1, log T = 4.5, z = 0, solar,
+//!   log f is -0.33 here, -0.98 without charge exchange and -2.50 with the upper limit of the
+//!   reverse rate (`scripts/trace_ni2_ion_balance.py`).
 //! - A fraction at or below 1e-12 is stored as zero, and one u8 step is 0.047 dex.
 //! - The limits of the 16-ion table apply unchanged: linear interpolation between five
 //!   redshift nodes, and gas colder than 1e3 K evaluated at the grid edge

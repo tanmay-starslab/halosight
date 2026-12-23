@@ -1488,14 +1488,13 @@ fn solar_abundance_of(element: &str) -> Option<f64> {
         })
 }
 
-/// Stages the table holds but lines do not use, with the reason a request gets. Ni II: 0.95 dex is
-/// the largest column change on the validation rays when the missing reverse rate is added, and a
-/// factor of 3 in the forward rate moves it by 0.56 dex (`scripts/trace_ni2_ion_balance.py`; the
-/// other 20 solar-scaled ions move by at most 0.15 dex in either test).
+/// Stages the table holds but lines do not use, with the reason a request gets. Ni II: the largest
+/// column changes on the validation rays (`scripts/trace_ni2_ion_balance.py`; 0.95 dex is for the
+/// upper limit of the reverse rate). The other 20 solar-scaled ions move by at most 0.15 dex.
 const UNRELIABLE_STAGES: [(&str, u8, &str); 1] = [(
     "Ni",
     2,
-    "the Ni II fraction is not reliable: CLOUDY c23.01 has charge exchange of Ni III with H but not the reverse rate, which lowers the column by up to 0.95 dex",
+    "the Ni II fraction rests on one estimated rate, charge exchange of Ni III with H: a factor of 3 in it moves the column by up to 0.56 dex, and the reverse rate CLOUDY lacks could lower it by up to 0.95 dex",
 )];
 
 /// Where `line` takes its density under `model`, or the plain reason it cannot be synthesised.

@@ -268,7 +268,6 @@ def test_the_document_quotes_the_solar_scaled_and_nickel_results():
         f"falls by {lower['150.0']:.2f} dex at 150 kpc, {lower['100.0']:.2f} dex at 100 kpc and {lower['20.0']:.2f} dex at 20 kpc; "
         f"the other {len(back) - 1} ions move by at most {max(back.values()):.2f} dex (Cr III)",
         f"rate added | {node['c23.01, with reverse rates']['Ni II']:.2f} |",
-        f"with it, a thin cell gives {node['c23.01, with reverse rates']['Ni II']:.2f}",
         f"| Shipped table | {node['shipped table']['Ni II']:.2f} |",
         f"no charge exchange | {node['c23.01, no charge exchange']['Ni II']:.2f} |",
         f"(no charge exchange) | {node['CHIANTI ioneq, collisional']['Ni II']:.2f} |",

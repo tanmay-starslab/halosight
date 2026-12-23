@@ -16,7 +16,8 @@
    2011, arXiv 1108.3838). Rule, set before the numbers were seen: an ion whose column moves by
    more than MAX_SHIFT_DEX on any ray under that factor is refused.
 3. The same node and cells with the reverse of every fit CLOUDY stores without one, from detailed
-   balance between ground terms (the stored Cr, Mn and Fe pairs obey the same relation).
+   balance between ground terms (the stored Cr, Mn and Fe pairs obey the same relation). For Ni III + H
+   an upper limit: CLOUDY lists 3.00 eV, not 4.57 eV, so capture may go to an excited Ni II term.
 
 Needs CLOUDY c23.01, Trident's table, and the text files --chianti (chianti.ioneq) and --mazzotta
 (VizieR J/A+AS/133/403/table2 as TSV: El, logT, LogX1 to LogX4). --cells is a JSON object, impact
