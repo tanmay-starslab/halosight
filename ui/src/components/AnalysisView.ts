@@ -593,7 +593,7 @@ function withCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 async function fetchCloudyIonLocusCached(
   ionRaw: string,
   zRaw: number,
-  modelId: CloudyModelId = 'c17-fg11',
+  modelId: CloudyModelId = 'c23-fg20',
   signal?: AbortSignal,
 ): Promise<CloudyIonLocusSlice | null> {
   if (signal?.aborted) {
@@ -642,7 +642,7 @@ async function fetchCloudyIonRatioCached(
   ionNumRaw: string,
   ionDenRaw: string,
   zRaw: number,
-  modelId: CloudyModelId = 'c17-fg11',
+  modelId: CloudyModelId = 'c23-fg20',
   signal?: AbortSignal,
 ): Promise<CloudyIonRatioBand | null> {
   if (signal?.aborted) {
@@ -925,7 +925,7 @@ export class AnalysisView {
   private isApplyingHistory = false;
   private showCloudyContours = true;
   private showCloudyRatio = true;
-  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
+  private selectedCloudyModel: CloudyModelId = 'c23-fg20';
   private isVisible = false;
 
   private lastUpdate: AnalysisViewUpdate | null = null;
@@ -2356,7 +2356,7 @@ export class AnalysisView {
                 data-cloudy-ratio-toggle
                 aria-pressed="true"
                 data-tip-title="CLOUDY Ratio Bands"
-                data-tip="Toggle CLOUDY c17.03 FG11 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic."
+                data-tip="Toggle CLOUDY CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic."
               >
                 <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
                 <span>CLOUDY Ratio</span>

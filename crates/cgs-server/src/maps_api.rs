@@ -95,7 +95,7 @@ pub struct MapRenderRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
     /// Particle type: `gas` (default), `star` or `dm`. Star fields are `mass`, `age`,
@@ -1088,7 +1088,7 @@ pub struct PanelGridApiRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }

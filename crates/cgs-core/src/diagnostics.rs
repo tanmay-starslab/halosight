@@ -566,7 +566,7 @@ pub fn flag_sightline_anomalies(
         spectra,
         kinematics,
         redshift_override,
-        IonizationModel::Cloudy17Fg11,
+        IonizationModel::default(),
     )
 }
 
@@ -608,7 +608,7 @@ pub fn flag_compound_ray_anomalies(
         spectra,
         kinematics,
         z_start,
-        IonizationModel::Cloudy17Fg11,
+        IonizationModel::default(),
     )
 }
 

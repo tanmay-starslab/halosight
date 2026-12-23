@@ -112,7 +112,7 @@ pub struct LocalVizQuery {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub stretch: Option<String>,
-    /// CLOUDY ionization grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY ionization grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -674,9 +674,9 @@ pub async fn manifest_v2_handler(
     if stretch_mode != StretchMode::Manifest {
         qparts.push(format!("stretch={}", stretch_mode.as_str()));
     }
-    if model != IonizationModel::Cloudy17Fg11 {
-        qparts.push(format!("model={}", model.id()));
-    }
+    // Always name the model: a cube URL cached by a browser before the default model changed
+    // must not come back as the new default's cube.
+    qparts.push(format!("model={}", model.id()));
     qparts.push(format!("v={ver}"));
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         qparts.push(format!("object_id={}", encode_query_component(oid)));
@@ -996,6 +996,8 @@ fn build_cache_field_key(
     } else {
         format!("{canonical_key}:{}", stretch.as_str())
     };
+    // The unsuffixed key has always meant a c17-fg11 cube; keep it so, whatever the default
+    // model is, so a cube cached before the default changed is never served as c23-fg20.
     if matches!(field, VolumeField::Ion(_)) && model != IonizationModel::Cloudy17Fg11 {
         key.push_str(":model=");
         key.push_str(model.id());

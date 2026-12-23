@@ -561,7 +561,7 @@ pub struct ColumnStatsRequest {
     pub n_radial_bins: Option<usize>,
     #[serde(default)]
     pub demo_scale: Option<String>,
-    /// CLOUDY ionization table (`c17-fg11` or `c23-fg20`); defaults to `c17-fg11`.
+    /// CLOUDY ionization table (`c23-fg20` or `c17-fg11`); defaults to `c23-fg20`.
     #[serde(default)]
     pub model: Option<String>,
 }

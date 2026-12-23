@@ -66,7 +66,7 @@ function defaultAnalysisSnapshot(): AnalysisHistorySnapshot {
     phaseVmax: null,
     showCloudyContours: true,
     showCloudyRatio: true,
-    selectedCloudyModel: 'c17-fg11',
+    selectedCloudyModel: 'c23-fg20',
     showMapFc: false,
   };
 }
@@ -162,7 +162,7 @@ export function cloneAnalysisSnapshot(snap: AnalysisHistorySnapshot): AnalysisHi
   const selectedCloudyModel =
     typeof snap.selectedCloudyModel === 'string' && VALID_CLOUDY_MODELS.has(snap.selectedCloudyModel)
       ? snap.selectedCloudyModel
-      : 'c17-fg11';
+      : 'c23-fg20';
   return {
     analysisMode,
     selectedIon,

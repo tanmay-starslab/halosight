@@ -1,5 +1,5 @@
 //! 16-ion atomic transition database and selectable CLOUDY 4D ionization equilibrium grids
-//! (`CLOUDY c17.03 / FG11` and `CLOUDY c23.01 / FG20`).
+//! (`CLOUDY c23.01 / FG20`, the default, and `CLOUDY c17.03 / FG11`).
 //!
 //! Embeds two pre-computed CLOUDY 4D ionization fraction lookup tables built with the same
 //! single-zone `temet` deck (GASS10 solar abundances, `hydrogen.uvbPhotoionAtten` Rahmati et al.
@@ -48,13 +48,18 @@ pub const CLOUDY_C23_FG20_PROVENANCE: &str =
     "CLOUDY c23.01 (FG20 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)";
 
 /// Selectable CLOUDY photoionization/collisional ionization equilibrium grid.
+///
+/// [`IonizationModel::default`] is CLOUDY c23.01 / FG20: the one model that holds every
+/// ionisation stage ([`crate::stage_table`]), so the 16 ions and every other line of a spectrum
+/// come from the same CLOUDY runs. Every function without a model argument uses the default.
+/// CLOUDY c17.03 / FG11 stays selectable for comparison with THOR, temet and SALSA products.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum IonizationModel {
-    /// Embedded bit-exact CLOUDY c17.03 / FG11 grid (THOR / IllustrisTNG reference).
-    #[default]
+    /// Embedded bit-exact CLOUDY c17.03 / FG11 grid (THOR / IllustrisTNG reference), 16 ions.
     #[serde(rename = "c17-fg11")]
     Cloudy17Fg11,
-    /// Embedded CLOUDY c23.01 / FG20 grid (same deck and axes as the c17.03 table).
+    /// Embedded CLOUDY c23.01 / FG20 grid (same deck and axes as the c17.03 table). Default.
+    #[default]
     #[serde(rename = "c23-fg20")]
     Cloudy23Fg20,
 }
@@ -145,7 +150,7 @@ impl IonizationModel {
                 cloudy_version: "c17.03".to_string(),
                 uvb: "FG11".to_string(),
                 provenance: self.provenance().to_string(),
-                is_default: true,
+                is_default: self == Self::default(),
                 description: "Embedded bit-exact CLOUDY c17.03 4D CIE+PIE lookup table with Faucher-Giguere (2011) UVB, GASS10 solar abundances, and temet self-shielding (THOR / IllustrisTNG reference).".to_string(),
             },
             Self::Cloudy23Fg20 => IonizationModelInfo {
@@ -155,7 +160,7 @@ impl IonizationModel {
                 cloudy_version: "c23.01".to_string(),
                 uvb: "FG20".to_string(),
                 provenance: self.provenance().to_string(),
-                is_default: false,
+                is_default: self == Self::default(),
                 description: "Embedded CLOUDY c23.01 4D CIE+PIE lookup table with the Faucher-Giguere (2020) UVB, GASS10 solar abundances, and temet self-shielding, run with the same single-zone deck and grid as the c17.03 table.".to_string(),
             },
         }
@@ -177,6 +182,8 @@ pub fn ionization_model_catalog() -> Vec<IonizationModelInfo> {
     ALL_IONIZATION_MODELS.iter().map(|m| m.info()).collect()
 }
 
+// Serde defaults for records written before the `model` field existed: those were made with
+// c17.03 / FG11, whatever the default model is today.
 fn default_model_id() -> String {
     IonizationModel::Cloudy17Fg11.id().to_string()
 }
@@ -613,13 +620,19 @@ impl IonSpec {
     /// Observing band of the transition ("UV", "EUV" or "X-ray"), split at 100 A and the
     /// 912 A Lyman limit; the same rule the UI catalogue uses.
     pub fn band(&self) -> &'static str {
-        if self.lambda_a < 100.0 {
-            "X-ray"
-        } else if self.lambda_a < 912.0 {
-            "EUV"
-        } else {
-            "UV"
-        }
+        band_of_wavelength(self.lambda_a)
+    }
+}
+
+/// Observing band of a rest wavelength [Angstrom]: "X-ray" below 100, "EUV" below the 912
+/// Lyman limit, else "UV". One rule for the 16 ions and for every line of the line list.
+pub fn band_of_wavelength(lambda_a: f64) -> &'static str {
+    if lambda_a < 100.0 {
+        "X-ray"
+    } else if lambda_a < 912.0 {
+        "EUV"
+    } else {
+        "UV"
     }
 }
 
@@ -815,7 +828,7 @@ impl InterpCoords4D {
     /// quantized zero floor (`<= LOGF_MIN + 1e-12`, matching [`Self::eval_fraction_in`]).
     #[inline]
     fn eval_log10_fraction(&self, ion_idx: usize) -> Option<f64> {
-        self.eval_log10_fraction_in(CLOUDY_ION_LUT, ion_idx)
+        self.eval_log10_fraction_in(IonizationModel::default().lut(), ion_idx)
     }
 
     /// [`Self::eval_log10_fraction`] against an explicit embedded LUT (`IonizationModel::lut`).
@@ -932,7 +945,7 @@ impl InterpCoords4D {
 
     #[inline]
     fn eval_fraction(&self, ion_idx: usize) -> f64 {
-        self.eval_fraction_in(CLOUDY_ION_LUT, ion_idx)
+        self.eval_fraction_in(IonizationModel::default().lut(), ion_idx)
     }
 
     #[inline]
@@ -977,7 +990,8 @@ fn eval_fraction_model(
     }
 }
 
-/// Exact CLOUDY c17.03 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
+/// 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` of the default model
+/// ([`IonizationModel::default`], CLOUDY c23.01 / FG20).
 /// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
 pub fn ion_fraction_cloudy(
@@ -996,7 +1010,7 @@ pub fn ion_fraction_cloudy(
 /// Ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` using the specified [`IonizationModel`].
 /// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 ///
-/// For [`IonizationModel::Cloudy17Fg11`], this is 100% bit-exact with [`ion_fraction_cloudy`].
+/// For [`IonizationModel::default`] this is bit-exact with [`ion_fraction_cloudy`].
 #[inline]
 pub fn ion_fraction_cloudy_with_model(
     ion: IonId,
@@ -1006,17 +1020,10 @@ pub fn ion_fraction_cloudy_with_model(
     redshift: f64,
     model: IonizationModel,
 ) -> f64 {
-    match model {
-        IonizationModel::Cloudy17Fg11 => {
-            ion_fraction_cloudy(ion, n_h_cm3, temp_k, metallicity_zsun, redshift)
-        }
-        IonizationModel::Cloudy23Fg20 => {
-            let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
-                return 0.0;
-            };
-            coords.eval_fraction_in(model.lut(), ion.index())
-        }
-    }
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+        return 0.0;
+    };
+    coords.eval_fraction_in(model.lut(), ion.index())
 }
 
 /// Exact CLOUDY c23.01 / FG20 `[f(O II), f(O III), f(N II)]` at `(n_H, T, Z, z)` from the
@@ -1053,7 +1060,7 @@ pub fn ne_over_nh_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift
             .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
 }
 
-/// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
+/// 4D quadrilinear `log10(f_ion)` of the default model given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
 /// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
 #[inline]
 pub fn log10_ion_fraction(
@@ -1361,7 +1368,7 @@ pub fn log10_ion_fraction_with_model(
         .unwrap_or(f64::NEG_INFINITY)
 }
 
-/// CLOUDY c17.03 ionization fraction `f_ion(n_H, T, z)` at solar metallicity (`Z = Z_sun`).
+/// Default-model ionization fraction `f_ion(n_H, T, z)` at solar metallicity (`Z = Z_sun`).
 #[inline]
 pub fn ion_fraction(ion: IonId, n_h_cm3: f64, temp_k: f64, redshift: f64) -> f64 {
     ion_fraction_cloudy(ion, n_h_cm3, temp_k, 1.0, redshift)
@@ -1426,7 +1433,8 @@ pub fn ion_number_density_with_model(
     n_h_cm3 * spec.solar_abundance * z_factor * f_ion
 }
 
-/// Compute all 16 ion number densities [cm^-3] in one pass using exact 4D CLOUDY interpolation.
+/// Compute all 16 ion number densities [cm^-3] in one pass using exact 4D CLOUDY interpolation
+/// of the default model ([`IonizationModel::default`]).
 #[inline]
 pub fn all_16_ion_densities(
     n_h_cm3: f64,
@@ -1434,7 +1442,13 @@ pub fn all_16_ion_densities(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> [f64; NUM_IONS] {
-    all_16_ion_densities_lut(CLOUDY_ION_LUT, n_h_cm3, temp_k, metallicity_zsun, redshift)
+    all_16_ion_densities_lut(
+        IonizationModel::default().lut(),
+        n_h_cm3,
+        temp_k,
+        metallicity_zsun,
+        redshift,
+    )
 }
 
 #[inline]
@@ -1604,14 +1618,7 @@ pub fn all_16_ion_densities_with_model(
     redshift: f64,
     model: IonizationModel,
 ) -> [f64; NUM_IONS] {
-    match model {
-        IonizationModel::Cloudy17Fg11 => {
-            all_16_ion_densities(n_h_cm3, temp_k, metallicity_zsun, redshift)
-        }
-        IonizationModel::Cloudy23Fg20 => {
-            all_16_ion_densities_lut(model.lut(), n_h_cm3, temp_k, metallicity_zsun, redshift)
-        }
-    }
+    all_16_ion_densities_lut(model.lut(), n_h_cm3, temp_k, metallicity_zsun, redshift)
 }
 
 /// Exact 2D `(log10 T, log10 nH)` CLOUDY ionization fraction slice at fixed redshift `z`.
@@ -1636,12 +1643,12 @@ pub struct CloudyIonSlice {
     pub z_clamped: bool,
 }
 
-/// Query the exact embedded CLOUDY c17.03 `cloudy_ions_16.bin` LUT across the full
-/// `(log10 T, log10 nH)` plane at solar metallicity (`log Z/Zsun = 0`) and redshift `z`.
+/// Query the default model's embedded LUT across the full `(log10 T, log10 nH)` plane at solar
+/// metallicity (`log Z/Zsun = 0`) and redshift `z`.
 ///
-/// Backward-compatible wrapper defaulting to [`IonizationModel::Cloudy17Fg11`].
+/// Wrapper defaulting to [`IonizationModel::default`].
 pub fn ion_fraction_slice(ion_name: &str, z: f64) -> Option<CloudyIonSlice> {
-    ion_fraction_slice_with_model(ion_name, z, IonizationModel::Cloudy17Fg11)
+    ion_fraction_slice_with_model(ion_name, z, IonizationModel::default())
 }
 
 /// Query a 2D `(log10 T, log10 nH)` ionization fraction slice at solar metallicity (`log Z/Zsun = 0`)
@@ -1805,18 +1812,18 @@ pub struct CloudyIonRatio {
 
 use crate::math_util::sorted_percentile;
 
-/// Compute exact CLOUDY c17.03 CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)`
-/// from the embedded `cloudy_ions_16.bin` LUT and Asplund et al. (2009) solar abundances
-/// (scaling metal abundances linearly by `10^log_z_sun` relative to H).
+/// Compute CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)` from the default model's
+/// embedded LUT and Asplund et al. (2009) solar abundances (scaling metal abundances linearly
+/// by `10^log_z_sun` relative to H).
 ///
-/// Backward-compatible wrapper defaulting to [`IonizationModel::Cloudy17Fg11`].
+/// Wrapper defaulting to [`IonizationModel::default`].
 pub fn compute_cloudy_ion_ratio(
     ion_num: &str,
     ion_den: &str,
     z: f64,
     log_z_sun: f64,
 ) -> Option<CloudyIonRatio> {
-    compute_cloudy_ion_ratio_with_model(ion_num, ion_den, z, log_z_sun, IonizationModel::Cloudy17Fg11)
+    compute_cloudy_ion_ratio_with_model(ion_num, ion_den, z, log_z_sun, IonizationModel::default())
 }
 
 /// Compute CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)` under the specified
@@ -2119,13 +2126,12 @@ pub struct CloudyIonFractionsResponse {
     pub clamped_axes: Vec<String>,
 }
 
-/// Evaluate all 16 CLOUDY c17.03 ionization fractions at `(log10 nH, log10 T, z)` (at solar
-/// metallicity `log10 Z/Z_sun = 0.0`) via exact quadrilinear interpolation from the embedded
-/// `cloudy_ions_16.bin` lookup table.
+/// Evaluate all 16 ionization fractions of the default model at `(log10 nH, log10 T, z)` (at
+/// solar metallicity `log10 Z/Z_sun = 0.0`) via exact quadrilinear interpolation.
 ///
-/// Backward-compatible wrapper around [`evaluate_all_ion_fractions_with_model`].
+/// Wrapper around [`evaluate_all_ion_fractions_with_model`] with [`IonizationModel::default`].
 pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
-    evaluate_all_ion_fractions_with_model(log_nh, log_t, 0.0, z, IonizationModel::Cloudy17Fg11)
+    evaluate_all_ion_fractions_with_model(log_nh, log_t, 0.0, z, IonizationModel::default())
 }
 
 /// Evaluate all 16 CLOUDY ionization fractions at `(log10 nH, log10 T, log10 Z/Z_sun, z)` under
@@ -4400,7 +4406,7 @@ mod tests {
 
     #[test]
     fn test_ionization_model_parsing_and_catalog() {
-        assert_eq!(IonizationModel::default(), IonizationModel::Cloudy17Fg11);
+        assert_eq!(IonizationModel::default(), IonizationModel::Cloudy23Fg20);
         for alias in ["c17-fg11", "c17", "C17-FG11", " c17 ", "cloudy17", "c17.03"] {
             assert_eq!(
                 IonizationModel::from_name(alias),
@@ -4427,13 +4433,13 @@ mod tests {
         assert_eq!(catalog.len(), 2);
         assert_eq!(catalog[0].id, "c17-fg11");
         assert_eq!(catalog[0].label, "CLOUDY c17.03 / FG11");
-        assert!(catalog[0].is_default);
+        assert!(!catalog[0].is_default, "c17-fg11 is selectable, not the default");
         assert_eq!(catalog[1].id, "c23-fg20");
         assert_eq!(catalog[1].label, "CLOUDY c23.01 / FG20");
         assert_eq!(catalog[1].cloudy_version, "c23.01");
         assert_eq!(catalog[1].uvb, "FG20");
         assert!(catalog[1].provenance.starts_with("CLOUDY c23.01 (FG20 UVB"));
-        assert!(!catalog[1].is_default);
+        assert!(catalog[1].is_default);
         // advertised aliases are exactly the accepted ones, and no alias names two models
         for m in ALL_IONIZATION_MODELS {
             assert_eq!(m.info().aliases, m.aliases());
@@ -4444,7 +4450,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cloudy17_fg11_bit_exact_unchanged() {
+    fn model_less_functions_are_the_default_model_and_c17_stays_a_distinct_table() {
+        let default = IonizationModel::default();
         let probes = [
             (1.0e-5, 1.5e4, 0.3, 0.0),
             (1.0e-4, 3.0e5, 1.0, 0.0),
@@ -4452,8 +4459,10 @@ mod tests {
             (1.0, 1.0e4, 1.0, 2.0),
             (1.0e-5, 2.5e4, 0.5, 3.0),
         ];
+        let mut c17_differs = 0;
         for (nh, temp, z_met, z_red) in probes {
-            let all_default = all_16_ion_densities(nh, temp, z_met, z_red);
+            let all_plain = all_16_ion_densities(nh, temp, z_met, z_red);
+            let all_default = all_16_ion_densities_with_model(nh, temp, z_met, z_red, default);
             let all_c17 = all_16_ion_densities_with_model(
                 nh,
                 temp,
@@ -4463,12 +4472,21 @@ mod tests {
             );
             for ion in ALL_IONS {
                 assert_eq!(
+                    all_plain[ion.index()].to_bits(),
                     all_default[ion.index()].to_bits(),
-                    all_c17[ion.index()].to_bits(),
-                    "Cloudy17Fg11 batch density must be bit-exact for {:?}",
+                    "model-less batch density must be the default model's for {:?}",
                     ion
                 );
-                let f_def = ion_fraction_cloudy(ion, nh, temp, z_met, z_red);
+                let f_plain = ion_fraction_cloudy(ion, nh, temp, z_met, z_red);
+                let f_default =
+                    ion_fraction_cloudy_with_model(ion, nh, temp, z_met, z_red, default);
+                assert_eq!(
+                    f_plain.to_bits(),
+                    f_default.to_bits(),
+                    "model-less fraction must be the default model's for {:?}",
+                    ion
+                );
+                // The explicit c17 path reads the c17 table, through both entry points.
                 let f_c17 = ion_fraction_cloudy_with_model(
                     ion,
                     nh,
@@ -4477,35 +4495,28 @@ mod tests {
                     z_red,
                     IonizationModel::Cloudy17Fg11,
                 );
-                assert_eq!(
-                    f_def.to_bits(),
-                    f_c17.to_bits(),
-                    "Cloudy17Fg11 fraction must be bit-exact for {:?}",
-                    ion
-                );
+                let direct = InterpCoords4D::from_physical(nh, temp, z_met, z_red)
+                    .unwrap()
+                    .eval_fraction_in(CLOUDY_ION_LUT, ion.index());
+                assert_eq!(f_c17.to_bits(), direct.to_bits(), "{ion:?}");
+                c17_differs += usize::from(all_c17[ion.index()] != all_default[ion.index()]);
             }
         }
+        assert!(c17_differs >= 20, "c17-fg11 differs from the default in {c17_differs} cases");
 
         let s_def = ion_fraction_slice("OVI", 0.0).unwrap();
-        let s_c17 =
-            ion_fraction_slice_with_model("OVI", 0.0, IonizationModel::Cloudy17Fg11).unwrap();
-        assert_eq!(s_def.model, "c17-fg11");
-        assert_eq!(s_def.model_label, "CLOUDY c17.03 / FG11");
+        let s_c17 = ion_fraction_slice_with_model("OVI", 0.0, default).unwrap();
+        assert_eq!(s_def.model, default.id());
+        assert_eq!(s_def.model_label, default.label());
         assert_eq!(s_def.grid, s_c17.grid);
         assert_eq!(s_def.cie_peak_log_t.to_bits(), s_c17.cie_peak_log_t.to_bits());
         assert_eq!(s_def.pie_peak_log_nh.to_bits(), s_c17.pie_peak_log_nh.to_bits());
 
         let r_def = compute_cloudy_ion_ratio("OVI", "HI", 0.0, -0.5).unwrap();
-        let r_c17 = compute_cloudy_ion_ratio_with_model(
-            "OVI",
-            "HI",
-            0.0,
-            -0.5,
-            IonizationModel::Cloudy17Fg11,
-        )
-        .unwrap();
-        assert_eq!(r_def.model, "c17-fg11");
-        assert_eq!(r_def.model_label, "CLOUDY c17.03 / FG11");
+        let r_c17 =
+            compute_cloudy_ion_ratio_with_model("OVI", "HI", 0.0, -0.5, default).unwrap();
+        assert_eq!(r_def.model, default.id());
+        assert_eq!(r_def.model_label, default.label());
         assert_eq!(r_def.cie_ratio_peak.to_bits(), r_c17.cie_ratio_peak.to_bits());
         assert_eq!(r_def.pie_ratio_peak.to_bits(), r_c17.pie_ratio_peak.to_bits());
     }
@@ -6165,11 +6176,11 @@ with h5py.File(out_path, "w") as hf:
             .any(|(a, b)| (a.f_ion - b.f_ion).abs() > 1e-4);
         assert!(any_model_diff, "c17-fg11 and c23-fg20 should differ at log_nh=-4, log_t=4.3");
 
-        // Backward-compatible wrapper matches c17-fg11 at log_z = 0.0.
+        // The model-less wrapper is the default model (c23-fg20) at log_z = 0.0.
         let legacy = evaluate_all_ion_fractions(-4.0, 4.3, 0.0);
-        assert_eq!(legacy.model, c17.model);
+        assert_eq!(legacy.model, c23_sol.model);
         assert!((legacy.log_z - 0.0).abs() < 1e-12);
-        for (a, b) in legacy.fractions.iter().zip(c17.fractions.iter()) {
+        for (a, b) in legacy.fractions.iter().zip(c23_sol.fractions.iter()) {
             assert_eq!(a.f_ion.to_bits(), b.f_ion.to_bits());
         }
     }

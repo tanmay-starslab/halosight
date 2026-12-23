@@ -15,7 +15,7 @@
 //! - Matched overlaid radial thermodynamic profiles (`n_e`, `T`, `K`, `Z`, `P_th`, `t_cool / t_ff`)
 //!   with 16–84th percentile scatter envelopes and radial discrepancy bands.
 //! - Ion covering fraction profiles `f_c(b / R_200c)` for `H I`, `Mg II`, `C IV`, and `O VI`
-//!   using exact CLOUDY c17.03 ionization tables (`crate::ionization::ion_number_density`).
+//!   using the default model's CLOUDY ionization table (`crate::ionization::ion_number_density`).
 //! - Publication-ready CSV & ApJ LaTeX summary tables.
 //!
 //! References:
@@ -1489,7 +1489,7 @@ fn project_snapshot_matched(
 
     let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(
         redshift,
-        crate::ionization::IonizationModel::Cloudy17Fg11,
+        crate::ionization::IonizationModel::default(),
         &[IonId::HI, IonId::MgII, IonId::CIV, IonId::OVI],
     );
 
@@ -2715,10 +2715,11 @@ pub fn compare_two_snapshots(
     let csv_summary = build_compare_csv(&meta_a, &meta_b, &scorecard, &radial_profiles, &covering_fractions);
     let apj_latex = build_compare_latex(&meta_a, &meta_b, field, req.scale_mode, &scorecard, &covering_fractions);
     let provenance = format!(
-        "Matched {grid_size}x{grid_size} projection ({}, {}, {}); CLOUDY c17.03 ion columns; Wang+04 SSIM; 2D Sliced Wasserstein-1 EMD; Nelson+19 / Hopkins+18 / Dave+19 / Schaye+15 / Lehle+24 suite calibration.",
+        "Matched {grid_size}x{grid_size} projection ({}, {}, {}); CLOUDY {cloudy} ion columns; Wang+04 SSIM; 2D Sliced Wasserstein-1 EMD; Nelson+19 / Hopkins+18 / Dave+19 / Schaye+15 / Lehle+24 suite calibration.",
         req.scale_mode.axis_unit(),
         req.view.as_str(),
-        field.as_str()
+        field.as_str(),
+            cloudy = crate::ionization::IonizationModel::default().info().cloudy_version
     );
 
     MultiSimCompareResult {

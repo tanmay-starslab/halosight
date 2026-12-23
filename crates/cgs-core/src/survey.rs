@@ -58,7 +58,7 @@ impl Default for SurveyConfig {
             b_min_kpc: 0.0,
             b_max_kpc: 0.0,
             seed: DEFAULT_SURVEY_SEED,
-            ionization_model: IonizationModel::Cloudy17Fg11,
+            ionization_model: IonizationModel::default(),
         }
     }
 }
@@ -1965,7 +1965,7 @@ mod tests {
                 b_min_kpc: 25.0,
                 b_max_kpc: 25.0,
                 seed: 1234,
-                ionization_model: IonizationModel::Cloudy17Fg11,
+                ionization_model: IonizationModel::default(),
             },
             spice: spice.clone(),
             ions: Vec::new(),

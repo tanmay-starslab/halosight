@@ -906,7 +906,7 @@ pub fn compute_radial_profiles(
     let hi_lut: Option<FixedRedshiftCloudyLut> = if ne_slice.is_none() && n_cells > 0 {
         Some(FixedRedshiftCloudyLut::new(
             redshift,
-            IonizationModel::Cloudy17Fg11,
+            IonizationModel::default(),
             &[IonId::HI],
         ))
     } else {
