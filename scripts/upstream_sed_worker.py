@@ -1900,7 +1900,7 @@ def run_bagpipes_upstream(
             bp_fit = sys.modules.get("bagpipes.fitting.fit")
             if getattr(bp_fit, "Sampler", None) is not None:
                 bp_fit.Sampler = functools.partial(bp_fit.Sampler, seed=seed)
-            np.random.seed(seed)
+            np.random.seed(seed % 2**32)
             try:
                 if old_wd is not None:
                     bp_utils.working_dir = tmp
@@ -1938,10 +1938,10 @@ def run_bagpipes_upstream(
             if lnlike.shape == z_s.shape:
                 best_idx = int(np.argmax(lnlike))
                 best_theta = samples_arr[best_idx].tolist()
-                pick = lambda key: float(np.asarray(post[key], dtype=float)[best_idx])  # noqa: E731
+                tau_formed = [float(np.asarray(post[k], dtype=float)[best_idx]) for k in (f"{sfh_key}:tau", f"{sfh_key}:massformed")]
             else:
                 best_theta = [float(np.median(samples_arr[:, i])) for i in range(5)]
-                pick = lambda key: float(np.median(np.asarray(post[key], dtype=float)))  # noqa: E731
+                tau_formed = [float(np.median(np.asarray(post[k], dtype=float))) for k in (f"{sfh_key}:tau", f"{sfh_key}:massformed")]
             lnz_val = None
             try:
                 lnz_raw = fit.results.get("lnz")
@@ -1956,8 +1956,8 @@ def run_bagpipes_upstream(
                 sfh_key: {
                     # tau is fitted too, and best_theta[1] is the surviving mass, not the mass formed.
                     "age": 10.0 ** best_theta[3],
-                    "tau": pick(f"{sfh_key}:tau"),
-                    "massformed": pick(f"{sfh_key}:massformed"),
+                    "tau": tau_formed[0],
+                    "massformed": tau_formed[1],
                     "metallicity": 10.0 ** best_theta[4],
                 },
                 "dust": {"type": dust_type, "Av": best_theta[2]},

@@ -390,7 +390,9 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
                 nwalkers, expected_dim, log_prob, moves=emcee.moves.StretchMove(a=stretch_a)
             )
             # emcee draws from its own RandomState, so without this the same seed gave another posterior.
-            sampler.random_state = np.random.RandomState(seed).get_state()
+            # RandomState takes 32-bit words; a larger seed is passed as two.
+            words = seed if seed < 2**32 else [seed % 2**32, seed // 2**32]
+            sampler.random_state = np.random.RandomState(words).get_state()
             sampler.run_mcmc(p0, nsteps, progress=False)
         burn = round(nsteps * burn_in_frac)
         chain = np.asarray(sampler.get_chain(discard=burn, flat=True), dtype=np.float64)

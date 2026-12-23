@@ -69,10 +69,15 @@ def test_emcee_repeats_for_a_seed_and_follows_the_chain_controls() -> None:
     """The lab runs emcee by default, so its seed, burn-in and stretch controls must reach emcee."""
     pytest.importorskip("emcee")
     base = {**_body("exoplanet_rv", "emcee"), "n_steps": 400, "seed": 7, "burn_in_frac": 0.3, "stretch_a": 2.0}
-    med = lambda **over: [p["median"] for p in worker.run_upstream_sampler({**base, **over})["parameters"]]  # noqa: E731
+
+    def med(**over: object) -> list[float]:
+        return [p["median"] for p in worker.run_upstream_sampler({**base, **over})["parameters"]]
+
     assert med() == med()
     assert med() != med(seed=8)
     assert med() != med(stretch_a=3.0)
+    # Seeds above 32 bits are accepted, repeat, and are not folded onto the small ones.
+    assert med(seed=2**32 + 7) == med(seed=2**32 + 7) != med()
     assert worker.run_upstream_sampler(base)["n_samples"] == 12 * 280  # 400 steps kept, 30 percent burned
     assert worker.run_upstream_sampler({**base, "burn_in_frac": 0.6})["n_samples"] == 12 * 160
     assert worker.run_upstream_sampler({**base, "burn_in_frac": "x"})["ok"] is False
