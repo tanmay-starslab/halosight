@@ -2,7 +2,7 @@ import '../styles/roi-bundle-panel.css';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
-import type { CosmicObject, EngineMode, IonTransition } from '../types';
+import type { CloudyModelId, CosmicObject, EngineMode, IonTransition } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { BINARY_ACCEPT, isNumericArray, type NumericSeries, readPayload } from '../api/binaryPayload';
@@ -86,10 +86,14 @@ export interface RoiBundleResponse {
   /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
   snapshot_source?: string;
   synthetic?: boolean;
+  /** Ionization model id of the ion densities. */
+  model?: string;
 }
 
 export interface RoiBundlePanelOptions {
   apiBase?: string;
+  /** Selected ionization model. */
+  getCloudyModel?: () => CloudyModelId;
   getActiveObject?: () => CosmicObject | null;
   getEngineMode?: () => EngineMode;
   onClose?: () => void;
@@ -1208,6 +1212,7 @@ export class RoiBundlePanel {
       grid_n: this.gridSize,
       ion: this.selectedIon.ion,
       log_n_thresh: this.logNThresh,
+      model: this.options.getCloudyModel?.(),
     });
     if (this.destroyed || seq !== this.requestSeq) return;
     if (!res || typeof res === 'string' || !isValidBundleResponse(res)) {
@@ -1228,7 +1233,7 @@ export class RoiBundlePanel {
         ray_taus: Array.isArray(res.ray_taus) ? res.ray_taus : undefined,
         ray_log_ns: isNumericArray(res.ray_log_ns) ? res.ray_log_ns : [],
       };
-      this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label ?? this.selectedIon.label}`;
+      this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label ?? this.selectedIon.label}${res.model ? `, ${res.model}` : ''}`;
     }
     this.loading = false;
     this.renderAll();

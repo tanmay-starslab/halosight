@@ -42,7 +42,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | `/api/spectrum` | `GET` / `POST` | Synthesize or query 16-ion absorption spectra and `los_profile` for the active local snapshot. |
 | `/api/spectrum/export` | `POST` | Observer-ready 1D absorption spectrum exporter (`format: "fits" \| "ascii"`). Returns a 2880-byte-padded standard FITS file (`application/fits`, `BITPIX=-32`, `NAXIS=2`, rows `[WAVE_OBS_A, FLUX, ERROR, TAU]` + full WCS/astrophysical header cards) or VPFIT/`linetools`-ready TSV/ASCII `.dat` (`text/plain`). |
 | `/api/roi/histogram` | `POST` | Pure-Rust 3D ROI gas-cell histograms (`log_nh`, `log_t`, `log_z`), quantiles (`p16`/`p50`/`p84`/IQR), and iterative `3σ` sigma-clipped statistics (`cgs-core::roi`). |
-| `/api/ray/bundle` | `POST` | `rayon`-parallel `n×n` (`3×3`, `5×5`, `8×8`) ROI sightline bundle across all 16 ions returning median + IQR flux/optical depth $\tau(v)$, covering fraction $f_c$, and per-ray $\log_{10} N$. |
+| `/api/ray/bundle` | `POST` | `rayon`-parallel `n×n` (`3×3`, `5×5`, `8×8`) ROI sightline bundle across all 16 ions returning median + IQR flux/optical depth $\tau(v)$, covering fraction $f_c$, and per-ray $\log_{10} N$. Takes `model` (`c23-fg20` default, `c17-fg11`) and returns it. |
 
 ### Lines beyond the 16 ions
 

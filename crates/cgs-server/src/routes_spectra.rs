@@ -36,7 +36,7 @@ use cgs_core::{
     },
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
     roi::{
-        cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
+        cast_ion_bundle_from_snapshot_with_model, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
         RoiBox, RoiHistogramResult,
     },
     snapshot::GasSnapshot,
@@ -2714,6 +2714,9 @@ pub struct RayBundleApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional CLOUDY ionization grid (`c23-fg20` default, or `c17-fg11`).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 pub(crate) async fn ray_bundle_handler(
@@ -2732,6 +2735,10 @@ pub(crate) async fn ray_bundle_handler(
             })),
         )
             .into_response();
+    };
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
     };
     if let Err(msg) = validate_box_size(req.box_size) {
         return (
@@ -2803,7 +2810,7 @@ pub(crate) async fn ray_bundle_handler(
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot(
+        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot_with_model(
             &loaded.snapshot,
             &loaded.index,
             &roi,
@@ -2811,6 +2818,7 @@ pub(crate) async fn ray_bundle_handler(
             ion_id,
             log_n_thresh,
             &cfg,
+            model,
         );
         counters.add_raycasts((grid_n * grid_n) as u64);
         with_snapshot_provenance(bundle, &loaded)
