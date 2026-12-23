@@ -136,7 +136,7 @@ def _minimal_bench_report() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def test_upload_hybrid_zoom_dreams_stays_private_and_token_redacted(
+def test_upload_hybrid_zoom_token_redacted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -145,8 +145,8 @@ def test_upload_hybrid_zoom_dreams_stays_private_and_token_redacted(
     pack = tmp_path / "pack"
     _make_native_pack(pack, n_cells=1)
 
-    with pytest.raises(SystemExit, match="DREAMS datasets must remain private"):
-        uh.main([str(pack), "--repo", "tanmay-starslab/DREAMS-zoom-test", "--public", "--dry-run"])
+    # Owner decision 2026-12-21: derived DREAMS products may be public, so --public is no longer refused by name.
+    assert "must remain private" not in Path(uh.__file__).read_text(encoding="utf-8")
 
     # Whitespace-padded and alternative HF env token names are redacted.
     monkeypatch.setenv("HF_TOKEN", "  tok_env_padded_9999  ")

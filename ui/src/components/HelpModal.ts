@@ -120,7 +120,7 @@ interface HelpTabDef {
 
 const HELP_TABS: HelpTabDef[] = [
   { id: 'quickstart', label: 'Quick Start' },
-  { id: 'catalog', label: '905-Object Catalog' },
+  { id: 'catalog', label: '945-Object Catalog' },
   { id: 'layers', label: '3D Layers' },
   { id: 'transfer', label: 'Transfer & Orbit' },
   { id: 'cloudy', label: 'CLOUDY Emission' },
@@ -884,7 +884,7 @@ export class HelpModal {
           <h3>Quick Start</h3>
           <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 11 orders of magnitude in physical scale — from <strong>1760 AU</strong> molecular-cloud cells to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
-            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>\\</kbd>) or press <kbd>${formatShortcutLabel('Mod+K')}</kbd> to fuzzy-search all <strong>905 catalog objects</strong> immediately. Pin favorite halos with the star icon (<span class="help-inline-icon" aria-hidden="true">${iconSvg('star', 12)}</span>) and filter them via the <strong>Saved</strong> pill.</li>
+            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>\\</kbd>) or press <kbd>${formatShortcutLabel('Mod+K')}</kbd> to fuzzy-search all <strong>945 catalog objects</strong> immediately. Pin favorite halos with the star icon (<span class="help-inline-icon" aria-hidden="true">${iconSvg('star', 12)}</span>) and filter them via the <strong>Saved</strong> pill.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
             <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
             <li><strong>Synthesize 16-Ion Spectra &amp; Voigt Zoom:</strong> Press <kbd>Space</kbd> to cast a sightline, step hosted sightlines with <kbd>←</kbd>/<kbd>→</kbd>, or click any ion panel to open the full-resolution <strong>Ion Zoom / Voigt Refit</strong> modal.</li>
@@ -894,8 +894,8 @@ export class HelpModal {
         `;
       case 'catalog':
         return `
-          <h3>905-Object Multi-Scale Catalog &amp; Favorites</h3>
-          <p>All <strong>905 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, <strong>Favorites bookmarking</strong>, and sorting (Default, Mass ↓, Name):</p>
+          <h3>945-Object Multi-Scale Catalog &amp; Favorites</h3>
+          <p>All <strong>945 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, <strong>Favorites bookmarking</strong>, and sorting (Default, Mass ↓, Name):</p>
           <ul>
             <li><strong>Favorites (<span class="help-inline-icon" role="img" aria-label="star">${iconSvg('star', 12)}</span>) &amp; Saved Filter:</strong> Hover or focus any object row in the Left Rail and click the star button to bookmark it. Favorites persist across sessions in <code>localStorage</code> (<code>cgs_favorites_v1</code>) and can be isolated with the <strong>Saved</strong> filter pill.</li>
             <li><strong>Shareable Deep-Link URLs:</strong> Every selected object updates the URL hash (e.g. <code>#scale=ICM&amp;obj=icm-tngc_h14258311&amp;layout=split&amp;theme=dark</code>) so bookmarks, page reloads, and shared links open the exact galaxy or cluster automatically.</li>
@@ -903,8 +903,8 @@ export class HelpModal {
           <table class="help-table">
             <thead><tr><th>Scale</th><th>Count</th><th>Physical Range</th><th>Included Suites</th></tr></thead>
             <tbody>
-              <tr><td><strong>ISM</strong></td><td class="mono">10 volumes</td><td class="mono">0.009 pc – 40 kpc</td><td>The Well (supernova, turbulence), Wibking &amp; Krumholz (2023), CosmicGrain II, Dhandha, Faes &amp; Smith (2024)</td></tr>
-              <tr><td><strong>CGM</strong></td><td class="mono">507 galaxies</td><td class="mono">12 pc – 400 kpc</td><td>TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), AGORA-AREPO (1)</td></tr>
+              <tr><td><strong>ISM</strong></td><td class="mono">38 volumes</td><td class="mono">0.009 pc – 40 kpc</td><td>The Well (5), Wibking &amp; Krumholz 2023 (2), CosmicGrain II (1), Dhandha, Faes &amp; Smith 2024 (2), TIGRESS R8 (6), STARFORGE (7), SILCC (8), FIRE-2 disc patches (7)</td></tr>
+              <tr><td><strong>CGM</strong></td><td class="mono">519 galaxies</td><td class="mono">12 pc – 400 kpc</td><td>TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), DREAMS CDM SB5 (7), DREAMS WDM SB4 (5), AGORA-AREPO (1)</td></tr>
               <tr><td><strong>ICM</strong></td><td class="mono">382 clusters</td><td class="mono">15 kpc – 4 Mpc</td><td>TNG-Cluster (352), TNG300-1 (20), SIMBA-100 (10)</td></tr>
               <tr><td><strong>IGM</strong></td><td class="mono">6 volumes</td><td class="mono">25 kpc – 303 Mpc</td><td>TNG300-1, TNG100-1, TNG50-1, Illustris-1, SIMBA-100, CAMELS-TNG</td></tr>
             </tbody>
@@ -997,7 +997,8 @@ export class HelpModal {
             <li><strong>Auriga:</strong> Grand et al. (2017, 2024) magnetized Milky Way zoom-in suite.</li>
             <li><strong>CAMELS:</strong> Villaescusa-Navarro et al. (2021) multi-physics simulation suite (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28).</li>
             <li><strong>AGORA:</strong> Kim et al. (2014, 2016) High-Resolution Galaxy Simulations Comparison Project.</li>
-            <li><strong>ISM Suites:</strong> The Well (Hirashima et al. 2023; Ohana et al. 2024), Wibking &amp; Krumholz (2023), CosmicGrain II (Huscher, Saydjari &amp; Finlator 2026), Dhandha, Faes &amp; Smith (2024). All CC-BY-4.0.</li>
+            <li><strong>ISM Suites:</strong> The Well (Hirashima et al. 2023; Ohana et al. 2024), Wibking &amp; Krumholz (2023), CosmicGrain II (Huscher, Saydjari &amp; Finlator 2026), Dhandha, Faes &amp; Smith (2024), TIGRESS R8 (Kim &amp; Ostriker 2017), STARFORGE (Grudić et al. 2021), SILCC (Walch et al. 2015), FIRE-2 public release (Wetzel et al. 2023). Licences differ by family; each object shows its own and USEOFDATA.md quotes the terms.</li>
+            <li><strong>DREAMS:</strong> Rose et al. (2025) CDM and WDM Milky Way-mass zoom-in suites (derived products only).</li>
             <li><strong>CLOUDY c17.03 &amp; ATLAS Portals:</strong> Ferland et al. (2017) with FG11 UVB; ISM-ATLAS, CGM-ATLAS, ICM-ATLAS, and IGM-ATLAS web portals.</li>
           </ul>
           <pre class="bibtex-box mono">${escapeHtml(BIBTEX_ALL)}</pre>

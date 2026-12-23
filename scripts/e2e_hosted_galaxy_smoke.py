@@ -7,7 +7,8 @@ WebP decode). No check opened a hosted galaxy in a browser. This one does, with 
 hosts (direct and through /api/hf-cache) are answered from tiny synthetic packs (scripts/e2e_hosted_fixtures.py), three.js
 from CGS_E2E_THREE_DIR (npm three@0.169.0) when set, and any other external request fails the run.
 
-For a non-default CGM galaxy, an ICM cluster, an ISM box (a real gas-only bundle, gzip-only cubes) and an IGM volume it asserts: no console or page errors; the LOD
+For a non-default CGM galaxy, an ICM cluster, an ISM box (a real gas-only bundle, gzip-only cubes), an IGM volume, a DREAMS
+galaxy (one gas level, no star cubes) and an ISM object of a family hosted in its own repo it asserts: no console or page errors; the LOD
 HUD settles on Loaded (never stuck on Refining); a 5 s idle window with a long-task budget, a /ws/live message budget and a
 postMessage budget; the 3D view mounted with the extra gas fields skipped and nH as the default field. Once it clicks the
 four scale buttons, opens Render Studio and one Lab, and decodes a star pack that keeps RGB under alpha 0 through the
@@ -45,6 +46,9 @@ OBJECTS: Tuple[Tuple[str, str, str], ...] = (
     ("ICM", "icm-tngc_h252455", "tngc_h252455"),
     ("ISM", "ism-supernova_explosion_64_t58", "supernova_explosion_64_t58"),
     ("IGM", "igm-tng100_cosmic_web", "tng100_cosmic_web"),
+    # a DREAMS galaxy (one gas level, no star cubes) and an ISM family hosted in its own repo
+    ("CGM", "cgm-dreams_cdm_sb5_box_0001", "dreams_cdm_sb5_box_0001"),
+    ("ISM", "ism-tigress_r8_4pc_s0280_midplane", "tigress_r8_4pc_s0280_midplane"),
 )
 SETTLE_TIMEOUT_S = 240.0  # software GL: a settled HUD takes ~20 s on a laptop and ~100 s on a shared runner
 QUIET_MAX_S = 90.0
@@ -132,7 +136,8 @@ class Router:
         if key not in self.packs:
             if scale not in self.templates:
                 self.templates[scale] = fx.load_template(scale)
-            p = self.packs[key] = fx.Pack(scale, raw_id, self.templates[scale])
+            tmpl = self.templates[scale]
+            p = self.packs[key] = fx.Pack(scale, raw_id, fx.dreams_template(tmpl) if raw_id.startswith("dreams_") else tmpl)
             self.cubes.update({"/".join(k.split("/")[-3:]): v for k, v in p.files.items()})
             self.never |= {k.split("/")[-1] for k in p.never_served}
         return self.packs[key]
@@ -396,11 +401,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     else:
                         run.mounted(page, "load", before)
                     run.check_viewer(page, "3D view", scale, raw_id)
-                    if scale == "CGM":
+                    full_cgm = scale == "CGM" and not router.pack(scale, raw_id).gas_only  # DREAMS has no star cubes
+                    if full_cgm:
                         run.check_star_decode(page, scale, raw_id)
                         run.check_luma_lift_default(page)
                     run.idle(page, "load")
-                    if scale == "CGM":
+                    if full_cgm:
                         run.label = "scale buttons"
                         run.click_scales(page)
                         run.label = "studio and lab"

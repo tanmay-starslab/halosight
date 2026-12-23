@@ -461,17 +461,19 @@ function buildCuratedPickerObjects(): SimTargetPayload[] {
     pushSpec(preset.simB);
   }
 
-  // Representative cross-suite objects from the 905-object catalog (guaranteed diverse suites)
+  // Representative cross-suite objects from the 945-object catalog (guaranteed diverse suites)
   const suiteQuota: Record<string, number> = {};
   for (const obj of CATALOG_OBJECTS) {
     const suite = obj.suite || 'Other';
-    const count = suiteQuota[suite] ?? 0;
+    // FIRE-2 exists at two scales (CGM halos, ISM disc patches): the quota is per scale and suite.
+    const quotaKey = `${obj.scale}/${suite}`;
+    const count = suiteQuota[quotaKey] ?? 0;
     const cap =
       suite === 'TNG50-1' || suite === 'FIRE-2' || suite === 'SIMBA-100' || suite === 'TNG-Cluster'
         ? 10
         : 4;
     if (count >= cap) continue;
-    suiteQuota[suite] = count + 1;
+    suiteQuota[quotaKey] = count + 1;
     pushSpec(cosmicObjectToSpec(obj));
   }
   return list;

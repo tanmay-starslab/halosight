@@ -19,7 +19,7 @@ The rules below are for the overlay. The splat engines pick their own backend an
 
 ## When the overlay turns on
 
-All of these must hold. The text in quotes is the tooltip of the disabled button.
+All of these must hold. The text in quotes is the tooltip of the disabled switch.
 
 1. The page has `navigator.gpu` and the browser gives an adapter. "WebGPU is not available here"
 2. The adapter is a hardware one. The page asks for it when the 3D view loads and refuses the browser's software
@@ -29,7 +29,7 @@ All of these must hold. The text in quotes is the tooltip of the disabled button
 5. The camera is perspective. "Switch to the perspective camera first"
 6. Bricks are on: 3D Brick Wireframe in the Adaptive Spatial LOD window (command palette), or bricks already
    delivered. "Turn on 3D Brick Wireframe in Adaptive Spatial LOD first"
-7. The user clicks the WebGPU control in the 3D view.
+7. The user turns on "Refined-brick overlay (WebGPU)" in the 3D view, under Render, Advanced.
 8. The device, the canvas context and every shader and pipeline are created without an error.
 
 Rules 1 to 6 are in `portals/shared/js/view3d_rules.js` and `probeWebGpu()`; rule 8 is `WebGpuRaymarchEngine.create()`.
@@ -85,8 +85,8 @@ machine. No hardware GPU and no Mac has been measured yet.
 | Firefox, Windows | yes, since 141 [1] | can turn on | inferred |
 | Firefox, macOS on Apple silicon | since 145 on macOS 26, since 147 on all versions [1] | can turn on | inferred |
 | Firefox, Intel Mac and Linux | Nightly only [1] | off in release builds | inferred |
-| Headless Chrome 156, Linux, no GPU | yes, but no adapter | off, button disabled: "WebGPU is not available here" | measured |
-| The same, started with `--enable-unsafe-webgpu` | yes, software adapter `google swiftshader` | refused when the view loads, button disabled: "WebGPU needs a hardware GPU" | measured |
+| Headless Chrome 156, Linux, no GPU | yes, but no adapter | off, switch disabled: "WebGPU is not available here" | measured |
+| The same, started with `--enable-unsafe-webgpu` | yes, software adapter `google swiftshader` | refused when the view loads, switch disabled: "WebGPU needs a hardware GPU" | measured |
 
 Sources, read 2026-12-21:
 
