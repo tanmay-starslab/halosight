@@ -39,6 +39,8 @@ export interface LineProvenance {
   atomicSource: string;
   abundanceSource: string;
   notes: string[];
+  /** Share of the ray inside the gas cells, when they do not reach its ends. */
+  coverage?: number;
 }
 
 /** Same transition in the app's table and the server's list; the nearest one wins inside this. */
@@ -155,6 +157,11 @@ const MODEL_TEXT: Record<string, string> = {
 /** Panel tags, longest first; the panel draws the first that fits. */
 export function lineTags(line: LineProvenance): string[] {
   const model = MODEL_TEXT[line.ionModel] ?? line.ionModel;
+  if (line.coverage !== undefined) {
+    const part = `cells on ${Math.round(100 * line.coverage)}% of the ray`;
+    const scaled = line.abundanceSource === 'solar_scaled' ? ', solar-scaled' : '';
+    return [`on the fly, ${model}${scaled}, ${part}`, `on the fly, ${part}`, part];
+  }
   if (line.abundanceSource === 'solar_scaled') {
     return [`on the fly, ${model}, solar-scaled`, 'on the fly, solar-scaled', 'solar-scaled'];
   }

@@ -234,7 +234,7 @@ import {
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
-import { formatHostedImpactKpc, hostedRayInCellFrame } from '../lib/hostedVizCube';
+import { formatHostedImpactKpc, libraryRayForCast } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
@@ -3752,8 +3752,8 @@ export class SpectraPane {
     if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);
     if (opts?.emit !== false) {
       this.emitSpectraCast(st.activeObject.id);
-      this.syncGeneratedLines();
     }
+    if (opts?.emit !== false) this.syncGeneratedLines();
   }
 
   private emitSpectraCast(
@@ -9118,7 +9118,7 @@ export class SpectraPane {
         if (ctrl.signal.aborted) return;
         const { boxFrame, ...ray } = cast;
         if (boxFrame && ray.rayEndpoints) {
-          ray.rayEndpoints = await hostedRayInCellFrame(ray.object, ray.rayEndpoints, ctrl.signal);
+          ray.rayEndpoints = await libraryRayForCast(ray.object, ray.rayEndpoints, ctrl.signal);
         }
         await fetchLineSpectra({ ...ray, castKey: key, lines, signal: ctrl.signal });
       } catch (err) {
@@ -9983,13 +9983,14 @@ export class SpectraPane {
         : this.lastSource === 'hf-cloud' && visible.some((s) => s.line)
           ? ['library']
           : [];
-      if (tags.length > 0 && plotH >= 44) {
+      if (tags.length > 0 && plotH >= (outOfBand ? 60 : 44)) {
         ctx.font = `500 10.5px ${UI_FONT}`;
         const tag = tags.find((t) => ctx.measureText(t).width <= plotW - 4);
         if (tag) {
           ctx.fillStyle = pal.textMuted;
           ctx.textAlign = 'left';
-          ctx.fillText(tag, plotX + 2, plotY + plotH - 3);
+          // Above the "outside HST/COS" chip when the panel has one.
+          ctx.fillText(tag, plotX + 2, plotY + plotH - (outOfBand ? 22 : 3));
         }
       }
 

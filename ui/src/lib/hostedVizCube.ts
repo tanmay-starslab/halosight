@@ -632,10 +632,12 @@ function readRows(m: HostedVizManifest): Rows {
 }
 
 /**
- * A library ray's catalog endpoints in the disk frame of the object's hosted gas cells. Rejects
- * when the manifest states no frame: unrotated, the ray would cross other gas.
+ * A library ray as a cast through the object's hosted gas cells: endpoints rotated into the disk
+ * frame, and swapped. The library's velocities run opposite to `p0` to `p1` (measured in all 16
+ * families whose cells are published), and a cast's velocity is positive along its direction.
+ * Rejects when the manifest states no frame: unrotated, the ray would cross other gas.
  */
-export async function hostedRayInCellFrame(
+export async function libraryRayForCast(
   obj: CosmicObject,
   ends: { p0: Vec3; p1: Vec3 },
   signal: AbortSignal,
@@ -644,7 +646,7 @@ export async function hostedRayInCellFrame(
   const m = await loadManifest(obj.vizManifestUrl, signal);
   validateHostedManifestGalaxy(m, obj);
   const rows = readRows(m);
-  return { p0: rotate(rows, ends.p0), p1: rotate(rows, ends.p1) };
+  return { p0: rotate(rows, ends.p1), p1: rotate(rows, ends.p0) };
 }
 
 /**

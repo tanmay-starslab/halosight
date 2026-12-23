@@ -11,6 +11,7 @@ import { CATALOG_OBJECTS, LIBRARY_SIIV_LINE, SPECTRA_LINE_CATALOG } from '../../
 import { getIonAtomicLine } from '../../lib/kinematics';
 import { findCatalogLine, lineProvenanceText, lineTags, parseLineCatalog, setLineCatalog } from '../../lib/lineCatalog';
 import { buildPickerLines, presetLineIds } from '../../lib/lineSelection';
+import { settingsStore } from '../../state/settingsStore';
 import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
@@ -195,7 +196,7 @@ describe('SpectraPane lines on the fly', () => {
       assert.match(url, /\/api\/hosted\/raycast$/);
       assert.deepEqual(body.lines, ['SII_1259']);
       assert.equal(body.object_id, 'cgm-488530');
-      assert.deepEqual([body.p0, body.p1], [[20, -10, -200], [20, -10, 200]], 'catalog endpoints rotated by frame.rows');
+      assert.deepEqual([body.p0, body.p1], [[20, -10, 200], [20, -10, -200]], 'rotated by frame.rows and swapped to the library velocity sign');
       const c = store.get().spectraControls;
       assert.equal(body.synthesis.resolving_power, c.rUV);
       assert.equal(body.synthesis.snr, c.snr);
@@ -277,6 +278,32 @@ describe('SpectraPane lines on the fly', () => {
       assert.equal(status(pane), 'None here, all 2 shown');
       await tick();
       assert.equal(mock.casts.length, 1, 'not retried on its own');
+    });
+  });
+
+  it('says how much of the ray the gas cells cover', async () => {
+    await withLibraryPane(async (pane, inner, mock) => {
+      mock.reply = async (b) =>
+        Response.json({ ...(await lineReply(b).json()), coverage: { partial_coverage: true, coverage_fraction: 0.238 } });
+      box(pane, 'SII_1259').click();
+      await tick();
+      const line = inner.spectra.find((s) => s.ionId === 'SII_1259')!.line!;
+      assert.equal(lineTags(line)[0], 'on the fly, CLOUDY c23.01 FG20, solar-scaled, cells on 24% of the ray');
+    });
+  });
+
+  it('asks for no LSF with null, which the server accepts, not 0, which it refuses', async () => {
+    await withLibraryPane(async (pane, _inner, mock) => {
+      const before = settingsStore.get().lsfMode;
+      settingsStore.update({ lsfMode: 'none' });
+      try {
+        box(pane, 'NII_1083').click();
+        await tick();
+        const s = mock.casts.at(-1)!.body.synthesis;
+        assert.deepEqual([s.resolving_power, s.resolving_power_euv, s.resolving_power_xray], [null, null, null]);
+      } finally {
+        settingsStore.update({ lsfMode: before });
+      }
     });
   });
 

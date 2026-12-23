@@ -4180,6 +4180,7 @@ export async function fetchLineSpectra(
         atomicSource: String(r.atomic_source ?? ''),
         abundanceSource: String(r.abundance_source ?? ''),
         notes: Array.isArray(r.notes) ? r.notes.map(String) : [],
+        ...(json.coverage?.partial_coverage === true ? { coverage: Number(json.coverage.coverage_fraction) } : {}),
       },
     };
     const key = `${castKey}|${l.id}`;
@@ -4256,9 +4257,10 @@ function buildRayRequest(params: RayCastParams) {
     v_max_kms: controls.velWindow,
     num_pixels: 241,
     b_turb_kms: 5.0,
-    resolving_power: bypassLsf ? 0 : controls.rUV,
-    resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
-    resolving_power_xray: bypassLsf ? 0 : controls.rXray,
+    // null is the server's "no LSF"; it refuses 0.
+    resolving_power: bypassLsf ? null : controls.rUV,
+    resolving_power_euv: bypassLsf ? null : controls.rEUV,
+    resolving_power_xray: bypassLsf ? null : controls.rXray,
     ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
       ? { lsf: controls.uvLsf }
       : {}),
