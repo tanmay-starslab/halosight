@@ -1772,6 +1772,9 @@ pub struct RayCastApiResponse {
     pub spectra: Vec<IonSpectrumWithKinematics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<ProvenanceCapsule>,
+    /// Set when the snapshot was opened under a cell budget (subsampled cells).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_sampling: Option<crate::LoadSampling>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1974,6 +1977,7 @@ pub(crate) async fn ray_cast_handler(
     };
 
     let counters = state.counters.clone();
+    let load_sampling = state.load_sampling_of(&loaded);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     #[cfg(test)]
@@ -2081,6 +2085,7 @@ pub(crate) async fn ray_cast_handler(
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
+            load_sampling,
             anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,

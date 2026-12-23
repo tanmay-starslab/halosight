@@ -1022,6 +1022,8 @@ fn load_hdf5_via_bridge_generalized(
         reader: None,
         stride_factor: None,
         sampling: None,
+        extensive_rescaled: false,
+        star_stride_factor: None,
     });
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
@@ -2158,6 +2160,8 @@ fn open_simulation_blocking_with_roots(
                     reader: None,
                     stride_factor: None,
                     sampling: Some("full".to_string()),
+                    extensive_rescaled: false,
+                    star_stride_factor: None,
                 },
             )
         };
@@ -2168,6 +2172,7 @@ fn open_simulation_blocking_with_roots(
             );
         }
         let base = state.star_hsml.publish(state, None, final_snap, clean);
+        state.note_load_sampling(&base.source, base.meta.num_cells, Some(&stats));
         return Ok(SimulationOpenResponse {
             status: base.status,
             source: base.source,
@@ -2231,6 +2236,9 @@ fn open_simulation_blocking_with_roots(
                         reader: None,
                         stride_factor,
                         sampling: Some(if strided { "stride" } else { "full" }.to_string()),
+                        // A strided voxel is given the strided voxel's volume (`dx_eff` above).
+                        extensive_rescaled: strided,
+                        star_stride_factor: None,
                     },
                 )
             };
@@ -2287,6 +2295,7 @@ fn open_simulation_blocking_with_roots(
     }
 
     let base = state.star_hsml.publish(state, deferred_star_hsml, snap, clean);
+    state.note_load_sampling(&base.source, base.meta.num_cells, streaming_stats.as_ref());
     Ok(SimulationOpenResponse {
         status: base.status,
         source: base.source,

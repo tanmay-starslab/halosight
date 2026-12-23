@@ -555,6 +555,8 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
+    /// How the last opened snapshot was subsampled, if it was (see [`LoadSampling`]).
+    pub load_sampling: Arc<RwLock<Option<LoadSampling>>>,
     pub superres_seq: Arc<AtomicU64>,
     pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
@@ -691,7 +693,58 @@ pub struct AppState {
     _test_temp_guards: Vec<test_temp::TestTempDir>,
 }
 
+/// Subsampling of the snapshot opened last under a cell budget. Map and sightline responses
+/// carry it as `load_sampling`, so a result made from a thinned snapshot says so.
+// shortcut: matched to the loaded snapshot by source and cell count, because `LoadedSnapshot`
+// (46 literal sites) and `SnapshotMeta` (81) carry no load record; move it there when they do.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LoadSampling {
+    #[serde(skip)]
+    source: String,
+    #[serde(skip)]
+    cells_loaded: usize,
+    /// `"stride"` (every k-th cell) or `"blocks"` (contiguous blocks, patchy coverage).
+    pub sampling: String,
+    /// Cells in the selection per cell loaded.
+    pub stride_factor: f64,
+    /// True when mass, SFR and dust of each kept cell were multiplied by `stride_factor`, so
+    /// totals and mean columns are those of the full set. False: they are the subset's.
+    pub extensive_rescaled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub star_stride_factor: Option<f64>,
+}
+
 impl AppState {
+    /// Record (or clear) how the snapshot just published as `source` was subsampled.
+    pub fn note_load_sampling(
+        &self,
+        source: &str,
+        cells_loaded: usize,
+        stats: Option<&cgs_core::io::StreamingLoadStats>,
+    ) {
+        let note = stats.filter(|s| s.strided_by_budget).and_then(|s| {
+            Some(LoadSampling {
+                source: source.to_string(),
+                cells_loaded,
+                sampling: s.sampling.clone().unwrap_or_else(|| "stride".to_string()),
+                stride_factor: s.stride_factor.filter(|f| *f > 1.0)?,
+                extensive_rescaled: s.extensive_rescaled,
+                star_stride_factor: s.star_stride_factor,
+            })
+        });
+        if let Ok(mut g) = self.load_sampling.write() {
+            *g = note;
+        }
+    }
+
+    /// The subsampling record of `loaded`, when it is the snapshot that record was made for.
+    pub fn load_sampling_of(&self, loaded: &LoadedSnapshot) -> Option<LoadSampling> {
+        let g = self.load_sampling.read().ok()?;
+        g.as_ref()
+            .filter(|n| n.source == loaded.source && n.cells_loaded == loaded.snapshot.len())
+            .cloned()
+    }
+
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         Self::new_inner(Some(ui_dir.into()), cache_dir.into())
     }
@@ -762,6 +815,7 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
+            load_sampling: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             superres_streams: Arc::new(Mutex::new(HashMap::new())),
             superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
