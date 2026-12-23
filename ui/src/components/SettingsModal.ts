@@ -1574,7 +1574,7 @@ export class SettingsModal {
                 <div class="settings-row" data-search-row data-search-keywords="gpu tier quality stars dust resolution local snapshot grid 128 256 mac apple low mid high">
                   <div class="settings-row-text">
                     <div class="settings-row-title">3D Quality Tier</div>
-                    <div class="settings-row-sub">Auto follows your device. Low loads local snapshots on a 128³ grid, the other tiers on 256³. Applies to the next load.</div>
+                    <div class="settings-row-sub">Auto follows your device; a new tier applies to the next load. Low also reloads a local snapshot on a 128³ grid, the other tiers on 256³.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="3D quality tier">
                     <button type="button" class="segmented-btn active" data-setting-seg="gpuTier" data-value="auto">Auto</button>
