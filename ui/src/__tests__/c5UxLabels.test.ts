@@ -46,7 +46,7 @@ describe('c5 UX labels', () => {
     for (const p of ['cgm', 'icm', 'igm', 'ism']) {
       const v = repo(`portals/${p}/js/viewer3d.js`);
       assert.doesNotMatch(v, /`stars: g, r, i asinh \(Q/, `${p}: long star caption`);
-      assert.match(v, /textContent = "Stars g r i"; st\.dataset\.tip = /, `${p}: short swatch + tip`);
+      assert.match(v, /textContent = "Stars g r i"; st\.dataset\.tooltip = /, `${p}: short swatch + tip`);
       assert.match(v, /\.v3d-leg \.st\{[^}]*pointer-events:auto/, `${p}: tip must be hoverable`);
     }
   });
