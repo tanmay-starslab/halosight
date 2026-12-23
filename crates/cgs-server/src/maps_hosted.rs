@@ -771,7 +771,12 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         Ok(Err((false, e))) => return Err(HostedErr::download_failed(object_id, StatusCode::FORBIDDEN.as_u16(), "unsafe_cache_path", format!("Refusing unsafe cache path for {object_id}: {e}"))),
         Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
     };
-    let resident = hosted_raycast::resident_estimate(header.num_cells, header.num_stars, bytes);
+    let resident = hosted_raycast::resident_estimate(
+        header.num_cells,
+        header.num_stars,
+        bytes,
+        hosted_raycast::hosted_gas_kernel(url).is_some_and(|g| g.is_usable()),
+    );
     if resident > hosted_raycast::hosted_limits(state.cache.max_bytes()).max_resident_bytes as u64 {
         return Err(HostedErr::too_large(object_id, bytes));
     }

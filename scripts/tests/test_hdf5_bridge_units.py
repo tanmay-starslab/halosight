@@ -2,6 +2,7 @@
 
 Run: python3 -m pytest scripts/tests/test_hdf5_bridge_units.py   (or plain python3 <this file>)
 """
+import json
 import os
 import sys
 import tempfile
@@ -1267,6 +1268,9 @@ def test_write_cgs1_v4_elements_cosmology_periodic_vsys_and_basis():
         assert flags & br.CGS1_FLAG_VSYS
         assert flags & br.CGS1_FLAG_FILE_BASIS
 
+        # The kernel record (u32 length + JSON) closes the file; the fixed-size trailers sit before it.
+        if flags & br.CGS1_FLAG_GAS_KERNEL:
+            raw = raw[: -4 - len(json.dumps(meta["gas_kernel"]))]
         # Verify v4 trailer (3x f64 cosmology + 3x f64 vsys + 9x f64 basis = 120 bytes)
         h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 120)
         assert abs(h0 - 67.74) < 1e-9

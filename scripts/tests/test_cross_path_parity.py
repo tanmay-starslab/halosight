@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -270,6 +271,9 @@ def test_gadget4_parameters_cosmology_and_cgs1_flag_cosmology_trailer(tmp_path: 
     assert flags & bridge.CGS1_FLAG_COSMOLOGY
     assert flags & bridge.CGS1_FLAG_VSYS
     assert flags & bridge.CGS1_FLAG_FILE_BASIS
+    # The kernel record (u32 length + JSON) closes the file; the fixed-size trailers sit before it.
+    assert flags & bridge.CGS1_FLAG_GAS_KERNEL
+    raw = raw[: -4 - len(json.dumps(meta["gas_kernel"]))]
     # Trailing layout: cosmology (<3d, 24B) + vsys (<3d, 24B) + file_to_local_basis (<9d, 72B) = 120B
     h0_c, om_c, ol_c = struct.unpack_from("<3d", raw, len(raw) - 120)
     assert (h0_c, om_c, ol_c) == pytest.approx((70.2, 0.272, 0.728))

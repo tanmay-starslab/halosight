@@ -281,6 +281,9 @@ impl EstimatorRecord {
     }
 }
 
+/// `(cell or particle, s, dl)` along a ray: position and length of each path element [kpc].
+pub(crate) type PathElements = Vec<(usize, f64, f64)>;
+
 /// Bounding-volume tree over the particles' support spheres. A nearest-seed tree cannot answer
 /// "which kernels does this ray cross" when the radius differs from particle to particle.
 pub struct KernelIndex {
@@ -320,7 +323,7 @@ impl KernelIndex {
         dir: [f64; 3],
         length_kpc: f64,
         period: Option<f64>,
-    ) -> (Vec<(usize, f64, f64)>, f64) {
+    ) -> (PathElements, f64) {
         let mut hits: Vec<(usize, f64, f64)> = Vec::new();
         let mut spans: Vec<(f64, f64)> = Vec::new();
         let (l, n) = period.map_or((0.0, 0), |l| (l, (self.h_max / l).ceil() as i64));
@@ -339,7 +342,7 @@ impl KernelIndex {
                 continue;
             };
             let (t0, t1) = (t0.max(0.0), t1.min(length_kpc));
-            if !(t1 > t0) {
+            if t1 <= t0 {
                 continue;
             }
             // Start at the data, so f32 ray coordinates stay as precise as the particles'.

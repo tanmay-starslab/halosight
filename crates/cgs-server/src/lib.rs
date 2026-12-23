@@ -507,10 +507,14 @@ impl Clone for PerfCounters {
     }
 }
 
+/// Bytes per particle of the tree over kernel support spheres (`MortonBvhIndex` arrays and nodes).
+pub(crate) const KERNEL_TREE_BYTES: usize = 36;
+
 pub(crate) fn estimate_loaded_snapshot_bytes(loaded: &LoadedSnapshot) -> usize {
     let gas_cells = loaded.snapshot.len();
     // 12 f32 SoA columns (48 B) + kiddo KD-tree node overhead (~64 B) per gas cell
-    let gas_bytes = gas_cells.saturating_mul(112);
+    let kernel_tree = loaded.snapshot.meta.gas_kernel.as_ref().is_some_and(|g| g.is_usable());
+    let gas_bytes = gas_cells.saturating_mul(112 + if kernel_tree { KERNEL_TREE_BYTES } else { 0 });
     let star_bytes = loaded
         .snapshot
         .stars

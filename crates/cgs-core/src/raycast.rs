@@ -6,7 +6,7 @@
 
 use crate::cosmology::FlatLcdmCosmology;
 use crate::ionization::NUM_IONS;
-use crate::kernel_ray::{EstimatorRecord, KernelIndex, RayEstimator};
+use crate::kernel_ray::{EstimatorRecord, KernelIndex, PathElements, RayEstimator};
 use crate::snapshot::GasSnapshot;
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use rayon::prelude::*;
@@ -976,7 +976,7 @@ pub struct RayCastResult {
 }
 
 /// Path elements that tile the ray, with their summed length.
-fn with_length(segments: Vec<(usize, f64, f64)>) -> (Vec<(usize, f64, f64)>, f64) {
+fn with_length(segments: PathElements) -> (PathElements, f64) {
     let mut covered = 0.0_f64;
     for s in &segments {
         covered += if s.2.is_finite() && s.2 > 0.0 { s.2 } else { 0.0 };
@@ -1058,7 +1058,7 @@ impl SpatialIndex {
         length_kpc: f64,
         wrap: bool,
         period: Option<([f64; 3], f64)>,
-    ) -> (Vec<(usize, f64, f64)>, f64) {
+    ) -> (PathElements, f64) {
         let kernel = self.kernel.as_ref().filter(|_| estimator.is_kernel());
         if wrap {
             return self.trace_periodic(snapshot, kernel, origin, dir, length_kpc, period);
@@ -1076,7 +1076,7 @@ impl SpatialIndex {
             return (Vec::new(), 0.0);
         };
         let (t0, t1) = (t0.max(0.0), t1.min(length_kpc));
-        if !(t1 > t0) {
+        if t1 <= t0 {
             return (Vec::new(), 0.0);
         }
         let start = std::array::from_fn(|a| origin[a] + dir[a] * t0);
@@ -1419,7 +1419,7 @@ impl SpatialIndex {
         dir: [f64; 3],
         length_kpc: f64,
         period: Option<([f64; 3], f64)>,
-    ) -> (Vec<(usize, f64, f64)>, f64) {
+    ) -> (PathElements, f64) {
         let Some((box_origin, l_box)) = period else {
             return match kernel {
                 Some(k) => k.trace(snapshot, origin, dir, length_kpc, None),
@@ -1495,7 +1495,7 @@ impl SpatialIndex {
         dir: [f64; 3],
         length_kpc: f64,
         period: Option<([f64; 3], f64)>,
-    ) -> (Vec<(usize, f64, f64)>, f64) {
+    ) -> (PathElements, f64) {
         if let Some(k) = kernel {
             return k.trace(snapshot, origin, dir, length_kpc, period.map(|p| p.1));
         }
@@ -2811,7 +2811,7 @@ pub fn cast_compound_periodic_ray_cancellable(
                 if is_cancelled() {
                     return None;
                 }
-                let batch_traced: Vec<(Vec<(usize, f64, f64)>, f64)> = batch
+                let batch_traced: Vec<(PathElements, f64)> = batch
                     .par_iter()
                     .map(|spec| {
                         if is_cancelled() {

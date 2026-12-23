@@ -73,18 +73,25 @@ def crossing(pos, h, o, d):
     return i, s[i], b[i] / h[i]
 
 
-def kernel_column(pos, h, mass_h_g, o, d):
-    i, _, q = crossing(pos, h, o, d)
-    return float(np.sum(mass_h_g[i] * np.interp(q, *TAB) / (h[i] * KPC) ** 2) / M_P)
+def kernel_column(pos, h, mass_h_g, o, d, length=np.inf):
+    """Column from `o` to `o + length d`; kernels cut by an end are integrated step by step."""
+    i, s, q = crossing(pos, h, o, d)
+    f = np.interp(q, *TAB)
+    half = h[i] * np.sqrt(1 - q**2)
+    for j in np.flatnonzero((s - half < 0) | (s + half > length)):
+        z = np.linspace(max(-s[j], -half[j]), min(length - s[j], half[j]), 4001) / h[i[j]]
+        w = cubic(np.sqrt(q[j] ** 2 + z**2))
+        f[j] = max(np.sum(0.5 * (w[1:] + w[:-1]) * np.diff(z)), 0.0) if z[-1] > z[0] else 0.0
+    return float(np.sum(mass_h_g[i] * f / (h[i] * KPC) ** 2) / M_P)
 
 
-def shepard_column(pos, h, vol, nh, o, d, n=6000):
+def shepard_column(pos, h, vol, nh, o, d, length, n=6000):
     """Column with the kernel weights divided by their sum at every point of the ray."""
     i, s, q = crossing(pos, h, o, d)
     if i.size == 0:
         return 0.0
     half = h[i] * np.sqrt(1 - q**2)
-    t = np.linspace((s - half).min(), (s + half).max(), n)
+    t = np.linspace(max((s - half).min(), 0.0), min((s + half).max(), length), n)
     num, den = np.zeros(n), np.zeros(n)
     for j, sj, qj in zip(i, s, q):
         w = vol[j] / h[j] ** 3 * cubic(np.sqrt(qj**2 + ((t - sj) / h[j]) ** 2))
@@ -135,17 +142,18 @@ def hosted(a):
         rows = []
         for y in np.linspace(-0.4, 0.4, 5) * half:
             for z in np.linspace(-0.4, 0.4, 5) * half:
-                o, d = np.array([-2.0 * half, y, z]), np.array([1.0, 0.0, 0.0])
+                # From face to face of the patch: outside it the nearest cell still owns the ray.
+                o, d, length = np.array([-half, y, z]), np.array([1.0, 0.0, 0.0]), 2.0 * half
                 body = {"object_id": f"ism-{folder.name}", "scale": "ISM", "include_samples": False,
-                        "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 4.0 * half},
+                        "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length},
                         "synthesis": SYNTHESIS}
                 new = post(f"{a.server}/api/hosted/raycast", body)
                 old = post(f"{a.server}/api/hosted/raycast", body | {"estimator": "nearest_cell"})
                 assert new["estimator"]["id"] == "kernel_integral" and old["estimator"]["id"] == "nearest_cell"
                 rows.append({
                     "y_kpc": y, "z_kpc": z, "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"],
-                    "N_H_numpy": kernel_column(pos, c["h"], mass_h, o, d),
-                    "N_H_shepard": shepard_column(pos, c["h"], vol, c["nh"], o, d),
+                    "N_H_numpy": kernel_column(pos, c["h"], mass_h, o, d, length),
+                    "N_H_shepard": shepard_column(pos, c["h"], vol, c["nh"], o, d, length),
                     "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS},
                     "particles": new["num_cells_intersected"], "cells": old["num_cells_intersected"],
                     "raycast_ms_kernel": new["raycast_ms"], "raycast_ms_nearest": old["raycast_ms"]})

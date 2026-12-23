@@ -1025,11 +1025,13 @@ pub(crate) fn hosted_limits(disk_quota_bytes: u64) -> HostedLimits {
 
 /// Resident estimate of a parsed bundle: the larger of the object-cache figure (112 B per gas
 /// cell) and file bytes plus a ~64 B/cell KD-tree, plus 28 B per star.
-pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64) -> u64 {
+pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64, kernel_tree: bool) -> u64 {
+    let tree = if kernel_tree { cells.saturating_mul(crate::KERNEL_TREE_BYTES as u64) } else { 0 };
     cells
         .saturating_mul(112)
         .max(file_bytes.saturating_add(cells.saturating_mul(64)))
         .saturating_add(stars.saturating_mul(28))
+        .saturating_add(tree)
 }
 
 /// Loads of bundles above this estimate run one at a time so two cannot add up to an OOM.
@@ -1171,7 +1173,7 @@ async fn load_or_fetch_hosted_bundle(
         })
         .await;
         let est = match probe {
-            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.is_usable())),
             Ok(Err((is_corrupt, e))) => {
                 let msg = format!("{url}: {e}");
                 if is_corrupt {
@@ -1734,10 +1736,10 @@ mod tests {
     #[test]
     fn resident_estimate_covers_the_largest_fire2_object() {
         // m10v: 101.8 M cells, 84 B/cell on disk: about 8.6 GB file, 15 GB resident with the KD-tree.
-        let est = resident_estimate(101_785_186, 0, 101_785_186 * 84);
+        let est = resident_estimate(101_785_186, 0, 101_785_186 * 84, false);
         assert!(est > 14_000_000_000 && est < 16_000_000_000, "{est}");
         // A TNG50 bundle (330 MB, 3.9 M cells) stays far below the old 512 MiB figure x2.
-        assert!(resident_estimate(3_937_260, 0, 330_730_112) < 700_000_000);
+        assert!(resident_estimate(3_937_260, 0, 330_730_112, false) < 700_000_000);
     }
 
     #[tokio::test]
