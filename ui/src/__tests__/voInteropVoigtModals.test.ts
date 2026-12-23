@@ -851,7 +851,7 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         const bInp = modal.el.querySelector<HTMLInputElement>('[data-comp-field="b"]')!;
         assert.equal(vInp.value, '0.0');
         assert.equal(nInp.value, '22.50');
-        assert.equal(bInp.value, '1.0');
+        assert.equal(bInp.value, '0.5');
 
         // Editing component input clamps bounds and rejects NaN/empty
         vInp.value = '9999999';
