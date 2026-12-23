@@ -306,9 +306,9 @@ export function resolveLosStateHeaderLayout(
   input: LosStateHeaderLayoutInput,
 ): LosStateHeaderLayout {
   const { losFromSalsa, plotX, rightEdge, legendW, measureTitleWidth } = input;
-  const srcLabel = losFromSalsa ? 'SALSA Voronoi LOS Trace' : 'Multiphase Sightline Profile';
+  const srcLabel = losFromSalsa ? 'Simulation LOS Trace' : 'Multiphase Sightline Profile';
   const fullTitle = `1D Gas State — ${srcLabel}`;
-  const midTitle = `1D Gas State — ${losFromSalsa ? 'SALSA Trace' : 'Multiphase Profile'}`;
+  const midTitle = `1D Gas State — ${losFromSalsa ? 'Simulation Trace' : 'Multiphase Profile'}`;
   const shortTitle = '1D Sightline Gas State';
 
   for (const cand of [fullTitle, midTitle, shortTitle]) {

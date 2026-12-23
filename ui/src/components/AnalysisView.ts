@@ -1893,7 +1893,7 @@ export class AnalysisView {
       this.clearPhaseVelocityHighlight();
     }
 
-    // Consume real SALSA Voronoi LOS profile if supplied in update payload
+    // Consume the traced LOS profile if supplied in update payload
     if (payload.losProfile !== undefined) {
       const normalized = normalizeLosProfileSamples(payload.losProfile);
       if (normalized.length > 0) {
@@ -3985,7 +3985,7 @@ export class AnalysisView {
       const bounds = getPhysicalRayBounds(st.activeObject);
       const bPhys = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
       const losSrcLabel = this.losFromSalsa
-        ? 'SALSA Voronoi LOS Trace'
+        ? 'Simulation LOS Trace'
         : 'Multiphase Sightline Profile';
       const activeTxt = isLos
         ? `   ${u.activeHosted?.sid ? `${u.activeHosted.sid} ` : ''}(b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`

@@ -300,7 +300,7 @@ export function formatLosToolbarMeta(opts: {
     localSurveyObjectId,
   } = opts;
 
-  const sourceText = isSalsa ? 'SALSA Voronoi LOS Trace' : 'Multiphase Sightline Profile';
+  const sourceText = isSalsa ? 'Simulation LOS Trace' : 'Multiphase Sightline Profile';
 
   let rayMetaText = '';
   let rayMetaTipTitle: string | null = null;

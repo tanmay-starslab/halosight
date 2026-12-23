@@ -188,7 +188,7 @@ describe('analysis3dThermoProfile', () => {
       measureTitleWidth: measure,
     });
     assert.equal(wide.showLegend, true);
-    assert.match(wide.chosenTitle, /SALSA Voronoi LOS Trace/);
+    assert.match(wide.chosenTitle, /Simulation LOS Trace/);
 
     const medium = resolveLosStateHeaderLayout({
       losFromSalsa: true,
@@ -198,7 +198,7 @@ describe('analysis3dThermoProfile', () => {
       measureTitleWidth: measure,
     });
     assert.equal(medium.showLegend, true);
-    assert.match(medium.chosenTitle, /SALSA Trace/);
+    assert.match(medium.chosenTitle, /Simulation Trace/);
 
     const narrow = resolveLosStateHeaderLayout({
       losFromSalsa: false,
