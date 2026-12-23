@@ -1555,7 +1555,7 @@ pub(crate) async fn hosted_raycast_handler(
         let mut spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> = spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -1563,6 +1563,7 @@ pub(crate) async fn hosted_raycast_handler(
             ray_spec.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = attribution_req.as_ref().map(|a| {
             a.run(&rc.samples, &synthesis)
         });

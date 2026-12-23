@@ -2138,7 +2138,7 @@ pub(crate) async fn ray_cast_handler(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -2146,6 +2146,7 @@ pub(crate) async fn ray_cast_handler(
             req.ray.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = req.attribution.as_ref().map(|a| {
             a.run(&rc.samples, &req.synthesis)
         });
@@ -2477,7 +2478,7 @@ pub(crate) async fn compound_ray_cast_handler(
         } else {
             None
         };
-        let diag = {
+        let mut diag = {
             let spec_refs: Vec<&IonSpectrum> =
                 spectra.iter().flatten().map(|s| &s.spectrum).collect();
             let kin_refs: Vec<&SpectrumKinematics> =
@@ -2492,6 +2493,7 @@ pub(crate) async fn compound_ray_cast_handler(
                 model,
             )
         };
+        diag.provenance.column_estimator = compound.ray.estimator.id.clone();
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         counters.set_last_raycast_ms(compound.elapsed_ms);
@@ -3311,7 +3313,7 @@ async fn execute_spectrum_request(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -3319,6 +3321,7 @@ async fn execute_spectrum_request(
             ray.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = attribution_req.map(|a| {
             a.run(&rc.samples, &synthesis)
         });
