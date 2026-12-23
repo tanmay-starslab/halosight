@@ -80,6 +80,18 @@ describe('3D page: drawer functions run from source', () => {
     });
   });
 
+  it('reports a drawer change to the app even while the 3D view holds back its frames', async () => {
+    let ran = 0;
+    const schedule = new Function('applyView3dRules', 'requestAnimationFrame', `let view3dRulesTimer = 0; ${fn('scheduleView3dRules')} return scheduleView3dRules;`)(
+      () => { ran += 1; },
+      () => 1,
+    );
+    schedule();
+    schedule();
+    await new Promise((done) => setTimeout(done, 20));
+    assert.equal(ran, 1);
+  });
+
   it('draws the marker labels in a font a canvas can read', () => {
     const src = fn('renderPartTypeOverlay2D');
     assert.match(src, /ctx\.font = /);
