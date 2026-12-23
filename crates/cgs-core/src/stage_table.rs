@@ -31,7 +31,11 @@
 //!   cell has to be scaled from its solar ratio with the cell metallicity.
 //! - CLOUDY has no fitted dielectronic recombination rate for some low stages of Cl to Zn (one
 //!   for Cl, 13 for Zn) and uses a mean over elements at the same charge
-//!   (`ion_recomb_Badnell.cpp`, source `mean`), so those fractions are less certain.
+//!   (`ion_recomb_Badnell.cpp`, source `mean`; for five stages of Fe that mean plus Arnaud &
+//!   Raymond 1992, source `mean+`), so those fractions are less certain.
+//! - Ni II in warm collisional gas is uncertain: at log nH = 1, log T = 4.5, z = 0, solar, log f
+//!   is -0.33 here and -2.48 in Trident's HM2012 table. The cause is not known; it is not the
+//!   mean rate above (switched off at 10^0.2 solar, log f changes by 0.03).
 //! - A fraction at or below 1e-12 is stored as zero, and one u8 step is 0.047 dex.
 //! - The limits of the 16-ion table apply unchanged: linear interpolation between five
 //!   redshift nodes, and gas colder than 1e3 K evaluated at the grid edge

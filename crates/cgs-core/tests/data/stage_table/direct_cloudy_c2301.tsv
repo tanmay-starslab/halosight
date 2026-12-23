@@ -1,4 +1,4 @@
-# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot --ids 11234 5698 13087 65283 28021 87612 50401 7543 49379 20440 16659 4128 6196 50371 59323 93081 95392 14647
+# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot --elements 30 --ids 11234 5698 13087 65283 28021 87612 50401 7543 49379 20440 16659 4128 6196 50371 59323 93081 95392 14647
 # cloudy.exe sha256 6604ee9b2789d935014c8618ee4407390060cb2ca8461d62e1326e1e0fd8a394; deck of the grid (set trim -20, shielding temet-fg09);
 # ion.txt read by fixed 7-character columns. Stage 1 is the neutral atom; H2 is CLOUDY's third
 # hydrogen column; -30.000 is a stage CLOUDY trimmed and did not print.

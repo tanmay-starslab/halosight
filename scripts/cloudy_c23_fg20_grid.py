@@ -857,7 +857,8 @@ def cmd_spot(a: argparse.Namespace) -> None:
     kept = ELEMENT_SETS[a.elements]
     tmp = Path(tempfile.mkdtemp(prefix="c23spot_", dir=os.environ.get("TMPDIR", "/tmp")))
     rows = [
-        "# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot --ids "
+        "# Direct single-model CLOUDY c23.01 runs: scripts/cloudy_c23_fg20_grid.py spot "
+        f"--elements {a.elements} --ids "
         + " ".join(str(m) for m in a.ids),
         f"# cloudy.exe sha256 {sha256(CLOUDY_EXE)}; deck of the grid ({TRIM}, shielding {DEFAULT_SHIELDING});",
         "# ion.txt read by fixed 7-character columns. Stage 1 is the neutral atom; H2 is CLOUDY's third",
