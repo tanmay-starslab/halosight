@@ -332,9 +332,9 @@ fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
                     let at = format!("ray {r}, b = {b}, log N = {log_n}, {n} px over +-{half} km/s");
                     let dv = 2.0 * half / (n - 1) as f64;
                     let column = sp.tau.iter().sum::<f64>() * dv * 1e5 / (SQRT_PI_E2_OVER_MEC * PI.sqrt() * atom.f_osc * lam);
-                    assert!(rel(column, 10f64.powf(log_n)) < 1e-3, "{at}: log N {}", column.log10());
+                    assert!(rel(column, 10f64.powf(log_n)) < 2e-4, "{at}: log N {}", column.log10());
                     let ew = sp.ew_angstrom * 299_792.458 / atom.lambda_a;
-                    assert!(rel(ew, want) < 2e-3, "{at}: EW {ew} against {want} km/s");
+                    assert!(rel(ew, want) < 1e-3, "{at}: EW {ew} against {want} km/s");
                     worst = (worst.0.max(rel(column, 10f64.powf(log_n))), worst.1.max(rel(ew, want)));
                 }
             }

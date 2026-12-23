@@ -258,7 +258,7 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
 - The 2D maps assume a hydrogen fraction of 0.76 for every cell volume. Where a snapshot records another value, `N_H` maps differ from rays by the factor `X_H / 0.76`.
 - At the edge of a cut-out, kernels of particles outside it are missing.
-- A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so a weak line can come out low: on 16 rays through FIRE-2 and STARFORGE gas by up to 10 percent at 0.1 milliangstrom and up to 0.16 percent above 5 milliangstrom (H I excluded).
+- A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so the equivalent width of a very weak line can be lower than its column implies.
 - A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.
 - A particle whose recorded neutral fraction is exactly 0 is treated as having none recorded, with either estimator.
 - Internal users of a ray that have no estimator option use `auto`: the beam integrals of the X-ray synthesis, the VOTable and SSA exports, the region spectra grid (all three name it) and the mock quasar of the blind line finder.
