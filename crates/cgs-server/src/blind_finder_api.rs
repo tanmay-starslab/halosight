@@ -13,6 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use cgs_core::kernel_ray::{EstimatorRecord, RayEstimator};
+use cgs_core::voigt::DEFAULT_B_TURB_KMS;
 use cgs_core::blind_finder::{
     auto_deblend_voigt, builtin_finder_presets, format_blind_finder_apj_latex,
     format_blind_finder_csv, run_blind_finder, synthesize_active_sightline_spectrum,
@@ -411,7 +413,10 @@ pub async fn blind_find_handler(
     };
 
     let res = tokio::task::spawn_blocking(move || {
+        let mut estimator = None;
         if let Some(loaded) = loaded_opt {
+            let gas = loaded.snapshot.meta.gas_kernel.as_ref();
+            estimator = EstimatorRecord::select(RayEstimator::Auto, gas, false).ok();
             let z_hint = if loaded.snapshot.meta.redshift > 0.05 {
                 loaded.snapshot.meta.redshift
             } else {
@@ -430,12 +435,18 @@ pub async fn blind_find_handler(
             req.object_name = Some(bench.title);
             req.resolving_power = Some(bench.resolving_power);
         }
-        run_blind_finder(&req)
+        let mut reply = json!(run_blind_finder(&req)?);
+        // A spectrum made here from a sightline says what made it; one the client sent does not.
+        if let Some(e) = estimator {
+            reply["estimator"] = json!(e);
+            reply["b_turb_kms"] = json!(DEFAULT_B_TURB_KMS);
+        }
+        Ok::<_, String>(reply)
     })
     .await;
 
     match res {
-        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Ok(reply)) => (StatusCode::OK, Json(reply)).into_response(),
         Ok(Err(msg)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
         Err(e) => {
             tracing::error!("Blind finder task failed: {e}");
@@ -679,6 +690,25 @@ mod tests {
         assert!(!j_find["systems"].as_array().unwrap().is_empty());
         let top_z = j_find["systems"][0]["z_abs"].as_f64().unwrap();
         assert!((top_z - 0.6540).abs() < 5e-4);
+        assert!(j_find["estimator"].is_null() && j_find["b_turb_kms"].is_null());
+
+        // A spectrum synthesized here from the loaded snapshot names what made it.
+        let resp_active = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/blind-find")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"preset":"active_sightline","auto_deblend_top":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_active.status(), StatusCode::OK);
+        let j_active: serde_json::Value =
+            serde_json::from_slice(&resp_active.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!((&j_active["estimator"]["id"], &j_active["b_turb_kms"]), (&json!("nearest_cell"), &json!(0.0)));
 
         // 3. POST /api/spectra/auto-deblend
         let resp_deb = app
