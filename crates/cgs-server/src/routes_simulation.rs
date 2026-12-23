@@ -29,7 +29,7 @@ use cgs_core::{
     },
     frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
     ionization::{IonId, ALL_IONS},
-    kernel_ray::{EstimatorRecord, RayEstimator},
+    kernel_ray::EstimatorRecord,
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     survey::{
         cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
@@ -2358,7 +2358,7 @@ pub struct CastSurveyRequest {
     pub model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2469,16 +2469,18 @@ pub(crate) async fn simulation_cast_survey_handler(
             .into_response();
     };
 
-    if let Err(e) = EstimatorRecord::select(req.estimator, loaded.snapshot.meta.gas_kernel.as_ref(), false) {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response();
-    }
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match crate::routes_spectra::resolve_estimator(req.estimator.as_deref(), gas_kernel, false) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let cfg = SurveyConfig {
         n_rays,
         b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
         b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
         seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
         ionization_model: model,
-        estimator: req.estimator,
+        estimator,
     };
 
     let counters = state.counters.clone();
@@ -2574,7 +2576,7 @@ pub struct SurveyAbsorberCatalogRequest {
     pub model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
     #[serde(default)]
     pub spice: Option<SpiceConfig>,
     #[serde(default)]
@@ -2706,9 +2708,11 @@ pub(crate) async fn survey_absorber_catalog_handler(
             .into_response();
     };
 
-    if let Err(e) = EstimatorRecord::select(req.estimator, loaded.snapshot.meta.gas_kernel.as_ref(), false) {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response();
-    }
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match crate::routes_spectra::resolve_estimator(req.estimator.as_deref(), gas_kernel, false) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let cfg = SurveyAbsorberCatalogConfig {
         survey: SurveyConfig {
             n_rays: num_rays,
@@ -2716,7 +2720,7 @@ pub(crate) async fn survey_absorber_catalog_handler(
             b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
             seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
             ionization_model: model,
-            estimator: req.estimator,
+            estimator,
         },
         spice,
         ions,

@@ -22,7 +22,7 @@ use cgs_core::{
         ionization_model_catalog, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
         IonId, IonizationModel, IonizationModelInfo, ALL_IONS,
     },
-    kernel_ray::{EstimatorRecord, RayEstimator},
+    kernel_ray::{EstimatorRecord, GasKernel, RayEstimator},
     kinematics::{
         compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
         compute_kinematics_with_continuum_err, compute_velocity_xcorr, compute_windowed_kinematics,
@@ -139,17 +139,26 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
     }
 }
 
-/// 422 with the reason when the data cannot support the requested sightline estimator.
-pub(crate) fn check_estimator(
-    requested: RayEstimator,
-    snapshot: &GasSnapshot,
-    ray: &RaySpec,
-) -> Result<(), Box<Response>> {
-    EstimatorRecord::select(requested, snapshot.meta.gas_kernel.as_ref(), ray.step_kpc.is_some())
-        .map(|_| ())
-        .map_err(|e| {
-            Box::new((StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response())
-        })
+/// Parse the optional `estimator` of a ray request and check that the data supports it: 400 for an
+/// unknown name, 422 with the reason for an estimator this data cannot use.
+pub(crate) fn resolve_estimator(
+    raw: Option<&str>,
+    gas_kernel: Option<&GasKernel>,
+    fixed_step: bool,
+) -> Result<RayEstimator, Box<Response>> {
+    let refuse = |status: StatusCode, e: String| {
+        Box::new((status, Json(serde_json::json!({ "error": e }))).into_response())
+    };
+    let estimator = parse_estimator(raw).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
+    EstimatorRecord::select(estimator, gas_kernel, fixed_step)
+        .map(|_| estimator)
+        .map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))
+}
+
+pub(crate) fn parse_estimator(raw: Option<&str>) -> Result<RayEstimator, String> {
+    raw.map_or(Ok(RayEstimator::Auto), |s| {
+        RayEstimator::from_name(&crate::api_helpers::truncate_error_value(s, 64))
+    })
 }
 
 /// Lines of a ray request, resolved against the line list before any work is done.
@@ -1716,7 +1725,7 @@ pub struct RayCastApiRequest {
     pub hi_model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
     /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
     #[serde(default)]
     pub lines: Option<Vec<String>>,
@@ -2062,9 +2071,11 @@ pub(crate) async fn ray_cast_handler(
         Err(resp) => return *resp,
     };
 
-    if let Err(resp) = check_estimator(req.estimator, &loaded.snapshot, &req.ray) {
-        return *resp;
-    }
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match resolve_estimator(req.estimator.as_deref(), gas_kernel, req.ray.step_kpc.is_some()) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let counters = state.counters.clone();
     let load_sampling = state.load_sampling_of(&loaded, false);
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2086,7 +2097,7 @@ pub(crate) async fn ray_cast_handler(
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded
             .index
-            .cast_ray_with_estimator(&loaded.snapshot, &req.ray, hi_model, req.estimator);
+            .cast_ray_with_estimator(&loaded.snapshot, &req.ray, hi_model, estimator);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -2232,7 +2243,7 @@ pub struct CompoundRayCastApiRequest {
     pub hi_model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
     #[serde(default)]
     pub object_id: Option<String>,
     #[serde(default)]
@@ -2366,9 +2377,10 @@ pub(crate) async fn compound_ray_cast_handler(
         Err(resp) => return *resp,
     };
 
-    if let Err(e) = EstimatorRecord::select(req.estimator, loaded.snapshot.meta.gas_kernel.as_ref(), false) {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response();
-    }
+    let estimator = match resolve_estimator(req.estimator.as_deref(), loaded.snapshot.meta.gas_kernel.as_ref(), false) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     const MAX_COMPOUND_SERIALIZED_SAMPLES: usize = 50_000;
     let periodic_box_kpc = cgs_core::raycast::periodic_box_size_kpc(&loaded.snapshot, &loaded.index);
     if !periodic_box_kpc.is_finite() || periodic_box_kpc <= 0.0 {
@@ -2420,7 +2432,7 @@ pub(crate) async fn compound_ray_cast_handler(
             req.total_length_kpc,
             z0,
             req.hubble_flow,
-            req.estimator,
+            estimator,
             Some(&cancelled),
         )?;
         if cancelled.load(Ordering::Acquire) {
@@ -2927,7 +2939,7 @@ pub struct SpectrumQueryRequest {
     pub hi_model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2966,7 +2978,7 @@ pub struct SpectrumPostRequest {
     pub hi_model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window. Forces local
     /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
@@ -3257,10 +3269,11 @@ async fn execute_spectrum_request(
             req.num_samples,
         )
     });
-    let estimator = req.estimator;
-    if let Err(resp) = check_estimator(estimator, &loaded.snapshot, &ray) {
-        return *resp;
-    }
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match resolve_estimator(req.estimator.as_deref(), gas_kernel, ray.step_kpc.is_some()) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let mut synthesis = req.synthesis.unwrap_or_default();
     synthesis.num_pixels = synthesis.num_pixels.min(MAX_NUM_PIXELS);
     // Deterministic noise seed per object so repeated calls are bit-reproducible

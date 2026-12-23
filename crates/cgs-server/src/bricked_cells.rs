@@ -421,6 +421,7 @@ pub async fn try_load(
     req: &HostedRayCastRequest,
     candidates: &[String],
     hi_model: HiModel,
+    estimator: cgs_core::kernel_ray::RayEstimator,
 ) -> Result<Option<BrickedLoad>, String> {
     let prefix = crate::hosted_raycast::allowed_hf_prefix(state);
     let mut bases: Vec<String> = Vec::new();
@@ -450,7 +451,6 @@ pub async fn try_load(
         let spec = build_hosted_ray_spec(req, &empty)?;
         let st = Arc::new(Mutex::new(BrickedStats::default()));
         let (p2, st2, base2) = (pack.clone(), st.clone(), base.clone());
-        let estimator = req.estimator;
         let handle = tokio::runtime::Handle::current();
         let res = tokio::task::spawn_blocking(move || {
             let mut fetch = |ids: &[usize]| handle.block_on(fetch_bricks(&base2, &p2, ids, &st2));
@@ -766,7 +766,7 @@ mod tests {
             synthesis: None,
             model: None,
             hi_model: None,
-            estimator: Default::default(),
+            estimator: None,
             lines: None,
             line_list: None,
             include_samples: false,
@@ -784,7 +784,7 @@ mod tests {
             format!("{prefix}repo/resolve/main/%2e%2e/gas.cgs1"),
         ];
         // All candidates are skipped before any network request is issued.
-        let res = try_load(&state, &req, &bad_candidates, HiModel::Snapshot).await;
+        let res = try_load(&state, &req, &bad_candidates, HiModel::Snapshot, Default::default()).await;
         assert!(res.unwrap().is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         srv.abort();

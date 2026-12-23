@@ -29,6 +29,8 @@ import numpy as np
 KPC, MSUN, M_P = 3.0856775814913673e21, 1.988409870698051e33, 1.67262192369e-24
 IONS = {"HI": 0, "CIV": None, "OVI": None}
 B_TURB = 5.0
+SYNTHESIS = {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 1201, "b_turb_kms": B_TURB, "resolving_power": 20000.0,
+             "snr": 30.0, "noise_seed": 1, "run_voigt_fit": False}
 
 
 def post(url: str, body: dict, timeout: float = 900.0) -> dict:
@@ -88,7 +90,8 @@ def shepard_column(pos, h, vol, nh, o, d, n=6000):
         w = vol[j] / h[j] ** 3 * cubic(np.sqrt(qj**2 + ((t - sj) / h[j]) ** 2))
         num += nh[j] * w
         den += w
-    return float(np.trapezoid(np.divide(num, den, out=np.zeros(n), where=den > 0), t) * KPC)
+    mean = np.divide(num, den, out=np.zeros(n), where=den > 0)
+    return float(np.sum(0.5 * (mean[1:] + mean[:-1]) * np.diff(t)) * KPC)
 
 
 # ---------------------------------------------------------------- hosted bundles
@@ -135,7 +138,7 @@ def hosted(a):
                 o, d = np.array([-2.0 * half, y, z]), np.array([1.0, 0.0, 0.0])
                 body = {"object_id": f"ism-{folder.name}", "scale": "ISM", "include_samples": False,
                         "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 4.0 * half},
-                        "synthesis": {"b_turb_kms": B_TURB, "resolving_power": 20000, "snr": 30, "num_pixels": 1201}}
+                        "synthesis": SYNTHESIS}
                 new = post(f"{a.server}/api/hosted/raycast", body)
                 old = post(f"{a.server}/api/hosted/raycast", body | {"estimator": "nearest_cell"})
                 assert new["estimator"]["id"] == "kernel_integral" and old["estimator"]["id"] == "nearest_cell"
@@ -201,6 +204,7 @@ def yt_rays(a):
     for path in a.snapshots:
         meta, arr = open_native(a, path)
         ds = yt.load(path)
+        _ = ds.index  # Tipsy sets its domain here
         center, rot = np.array(meta["center_kpc"]), np.array(meta["file_to_local_basis"])
         table = SPHKernelInterpolationTable("cubic")
         h = arr["hsml_kpc"].astype(float)
@@ -210,7 +214,7 @@ def yt_rays(a):
         rows = []
         lo, hi = (np.asarray(v.to("kpc")) for v in (ds.domain_left_edge, ds.domain_right_edge))
         for o, d, length in ray_set(arr):
-            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": {"b_turb_kms": B_TURB}}
+            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": SYNTHESIS}
             new = post(f"{a.server}/api/ray/cast", body)
             old = post(f"{a.server}/api/ray/cast", body | {"estimator": "nearest_cell"})
             # yt's formula with yt's own table on the bridge's particles: same particles, yt's kernel integral.
@@ -261,7 +265,7 @@ def map_pixel(a):
         for y, z in [(0, 0), (0.3, 0.1), (-0.2, 0.4), (0.5, -0.5), (-0.7, -0.1)]:
             y, z = float(y * r), float(z * r)
             reach = float(np.abs(arr["x_kpc"]).max() * 2.5)
-            ray = post(f"{a.server}/api/ray/cast", {"ray": {"origin_kpc": [-reach, y, z], "direction": [1, 0, 0], "length_kpc": 2 * reach}, "synthesis": {"b_turb_kms": B_TURB}})
+            ray = post(f"{a.server}/api/ray/cast", {"ray": {"origin_kpc": [-reach, y, z], "direction": [1, 0, 0], "length_kpc": 2 * reach}, "synthesis": SYNTHESIS})
             row = {"y_kpc": y, "z_kpc": z, "log_N_H_ray": float(np.log10(ray["total_nh_cm2"]))}
             # The map takes X_H = 0.76 for every cell volume, the ray the cell's own X_H: compare like with like.
             row["log_N_H_ray_x076"] = float(np.log10(sum(s["nh_cm3"] * s["dl_kpc"] * (0.76 / float(x_h[s["cell_index"]]) if x_h is not None else 1.0) for s in ray["samples"]) * KPC))
@@ -283,7 +287,7 @@ def mesh(a):
         post(f"{a.before}/api/simulation/open", {"path": path})
         same, n, rec = True, 0, None
         for o, d, length in ray_set(arr, 8):
-            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": {"b_turb_kms": B_TURB}}
+            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": SYNTHESIS}
             new, old = post(f"{a.server}/api/ray/cast", body), post(f"{a.before}/api/ray/cast", body)
             rec = new["estimator"]
             keys = ("total_nh_cm2", "column_densities_cm2", "samples", "los_profile", "multi_messenger", "spectra")

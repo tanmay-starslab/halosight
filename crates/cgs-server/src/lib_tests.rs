@@ -7430,6 +7430,13 @@ with h5py.File(path, "w") as f:
                 assert!(text.contains(why), "{uri}: {text}");
             }
         }
+        for (uri, body) in [("/api/ray/cast", serde_json::json!({ "ray": ray })), ("/api/simulation/cast-survey", serde_json::json!({}))] {
+            let mut body = body;
+            body["estimator"] = "sph".into();
+            let (status, text) = post(particles.clone(), uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(text.contains("auto, kernel or nearest_cell"), "{uri}: {text}");
+        }
         let csv = post(particles.clone(), "/api/survey/absorber-catalog?format=csv", serde_json::json!({"num_rays": 16})).await.1;
         let mut lines = csv.lines();
         assert!(lines.next().unwrap().ends_with(",estimator"));

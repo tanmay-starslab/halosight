@@ -20,7 +20,7 @@ use cgs_core::{
         flag_sightline_anomalies_with_model, partial_cutout_coverage_anomaly,
         spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
     },
-    kernel_ray::{EstimatorRecord, RayEstimator},
+    kernel_ray::EstimatorRecord,
     kinematics::SpectrumKinematics,
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
@@ -36,7 +36,7 @@ use crate::{
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
-        build_ray_from_angles, check_estimator, default_ray_length_kpc, resolve_hi_model,
+        build_ray_from_angles, default_ray_length_kpc, parse_estimator, resolve_estimator, resolve_hi_model,
         resolve_ionization_model, trim_unrequested_flux_arrays, validate_attribution_request,
         validate_ray_spec, validate_synthesis_config, AttributionRequest,
         IonSpectrumWithKinematics, MAX_NUM_PIXELS,
@@ -99,7 +99,7 @@ pub struct HostedRayCastRequest {
     pub hi_model: Option<String>,
     /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
     #[serde(default)]
-    pub estimator: RayEstimator,
+    pub estimator: Option<String>,
     /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
     #[serde(default)]
     pub lines: Option<Vec<String>>,
@@ -1366,6 +1366,10 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    let estimator = match parse_estimator(req.estimator.as_deref()) {
+        Ok(e) => e,
+        Err(msg) => return bad(msg),
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice.clone()) {
         Ok(s) => s,
         Err(resp) => return *resp,
@@ -1410,7 +1414,7 @@ pub(crate) async fn hosted_raycast_handler(
                 let bricked = if !prefer_local
                     && matches!(status, StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE)
                 {
-                    crate::bricked_cells::try_load(&state, &req, &candidates, hi_model).await
+                    crate::bricked_cells::try_load(&state, &req, &candidates, hi_model, estimator).await
                 } else {
                     Ok(None)
                 };
@@ -1462,7 +1466,8 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(r) => r,
         Err(msg) => return bad(msg),
     };
-    if let Err(resp) = check_estimator(req.estimator, &loaded.snapshot, &ray_spec) {
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    if let Err(resp) = resolve_estimator(req.estimator.as_deref(), gas_kernel, ray_spec.step_kpc.is_some()) {
         return *resp;
     }
     let requested_path_kpc = ray_spec.length_kpc;
@@ -1510,7 +1515,7 @@ pub(crate) async fn hosted_raycast_handler(
         let mut rc: RayCastResult =
             loaded
                 .index
-                .cast_ray_with_estimator(&loaded.snapshot, &ray_spec, hi_model, req.estimator);
+                .cast_ray_with_estimator(&loaded.snapshot, &ray_spec, hi_model, estimator);
         let covered_path_kpc = rc.multi_messenger.covered_path_kpc;
         if rc.samples.is_empty() || !covered_path_kpc.is_finite() || covered_path_kpc <= 0.0 {
             return Ok(None);
