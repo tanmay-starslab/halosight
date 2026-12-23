@@ -270,7 +270,7 @@ def test_validate_hires_maps_selftest_and_edge_cases(tmp_path):
     empty_b = vhm.Bundle(str(_write_minimal_cgs1(tmp_path / "empty.cgs1", 0)))
     assert empty_b.n == 0
     assert vhm.ref_prov(empty_b, "face", 10.0, 16) == (0, None)
-    assert vhm.capped_mass_frac(empty_b, "face", 10.0, 16) == 0.0
+    assert vhm.coarse_mass_frac(empty_b, "face", 10.0, 16) == 0.0
     assert vhm.ref_mass_bounds(empty_b, "face", 10.0, 16) == (0.0, 0.0)
     bf = vhm.brute_fast(empty_b, "face", 10.0, 8, ["nH", "T"])
     assert np.isnan(bf["nH"]).all() and np.isnan(bf["T"]).all()

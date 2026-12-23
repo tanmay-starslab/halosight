@@ -1,0 +1,86 @@
+[
+ {
+  "bytes": 34964,
+  "sha": "30f45c9651cbb2a6e772500733a37e19a32496a608e432fc2204b88ea603a016",
+  "repo": "public-sims-web-0",
+  "oid": "camels_simba_mw63",
+  "suite": "CAMELS"
+ },
+ {
+  "bytes": 1655828,
+  "sha": "69fe474bebe49e18d4cf9a934c7f570b6974e7f2452d43c8a6d1490e83e96cec",
+  "repo": "tng-illustris-z0-web-0",
+  "oid": "tng300_sub1379575",
+  "suite": "TNG300-1"
+ },
+ {
+  "bytes": 6675668,
+  "sha": "b0ac819557e64f379ff32d8fe863feb4eeb7dadf90c8bc64c19f69a5c15b95a4",
+  "repo": "tng-illustris-z0-web-0",
+  "oid": "illustris1_sub402801",
+  "suite": "Illustris-1"
+ },
+ {
+  "bytes": 6771680,
+  "sha": "5baac2cf48a7125e63ee159a30b38ce6465ac594f3fd95c4ed0511dfea497a21",
+  "repo": "simba-z0-web-0",
+  "oid": "simba25_g13",
+  "suite": "SIMBA"
+ },
+ {
+  "bytes": 7249808,
+  "sha": "0b87f60622e2e699c694b85d44a6a7b64c45e1d22d3b14a904b15847aec8daf1",
+  "repo": "tng-illustris-z0-web-0",
+  "oid": "tng100_sub442637",
+  "suite": "TNG100-1"
+ },
+ {
+  "bytes": 31107740,
+  "sha": "eaaf2a445832e942c614095428efc715b07fc6d80b1fde411cf13f5bad4763c8",
+  "repo": "public-sims-web-0",
+  "oid": "camels_gz28_0",
+  "suite": "CAMELS"
+ },
+ {
+  "bytes": 32588660,
+  "sha": "7067fe4d8b82bca6399162acaab1ddce98c232d22fb060a7aa64fc09d4ea58c8",
+  "repo": "auriga-z0-web-0",
+  "oid": "AuD2",
+  "suite": "Auriga"
+ },
+ {
+  "bytes": 122078060,
+  "sha": "b84a6980d4b1ed2bc053a9676d8c3a964ba48494508d3ad71934868ee0067db2",
+  "repo": "fire2-core-web-3",
+  "oid": "m11i",
+  "suite": "FIRE-2"
+ },
+ {
+  "repo": "tng50-sub488530-viz",
+  "oid": "488530",
+  "bytes": 170411576,
+  "sha": "8b92913367a81027ea82e951fba8b6505091c5e0e2a6886cb3c7678ea969fcd1",
+  "suite": "TNG50-1"
+ },
+ {
+  "bytes": 218470244,
+  "sha": "91bdf7211dba457407dc8617663ed4d4eb10d03063b901804ad38028a6be1adc",
+  "repo": "public-sims-web-0",
+  "oid": "agora_arepo_mw",
+  "suite": "AGORA"
+ },
+ {
+  "bytes": 330730112,
+  "sha": "0dd282ed03cfafeec85a0940e608060a108745b42742d03bf268d56d42642436",
+  "repo": "tng50-mwm31-web-3",
+  "oid": "342447",
+  "suite": "TNG50-1"
+ },
+ {
+  "bytes": 367517744,
+  "sha": "3eec00a90a2de564001fe21a94ea8df8bc0d3182f191990b6e300a502b842a58",
+  "repo": "fire2-core-web-0",
+  "oid": "m11d",
+  "suite": "FIRE-2"
+ }
+]

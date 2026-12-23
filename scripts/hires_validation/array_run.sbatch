@@ -6,11 +6,13 @@
 #SBATCH -J hv-run
 #SBATCH --array=0-39%10
 #SBATCH -o /scratch/tsingh65/cgm_work/hires_validation/logs/run_%A_%a.log
-# One task per sampled bundle: own server, own cold cache, full matrix + extra checks. HV_BIN picks server A or B, HV_TAG names the output set.
-set -u; source /scratch/tsingh65/cgm_work/hires_validation/scripts/common.sh
-TAG=${HV_TAG:-B}; BIN=$V/bin/cgs-server-${HV_BIN:-B}; OUT=$V/out/$TAG; mkdir -p $OUT
+# One task per sampled bundle: own server, own cold cache, full matrix + extra checks. HV_TAG names the output set.
+# Any checkout: HV_DIR=<work dir> HV_REPO=<checkout> HV_SERVER=<cgs-server binary> HV_SAMPLE=<checkout>/scripts/hires_validation/sample12.json \
+#   sbatch --array=0-11 -o <work dir>/logs/%A_%a.log scripts/hires_validation/array_run.sbatch
+set -u; source "${HV_REPO:-/scratch/tsingh65/cgm_work/hires_validation/repo}/scripts/hires_validation/common.sh"
+TAG=${HV_TAG:-B}; BIN=${HV_SERVER:-$V/bin/cgs-server-${HV_BIN:-B}}; OUT=$V/out/$TAG; mkdir -p $OUT
 read OID BYTES SHA < <($PY - <<P
-import json; s=json.load(open("$V/sample40.json"))[${SLURM_ARRAY_TASK_ID}]; print(s["oid"], s["bytes"], s["sha"])
+import json; s=json.load(open("${HV_SAMPLE:-$V/sample40.json}"))[${SLURM_ARRAY_TASK_ID}]; print(s["oid"], s["bytes"], s["sha"])
 P
 )
 echo "host $(hostname) cpus ${SLURM_CPUS_PER_TASK} object $OID bytes $BYTES start $(date)"

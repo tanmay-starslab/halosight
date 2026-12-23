@@ -491,6 +491,11 @@ pub fn covering_rows(spec: &Spec, recs: &[Value]) -> Vec<CoverRow> {
     rows
 }
 
+/// Six decimals is far below the counting error of a covering fraction and hides float noise.
+fn round6(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
 pub fn covering_table(rows: &[CoverRow]) -> Table {
     let mut t = Table::default();
     let s = |f: fn(&CoverRow) -> String| Col::Str(rows.iter().map(f).collect());
@@ -506,9 +511,9 @@ pub fn covering_table(rows: &[CoverRow]) -> Table {
     t.push("n_rays", n(|r| r.n_rays));
     t.push("n_objects", n(|r| r.n_objects));
     t.push("n_detect", n(|r| r.n_detect));
-    t.push("f_c", x(|r| r.fc));
-    t.push("f_c_lo68", x(|r| r.lo));
-    t.push("f_c_hi68", x(|r| r.hi));
+    t.push("f_c", x(|r| round6(r.fc)));
+    t.push("f_c_lo68", x(|r| round6(r.lo)));
+    t.push("f_c_hi68", x(|r| round6(r.hi)));
     t
 }
 
@@ -943,6 +948,28 @@ mod tests {
         assert!((near.lo - lo).abs() < 1e-12 && (near.hi - hi).abs() < 1e-12);
         let far = rows.iter().find(|x| x.b_lo == 60.0).unwrap();
         assert_eq!(far.n_detect, 2);
+    }
+
+    #[test]
+    fn covering_table_prints_rounded_fractions() {
+        let spec = spec4();
+        let mut rows = covering_rows(&spec, &recs(&spec, &[14.5, 12.0, 13.5, 13.9], true));
+        assert_eq!(rows.len(), 2);
+        for (row, (k, n)) in rows.iter_mut().zip([(3, 4), (2, 3)]) {
+            (row.lo, row.hi) = wilson_ci68(k, n);
+            row.fc = k as f64 / n as f64;
+        }
+        let d = std::env::temp_dir().join(format!("cgs-cover-{}.csv", std::process::id()));
+        covering_table(&rows).write_csv(&d).unwrap();
+        let csv = std::fs::read_to_string(&d).unwrap();
+        let _ = std::fs::remove_file(&d);
+        let tails: Vec<String> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.rsplitn(4, ',').take(3).collect::<Vec<_>>().join(","))
+            .collect();
+        // hi, lo, f_c; 3 of 4 used to print 0.8999999999999999,0.49999999999999994
+        assert_eq!(tails, ["0.9,0.5,0.75", "0.864357,0.385643,0.666667"], "{csv}");
     }
 
     #[test]

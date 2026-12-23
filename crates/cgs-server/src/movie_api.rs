@@ -206,10 +206,11 @@ fn remove_job_state(job_id: &str) -> bool {
     reg.jobs.remove(job_id).is_some()
 }
 
-fn evict_expired_jobs_sync(root: &Path, ttl: Duration) -> Vec<String> {
+/// `registry` is the job table whose directories live under `root`.
+fn evict_expired_jobs_sync(registry: &Mutex<JobRegistry>, root: &Path, ttl: Duration) -> Vec<String> {
     let now = Instant::now();
     let expired_keys: Vec<String> = {
-        let mut reg = job_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
         let expired: Vec<String> = reg
             .jobs
             .iter()
@@ -240,7 +241,7 @@ fn evict_expired_jobs_sync(root: &Path, ttl: Duration) -> Vec<String> {
     // Also clean stale directories left on disk (e.g. from an earlier process) that are not tracked as active.
     if let Ok(entries) = std::fs::read_dir(root) {
         let active: std::collections::HashSet<String> = {
-            let reg = job_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.jobs.keys().cloned().collect()
         };
         let sys_now = SystemTime::now();
@@ -287,7 +288,7 @@ fn maybe_schedule_ttl_sweep() {
     if should_sweep {
         let root = movie_root();
         tokio::task::spawn_blocking(move || {
-            let _ = evict_expired_jobs_sync(&root, MOVIE_JOB_TTL);
+            let _ = evict_expired_jobs_sync(job_registry(), &root, MOVIE_JOB_TTL);
         });
     }
 }
@@ -806,11 +807,25 @@ mod tests {
         ensure_private_dir(&dir).unwrap();
         std::fs::write(dir.join("frame_00000.png"), PNG_MAGIC).unwrap();
         assert_eq!(reserve_frame_bytes(&job, 0, 8, MAX_MOVIE_JOB_BYTES).unwrap(), None);
+        // A job another test is still uploading to.
+        let bystander = format!("movie-ttl-bystander-{}", std::process::id());
+        assert_eq!(reserve_frame_bytes(&bystander, 0, 8, MAX_MOVIE_JOB_BYTES).unwrap(), None);
 
-        let removed = evict_expired_jobs_sync(&test_root, Duration::ZERO);
-        assert!(removed.contains(&job));
+        // The process-wide registry also holds the jobs of tests running in parallel, so the
+        // zero-TTL sweep runs on a private one holding the state `reserve_frame_bytes` made.
+        let own = Mutex::new(JobRegistry::default());
+        let state = job_registry().lock().unwrap().jobs.remove(&job).unwrap();
+        own.lock().unwrap().jobs.insert(job.clone(), state);
+
+        // Not expired yet: the job and its directory stay.
+        assert!(evict_expired_jobs_sync(&own, &test_root, MOVIE_JOB_TTL).is_empty());
+        assert!(dir.exists() && own.lock().unwrap().jobs.contains_key(&job));
+
+        let removed = evict_expired_jobs_sync(&own, &test_root, Duration::ZERO);
+        assert_eq!(removed, std::slice::from_ref(&job));
         assert!(!dir.exists());
-        assert!(!remove_job_state(&job));
+        assert!(own.lock().unwrap().jobs.is_empty());
+        assert!(remove_job_state(&bystander), "zero-TTL sweep evicted a job of another test");
         let _ = std::fs::remove_dir_all(&test_root);
     }
 }

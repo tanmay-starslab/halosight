@@ -2599,7 +2599,9 @@ print(json.dumps({
 
         fn make_test_hdf5_bytes(tmp: &Path, name: &str) -> Vec<u8> {
             let h5_fixture = tmp.join(name);
-            let has_iso_h5py = std::process::Command::new("python3")
+            // The server's own interpreter: it is the one that will open the fixture.
+            let python = resolve_python_executable();
+            let has_iso_h5py = std::process::Command::new(&python)
                 .args(["-I", "-c", "import h5py"])
                 .status()
                 .is_ok_and(|s| s.success());
@@ -2607,7 +2609,7 @@ print(json.dumps({
                 let script = format!(
                     "import h5py\nwith h5py.File({h5_fixture:?}, 'w') as f:\n    f.create_group('Header').attrs['Redshift'] = 0.0\n"
                 );
-                if std::process::Command::new("python3")
+                if std::process::Command::new(&python)
                     .args(["-I", "-c", &script])
                     .status()
                     .is_ok_and(|s| s.success())
