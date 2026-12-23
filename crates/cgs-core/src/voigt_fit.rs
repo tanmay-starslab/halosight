@@ -1609,6 +1609,7 @@ fn eval_single_component_tau_into(
     }
 }
 
+/// Add one component's tau to `tau_acc`; returns the points of `vel_model` it touched.
 fn add_single_component_tau_into(
     tr: &ResolvedTransition,
     c: CompState,
@@ -1617,7 +1618,7 @@ fn add_single_component_tau_into(
     u_buf: &mut [f64],
     h_buf: &mut [f64],
     tau_acc: &mut [f64],
-) {
+) -> std::ops::Range<usize> {
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
     let inv_b = 1.0 / b_kms;
     let inv_b_cms = inv_b * 1e-5;
@@ -1630,9 +1631,10 @@ fn add_single_component_tau_into(
         *u = (v - c.v) * inv_b;
     }
     voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
-    for (t, &h) in tau_acc[win].iter_mut().zip(h_buf.iter()) {
+    for (t, &h) in tau_acc[win.clone()].iter_mut().zip(h_buf.iter()) {
         *t += tau_0 * h;
     }
+    win
 }
 
 fn eval_transition_model_into(
@@ -2331,13 +2333,15 @@ fn fit_voigt_lm_on_grid(
                             }
                         }
                         tau_minus[..n_m].copy_from_slice(&tau_plus[..n_m]);
+                        // The two models differ only where a changed component absorbs.
+                        let (mut lo, mut hi) = (n_m, 0usize);
                         for ci in 0..c_state.len() {
                             let changed = c_p[ci].v != c_state[ci].v
                                 || c_p[ci].b != c_state[ci].b
                                 || c_m[ci].v != c_state[ci].v
                                 || c_m[ci].b != c_state[ci].b;
                             if changed {
-                                add_single_component_tau_into(
+                                let plus = add_single_component_tau_into(
                                     tr,
                                     c_p[ci],
                                     lambda_cm,
@@ -2346,7 +2350,7 @@ fn fit_voigt_lm_on_grid(
                                     h,
                                     &mut tau_plus[..n_m],
                                 );
-                                add_single_component_tau_into(
+                                let minus = add_single_component_tau_into(
                                     tr,
                                     c_m[ci],
                                     lambda_cm,
@@ -2355,10 +2359,13 @@ fn fit_voigt_lm_on_grid(
                                     h,
                                     &mut tau_minus[..n_m],
                                 );
+                                lo = lo.min(plus.start).min(minus.start);
+                                hi = hi.max(plus.end).max(minus.end);
                             }
                         }
 
-                        for i in 0..n_m {
+                        flux_diff[..n_m].fill(0.0);
+                        for i in lo..hi {
                             flux_diff[i] =
                                 (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
                         }
