@@ -3559,6 +3559,100 @@ def _load_black_holes_multifile(
     }
 
 
+def _group_catalogue_files(shard: str) -> list[str]:
+    """`fof_subhalo_tab_NNN*.hdf5` of the snapshot `shard` belongs to (TNG layout: in `groups_NNN` or
+    loose, beside the snapshot file or beside its `snapdir_NNN`), in file order; [] when there is none."""
+    here = os.path.dirname(os.path.abspath(shard))
+    num = re.search(r"(\d+)(?:\.\d+)?\.(?:hdf5|h5)$", os.path.basename(shard))
+    if num is None:
+        return []
+    nnn = f"{int(num.group(1)):03d}"
+    pat = re.compile(rf"fof_subhalo_tab_{nnn}(?:\.(\d+))?\.hdf5")
+    # above the snapshot's folder only when that folder is a snapdir, never an unrelated parent such as /tmp
+    for base in (here, os.path.dirname(here)) if os.path.basename(here).startswith("snapdir") else (here,):
+        for folder in (os.path.join(base, f"groups_{nnn}"), base):
+            try:
+                real = os.path.realpath(folder)
+                with os.scandir(folder) as it:
+                    hits = [(int(m.group(1) or 0), e.path) for e in it
+                            if (m := pat.fullmatch(e.name)) and _is_confined_regular_file(real, e)]
+            except OSError:
+                continue
+            if hits:
+                return [path for _, path in sorted(hits)]
+    return []
+
+
+def _halo_cell_ranges(files, rows, n_gas_total, center, coord_scale, periodic_box, z, warn) -> Optional[dict]:
+    """Which loaded cells are in the FoF halo, and bound to the subhalo, at the view centre.
+
+    TNG-style snapshots are group ordered: the gas of FoF halo g is one run of file rows, and inside it the
+    gas of each of its subhalos is one run. `rows` are the file rows of the loaded cells, in order, so
+    each set is one index range of the loaded cells. None (with a warning) when the catalogue cannot be trusted.
+    """
+    import numpy as np
+
+    want = {"Group": ("GroupLenType",), "Subhalo": ("SubhaloLenType", "SubhaloGrNr", "SubhaloPos", "SubhaloHalfmassRad")}
+    got: dict[str, list] = {k: [] for ks in want.values() for k in ks}
+    off = "; FoF and subhalo cell sets are off"
+    try:
+        for path in files:
+            with _open_h5(path) as f:
+                hd = f["Header"].attrs
+                n_grp, n_sub = int(hd["Ngroups_Total"]), int(hd["Nsubgroups_Total"])
+                if abs(float(hd["Redshift"]) - z) > 1e-4 * max(1.0, abs(z)):
+                    warn(f"Group catalogue is at redshift {float(hd['Redshift']):.4f}, the snapshot at {z:.4f}{off}")
+                    return None
+                for grp, keys in want.items():
+                    for k in keys:
+                        if grp in f and k in f[grp]:
+                            got[k].append(np.asarray(f[grp][k][()]))
+        glen = np.concatenate(got["GroupLenType"])[:, 0].astype(np.int64)
+        slen = np.concatenate(got["SubhaloLenType"])[:, 0].astype(np.int64)
+        grnr = np.concatenate(got["SubhaloGrNr"]).astype(np.int64)
+        spos = np.concatenate(got["SubhaloPos"]).astype(np.float64) * coord_scale
+        half = np.concatenate(got["SubhaloHalfmassRad"]).astype(np.float64) * coord_scale
+    except (OSError, KeyError, ValueError, IndexError, TypeError) as exc:
+        warn(f"Group catalogue could not be read ({type(exc).__name__}){off}")
+        return None
+    if len(glen) != n_grp or any(len(v) != n_sub for v in (slen, grnr, spos, half)):
+        warn(f"Group catalogue is incomplete ({len(glen)} of {n_grp} haloes, {len(slen)} of {n_sub} subhalos){off}")
+        return None
+    in_group = np.bincount(grnr, weights=slen, minlength=n_grp) if n_sub and grnr.min() >= 0 else np.zeros(0)
+    if (
+        len(in_group) != n_grp
+        or np.any(np.diff(grnr) < 0)
+        or np.any(in_group > glen)
+        or int(glen.sum()) > n_gas_total
+        or np.any(np.diff(rows) <= 0)
+    ):
+        warn(f"Group catalogue does not describe this snapshot's cell order{off}")
+        return None
+    # The subhalo the centre sits deepest in: at its own centre the ratio is 0, so a satellite asked for by
+    # position wins over its host, and a small clump near a roughly estimated centre does not.
+    dist = np.linalg.norm(_periodic_diff(spos, np.asarray(center, dtype=np.float64), periodic_box), axis=1)
+    depth = np.where(half > 0.0, dist / np.maximum(half, 1e-30), np.inf)
+    s = int(np.argmin(depth))
+    if not depth[s] < 1.0:
+        warn(f"No subhalo of the group catalogue lies at the view centre{off}")
+        return None
+    g = int(grnr[s])
+    g0 = int(glen[:g].sum())
+    s0 = g0 + int(slen[int(np.searchsorted(grnr, g)):s].sum())
+
+    def loaded(row0: int, count: int) -> dict:
+        a, b = (int(v) for v in np.searchsorted(rows, (row0, row0 + count)))
+        return {"range": [a, b], "complete": b - a == count}
+
+    return {
+        "group_id": g,
+        "subhalo_id": s,
+        "n_cells": int(len(rows)),
+        "fof": loaded(g0, int(glen[g])),
+        "subhalo": loaded(s0, int(slen[s])),
+    }
+
+
 def load_parttype0_multifile(
     path: str,
     max_cells: Optional[int] = None,
@@ -3827,6 +3921,22 @@ def load_parttype0_multifile(
                 a=a,
                 h=h,
             )
+
+    # Group catalogue beside a full snapshot: remember each kept cell's file row (cutouts have other rows).
+    catalogue = [] if is_cutout else _group_catalogue_files(primary)
+    shard_row0: list[int] = []
+    row_parts: list = []
+    n_gas_file = 0
+    if catalogue:
+        for idx in range(shards_total):
+            shard_row0.append(n_gas_file)
+            if shard_counts[idx] == 0:
+                with _open_h5(shards[idx]) as sf:
+                    n_gas_file += int(sf["PartType0"]["Coordinates"].shape[0]) if "PartType0" in sf else 0
+            else:
+                n_gas_file += shard_counts[idx]
+        if n_gas_file != hdr_n_gas:
+            catalogue = []
 
     has_spatial_filter = bbox is not None or radius_sq is not None
     step = (
@@ -4239,6 +4349,9 @@ def load_parttype0_multifile(
                     elem_sel = np.column_stack([elem_sel, np.broadcast_to(xh_sel, (ns,))])
                     elem_abund_parts.append(elem_sel)
 
+                if catalogue:
+                    sel = np.arange(0, c_raw.shape[0], dynamic_stride) if mask is None else lo + np.flatnonzero(sub_mask)
+                    row_parts.append(shard_row0[idx] + s0 + sel * local_stride)
                 coords_parts.append(c_sel)
                 vels_parts.append(v_sel)
                 nh_parts.append(nh_sel)
@@ -4267,6 +4380,8 @@ def load_parttype0_multifile(
                     hsml_parts = [hsml_c]
                     mass_parts = [mass_c]
                     xhi_parts = [xhi_c]
+                    if row_parts:
+                        row_parts = [np.concatenate(row_parts)[::2]]
                     if b_parts:
                         b_parts = [np.concatenate(b_parts, axis=0)[::2]]
                     if ne_parts:
@@ -4300,6 +4415,8 @@ def load_parttype0_multifile(
     dust_msun = np.concatenate(dust_parts, axis=0) if dust_parts else None
     elem_abund = np.concatenate(elem_abund_parts, axis=0) if elem_abund_parts else None
 
+    rows = np.concatenate(row_parts) if row_parts else None
+
     if max_cells is not None and coords.shape[0] > max_cells:
         sub = max(1, (coords.shape[0] + max_cells - 1) // max_cells)
         coords = coords[::sub]
@@ -4310,6 +4427,8 @@ def load_parttype0_multifile(
         hsml_kpc = hsml_kpc[::sub]
         masses_msun = masses_msun[::sub]
         x_hi = x_hi[::sub]
+        if rows is not None:
+            rows = rows[::sub]
         if bfield_ug is not None:
             bfield_ug = bfield_ug[::sub]
         if ne_cm3 is not None:
@@ -4329,6 +4448,8 @@ def load_parttype0_multifile(
             hsml_kpc = hsml_kpc[:max_cells]
             masses_msun = masses_msun[:max_cells]
             x_hi = x_hi[:max_cells]
+            if rows is not None:
+                rows = rows[:max_cells]
             if bfield_ug is not None:
                 bfield_ug = bfield_ug[:max_cells]
             if ne_cm3 is not None:
@@ -4451,6 +4572,13 @@ def load_parttype0_multifile(
             rvir_kpc=max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
             warn=_warn_once,
         )
+
+    # A whole box has no one halo at its centre.
+    halo_cells = (
+        _halo_cell_ranges(catalogue, rows, n_gas_file, center, coord_scale, periodic_box, z, _warn_once)
+        if rows is not None and not full_box
+        else None
+    )
 
     # Subtract systemic velocity using inner galaxy gas
     view_extent_kpc = _resolve_view_extent_kpc(box_size_kpc, crop_radius_kpc)
@@ -4639,6 +4767,7 @@ def load_parttype0_multifile(
         "omega_lambda": None if omega_lambda is None else float(omega_lambda),
         "unit_warnings": list(units_info["warnings"]),
         "unit_notes": list(units_info["notes"]),
+        "halo_cells": halo_cells,
         "star_hsml_deferred": bool(stars is not None and stars.get("hsml_deferred")),
     }
     return meta, arrays, stars, stats

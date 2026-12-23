@@ -318,7 +318,7 @@ mod tests {
         let ny = if r.f() < 0.3 { Some(n + 8) } else { None };
         let half = r.range(2.0, 70.0);
         let depth = if r.f() < 0.5 { None } else { Some(r.range(1.0, 80.0)) };
-        let method = [MapMethod::Column, MapMethod::Weighted, MapMethod::Slice { thickness_kpc: r.range(0.5, 20.0) }, MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Histo][(r.f() * 6.0) as usize % 6];
+        let method = [MapMethod::Column, MapMethod::Weighted, MapMethod::Slice { thickness_kpc: r.range(0.5, 20.0) }, MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Histo, MapMethod::HistoMaxIp, MapMethod::HistoMinIp, MapMethod::TemetMaxIp, MapMethod::TemetMinIp][(r.f() * 10.0) as usize % 10];
         let field = if method == MapMethod::Weighted || matches!(method, MapMethod::Slice { .. }) {
             [MapField::from_name("temperature").unwrap(), MapField::from_name("vel_los").unwrap(), MapField::from_name("vrad").unwrap()][(r.f() * 3.0) as usize % 3]
         } else if matches!(method, MapMethod::MaxIp | MapMethod::MinIp) {

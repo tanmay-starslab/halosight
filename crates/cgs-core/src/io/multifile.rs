@@ -83,6 +83,9 @@ pub struct StreamingLoadStats {
     /// Sampling mode (`"full"`, `"stride"`, or `"blocks"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<String>,
+    /// Cells of the halo at the view centre, when a group catalogue lies beside the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halo_cells: Option<HaloCells>,
     /// True when the loader multiplied mass, SFR and dust of every kept cell by `stride_factor`,
     /// so totals are those of the full set. Never true for `"blocks"` (patchy coverage).
     #[serde(default)]
@@ -93,6 +96,26 @@ pub struct StreamingLoadStats {
     /// How the stars were thinned: `"stride"` (mass and light rescaled) or `"blocks"` (not).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub star_sampling: Option<String>,
+}
+
+/// Which loaded cells belong to the FoF halo, and are bound to the subhalo, at the view centre. TNG-style
+/// snapshots are group ordered and loading keeps the order, so each set is one index range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaloCells {
+    pub group_id: u64,
+    pub subhalo_id: u64,
+    /// Number of loaded cells the ranges refer to.
+    pub n_cells: usize,
+    pub fof: CellRange,
+    pub subhalo: CellRange,
+}
+
+/// Loaded cells `[start, end)` of one set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellRange {
+    pub range: [usize; 2],
+    /// Every cell the catalogue lists is loaded (not cut by the crop, not subsampled).
+    pub complete: bool,
 }
 
 /// Loud note for a stride-subsampled load; the open response and the UI show it.
@@ -2139,6 +2162,7 @@ impl SubvolumeChunkAccumulator {
             reader: None,
             stride_factor,
             sampling,
+            halo_cells: None,
             extensive_rescaled,
             star_stride_factor,
             star_sampling: star_stride_factor.map(|_| "stride".to_string()),
@@ -2427,6 +2451,9 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        stats.halo_cells = v
+            .get("halo_cells")
+            .and_then(|h| serde_json::from_value(h.clone()).ok());
         stats.extensive_rescaled =
             v.get("extensive_rescaled").and_then(|b| b.as_bool()).unwrap_or(false);
         stats.star_stride_factor = v
@@ -2460,6 +2487,30 @@ pub fn bridge_snapshot_cache(cache_root: &Path) -> Option<DerivedDiskCache> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_SNAP_CACHE_MAX_MB);
     (max_mb > 0).then(|| DerivedDiskCache::in_dir(cache_root.join("snapcache")).with_max_mb(max_mb))
+}
+
+/// Names and mtimes of the group catalogues beside a snapshot file or its `snapdir_*`, where the bridge
+/// looks for them: one that is added, replaced or removed must miss.
+/// shortcut: a catalogue file rewritten in place inside `groups_NNN` is not seen; delete the cache then.
+fn catalogue_stamps(shard: &Path) -> Vec<(String, u128)> {
+    let Some(here) = fs::canonicalize(shard).ok().and_then(|s| s.parent().map(Path::to_path_buf)) else { return Vec::new() };
+    let in_snapdir = here.file_name().is_some_and(|n| n.to_string_lossy().starts_with("snapdir"));
+    let mut found: Vec<(String, u128)> = here
+        .ancestors()
+        .take(if in_snapdir { 2 } else { 1 })
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("groups_") || name.starts_with("fof_subhalo_tab_")) {
+                return None;
+            }
+            let mtime = fs::metadata(e.path()).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((name, mtime.as_nanos()))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Cache key for one bridge run: every shard's canonical path, size and mtime (ns), the bytes of
@@ -2509,6 +2560,11 @@ fn bridge_cache_key(
         h.update(fs::canonicalize(shard).ok()?.to_string_lossy().as_bytes());
         h.update(&meta.len().to_le_bytes());
         h.update(&mtime.as_nanos().to_le_bytes());
+    }
+    for (name, mtime) in catalogue_stamps(&shard_set.shards[0]) {
+        h.update(&[0, 4]);
+        h.update(name.as_bytes());
+        h.update(&mtime.to_le_bytes());
     }
     Some(DerivedCacheKey::from_parts(SNAP_CACHE_LAYOUT, 0, 0, h.finalize_hex()))
 }
@@ -2969,6 +3025,7 @@ fn load_hdf5_subvolume_impl(
                 reader: None,
                 stride_factor: None,
                 sampling: Some("full".to_string()),
+                halo_cells: None,
                 extensive_rescaled: false,
                 star_stride_factor: None,
                 star_sampling: None,
@@ -3018,6 +3075,7 @@ fn load_hdf5_subvolume_impl(
             reader: None,
             stride_factor: None,
             sampling: Some("full".to_string()),
+            halo_cells: None,
             extensive_rescaled: false,
             star_stride_factor: None,
             star_sampling: None,
@@ -3089,6 +3147,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        halo_cells: None,
                         extensive_rescaled: false,
                         star_stride_factor: None,
                         star_sampling: None,
@@ -3128,6 +3187,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        halo_cells: None,
                         extensive_rescaled: false,
                         star_stride_factor: None,
                         star_sampling: None,
@@ -3323,6 +3383,9 @@ mod tests {
              \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
              \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
              \"reader\": \"yt 4.4.0 (flash_hdf5)\", \
+             \"halo_cells\": {{\"group_id\": 2, \"subhalo_id\": 504, \"n_cells\": 10, \
+             \"fof\": {{\"range\": [0, 9], \"complete\": true}}, \
+             \"subhalo\": {{\"range\": [1, 7], \"complete\": false}}}}, \
              \"unit_warnings\": [\"{w}\", \"Gas Density not found\"], \"unit_notes\": []}}"
         );
         let want = vec![w.to_string(), "Gas Density not found".to_string()];
@@ -3331,10 +3394,19 @@ mod tests {
         assert_eq!(core.unit_warnings, want);
         assert_eq!(core.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         assert_eq!(core.cells_loaded, 10);
+        let halo = HaloCells {
+            group_id: 2,
+            subhalo_id: 504,
+            n_cells: 10,
+            fof: CellRange { range: [0, 9], complete: true },
+            subhalo: CellRange { range: [1, 7], complete: false },
+        };
+        assert_eq!(core.halo_cells.as_ref(), Some(&halo), "crops by radius go through this parser");
         // The server parses the same line with serde (routes_simulation.rs).
         let serde: StreamingLoadStats =
             serde_json::from_str(line.strip_prefix("CGS_STREAM_STATS:").unwrap()).unwrap();
         assert_eq!(serde.unit_warnings, want);
+        assert_eq!(serde.halo_cells, Some(halo));
         assert_eq!(serde.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         // And the fields reach the JSON load response; empty/None values stay out of it.
         let j = serde_json::to_value(&serde).unwrap();
@@ -3520,8 +3592,29 @@ mod tests {
         fs::write(&script, "v2").unwrap();
         open_ok(&[]);
         assert_eq!(runs.get(), 5, "bridge script change must miss");
+
+        // The halo cell ranges in the cached stats come from the catalogue beside the snapshot.
+        let groups = dir.join("groups_099");
+        fs::create_dir(&groups).unwrap();
         open_ok(&[]);
-        assert_eq!(runs.get(), 5);
+        assert_eq!(runs.get(), 6, "a group catalogue put beside the snapshot must miss");
+        open_ok(&[]);
+        assert_eq!(runs.get(), 6, "an unchanged catalogue is served from the cache");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(groups.join("fof_subhalo_tab_099.0.hdf5"), "x").unwrap();
+        open_ok(&[]);
+        assert_eq!(runs.get(), 7, "a file added to the catalogue must miss");
+        // beside a `snapdir_NNN` it is one level up; above any other folder nothing is looked at
+        let nested = |folder: &str| {
+            let shard = dir.join(folder).join("snap_099.0.hdf5");
+            fs::create_dir(shard.parent().unwrap()).unwrap();
+            write_dummy(&shard, 8);
+            catalogue_stamps(&shard).into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(nested("snapdir_099"), ["groups_099"]);
+        assert!(nested("other").is_empty());
+        open_ok(&[]);
+        assert_eq!(runs.get(), 7);
 
         // Truncate every stored entry: the trailer check rejects it and the bridge runs again.
         let entries: Vec<PathBuf> = fs::read_dir(cache.dir())
@@ -3535,14 +3628,14 @@ mod tests {
             fs::File::options().write(true).open(e).unwrap().set_len(len - 1).unwrap();
         }
         open_ok(&[]);
-        assert_eq!(runs.get(), 6, "truncated entry must not be served");
+        assert_eq!(runs.get(), 8, "truncated entry must not be served");
         open_ok(&[]);
-        assert_eq!(runs.get(), 6, "entry is rewritten after the miss");
+        assert_eq!(runs.get(), 8, "entry is rewritten after the miss");
 
         // Output that does not parse is an error and is never stored.
         assert!(open(&["--radius", "5"], b"not cgs1").is_err());
         open_ok(&["--radius", "5"]);
-        assert_eq!(runs.get(), 8);
+        assert_eq!(runs.get(), 10);
 
         // No cache, or a non-HDF5 shard set, always runs the bridge.
         let shard_set = resolve_snapshot_shards(&src).unwrap();
