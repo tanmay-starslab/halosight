@@ -233,7 +233,7 @@ pub mod cosmo_igm_upstream {
 
     /// A probe that runs out of time reports Python as missing. It takes 0.3 s idle and took up to
     /// 6.2 s with 8 busy processes per core.
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+    pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
     const WORKER_TIMEOUT: Duration = Duration::from_secs(180); // cold import from a network filesystem takes over 60 s
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1897,6 +1897,9 @@ pub mod toolkit_guard {
                 Duration::from_secs(MAX_WORKER_TIMEOUT_SECS)
             );
             assert_eq!(parse_worker_timeout(Some("0"), 180), Duration::from_secs(180));
+            // The measured starts behind these two are in their doc comments.
+            assert_eq!(COLD_START_TIMEOUT_SECS, 180);
+            assert_eq!(super::super::cosmo_igm_upstream::PROBE_TIMEOUT, Duration::from_secs(20));
             assert_eq!(parse_worker_timeout(Some("bad"), 180), Duration::from_secs(180));
             assert_eq!(parse_worker_timeout(Some("45"), 180), Duration::from_secs(45));
 

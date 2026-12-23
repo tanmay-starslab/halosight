@@ -86,6 +86,9 @@ const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes read from `scripts/upstream_dynamics_worker.py` (64 KiB).
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
+/// Timeout for dynamics / stream / HMF execution.
+const RUN_TIMEOUT_SECS: u64 = 60;
+
 const VALID_ENGINES: &[&str] = &[
     "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto",
 ];
@@ -529,7 +532,11 @@ async fn run_worker_command(
         python,
         subcommand,
         stdin_json,
-        crate::toolkit_guard::worker_timeout(COLD_START_TIMEOUT_SECS),
+        crate::toolkit_guard::worker_timeout(if subcommand == "run" {
+            RUN_TIMEOUT_SECS
+        } else {
+            COLD_START_TIMEOUT_SECS
+        }),
         dynamics_run_semaphore(),
         SEMAPHORE_ACQUIRE_TIMEOUT,
     )

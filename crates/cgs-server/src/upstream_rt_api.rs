@@ -60,6 +60,8 @@ const MAX_MODEL_NAME_LEN: usize = 48;
 const MAX_WORKER_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum stderr bytes captured from `scripts/upstream_rt_worker.py` (64 KiB).
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
+/// Bounded timeout for `POST /api/upstream-rt/run`.
+const RUN_TIMEOUT_SECS: u64 = 30;
 /// Wait for a free worker slot before 429. Unit tests share the slots and only need a hang guard.
 const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3600 } else { 3 });
 /// Cache TTL for `GET /api/upstream-rt/status`.
@@ -364,6 +366,10 @@ pub struct RunRtResponse {
 
 fn worker_limit() -> Duration {
     crate::toolkit_guard::worker_timeout(crate::toolkit_guard::COLD_START_TIMEOUT_SECS)
+}
+
+fn run_limit() -> Duration {
+    crate::toolkit_guard::worker_timeout(RUN_TIMEOUT_SECS)
 }
 
 fn worker_semaphore() -> &'static Semaphore {
@@ -1140,7 +1146,7 @@ pub async fn upstream_rt_run_handler(
         &req.engine.trim().to_ascii_lowercase(),
         resolve_python_executable,
     );
-    match invoke_rt_worker((&python, group), "run", Some(&payload), worker_limit()).await {
+    match invoke_rt_worker((&python, group), "run", Some(&payload), run_limit()).await {
         Ok(bytes) => match serde_json::from_slice::<RunRtResponse>(&bytes) {
             Ok(mut resp) => {
                 resp.env_group = group.map(str::to_string);

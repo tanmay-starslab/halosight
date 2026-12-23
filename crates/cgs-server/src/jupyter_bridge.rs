@@ -2520,6 +2520,7 @@ mod tests {
         assert!(exec.timed_out);
         assert_eq!(exec.stdout, "CELL_RAN\n");
         assert!(exec.stderr.contains("Cell execution exceeded 2s limit"), "{}", exec.stderr);
+        assert_eq!(CELL_STARTUP_TIMEOUT_SECS, 180);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

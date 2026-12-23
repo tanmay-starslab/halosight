@@ -220,7 +220,7 @@ async fn slow_python_worker_starts_are_waited_for() {
     };
     let _dynamics = EnvGuard::set("CGS_UPSTREAM_DYNAMICS_WORKER", slow("upstream_dynamics_worker.py"));
     let _rt = EnvGuard::set("CGS_UPSTREAM_RT_WORKER_SCRIPT", slow("upstream_rt_worker.py"));
-    let _sed = EnvGuard::set("CGS_UPSTREAM_SED_WORKER", slow("upstream_sed_worker.py"));
+    let _spec = EnvGuard::set("CGS_UPSTREAM_SPEC_WORKER", slow("upstream_spec_worker.py"));
     let status = |uri: &'static str| {
         let app = app.clone();
         async move {
@@ -233,7 +233,7 @@ async fn slow_python_worker_starts_are_waited_for() {
     tokio::join!(
         status("/api/upstream-dynamics/status"),
         status("/api/upstream-rt/status"),
-        status("/api/upstream-sed/status"),
+        status("/api/upstream-spec/status"),
     );
 }
 

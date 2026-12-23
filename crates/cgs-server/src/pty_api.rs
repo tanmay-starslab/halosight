@@ -255,6 +255,7 @@ pub async fn pty_ws_handler(
     );
     if let Some(home) = home {
         cmd.env("HOME", home);
+        cmd.env_remove("ENV"); // an interactive `sh` runs this file
     }
     let (shell, reader) = match spawn_pty(cmd, query.cols.unwrap_or(80), query.rows.unwrap_or(24)) {
         Ok(v) => v,
