@@ -654,6 +654,7 @@ mod tests {
     #[tokio::test]
     async fn probe_reads_the_version_without_importing_the_package() {
         let dir = crate::test_temp::unique_test_dir("pyneb-probe-no-import");
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pyneb.py"), "raise SystemExit('imported')\n").unwrap();
         let info = dir.join("pyneb-9.9.9.dist-info");
         std::fs::create_dir_all(&info).unwrap();
