@@ -226,6 +226,11 @@ fn note(slug: &str, body: &Value) -> Option<&'static str> {
     }
 }
 
+/// Labs whose window and exports show the built-in model after a plain Run: the package ran, and its own
+/// values travel beside the model's in the answer.
+const SHOWS_BUILTIN: &[&str] =
+    &["bagpipes", "galax", "galpy-gala", "halox", "pynbody-tangos", "rockstar", "trident-yt", "voigtfit"];
+
 /// Build the record. `body` is the handler's JSON object, `run_ms` the measured wall time.
 pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
     let Extra { noted, env_missing, choice } = extra;
@@ -276,7 +281,7 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
             "kind": "upstream", "toolkit": slug, "package": pkg, "version": ver,
             "call": if call.is_empty() { format!("upstream_{pkg}") } else { call },
             "run_ms": run_ms_safe, "reason": null, "install_group": Value::Null,
-            "note": note(slug, body),
+            "note": note(slug, body), "shows_builtin": SHOWS_BUILTIN.contains(&slug),
         });
     }
     let group = crate::envs::group_for_toolkit(slug);
@@ -591,10 +596,12 @@ mod tests {
         assert_eq!(e["note"], "Built-in: nested sampling, chains and plots");
         assert!(build("radex", &json!({"engine_used":"upstream_pythonradex"}), 5, ex(None))["note"].is_null());
         // These windows draw the built-in model: the package's own values travel in the answer only.
-        for slug in ["galax", "galpy-gala", "halox", "pynbody-tangos", "rockstar", "trident-yt", "voigtfit", "bagpipes"] {
+        for slug in SHOWS_BUILTIN {
             let r = build(slug, &json!({"engine_used":"upstream_x (1)"}), 5, ex(None));
             assert!(r["note"].as_str().is_some_and(|n| n.starts_with("Built-in: ")), "{slug}: {r}");
+            assert_eq!(r["shows_builtin"], true);
         }
+        assert_eq!(build("colossus", &json!({"engine_used":"upstream_colossus (1)"}), 5, ex(None))["shows_builtin"], false);
         let rb = |own: bool| build("rbcodes", &json!({"engine_used":"python_rbcodes_bridge","log_n_from_rbcodes":own}), 5, ex(None))["note"].as_str().unwrap().contains("column density");
         assert!(rb(false) && !rb(true));
         let p = build("pyneb", &json!({"engine_used":"external_pyneb","upstream_version":"1.1.32"}), 5, ex(None));

@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { engineModeOf } from '../lib/engineProvenanceLine';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { LabView } from './LabView';
@@ -2020,9 +2021,7 @@ export class VoigtfitToolkitModal {
         return;
       }
       this.lastResult = payload as VoigtfitToolkitResult;
-      this.activeEngineMode = this.lastResult.upstream_comparison
-        ? 'upstream'
-        : 'analytical_preview';
+      this.activeEngineMode = engineModeOf(payload);
       this.renderBridgeBadge();
       if (Array.isArray(this.lastResult.supported_lines) && this.lastResult.supported_lines.length > 0) {
         this.supportedLines = this.lastResult.supported_lines;

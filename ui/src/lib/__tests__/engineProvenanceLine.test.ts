@@ -7,6 +7,7 @@ import {
   installProvenanceLineHook,
   isEngineProvenanceRecord,
   mountProvenanceLine,
+  ranLabel,
   recordFromLabJob,
   type EngineProvenanceRecord,
 } from '../engineProvenanceLine';
@@ -81,6 +82,9 @@ describe('engine provenance line', () => {
     assert.equal(engineModeOf({ engine_provenance: up('colossus') }), 'upstream');
     assert.equal(engineModeOf({ engine_provenance: pre('colossus', null), engine_used: 'upstream_x' }), 'analytical_preview');
     assert.equal(engineModeOf({}), 'analytical_preview');
+    const builtin = { ...up('galpy-gala'), note: 'Built-in: orbit', shows_builtin: true };
+    assert.equal(engineModeOf({ engine_provenance: builtin }), 'analytical_preview', 'built-in numbers are not labelled upstream');
+    assert.equal(ranLabel(builtin), null);
     await withDom(async ({ window, document }) => {
       const w = window as unknown as Window & typeof globalThis;
       let next = { ...up('galfit'), package: 'statmorph', version: '0.7.3', note: 'Built-in: colours' } as EngineProvenanceRecord;

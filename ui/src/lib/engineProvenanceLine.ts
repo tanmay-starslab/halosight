@@ -18,6 +18,8 @@ export interface EngineProvenanceRecord {
   readonly install_group: string | null;
   /** What the named package did not compute, when it did not compute everything. */
   readonly note?: string | null;
+  /** The package ran, but the window and its exports show the built-in model. */
+  readonly shows_builtin?: boolean;
 }
 
 export const PROVENANCE_LINE_CLASS = 'hs-prov-line';
@@ -227,10 +229,10 @@ function keepLine(host: HTMLElement, rec: EngineProvenanceRecord): void {
   watched.set(host, obs);
 }
 
-/** Engine of a `/run` answer, for a lab's header badge and exports: the server's record, nothing else. */
+/** Engine of the numbers a `/run` answer puts on screen, for a lab's header badge and exports. */
 export function engineModeOf(answer: unknown): 'upstream' | 'analytical_preview' {
   const rec = isRecord(answer) ? answer.engine_provenance : null;
-  return isRecord(rec) && rec.kind === 'upstream' ? 'upstream' : 'analytical_preview';
+  return isRecord(rec) && rec.kind === 'upstream' && rec.shows_builtin !== true ? 'upstream' : 'analytical_preview';
 }
 
 const RUN_EVENT = 'hs:engine-run';
@@ -245,9 +247,9 @@ export function onEngineRun(toolkit: string, fn: (rec: EngineProvenanceRecord) =
   return () => document.removeEventListener(RUN_EVENT, listener);
 }
 
-/** "Upstream (sep 1.4.1)" for the package that ran, null for a preview. */
+/** "Upstream (sep 1.4.1)" when the package made the numbers on screen, null otherwise. */
 export function ranLabel(rec: EngineProvenanceRecord): string | null {
-  return rec.kind === 'upstream' ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
+  return rec.kind === 'upstream' && rec.shows_builtin !== true ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
 }
 
 /** Show the line in `host` (replacing an earlier one). Preview with a missing env gets an install button. */
