@@ -344,7 +344,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: invalid warm /api/toolkit-engines response (HTTP {warm_code})", file=sys.stderr)
                 return 1
             snap = warm_snap
-            # A hand-written note stays while the measurement it describes is unchanged.
+            # A hand-written note stays while the measurement it describes is unchanged, after the server's
+            # own list of what the package did not compute.
             try:
                 before = json.loads(MEAS.read_text(encoding="utf-8")).get("toolkits", {})
             except (OSError, ValueError):
@@ -352,7 +353,9 @@ def main(argv: list[str] | None = None) -> int:
             for slug, row in tk.items():
                 old = before.get(slug) or {}
                 if old.get("note") and all(old.get(k) == row.get(k) for k in ("default", "requested")):
-                    row["note"] = old["note"]
+                    scope = row.get("note") or ""
+                    added = "Built-in:" in scope and "Built-in:" not in old["note"]
+                    row["note"] = f"{scope}. {old['note']}" if added else old["note"]
             meas_out = {
                 "date": args.date,
                 "host": args.host,
