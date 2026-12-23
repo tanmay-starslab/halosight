@@ -1383,6 +1383,11 @@ pub mod toolkit_guard {
 
     const MAX_WORKER_TIMEOUT_SECS: u64 = 3600;
 
+    /// Limit for a Python worker whose own work is short, so nearly all of it is interpreter start
+    /// and imports. A cold import from a network filesystem takes over 60 s; with 8 busy processes
+    /// per core a bare status probe took 6 s (0.3 s idle) and the `yt` imports 54 s (2.2 s idle).
+    pub const COLD_START_TIMEOUT_SECS: u64 = 180;
+
     fn parse_worker_timeout(raw: Option<&str>, default_secs: u64) -> Duration {
         let cap = MAX_WORKER_TIMEOUT_SECS.max(default_secs);
         let secs = raw

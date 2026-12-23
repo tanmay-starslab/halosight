@@ -28,6 +28,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
+use crate::toolkit_guard::COLD_START_TIMEOUT_SECS;
 use crate::{resolve_python_executable, security, upstream_runner, AppState};
 
 /// Maximum concurrent CPU-bound SED MCMC runs allowed across requests.
@@ -59,10 +60,6 @@ fn sed_run_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_SED_RUNS))
 }
 
-/// Maximum wall-clock timeout for `GET /api/upstream-sed/status` and `load-photometry`.
-const PROBE_TIMEOUT_SECS: u64 = 15;
-/// Maximum wall-clock timeout for `POST /api/upstream-sed/run` (analytical preview fallback).
-const RUN_TIMEOUT_SECS: u64 = 60;
 /// Real upstream SED fits (msaexp, bagpipes, prospector, dsps, galapy) in managed envs
 /// can take 1-10 minutes. The worker is killed on timeout or client abort (`kill_on_drop`).
 const UPSTREAM_SED_RUN_TIMEOUT_SECS: u64 = 600;
@@ -359,6 +356,7 @@ async fn invoke_worker(
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
+    let limit = crate::toolkit_guard::worker_timeout(timeout_secs);
     let _permit = if mode == "run" {
         Some(
             sed_run_semaphore()
@@ -452,7 +450,7 @@ async fn invoke_worker(
     };
 
     let (w_res, o_res, out_truncated, status_res, err_buf) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
+        match tokio::time::timeout(limit, io_fut).await {
             Ok(tuple) => {
                 pg_guard.disarm();
                 tuple
@@ -464,7 +462,7 @@ async fn invoke_worker(
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("Upstream SED worker timed out after {timeout_secs}s"),
+                    format!("Upstream SED worker timed out after {}s", limit.as_secs()),
                 ));
             }
         };
@@ -524,7 +522,7 @@ pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Respo
     }
 
     let default_python = resolve_python_executable();
-    let parsed = invoke_worker((&default_python, None), "status", None, PROBE_TIMEOUT_SECS)
+    let parsed = invoke_worker((&default_python, None), "status", None, COLD_START_TIMEOUT_SECS)
         .await
         .and_then(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
@@ -564,7 +562,7 @@ async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
         return;
     }
     for (g, py) in groups {
-        let probe = invoke_worker((&py, Some(g)), "status", None, PROBE_TIMEOUT_SECS)
+        let probe = invoke_worker((&py, Some(g)), "status", None, COLD_START_TIMEOUT_SECS)
             .await
             .map_err(|(_, e)| e)
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
@@ -684,7 +682,7 @@ pub async fn upstream_sed_load_photometry_handler(
         (&default_python, None),
         "load-photometry",
         Some(&payload),
-        PROBE_TIMEOUT_SECS,
+        COLD_START_TIMEOUT_SECS,
     )
     .await
     {
@@ -911,7 +909,7 @@ pub async fn upstream_sed_run_handler(
     let timeout = if is_real_upstream_engine && !req.force_analytical_preview {
         UPSTREAM_SED_RUN_TIMEOUT_SECS
     } else {
-        RUN_TIMEOUT_SECS
+        COLD_START_TIMEOUT_SECS
     };
     let (python, group) = match engine_group(&req.engine) {
         Some(_) => state

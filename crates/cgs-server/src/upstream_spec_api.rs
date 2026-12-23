@@ -30,9 +30,6 @@ use tokio::sync::Semaphore;
 
 use crate::AppState;
 
-/// Limit for one worker call and for its wait in the queue. A cold import from a network
-/// filesystem takes over 60 s, and so did the `yt` imports on a busy shared node.
-const WORKER_TIMEOUT_SECS: u64 = 180;
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_SPECTRUM_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const MAX_SPECTRUM_PIXELS: usize = 32_768;
@@ -261,7 +258,7 @@ async fn invoke_worker(
         )
     })?;
 
-    let limit = crate::toolkit_guard::worker_timeout(WORKER_TIMEOUT_SECS);
+    let limit = crate::toolkit_guard::worker_timeout(crate::toolkit_guard::COLD_START_TIMEOUT_SECS);
     let _permit = tokio::time::timeout(limit, worker_semaphore().acquire())
         .await
         .map_err(|_| {

@@ -203,3 +203,36 @@ async fn http_rt_bridges_execute_mock_binaries_with_honest_provenance() {
             .starts_with("Real Upstream (cloudy"));
     }
 }
+
+/// A worker that needs 16 s to start, as Python does on a busy host, is an answer and not a 504.
+#[tokio::test]
+async fn slow_python_worker_starts_are_waited_for() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("slow-worker");
+    let app = build_router(AppState::new(work.path().join("ui"), work.path().join("cache")));
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let slow = |name: &str| {
+        let real = scripts.join(name);
+        let path = work.path().join(name);
+        let body = format!("import runpy, time\ntime.sleep(16)\nrunpy.run_path({real:?}, run_name='__main__')\n");
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let _dynamics = EnvGuard::set("CGS_UPSTREAM_DYNAMICS_WORKER", slow("upstream_dynamics_worker.py"));
+    let _rt = EnvGuard::set("CGS_UPSTREAM_RT_WORKER_SCRIPT", slow("upstream_rt_worker.py"));
+    let _sed = EnvGuard::set("CGS_UPSTREAM_SED_WORKER", slow("upstream_sed_worker.py"));
+    let status = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let resp = app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+            assert!(started.elapsed().as_secs() >= 16, "GET {uri} did not run the slow worker");
+        }
+    };
+    tokio::join!(
+        status("/api/upstream-dynamics/status"),
+        status("/api/upstream-rt/status"),
+        status("/api/upstream-sed/status"),
+    );
+}

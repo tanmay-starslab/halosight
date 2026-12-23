@@ -27,6 +27,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::toolkit_guard::COLD_START_TIMEOUT_SECS;
 use crate::{resolve_python_executable, security, AppState};
 
 /// Maximum concurrent CPU-bound dynamics runs allowed across requests.
@@ -84,8 +85,6 @@ const MAX_IC_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes read from `scripts/upstream_dynamics_worker.py` (64 KiB).
 const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
-/// Limit for any worker command: a cold import from a network filesystem takes over 60 s.
-const WORKER_TIMEOUT_SECS: u64 = 180;
 
 const VALID_ENGINES: &[&str] = &[
     "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto",
@@ -530,7 +529,7 @@ async fn run_worker_command(
         python,
         subcommand,
         stdin_json,
-        crate::toolkit_guard::worker_timeout(WORKER_TIMEOUT_SECS),
+        crate::toolkit_guard::worker_timeout(COLD_START_TIMEOUT_SECS),
         dynamics_run_semaphore(),
         SEMAPHORE_ACQUIRE_TIMEOUT,
     )
@@ -1389,7 +1388,7 @@ mod tests {
             ("python3", None),
             "status",
             None,
-            Duration::from_secs(WORKER_TIMEOUT_SECS),
+            Duration::from_secs(COLD_START_TIMEOUT_SECS),
             &local_sem,
             fast_timeout,
         )
@@ -1400,7 +1399,7 @@ mod tests {
             ("python3", None),
             "load-ic",
             None,
-            Duration::from_secs(WORKER_TIMEOUT_SECS),
+            Duration::from_secs(COLD_START_TIMEOUT_SECS),
             &local_sem,
             fast_timeout,
         )
