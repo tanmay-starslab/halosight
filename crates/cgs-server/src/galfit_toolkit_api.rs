@@ -64,6 +64,7 @@ fn build_galfit_worker_payload(
     req: &GalfitToolkitRequest,
     raw: &serde_json::Value,
     image_path: Option<&PathBuf>,
+    shown: &cgs_core::galfit_toolkit::GalfitToolkitResponse,
 ) -> serde_json::Value {
     let (file_path_val, filename_val) = match image_path {
         Some(p) => (
@@ -82,12 +83,11 @@ fn build_galfit_worker_payload(
         "gain": raw.get("gain").and_then(|v| v.as_f64()),
     });
     if image_path.is_none() {
-        if let (Some(img), Some(w), Some(h)) = (&req.image, req.width, req.height) {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("inline_image".to_string(), serde_json::json!(img));
-                obj.insert("width".to_string(), serde_json::json!(w));
-                obj.insert("height".to_string(), serde_json::json!(h));
-            }
+        // statmorph measures the image on screen; its worker's own preset image is another realisation.
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("inline_image".to_string(), serde_json::json!(shown.data_image));
+            obj.insert("width".to_string(), serde_json::json!(shown.width));
+            obj.insert("height".to_string(), serde_json::json!(shown.height));
         }
     }
     serde_json::json!({
@@ -375,7 +375,7 @@ pub async fn galfit_toolkit_run_handler(
 
         // 2. Dispatch to the `uv`-managed `statmorph` Python companion (`compiled_galfit_binary_used: false`).
         let worker_payload =
-            build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref());
+            build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref(), &payload);
         let (status, worker_out) = run_managed_python_worker_value(
             &state,
             "galfit",
@@ -553,7 +553,7 @@ pub async fn galfit_upstream_handler(
     }
 
     let worker_payload =
-        build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref());
+        build_galfit_worker_payload(&req_for_worker, &raw, confined_image.as_ref(), &payload);
     let (status, worker_out) = run_managed_python_worker_value(
         &state,
         "galfit",
@@ -594,6 +594,18 @@ mod tests {
     };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[test]
+    fn statmorph_gets_the_image_on_screen() {
+        let req: super::GalfitToolkitRequest = serde_json::from_value(serde_json::json!({"preset": "exp_disk_n1"})).unwrap();
+        let shown = cgs_core::run_galfit_toolkit(&req).unwrap();
+        let p = super::build_galfit_worker_payload(&req, &serde_json::json!({}), None, &shown);
+        assert_eq!(p["params"]["inline_image"], serde_json::json!(shown.data_image));
+        assert_eq!((p["params"]["width"].as_u64(), p["params"]["height"].as_u64()), (Some(shown.width as u64), Some(shown.height as u64)));
+        let file = std::path::PathBuf::from("/data/cutout.fits");
+        let p = super::build_galfit_worker_payload(&req, &serde_json::json!({}), Some(&file), &shown);
+        assert!(p["params"].get("inline_image").is_none(), "an uploaded file is measured itself");
+    }
 
     #[tokio::test]
     async fn galfit_rejects_non_object_and_path_traversal_and_sets_preview_provenance() {
