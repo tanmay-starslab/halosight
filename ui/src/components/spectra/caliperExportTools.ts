@@ -1,4 +1,5 @@
 import '../../styles/spectra-caliper-overlay.css';
+import { lineProvenanceText } from '../../lib/lineCatalog';
 import { getPhysicalRayBounds, type VelocityXcorrResult } from '../../api/coreClient';
 import { escapeLatex } from '../../lib/exportUtils';
 import {
@@ -159,7 +160,7 @@ export function buildSpectraLatexTable(
     };
   });
 
-  return formatLatexTable(
+  const table = formatLatexTable(
     {
       haloLabel: st.activeObject.name,
       suite: st.activeObject.suite,
@@ -167,6 +168,8 @@ export function buildSpectraLatexTable(
     },
     rows,
   );
+  const sources = list.flatMap((s) => (s.line ? [`% ${s.label}: ${lineProvenanceText(s.line)}`] : []));
+  return [table, ...sources].join('\n');
 }
 
 export async function buildAndCopySpectraLatexTable(
@@ -269,7 +272,7 @@ export function exportSpectraCsvDownload(
 ): void {
   if (visible.length === 0) return;
   const rows: string[] = [
-    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms',
+    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,generated_line_source',
   ];
   for (const s of visible) {
     if (!s.velocity || s.velocity.length === 0) continue;
@@ -280,13 +283,14 @@ export function exportSpectraCsvDownload(
     const bEff = Number.isFinite(m.bEff) ? m.bEff.toFixed(2) : '0.00';
     const vCen = Number.isFinite(m.vCen) ? m.vCen.toFixed(2) : '0.00';
     const wave = Number.isFinite(s.wavelengthA) ? s.wavelengthA.toFixed(3) : '0.000';
+    const source = s.line ? `"${lineProvenanceText(s.line).replace(/"/g, '""')}"` : '';
     for (let i = 0; i < s.velocity.length; i++) {
       const v = Number.isFinite(s.velocity[i]) ? s.velocity[i].toFixed(2) : '0.00';
       const fInt = Number.isFinite(s.intrinsic[i]) ? s.intrinsic[i].toFixed(5) : '1.00000';
       const fNoisy = Number.isFinite(s.noisy[i]) ? s.noisy[i].toFixed(5) : '1.00000';
       const fVoigt = Number.isFinite(s.voigtFit[i]) ? s.voigtFit[i].toFixed(5) : '1.00000';
       rows.push(
-        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen}`,
+        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen},${source}`,
       );
     }
   }
