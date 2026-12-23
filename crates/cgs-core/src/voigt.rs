@@ -848,13 +848,17 @@ fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize 
 /// they stop where their damping wing falls to tau = 4e-7, the depth at which a weak line is cut,
 /// which keeps the work bounded.
 fn line_half_width(b_kms: f64, a_damp: f64, tau_0: f64, n_fine: usize) -> Option<f64> {
-    if !(tau_0 * a_damp > 1e-4 || tau_0 > 5.0) {
-        Some(12.0 * b_kms)
-    } else if n_fine <= MAX_SYNTHESIS_PIXELS {
+    let strong = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+    if strong && n_fine <= MAX_SYNTHESIS_PIXELS {
         None
     } else {
-        Some(b_kms * (tau_0 * a_damp * INV_SQRT_PI / 4e-7).sqrt().max(12.0))
+        Some(wing_half_width(b_kms, a_damp, tau_0))
     }
+}
+
+/// Distance from line centre [km/s] beyond which tau < 4e-7: 12 b, or the damping wing if wider.
+pub(crate) fn wing_half_width(b_kms: f64, a_damp: f64, tau_0: f64) -> f64 {
+    b_kms * (tau_0 * a_damp * INV_SQRT_PI / 4e-7).sqrt().max(12.0)
 }
 
 /// Reusable per-cell optical-depth evaluator for [`crate::tau_attribution::attribute_tau`].

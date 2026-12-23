@@ -28,7 +28,7 @@ use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
 use crate::voigt::{
     apply_photon_noise, bin_subpixels, build_padded_vel_grid, subpixel_grid, subsample_factor,
-    voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
+    voigt_profile_slice, wing_half_width, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -1265,6 +1265,17 @@ impl ResolvedTransition {
         }
     }
 
+    /// Points of `vel_model` a component absorbs in: all of them on the pixel grid, and on a
+    /// sub-pixel grid only where its tau exceeds 4e-7, which keeps the finer grid affordable.
+    fn window(&self, v: f64, b_kms: f64, a_damp: f64, tau_0: f64) -> std::ops::Range<usize> {
+        if self.sub == 1 {
+            return 0..self.vel_model.len();
+        }
+        let half = wing_half_width(b_kms, a_damp, tau_0);
+        let lo = self.vel_model.partition_point(|&x| x < v - half);
+        lo..self.vel_model.partition_point(|&x| x <= v + half).max(lo)
+    }
+
     /// Pixel means of a quantity on `vel_model`, then the LSF. `fine` is overwritten.
     fn observe(&self, fine: &mut [f64], out: &mut [f64]) {
         self.lsf_plan.convolve_padded_into(bin_subpixels(fine, self.sub), out);
@@ -1585,12 +1596,16 @@ fn eval_single_component_tau_into(
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
     let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
     let tau_0 = coeff_tau * n_col * inv_b_cms;
-    for i in 0..n_m {
-        u_buf[i] = (tr.vel_model[i] - c.v) * inv_b;
+    let win = tr.window(c.v, b_kms, a_damp, tau_0);
+    let n_w = win.len();
+    for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
+        *u = (v - c.v) * inv_b;
     }
-    voigt_profile_slice(&u_buf[..n_m], a_damp, &mut h_buf[..n_m]);
-    for i in 0..n_m {
-        tau_out[i] = tau_0 * h_buf[i];
+    voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
+    tau_out[..win.start].fill(0.0);
+    tau_out[win.end..n_m].fill(0.0);
+    for (t, &h) in tau_out[win].iter_mut().zip(h_buf.iter()) {
+        *t = tau_0 * h;
     }
 }
 
@@ -1603,19 +1618,20 @@ fn add_single_component_tau_into(
     h_buf: &mut [f64],
     tau_acc: &mut [f64],
 ) {
-    let n_m = tr.vel_model.len();
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
     let inv_b = 1.0 / b_kms;
     let inv_b_cms = inv_b * 1e-5;
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
     let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
     let tau_0 = coeff_tau * n_col * inv_b_cms;
-    for i in 0..n_m {
-        u_buf[i] = (tr.vel_model[i] - c.v) * inv_b;
+    let win = tr.window(c.v, b_kms, a_damp, tau_0);
+    let n_w = win.len();
+    for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
+        *u = (v - c.v) * inv_b;
     }
-    voigt_profile_slice(&u_buf[..n_m], a_damp, &mut h_buf[..n_m]);
-    for i in 0..n_m {
-        tau_acc[i] += tau_0 * h_buf[i];
+    voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
+    for (t, &h) in tau_acc[win].iter_mut().zip(h_buf.iter()) {
+        *t += tau_0 * h;
     }
 }
 
