@@ -19,6 +19,8 @@ use std::time::Instant;
 use tower::ServiceExt;
 
 const SHARD: &str = "test-shard";
+/// The `ETag` Hugging Face stored beside TNG50 488530 (its `x-xet-hash`; the file's SHA-256 is `8b92...cd1`).
+const XET_KEY: &str = "0136baf9d74d1c10240a72a3361f2390ceb71bc49ef1b5bc6e25af532084c989";
 
 /// Cells with a 50 kpc kernel support: any exact deposition at a few hundred pixels is far over the work budget.
 // Every cell covers the whole map: at 4096 px the Exact estimate (1e12 pixel-cell evaluations) is far over
@@ -47,7 +49,11 @@ fn bundle_bytes(n: usize, seed: u64) -> Vec<u8> {
 enum Mode {
     Ok,
     Truncated,
-    BadEtag,
+    /// The download's `ETag` is 64 hex digits that are not the SHA-256 of the bytes; HEAD is silent.
+    HexEtag,
+    /// Hugging Face with Xet storage: HEAD publishes the SHA-256 (`x-linked-etag`), the download's
+    /// `ETag` is the storage key, 64 hex digits of something else.
+    Xet,
     /// HEAD publishes a SHA-256 that the bytes do not have (the Hugging Face way).
     BadLinkedEtag,
     /// HEAD publishes the right SHA-256.
@@ -108,7 +114,7 @@ impl Mock {
                 let size = if mode == Mode::Huge { 600 * (1u64 << 20) } else { bytes.len() as u64 };
                 let sha = match mode {
                     Mode::BadLinkedEtag => Some("cd".repeat(32)),
-                    Mode::GoodLinkedEtag => Some(cgs_core::derived_cache::sha256_hex(&bytes)),
+                    Mode::GoodLinkedEtag | Mode::Xet => Some(cgs_core::derived_cache::sha256_hex(&bytes)),
                     _ => None,
                 };
                 let mut r = ([("x-linked-size", size.to_string())], StatusCode::OK).into_response();
@@ -137,7 +143,7 @@ impl Mock {
                     r.headers_mut().insert("content-length", bytes.len().to_string().parse().unwrap());
                     r
                 }
-                Mode::BadEtag => ([("etag", format!("\"{}\"", "ab".repeat(32)))], (*bytes).clone()).into_response(),
+                Mode::HexEtag | Mode::Xet => ([("etag", format!("\"{XET_KEY}\""))], (*bytes).clone()).into_response(),
                 Mode::Slow(ms) => {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     (*bytes).clone().into_response()
@@ -216,7 +222,10 @@ impl Mock {
         std::fs::metadata(dir.join(cgs_core::bricked::DATA_FILE)).unwrap().len()
     }
     fn state(&self, tag: &str) -> AppState {
-        let tmp = crate::test_temp::unique_test_dir(tag);
+        self.state_at(&crate::test_temp::unique_test_dir(tag))
+    }
+    /// A server process on the cache directory under `tmp`: nothing parsed in memory yet.
+    fn state_at(&self, tmp: &std::path::Path) -> AppState {
         let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&self.prefix);
         state.hosted_http_client = reqwest::Client::new();
         state.hosted_maps_http_client = reqwest::Client::new();
@@ -450,14 +459,10 @@ async fn failures_have_contract_codes_and_leave_no_bad_bundle_behind() {
     *mock.mode.lock().unwrap() = Mode::Ok;
     run(&state, body("910005")).await.expect("recovers after a truncated download");
 
-    // an etag that is a SHA-256 which the bytes do not match
+    // an ETag is a validator, not a checksum: 64 hex digits that are not the SHA-256 fail nothing
     mock.put("910006", bundle_bytes(3000, 910006));
-    *mock.mode.lock().unwrap() = Mode::BadEtag;
-    let (s, e) = run(&state, body("910006")).await.err().unwrap();
-    assert_eq!((s, e["code"].as_str(), e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed"), Some("sha256_mismatch")), "{e}");
-    // the bad file was removed; a healthy host serves it
-    *mock.mode.lock().unwrap() = Mode::Ok;
-    run(&state, body("910006")).await.expect("recovers after a checksum mismatch");
+    *mock.mode.lock().unwrap() = Mode::HexEtag;
+    run(&state, body("910006")).await.expect("an ETag is never compared with the SHA-256 of the bytes");
 
     // the published hash arrives with the HEAD answer, as on Hugging Face
     mock.put("910016", bundle_bytes(3000, 910016));
@@ -487,6 +492,193 @@ async fn failures_have_contract_codes_and_leave_no_bad_bundle_behind() {
     assert_eq!((s, e["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("bundle_too_large_use_bricked")));
     assert_eq!(e["detail"]["max_bundle_bytes_inmem"], 512u64 << 20);
     assert_eq!(mock.gets.load(SeqCst), before);
+}
+
+fn bundle_path(state: &AppState, raw_id: &str) -> std::path::PathBuf {
+    state.cache.root().join(format!("hf/{SHARD}/resolve/main/{raw_id}/gas.cgs1"))
+}
+/// The sidecar of a cached bundle as JSON (`null` when there is none).
+fn sidecar_json(state: &AppState, raw_id: &str) -> Value {
+    let side = cgs_core::atlas::cache_meta_sidecar_path(&bundle_path(state, raw_id)).unwrap();
+    std::fs::read(side).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+/// Drop the parsed bundle from memory, as 30 idle minutes or the byte budget do.
+fn evict(state: &AppState, mock: &Mock, raw_id: &str) {
+    let url = format!("{}{SHARD}/resolve/main/{raw_id}/gas.cgs1", mock.prefix);
+    assert!(state.object_cache.write().unwrap().remove(&mem_key(&url)).is_some(), "the bundle was in memory");
+}
+/// Put a bundle and a sidecar in the cache as an older server left them: the ETag alone.
+fn seed_old_cache(state: &AppState, raw_id: &str, bytes: &[u8]) {
+    let path = bundle_path(state, raw_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let side = cgs_core::atlas::cache_meta_sidecar_path(&path).unwrap();
+    std::fs::write(side, format!(r#"{{"etag":"\"{XET_KEY}\""}}"#)).unwrap();
+}
+
+// a bundle that left memory (idle, evicted, or the server restarted) is read again from disk
+#[tokio::test]
+async fn a_bundle_that_left_memory_is_reread_from_disk_without_a_download() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910030", bundle_bytes(3000, 910030));
+    let sha = cgs_core::derived_cache::sha256_hex(&bytes);
+    *mock.mode.lock().unwrap() = Mode::Xet;
+    let tmp = crate::test_temp::unique_test_dir("maps-hosted-reread");
+    let state = mock.state_at(&tmp);
+    let body = json!({ "source": "hosted_cells", "object_id": "910030", "n_pix": 32, "half_extent_kpc": 50.0 });
+
+    let first = run(&state, body.clone()).await.expect("first map");
+    assert_eq!(mock.gets.load(SeqCst), 1);
+    // beside the file: the host's ETag as it came, and the SHA-256 of the bytes in its own field
+    assert_eq!(sidecar_json(&state, "910030"), json!({ "etag": format!("\"{XET_KEY}\""), "sha256": sha }));
+
+    let reread = |r: crate::maps_api::Rendered, what: &str| {
+        let p = r.provenance.unwrap();
+        assert_eq!((p["cache"]["hit"].clone(), p["cache"]["bundle_download_ms"].clone()), (json!(false), json!(0)), "{what}: parsed again, not downloaded");
+        assert_eq!(p["bundle_sha256"], json!(sha), "{what}");
+        assert!(same_bits(&r.map.values, &first.map.values), "{what}: the map changed");
+        assert_eq!(mock.gets.load(SeqCst), 1, "{what}: no second download");
+        assert!(bundle_path(&state, "910030").exists(), "{what}: the cached file was deleted");
+    };
+    // evicted from memory
+    evict(&state, &mock, "910030");
+    reread(run(&state, body.clone()).await.expect("map after eviction"), "eviction");
+    // a restart: a new process on the same cache directory
+    reread(run(&mock.state_at(&tmp), body.clone()).await.expect("map after a restart"), "restart");
+    // and with the host unreachable: the recorded hash needs no network
+    *mock.mode.lock().unwrap() = Mode::Status(503);
+    reread(run(&mock.state_at(&tmp), body.clone()).await.expect("map after a restart, offline"), "offline restart");
+}
+
+// a cache written by an older server has no recorded hash: the host is asked once, nothing is deleted
+#[tokio::test]
+async fn an_old_sidecar_is_checked_with_the_host_and_never_read_as_a_hash() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-old-sidecar");
+    let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "n_pix": 32, "half_extent_kpc": 50.0 });
+    let old = json!({ "etag": format!("\"{XET_KEY}\"") });
+
+    // the host confirms the bytes: served from disk, and the hash is recorded for the next time
+    let bytes = mock.put("910031", bundle_bytes(3000, 910031));
+    let sha = cgs_core::derived_cache::sha256_hex(&bytes);
+    seed_old_cache(&state, "910031", &bytes);
+    *mock.mode.lock().unwrap() = Mode::Xet;
+    let r = run(&state, body("910031")).await.expect("an old cache entry is a cache hit");
+    assert_eq!(r.provenance.unwrap()["cache"]["bundle_download_ms"], 0);
+    assert_eq!(sidecar_json(&state, "910031"), json!({ "etag": format!("\"{XET_KEY}\""), "sha256": sha }));
+    // from now on without the host
+    *mock.mode.lock().unwrap() = Mode::Status(503);
+    evict(&state, &mock, "910031");
+    run(&state, body("910031")).await.expect("the recorded hash needs no network");
+
+    // the host cannot be asked: the file is used, and stays unconfirmed (no hash recorded)
+    let bytes = mock.put("910032", bundle_bytes(3000, 910032));
+    seed_old_cache(&state, "910032", &bytes);
+    run(&state, body("910032")).await.expect("an old cache entry works offline");
+    assert_eq!(sidecar_json(&state, "910032"), old);
+    // a host that publishes no hash (HEAD without `x-linked-etag`): the same
+    *mock.mode.lock().unwrap() = Mode::HexEtag;
+    evict(&state, &mock, "910032");
+    run(&state, body("910032")).await.expect("an old cache entry works when the host states no hash");
+    assert_eq!(sidecar_json(&state, "910032"), old);
+
+    // the host publishes another hash than the cached bytes have: that file is not the bundle
+    let bytes = mock.put("910033", bundle_bytes(3000, 910033));
+    seed_old_cache(&state, "910033", &bytes);
+    *mock.mode.lock().unwrap() = Mode::BadLinkedEtag;
+    let (s, e) = run(&state, body("910033")).await.err().unwrap();
+    assert_eq!((s, e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("sha256_mismatch")), "{e}");
+    assert!(!bundle_path(&state, "910033").exists());
+    assert_eq!(sidecar_json(&state, "910033"), Value::Null);
+    assert_eq!(mock.gets.load(SeqCst), 0, "nothing was downloaded in this test");
+}
+
+// a record that is wrong (the bytes are the host's) does not cost the file: the host decides, the record is corrected
+#[tokio::test]
+async fn a_wrong_record_beside_a_good_file_is_corrected_not_deleted() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-wrong-record");
+    let bytes = mock.put("910038", bundle_bytes(3000, 910038));
+    seed_old_cache(&state, "910038", &bytes);
+    record_cached_sha256(state.cache.root(), &bundle_path(&state, "910038"), &"ef".repeat(32));
+    *mock.mode.lock().unwrap() = Mode::Xet;
+    let body = json!({ "source": "hosted_cells", "object_id": "910038", "n_pix": 32, "half_extent_kpc": 50.0 });
+    run(&state, body).await.expect("the host confirms the bytes");
+    assert_eq!(std::fs::read(bundle_path(&state, "910038")).unwrap(), *bytes);
+    assert_eq!(sidecar_json(&state, "910038")["sha256"], json!(cgs_core::derived_cache::sha256_hex(&bytes)));
+    assert_eq!(mock.gets.load(SeqCst), 0, "nothing was downloaded");
+}
+
+// a cached file past the disk TTL is downloaded again when the host sends new bytes: those are checked too
+#[tokio::test]
+async fn an_expired_file_downloaded_again_is_checked_against_the_published_hash() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-expired");
+    let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "n_pix": 32, "half_extent_kpc": 50.0 });
+    for (id, mode, ok) in [("910039", Mode::Xet, true), ("910040", Mode::BadLinkedEtag, false)] {
+        *mock.mode.lock().unwrap() = Mode::Xet;
+        mock.put(id, bundle_bytes(3000, 910039));
+        run(&state, body(id)).await.expect("first map");
+        let path = bundle_path(&state, id);
+        let old = std::time::SystemTime::now() - state.cache.binary_ttl() - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        evict(&state, &mock, id);
+        // the host now has another bundle under this name
+        let bytes = mock.put(id, bundle_bytes(3000, 910041));
+        *mock.mode.lock().unwrap() = mode;
+        let before = mock.gets.load(SeqCst);
+        let r = run(&state, body(id)).await;
+        assert_eq!(mock.gets.load(SeqCst), before + 1, "{id}: downloaded again");
+        if ok {
+            r.expect("the new bundle");
+            assert_eq!(sidecar_json(&state, id)["sha256"], json!(cgs_core::derived_cache::sha256_hex(&bytes)), "{id}");
+        } else {
+            let (s, e) = r.err().expect("bytes that are not the published ones");
+            assert_eq!((s, e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("sha256_mismatch")), "{id}: {e}");
+            assert!(!path.exists(), "{id}");
+        }
+    }
+}
+
+// the protection stays: cached bytes that changed on disk are refused and removed
+#[tokio::test]
+async fn cached_bytes_that_changed_on_disk_are_refused() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-tamper");
+    let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "n_pix": 32, "half_extent_kpc": 50.0 });
+    // (host mode at the reload, what happens to the file, the reason reported)
+    let flip = |b: &mut Vec<u8>| *b.last_mut().unwrap() ^= 0x5a;
+    let cut = |b: &mut Vec<u8>| b.truncate(b.len() * 6 / 10);
+    type Case<'a> = (&'a str, Mode, &'a dyn Fn(&mut Vec<u8>), &'a str);
+    let cases: [Case; 4] = [
+        ("910034", Mode::Xet, &flip, "sha256_mismatch"),
+        // offline: the recorded hash alone catches it
+        ("910035", Mode::Status(503), &flip, "sha256_mismatch"),
+        // a cut file does not get as far as the hash: its header promises more, the preflight removes it
+        ("910036", Mode::Status(503), &cut, "preflight"),
+        // a host that publishes no hash
+        ("910037", Mode::HexEtag, &flip, "sha256_mismatch"),
+    ];
+    for (id, reload_mode, change, reason) in cases {
+        let good = mock.put(id, bundle_bytes(3000, 910034));
+        *mock.mode.lock().unwrap() = if reload_mode == Mode::HexEtag { Mode::HexEtag } else { Mode::Xet };
+        run(&state, body(id)).await.expect("first map");
+        let path = bundle_path(&state, id);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, *good);
+        change(&mut bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        evict(&state, &mock, id);
+        *mock.mode.lock().unwrap() = reload_mode;
+        let (s, e) = run(&state, body(id)).await.err().unwrap();
+        assert_eq!((s, e["code"].as_str(), e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed"), Some(reason)), "{id}: {e}");
+        assert!(!path.exists(), "{id}: the changed file was removed");
+        assert_eq!(sidecar_json(&state, id), Value::Null, "{id}: and its sidecar");
+        // a healthy host serves it again
+        *mock.mode.lock().unwrap() = Mode::Xet;
+        run(&state, body(id)).await.expect("recovers with a fresh download");
+        assert_eq!(std::fs::read(&path).unwrap(), *good, "{id}");
+    }
 }
 
 // the wait for a bundle has a deadline, and the load goes on without the waiter
