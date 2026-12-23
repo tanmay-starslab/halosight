@@ -72,6 +72,7 @@ the c17.03 / FG11 table, so the two tables differ by CLOUDY version and backgrou
 - The shipped table uses temet's coefficients (`temet-fg09`: the FG09 photoionization rate and
   gray cross-section for any background). Against coefficients derived from FG20 itself this
   moves the shielding density by +0.06 dex at z = 0 and by -0.07 to -0.20 dex at z = 0.5 to 3.
+  (`scripts/tests/test_validate_ions_lines.py::test_the_document_states_the_fg20_rates`).
   The FG20-derived mode exists (`--shielding fg20-derived`) and is not the shipped one.
   `scripts/tests/test_cloudy_c23_fg20_grid.py::test_rahmati13_attenuation_limits`,
   `::test_fg20_photoion_params_and_shielding_modes`.
@@ -247,11 +248,15 @@ largest 0.67 dex, 46 of 53 within 0.3 dex.
   0.15 dex in column. Ly-beta at 20 kpc is 2812 against 1649 mA for +0.27 dex: the line is
   damped, and its damping constant is 1.897e8 s^-1 in `halosight-v1` (the total for the upper
   level, Morton 2003) and 5.57e7 s^-1 in Trident's list.
+- Equivalent widths are integrals over the 1200 km/s window, not of the whole line. From the
+  damping wings, about 26% of Ly-beta at 20 kpc and 4% of Ly-alpha at 100 kpc lie outside it, and
+  less than 2% of every other line but Ly-alpha at 20 kpc. Both codes are cut at the same
+  velocities, so arm B is not affected.
 
 **Arm B: the synthesis alone.** Trident's SpectrumGenerator is given HaloSight's own density
 of each ion in every cell and HaloSight's wavelength, f and damping constant, so only the
 profile synthesis differs. This is asserted: the script exits nonzero above 2%. Over 56
-comparisons, from 2.7 mA (S II 1259) to 2812 mA (damped Ly-beta): median 0.03%, largest 0.45%
+comparisons, from 2.7 mA (S II 1259) to 2812 mA (damped Ly-beta, inside the window): median 0.03%, largest 0.45%
 (Si III 1206 at 150 kpc). Four of the 60 line and ray pairs are left out: O I 1302, S II 1259 and
 Fe II 1608 at 150 kpc are below 1 mA, and Ly-alpha at 20 kpc is black across the whole 1200 km/s
 window, so its equivalent width is the window's in any code and tests nothing.

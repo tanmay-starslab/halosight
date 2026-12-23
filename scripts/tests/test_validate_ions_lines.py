@@ -248,12 +248,26 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
         f"{lyb['ew_mA_halosight']:.0f} against {lyb['ew_mA_trident_hm2012']:.0f} mA for {lyb['dlogN']:+.2f} dex",
         f"{lyb['gamma'] / 1e8:.3f}e8", f"{lyb['gamma_trident'] / 1e7:.2f}e7",
         f"Over {s['arm_b_comparisons']} comparisons, from {arm_b[0]:.1f} mA (S II 1259) to {arm_b[-1]:.0f} mA "
-        "(damped Ly-beta)",
+        "(damped Ly-beta, inside the window)",
         f"the {s['c17_comparisons']} metal columns",
         f"median of {s['c17_median_abs_dlogN']:.2f} dex and at most {s['c17_max_abs_dlogN']:.2f} dex (O I at 150 kpc)",
     ):
         assert quoted in doc, quoted
     assert arm_b[-1] == lyb["ew_mA_halosight"] and arm_b[0] == rows[1]["SII_1259"]["ew_mA_halosight"]
+    # Width beyond the window edge from the Lorentz wing of the column, tau = a / v^2.
+    v = np.geomspace(vil.V_MAX_KMS, 1e6, 20001)
+    outside = {}
+    for ray in rays:
+        for r in ray["rows"]:
+            lam_cm = r["lambda_a"] * 1e-8
+            a = 0.0265400 * r["f"] * 10.0 ** r["logN_halosight"] * lam_cm**2 * r["gamma"] / (4 * np.pi**2) * 1e-10
+            y = 1.0 - np.exp(-a / v**2)
+            wing = 2e3 * float(np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(v))) * r["lambda_a"] / vil.C_KMS
+            outside[r["line_id"], ray["impact_kpc"]] = wing / (wing + r["ew_mA_halosight"])
+    del outside["HI_1215", 20.0]
+    beta, alpha = outside.pop(("HI_1025", 20.0)), outside.pop(("HI_1215", 100.0))
+    assert f"about {100 * beta:.0f}% of Ly-beta at 20 kpc and {100 * alpha:.0f}% of Ly-alpha at 100 kpc" in doc
+    assert max(outside.values()) < 0.02 and "less than 2% of every other line" in doc
     left_out = [(r["line_id"], ray["impact_kpc"]) for ray in rays for r in ray["rows"] if not vil.tests_synthesis(r)]
     assert left_out == [("HI_1215", 20.0), ("OI_1302", 150.0), ("SII_1259", 150.0), ("FeII_1608", 150.0)]
     mid = json.loads((RESULTS / f"{vil.STEM}_grid_midpoints.json").read_text())["rows"]
@@ -324,6 +338,13 @@ def test_the_document_states_the_fg20_rates():
     for z in (0.0, 0.5):
         assert f"{rate[z]:.2e} s^-1 at z = {z:g}" in doc
     assert f"rises by {math.log10(rate[0.5] / rate[0.0]):.2f} dex" in doc
+    # Shift of the shielding density: where each coefficient set attenuates by half.
+    log_n = np.linspace(-4.0, 0.0, 40001)
+    half = {(z, mode): log_n[np.argmin(np.abs(grid.rahmati13_atten(log_n, 4.0, z, shielding=mode) - 0.5))]
+            for z in rate for mode in ("temet-fg09", "fg20-derived")}
+    shift = [half[z, "temet-fg09"] - half[z, "fg20-derived"] for z in rate]
+    assert (f"{shift[0]:+.2f} dex at z = 0 and by {max(shift[1:]):.2f} to {min(shift[1:]):.2f} dex at z = 0.5 to 3"
+            in doc)
     zs = np.arange(0.0, 3.001, 0.02)
     exact = [math.log10(grid.fg20_photoion_params(float(z))[0]) for z in zs]
     err = np.abs(np.interp(zs, list(rate), [math.log10(v) for v in rate.values()]) - exact)
