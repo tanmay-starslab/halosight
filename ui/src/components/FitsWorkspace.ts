@@ -4366,7 +4366,7 @@ export class FitsWorkspace {
       // a budget-thinned local snapshot is labelled on the map itself
       const samplingTag = mapSamplingLabel(resp.provenance);
       const backendProvenance =
-        ionTag || samplingTag ? joinInlineParts([baseBadge, ionTag, samplingTag]) : hostedProv ? baseBadge : undefined;
+        ionTag || samplingTag ? joinInlineParts([baseBadge, samplingTag, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
