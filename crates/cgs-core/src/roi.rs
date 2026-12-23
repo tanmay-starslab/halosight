@@ -9,7 +9,7 @@
 //! - Optional snapshot-level `rayon`-parallel ROI cell extraction and `n×n` SALSA Voronoi
 //!   ray-bundle synthesis helpers for `cgs-server`.
 
-use crate::ionization::IonId;
+use crate::ionization::{FixedRedshiftCloudyLut, IonId, IonizationModel, ALL_IONS};
 use crate::raycast::{RaySpec, SpatialIndex};
 use crate::snapshot::GasSnapshot;
 use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
@@ -193,6 +193,9 @@ pub struct RayBundleResult {
     pub ray_fluxes: Vec<Vec<f64>>,
     pub ray_taus: Vec<Vec<f64>>,
     pub ray_log_ns: Vec<f64>,
+    /// Ionization model id the ion densities come from.
+    #[serde(default)]
+    pub model: String,
     pub elapsed_ms: f64,
 }
 
@@ -831,6 +834,22 @@ pub fn cast_ion_bundle_from_snapshot(
     log_n_thresh: f64,
     cfg: &SynthesisConfig,
 ) -> RayBundleResult {
+    let model = IonizationModel::default();
+    cast_ion_bundle_from_snapshot_with_model(snapshot, index, roi, grid_n, ion, log_n_thresh, cfg, model)
+}
+
+/// [`cast_ion_bundle_from_snapshot`] with the ion densities of `model`.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_ion_bundle_from_snapshot_with_model(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    roi: &RoiBox,
+    grid_n: usize,
+    ion: IonId,
+    log_n_thresh: f64,
+    cfg: &SynthesisConfig,
+    model: IonizationModel,
+) -> RayBundleResult {
     let t0 = Instant::now();
     let clamped_n = grid_n.clamp(1, 12);
     let empty_bundle = || {
@@ -842,6 +861,7 @@ pub fn cast_ion_bundle_from_snapshot(
             ray_fluxes: Vec::new(),
             ray_taus: Vec::new(),
             ray_log_ns: Vec::new(),
+            model: model.id().to_string(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     };
@@ -886,6 +906,10 @@ pub fn cast_ion_bundle_from_snapshot(
         log_n: f64,
     }
 
+    let z_red = snapshot.meta.redshift;
+    // The cast itself evaluates the default model.
+    let other_lut = (model != IonizationModel::default())
+        .then(|| FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS));
     let per_ray: Vec<BundleRayData> = ray_coords_kpc
         .par_iter()
         .enumerate()
@@ -903,10 +927,15 @@ pub fn cast_ion_bundle_from_snapshot(
                 length_kpc: z_len,
                 step_kpc: None,
                 num_samples: None,
-                redshift: Some(snapshot.meta.redshift),
+                redshift: Some(z_red),
                 hubble_flow: false,
             };
-            let cast = index.cast_ray(snapshot, &ray_spec);
+            let mut cast = index.cast_ray(snapshot, &ray_spec);
+            if other_lut.is_some() {
+                for s in &mut cast.samples {
+                    s.ion_densities = snapshot.cell_ion_densities(s.cell_index, z_red, other_lut.as_ref());
+                }
+            }
             let mut ray_cfg = cfg.clone();
             ray_cfg.noise_seed = cfg
                 .noise_seed
@@ -953,6 +982,7 @@ pub fn cast_ion_bundle_from_snapshot(
         ray_fluxes,
         ray_taus,
         ray_log_ns,
+        model: model.id().to_string(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
@@ -960,7 +990,6 @@ pub fn cast_ion_bundle_from_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ionization::ALL_IONS;
     use crate::snapshot::{SimFormat, SnapshotMeta};
 
     #[test]
@@ -1640,5 +1669,60 @@ mod tests {
         );
         assert_eq!(narrow_bundle.summary.n_rays, 4);
         assert_eq!(narrow_bundle.ray_coords_kpc.len(), 4);
+    }
+
+    /// A bundle uses the requested model and names it, so it can stand next to a spectrum cast
+    /// with that model.
+    #[test]
+    fn bundle_uses_and_names_the_requested_ionization_model() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4000, 7);
+        snap.meta.redshift = 0.3;
+        let index = SpatialIndex::build(&snap);
+        let roi = RoiBox {
+            x0_kpc: 10.0,
+            y0_kpc: 10.0,
+            x1_kpc: 30.0,
+            y1_kpc: 30.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        let cfg = SynthesisConfig::default();
+        let cast = |model| {
+            cast_ion_bundle_from_snapshot_with_model(&snap, &index, &roi, 2, IonId::OVI, 13.0, &cfg, model)
+        };
+        let (c17, c23) = (cast(IonizationModel::Cloudy17Fg11), cast(IonizationModel::Cloudy23Fg20));
+        let plain = cast_ion_bundle_from_snapshot(&snap, &index, &roi, 2, IonId::OVI, 13.0, &cfg);
+        assert_eq!((c17.model.as_str(), c23.model.as_str()), ("c17-fg11", "c23-fg20"));
+        assert_eq!((&plain.model, &plain.ray_taus), (&c23.model, &c23.ray_taus));
+        assert_eq!(c17.ray_log_ns.len(), 4);
+        for (k, &log_n) in c17.ray_log_ns.iter().enumerate() {
+            let [x, y] = c17.ray_coords_kpc[k];
+            let center = snap.effective_center_kpc();
+            let half = snap.effective_half_span_kpc(center);
+            let ray = index.cast_ray(
+                &snap,
+                &RaySpec {
+                    origin_kpc: [center[0] + x, center[1] + y, center[2] - half],
+                    direction: [0.0, 0.0, 1.0],
+                    length_kpc: 2.0 * half,
+                    step_kpc: None,
+                    num_samples: None,
+                    redshift: Some(0.3),
+                    hubble_flow: false,
+                },
+            );
+            let lut = FixedRedshiftCloudyLut::new(0.3, IonizationModel::Cloudy17Fg11, &ALL_IONS);
+            let want: f64 = ray
+                .samples
+                .iter()
+                .map(|s| {
+                    snap.cell_ion_densities(s.cell_index, 0.3, Some(&lut))[IonId::OVI.index()]
+                        * s.dl_kpc
+                        * 3.085677581491367e21
+                })
+                .sum();
+            assert!((log_n - want.log10()).abs() < 1e-9, "ray {k}: {log_n} against {}", want.log10());
+            assert!((log_n - c23.ray_log_ns[k]).abs() > 1e-4, "ray {k}: c17-fg11 equals c23-fg20");
+        }
     }
 }

@@ -269,7 +269,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
         /// Comma-separated line ids of the halosight-v1 list to synthesise beyond the 16 ions
-        /// (e.g. `OVI_1037,HI_1025,SII_1259`; at most 64; `cgs lines` is `GET /api/lines`).
+        /// (e.g. `OVI_1037,HI_1025,SII_1259`; at most 64; a server lists every id at `GET /api/lines`).
         #[arg(long)]
         lines: Option<String>,
         /// Extract SPICE absorption components across all 16 ions (included in --json output and summary).

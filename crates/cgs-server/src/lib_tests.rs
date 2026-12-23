@@ -6455,6 +6455,7 @@ with h5py.File(path, "w") as f:
             "include_samples": false,
         });
         let resp_comp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6485,6 +6486,39 @@ with h5py.File(path, "w") as f:
             comp_lut.contains("c23.01"),
             "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
         );
+
+        // Compound rays and ROI bundles give the requested model's numbers, not the cast's.
+        let post = |uri: &str, body: serde_json::Value| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<serde_json::Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let ovi = cgs_core::IonId::OVI.index();
+        let mut compound = Vec::new();
+        let mut bundle = Vec::new();
+        for model in [None, Some("c23-fg20"), Some("c17-fg11")] {
+            let mut body = compound_payload.clone();
+            body["z_start"] = serde_json::json!(0.2);
+            let q = model.map_or(String::new(), |m| format!("?model={m}"));
+            let r = post(&format!("/api/raycast/compound{q}"), body).await;
+            compound.push(r["column_densities_cm2"][ovi].as_f64().unwrap());
+            let r = post("/api/ray/bundle", serde_json::json!({ "grid_n": 2, "ion": "OVI", "model": model })).await;
+            assert_eq!(r["model"], model.unwrap_or("c23-fg20"));
+            bundle.push(r["ray_log_ns"].clone());
+        }
+        assert!(compound[0] > 0.0 && compound[0] == compound[1]);
+        assert!((compound[2] / compound[0] - 1.0).abs() > 1e-3, "compound c17-fg11 {compound:?}");
+        assert_eq!(bundle[0], bundle[1]);
+        assert_ne!(bundle[0], bundle[2]);
     }
 
     #[tokio::test]

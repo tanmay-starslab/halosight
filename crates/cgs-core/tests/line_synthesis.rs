@@ -751,3 +751,44 @@ fn the_default_model_is_c23_fg20_and_c17_fg11_stays_selectable() {
     }
     assert!(shifted >= 16, "the two tables differ on only {shifted} ion and ray pairs");
 }
+
+/// A ray of 512 or more cells and a batch of rays read a table pre-sliced in redshift. It must be
+/// the default model's too, or a long ray would carry c17-fg11 numbers under a c23-fg20 label.
+#[test]
+fn long_and_batched_rays_read_the_default_models_table() {
+    let (n, z, ovi) = (600, 0.3, IonId::OVI.index());
+    let mut snap = GasSnapshot::generate_synthetic_cgm(n, 3);
+    for i in 0..n {
+        (snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]) = (0.0, 0.0, i as f32);
+    }
+    let spec = |x: f64| RaySpec {
+        origin_kpc: [x, 0.0, -0.5],
+        direction: [0.0, 0.0, 1.0],
+        length_kpc: n as f64,
+        step_kpc: None,
+        num_samples: None,
+        redshift: Some(z),
+        hubble_flow: false,
+    };
+    let index = SpatialIndex::build(&snap);
+    let long = index.cast_ray(&snap, &spec(0.01));
+    let batch = index.cast_rays_batch(&snap, &[spec(0.01), spec(0.02)]);
+    assert!(long.samples.len() >= 512, "the ray crosses {} cells", long.samples.len());
+    for rc in [&long, &batch[0]] {
+        let column = |model: Option<IonizationModel>| -> f64 {
+            rc.samples
+                .iter()
+                .map(|s| {
+                    let n_ion = match model {
+                        None => s.ion_densities[ovi],
+                        Some(m) => all_16_ion_densities_with_model(s.nh_cm3, s.temp_k, s.z_zsun, z, m)[ovi],
+                    };
+                    n_ion * s.dl_kpc
+                })
+                .sum()
+        };
+        let (cast, c17, c23) = (column(None), column(Some(C17)), column(Some(C23)));
+        assert!((cast / c23 - 1.0).abs() < 1e-9, "cast {cast:e}, c23-fg20 {c23:e}");
+        assert!((cast / c17 - 1.0).abs() > 1e-3, "c17-fg11 {c17:e} is not told apart from {cast:e}");
+    }
+}
