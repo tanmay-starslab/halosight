@@ -82,7 +82,8 @@ def test_committed_cell_sets_hold_the_catalogues_cells_and_mass():
     for name, row in c.items():
         assert row["cells_mapped"] == row["cells_catalogue"], name
         assert abs(row["mass_over_file"] - 1) < 1e-5 and abs(row["mass_over_catalogue"] - 1) < 1e-3, name
-        # the largest differences sit where a halo ends and only the rim of one kernel is left
+        # p95, not p99: at the rim of a halo that ends inside the map only the edge of one kernel is left, and the
+        # exact kernel differs from temet there just as much (945 pixels holding 3e-5 of the mass)
         assert row["sphMap"]["abs_median"] < 0.002 and row["sphMap"]["abs_p95"] < 0.01, name
         assert row["sphMap"]["only_temet"] == 0, name
 

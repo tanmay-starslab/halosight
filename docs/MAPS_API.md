@@ -253,25 +253,28 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 | `maxip` T against temet's maximum | 0.151 | 0.365 | 0.481 | 0.901 |  |
 | `minip` T against temet's minimum | 1.437 | 2.265 | 2.615 | 3.578 |  |
 
-`minip_temet` differs in 3 of 65,536 pixels, where the score comes from the outermost edge of a kernel and temet's float32
-decides differently; everywhere else both temet rules agree to rounding.
+`minip_temet` differs in 3 of 65,536 pixels: the lowest scores there come from the outer 0.3 percent of a kernel and
+swap order between float32 (temet) and float64 (HaloSight). Everywhere else both temet rules agree to rounding.
 
 HaloSight samples the kernel projected along the line of sight, temet the unprojected spline at the projected radius;
-that is what is left in the first rows. `crates/cgs-core/src/maps.rs` (`temet_parity_tests`) pins the same comparison on a
+that is what is left in the first rows. The run raised `CGS_MAP_EXACT_BUDGET` to 900 s; the temet
+rule also ran at 256, 1024 and 2048 pixels on this object with the default. `crates/cgs-core/src/maps.rs` (`temet_parity_tests`) pins the same comparison on a
 2016-cell cloud with committed temet grids, so it runs without temet.
 
 Cell sets on TNG50-4 snapshot 91 with its group catalogue (`benchmarks/results/maps_cell_sets_tng50_4.json`):
 
-| Set | Cells, catalogue | Cells, mapped | Map mass / catalogue mass | median abs against temet [dex] | 95 percent |
-|---|---|---|---|---|---|
-| FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 |
-| Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 |
-| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 |
-| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 |
-| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 |
-| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 |
+| Set | Cells, catalogue | Cells, mapped | Map mass / catalogue mass | median abs [dex] | 95 percent | 99 percent | worst pixel | pixels only HaloSight fills |
+|---|---|---|---|---|---|---|---|---|
+| FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
+| Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
+| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0075 | 0.088 | 0 |
+| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.088 | 0 |
+| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 | 0.078 | 6.042 | 22 |
+| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 6.042 | 22 |
 
-The largest differences there sit at the rim of a halo, where the edge of one kernel is all there is.
+The last halo ends inside the map. At its rim only the edge of one kernel is left, where temet samples the pixel centre of an
+unprojected spline: 945 of 65,421 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
+kernel gives the same picture (958 pixels, 14 filled only by HaloSight), so this is the kernel, not the choice of cells.
 
 ## Wide cells
 

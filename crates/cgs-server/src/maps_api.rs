@@ -505,7 +505,8 @@ fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Valu
         "detail": {
             "pixel_cell_evals": evals, "budget": budget, "estimated_s": estimated_s, "budget_s": budget_s,
             "threads": rayon::current_num_threads(),
-            "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast",
+            "n_pix_x": nx, "n_pix_y": ny,
+            "suggestion": if msg.contains("method maxip or minip") { "maxip_or_minip" } else { "fast" },
         },
     }))
 }
@@ -2107,5 +2108,11 @@ mod reservation_tests {
         assert_eq!(body["detail"]["budget"], cgs_core::sph_deposit::exact_2d_eval_budget());
         assert_eq!(body["detail"]["n_pix_x"], 256);
         assert_eq!(body["detail"]["n_pix_y"], 128);
+        assert_eq!(body["detail"]["suggestion"], "fast");
+        // the temet rule rewords the core message (`maps.rs`), because `fast` has no effect on it
+        let core = cgs_core::sph_deposit::check_exact_2d_time_budget(u64::MAX).unwrap_err();
+        assert!(core.contains("deposition='fast'"), "{core}");
+        let temet = core.replace("deposition='fast'", "method maxip or minip");
+        assert_eq!(exact_budget_body(&temet, 256, 128).unwrap()["detail"]["suggestion"], "maxip_or_minip");
     }
 }

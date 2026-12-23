@@ -2458,6 +2458,30 @@ pub fn bridge_snapshot_cache(cache_root: &Path) -> Option<DerivedDiskCache> {
     (max_mb > 0).then(|| DerivedDiskCache::in_dir(cache_root.join("snapcache")).with_max_mb(max_mb))
 }
 
+/// Names and mtimes of the group catalogues beside a snapshot file or its `snapdir_*`, where the bridge
+/// looks for them: one that is added, replaced or removed must miss.
+/// shortcut: a catalogue file rewritten in place inside `groups_NNN` is not seen; delete the cache then.
+fn catalogue_stamps(shard: &Path) -> Vec<(String, u128)> {
+    let Ok(shard) = fs::canonicalize(shard) else { return Vec::new() };
+    let mut found: Vec<(String, u128)> = shard
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("groups_") || name.starts_with("fof_subhalo_tab_")) {
+                return None;
+            }
+            let mtime = fs::metadata(e.path()).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((name, mtime.as_nanos()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 /// Cache key for one bridge run: every shard's canonical path, size and mtime (ns), the bytes of
 /// the bridge script and its `_hdf5_common.py` helper, the interpreter and the exact argv
 /// (selection, budget, cull plan). `None` means "do not cache": not plain HDF5 (AMR outputs read
@@ -2505,6 +2529,11 @@ fn bridge_cache_key(
         h.update(fs::canonicalize(shard).ok()?.to_string_lossy().as_bytes());
         h.update(&meta.len().to_le_bytes());
         h.update(&mtime.as_nanos().to_le_bytes());
+    }
+    for (name, mtime) in catalogue_stamps(&shard_set.shards[0]) {
+        h.update(&[0, 4]);
+        h.update(name.as_bytes());
+        h.update(&mtime.to_le_bytes());
     }
     Some(DerivedCacheKey::from_parts(SNAP_CACHE_LAYOUT, 0, 0, h.finalize_hex()))
 }
@@ -3528,6 +3557,18 @@ mod tests {
         fs::write(&script, "v2").unwrap();
         open_ok(&[]);
         assert_eq!(runs.get(), 5, "bridge script change must miss");
+
+        // The halo cell ranges in the cached stats come from the catalogue beside the snapshot.
+        let groups = dir.join("groups_099");
+        fs::create_dir(&groups).unwrap();
+        open_ok(&[]);
+        assert_eq!(runs.get(), 6, "a group catalogue put beside the snapshot must miss");
+        open_ok(&[]);
+        assert_eq!(runs.get(), 6, "an unchanged catalogue is served from the cache");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(groups.join("fof_subhalo_tab_099.0.hdf5"), "x").unwrap();
+        open_ok(&[]);
+        assert_eq!(runs.get(), 7, "a file added to the catalogue must miss");
         open_ok(&[]);
         assert_eq!(runs.get(), 5);
 
@@ -3543,14 +3584,14 @@ mod tests {
             fs::File::options().write(true).open(e).unwrap().set_len(len - 1).unwrap();
         }
         open_ok(&[]);
-        assert_eq!(runs.get(), 6, "truncated entry must not be served");
+        assert_eq!(runs.get(), 8, "truncated entry must not be served");
         open_ok(&[]);
-        assert_eq!(runs.get(), 6, "entry is rewritten after the miss");
+        assert_eq!(runs.get(), 8, "entry is rewritten after the miss");
 
         // Output that does not parse is an error and is never stored.
         assert!(open(&["--radius", "5"], b"not cgs1").is_err());
         open_ok(&["--radius", "5"]);
-        assert_eq!(runs.get(), 8);
+        assert_eq!(runs.get(), 10);
 
         // No cache, or a non-HDF5 shard set, always runs the bridge.
         let shard_set = resolve_snapshot_shards(&src).unwrap();

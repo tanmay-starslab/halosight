@@ -13,6 +13,7 @@ import {
   sanitizeMaps2DPrefs,
   type Maps2DPrefs,
 } from '../lib/maps2dControls';
+import { hostedErrorInfo } from '../lib/hostedCells';
 import { MAP_2D_FIELD_BY_ID } from '../lib/fitsFieldMeta';
 import { buildLive2DMapRequest } from '../lib/fitsWorkspaceSync';
 import { store } from '../state/store';
@@ -95,6 +96,13 @@ describe('2D maps temet options: request body', () => {
       assert.equal(sanitizeMaps2DPrefs({ method }).method, method);
       assert.equal(applyMapOptions(body('T'), P({ method }), lim).method, 'weighted');
     }
+  });
+
+  it('over the work limit the temet rule does not offer Fast, which has no effect on it', () => {
+    const e = hostedErrorInfo('exact_budget_exceeded', { suggestion: 'maxip_or_minip' });
+    assert.equal(e?.action, null);
+    assert.match(e?.text ?? '', /plain Maximum or Minimum/);
+    assert.equal(hostedErrorInfo('exact_budget_exceeded', { suggestion: 'fast' })?.action, 'fast');
   });
 
   it('a hosted object never gets a halo cell set, whatever local file the server holds', () => {

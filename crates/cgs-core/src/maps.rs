@@ -1042,7 +1042,10 @@ fn render_field_map_opts_impl(
                 )
             })
             .reduce(|| 0u64, u64::saturating_add);
-        crate::sph_deposit::check_exact_2d_time_budget(evals)?;
+        crate::sph_deposit::check_exact_2d_time_budget(evals).map_err(|e| {
+            // `fast` does not apply to temet's rule
+            if by_weight { e.replace("deposition='fast'", "method maxip or minip") } else { e }
+        })?;
     }
 
     let voronoi_grid = if !voronoi { None } else { Some({

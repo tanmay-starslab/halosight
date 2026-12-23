@@ -270,6 +270,9 @@ export function hostedErrorInfo(code: string, detail: unknown): HostedError | nu
     case 'bundle_download_timeout':
       return { text: 'The download of real cells timed out, the part already loaded is kept', action: 'retry' };
     case 'exact_budget_exceeded':
+      if (own(d, 'suggestion') === 'maxip_or_minip') {
+        return { text: 'The temet rule is too heavy at this size, use fewer pixels or plain Maximum or Minimum', action: null };
+      }
       return { text: 'Exact deposition is too heavy at this size, use Fast or fewer pixels or a smaller field of view', action: 'fast' };
     case 'out_of_region':
       return { text: 'This view is beyond the hosted cells', action: null };
