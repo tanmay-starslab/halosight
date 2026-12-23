@@ -2402,6 +2402,33 @@ def _validate_radius_kpc(radius_kpc: Optional[float]) -> Optional[float]:
     return r
 
 
+EXTENSIVE_GAS_KEYS = ("mass_msun", "sfr_msun_yr", "dust_msun")
+
+
+def _rescale_extensive(arrays: dict, stride_factor: float) -> bool:
+    """Multiply the extensive gas fields by the stride so their totals are those of the full set.
+
+    Every kept cell stands for `stride_factor` cells. Intensive fields (n_H, T, Z, velocity,
+    smoothing length, fractions) are left alone.
+    """
+    import numpy as np
+
+    if not (math.isfinite(stride_factor) and stride_factor > 1.0):
+        return False
+    for key in EXTENSIVE_GAS_KEYS:
+        if key in arrays:
+            arrays[key] = np.ascontiguousarray(arrays[key].astype(np.float64) * stride_factor, dtype="<f4")
+    return True
+
+
+def _stride_rescale_warning(stride_factor: float) -> str:
+    return (
+        f"Subsampled by max_cells budget (stride_factor={stride_factor:.2f}x): mass, SFR and dust "
+        f"of each kept cell are multiplied by the stride, so totals are conserved; maps are noisier "
+        f"than a full load"
+    )
+
+
 def _validate_max_cells(max_cells: Optional[int], name: str = "max_cells") -> Optional[int]:
     """Validate optional cell/star cap; reject bool, non-integer, zero, or negative values."""
     if max_cells is None:
@@ -3096,6 +3123,10 @@ def _load_stars_multifile(
     has_star_kinematics = False
     has_explicit_hsml = False
     retained_stars = 0
+    # Budget thinning: each kept star stands for `w` stars, so its mass and luminosities are
+    # multiplied by `w` at every thinning stage (pre-filter stride, compaction, final stride).
+    star_blocks = False
+    accepted_equiv = 0.0
 
     rows_before = 0
     for idx, n_sh in zip(indices, shard_counts):
@@ -3119,6 +3150,8 @@ def _load_stars_multifile(
                 chunked=pt4["Coordinates"].chunks is not None,
                 phase=0 if has_spatial_filter else phase,
             )
+            if target_sh is not None and step > 16 and pt4["Coordinates"].chunks is not None:
+                star_blocks = True  # patchy block sample: a global factor would be wrong, see gas
             sft_key = _first_present(pt4, ("GFM_StellarFormationTime", "StellarFormationTime", "BirthScaleFactors"))
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
@@ -3246,13 +3279,15 @@ def _load_stars_multifile(
                     lum_r = mass_sel * (10.0 ** (-0.4 * 4.65))
                     lum_i = mass_sel * (10.0 ** (-0.4 * 4.53))
 
+                w0 = 1.0 if (has_spatial_filter or star_blocks) else float(step)
+                accepted_equiv += ns * (1.0 if has_spatial_filter else float(step))
                 coords_chunks.append(c_sel)
                 hsml_chunks.append(hsml_sel)
-                lg_chunks.append(lum_g)
-                lr_chunks.append(lum_r)
-                li_chunks.append(lum_i)
+                lg_chunks.append(lum_g * w0)
+                lr_chunks.append(lum_r * w0)
+                li_chunks.append(lum_i * w0)
                 vels_chunks.append(vel_sel)
-                mass_chunks.append(mass_sel)
+                mass_chunks.append(mass_sel * w0)
                 age_chunks.append(age_sel)
                 met_chunks.append(met_sel)
                 retained_stars += ns
@@ -3260,11 +3295,11 @@ def _load_stars_multifile(
                 if max_stars is not None and retained_stars >= max_stars * 2:
                     coords_all = np.concatenate(coords_chunks, axis=0)[::2]
                     hsml_all = np.concatenate(hsml_chunks, axis=0)[::2]
-                    lg_all = np.concatenate(lg_chunks, axis=0)[::2]
-                    lr_all = np.concatenate(lr_chunks, axis=0)[::2]
-                    li_all = np.concatenate(li_chunks, axis=0)[::2]
+                    lg_all = np.concatenate(lg_chunks, axis=0)[::2] * 2.0
+                    lr_all = np.concatenate(lr_chunks, axis=0)[::2] * 2.0
+                    li_all = np.concatenate(li_chunks, axis=0)[::2] * 2.0
                     vels_all = np.concatenate(vels_chunks, axis=0)[::2]
-                    mass_all = np.concatenate(mass_chunks, axis=0)[::2]
+                    mass_all = np.concatenate(mass_chunks, axis=0)[::2] * 2.0
                     age_all = np.concatenate(age_chunks, axis=0)[::2]
                     met_all = np.concatenate(met_chunks, axis=0)[::2]
                     coords_chunks = [coords_all]
@@ -3295,11 +3330,12 @@ def _load_stars_multifile(
         sub = max(1, (coords_all.shape[0] + max_stars - 1) // max_stars)
         coords_all = coords_all[::sub]
         hsml_all = hsml_all[::sub]
-        lg_all = lg_all[::sub]
-        lr_all = lr_all[::sub]
-        li_all = li_all[::sub]
+        w_sub = 1.0 if star_blocks else float(sub)
+        lg_all = lg_all[::sub] * w_sub
+        lr_all = lr_all[::sub] * w_sub
+        li_all = li_all[::sub] * w_sub
         vels_all = vels_all[::sub]
-        mass_all = mass_all[::sub]
+        mass_all = mass_all[::sub] * w_sub
         age_all = age_all[::sub]
         met_all = met_all[::sub]
 
@@ -3326,6 +3362,19 @@ def _load_stars_multifile(
         "has_kinematics": bool(has_star_kinematics),
         "hsml_deferred": hsml_deferred,
     }
+    kept = int(coords_rot.shape[0])
+    if kept > 0 and accepted_equiv > kept:
+        out["stride_factor"] = accepted_equiv / kept
+        if star_blocks:
+            warn(
+                f"NOT RESCALED: stars read as contiguous blocks (1 in {accepted_equiv / kept:.2f}); "
+                f"star maps cover patches only and stellar mass and light are those of the loaded subset"
+            )
+        else:
+            warn(
+                f"Stars subsampled by the cell budget (stride_factor={accepted_equiv / kept:.2f}x): "
+                f"mass and luminosity of each kept star are multiplied by the stride, so totals are conserved"
+            )
     if has_star_kinematics:
         out.update({
             "vx_kms": np.ascontiguousarray(vels_rot[:, 0], dtype="<f4"),
@@ -4487,6 +4536,7 @@ def load_parttype0_multifile(
         if units_info["comoving"] and units_info["h_from_header"]
         else None
     )
+    periodic_full_box = bool(full_box and periodic_box > 0.0)
     meta = {
         "num_cells": n,
         "redshift": z,
@@ -4496,6 +4546,9 @@ def load_parttype0_multifile(
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
         "rvir_kpc": max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
         "code_type": code_type,
+        # Uncropped cosmological box in the file axes, wrapped onto [-L/2, L/2) about `center`.
+        "periodic": periodic_full_box,
+        "periodic_origin_kpc": (-0.5 * box_size_kpc,) * 3 if periodic_full_box else None,
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
         "lhat": (0.0, 0.0, 1.0),
@@ -4537,20 +4590,21 @@ def load_parttype0_multifile(
         arrays["_black_holes"] = black_holes
 
     achieved_stride = None
+    extensive_rescaled = False
     if (strided_by_budget or block_sampled) and n > 0:
         denom_cells = accepted_before_budget if has_spatial_filter else n_total
         achieved_stride = max(float(denom_cells) / float(n), 1.0)
         if block_sampled:
+            # Blocks cover patches of the volume, so a global factor would be wrong inside them.
             _warn_once(
-                f"Contiguous block sampling used on chunked dataset (sampling=blocks, "
-                f"stride_factor={achieved_stride:.2f}x); spatial coverage may be patchy and "
-                f"extensive totals (mass, SFR, dust) reflect the loaded subset"
+                f"NOT RESCALED: contiguous block sampling used on chunked dataset (sampling=blocks, "
+                f"stride_factor={achieved_stride:.2f}x); maps cover patches of the volume only and "
+                f"masses, SFR and dust are those of the loaded subset. Load without a cell budget "
+                f"for physical totals"
             )
         else:
-            _warn_once(
-                f"Subsampled by max_cells budget (stride_factor={achieved_stride:.2f}x); "
-                f"extensive totals (mass, SFR, dust) reflect the loaded subset"
-            )
+            extensive_rescaled = _rescale_extensive(arrays, achieved_stride)
+            _warn_once(_stride_rescale_warning(achieved_stride))
 
     stats = {
         "shards_total": int(shards_total),
@@ -4563,6 +4617,9 @@ def load_parttype0_multifile(
         "stride_factor": achieved_stride,
         # "blocks": contiguous-block sample of a gzip-chunked file (patchy); "stride": every k-th row.
         "sampling": "blocks" if block_sampled else ("stride" if strided_by_budget else "full"),
+        # True when mass, SFR and dust were multiplied by stride_factor (never for "blocks").
+        "extensive_rescaled": extensive_rescaled,
+        "star_stride_factor": None if stars is None else stars.get("stride_factor"),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
         "comoving": bool(units_info["comoving"]),
         # Header cosmology for z(s), dX and the Hubble flow (also encoded in the CGS1 v4 trailer).
@@ -5328,16 +5385,13 @@ def amr_cells_from_yt(
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
         "lhat": (0.0, 0.0, 1.0),
+        # Cells are recentred on `center` and keep the file axes: the basis marks that local frame,
+        # so readers take the origin, not `center_kpc` (a box coordinate), as the view centre.
+        "file_to_local_basis": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
     }
     achieved_stride = max(float(n_raw) / float(n), 1.0) if (step > 1 and n > 0) else None
-    stride_warnings = (
-        [
-            f"Subsampled by max_cells budget (stride_factor={achieved_stride:.2f}x); "
-            f"extensive totals (mass, SFR, dust) reflect the loaded subset"
-        ]
-        if achieved_stride is not None
-        else []
-    )
+    extensive_rescaled = achieved_stride is not None and _rescale_extensive(arrays, achieved_stride)
+    stride_warnings = [_stride_rescale_warning(achieved_stride)] if extensive_rescaled else []
     stats = {
         "shards_total": 1,
         "shards_read": 1,
@@ -5348,6 +5402,7 @@ def amr_cells_from_yt(
         "strided_by_budget": step > 1,
         "stride_factor": achieved_stride,
         "sampling": "stride" if step > 1 else "full",
+        "extensive_rescaled": bool(extensive_rescaled),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         "periodicity": [bool(p) for p in per],
         # Fields the dataset lacks, filled with the HDF5 path's defaults (velocity km/s, T K, Z mass fraction).
