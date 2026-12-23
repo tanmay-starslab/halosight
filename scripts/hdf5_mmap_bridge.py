@@ -3492,7 +3492,8 @@ def _group_catalogue_files(shard: str) -> list[str]:
         return []
     nnn = f"{int(num.group(1)):03d}"
     pat = re.compile(rf"fof_subhalo_tab_{nnn}(?:\.(\d+))?\.hdf5")
-    for base in (here, os.path.dirname(here)):
+    # above the snapshot's folder only when that folder is a snapdir, never an unrelated parent such as /tmp
+    for base in (here, os.path.dirname(here)) if os.path.basename(here).startswith("snapdir") else (here,):
         for folder in (os.path.join(base, f"groups_{nnn}"), base):
             try:
                 real = os.path.realpath(folder)

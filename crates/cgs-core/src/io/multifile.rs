@@ -2462,11 +2462,11 @@ pub fn bridge_snapshot_cache(cache_root: &Path) -> Option<DerivedDiskCache> {
 /// looks for them: one that is added, replaced or removed must miss.
 /// shortcut: a catalogue file rewritten in place inside `groups_NNN` is not seen; delete the cache then.
 fn catalogue_stamps(shard: &Path) -> Vec<(String, u128)> {
-    let Ok(shard) = fs::canonicalize(shard) else { return Vec::new() };
-    let mut found: Vec<(String, u128)> = shard
+    let Some(here) = fs::canonicalize(shard).ok().and_then(|s| s.parent().map(Path::to_path_buf)) else { return Vec::new() };
+    let in_snapdir = here.file_name().is_some_and(|n| n.to_string_lossy().starts_with("snapdir"));
+    let mut found: Vec<(String, u128)> = here
         .ancestors()
-        .skip(1)
-        .take(2)
+        .take(if in_snapdir { 2 } else { 1 })
         .filter_map(|dir| fs::read_dir(dir).ok())
         .flat_map(|entries| entries.flatten())
         .filter_map(|e| {
@@ -3569,6 +3569,15 @@ mod tests {
         fs::write(groups.join("fof_subhalo_tab_099.0.hdf5"), "x").unwrap();
         open_ok(&[]);
         assert_eq!(runs.get(), 7, "a file added to the catalogue must miss");
+        // beside a `snapdir_NNN` it is one level up; above any other folder nothing is looked at
+        let nested = |folder: &str| {
+            let shard = dir.join(folder).join("snap_099.0.hdf5");
+            fs::create_dir(shard.parent().unwrap()).unwrap();
+            write_dummy(&shard, 8);
+            catalogue_stamps(&shard).into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(nested("snapdir_099"), ["groups_099"]);
+        assert!(nested("other").is_empty());
         open_ok(&[]);
         assert_eq!(runs.get(), 7);
 
