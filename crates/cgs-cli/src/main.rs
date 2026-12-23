@@ -1945,7 +1945,7 @@ fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_targe
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("c17-fg11");
+        .unwrap_or("not reported");
     let min_str = fmt_opt_sci(body.get("min").and_then(|v| v.as_f64()));
     let max_str = fmt_opt_sci(body.get("max").and_then(|v| v.as_f64()));
     let p5_str = fmt_opt_sci(body.get("p5").and_then(|v| v.as_f64()));
