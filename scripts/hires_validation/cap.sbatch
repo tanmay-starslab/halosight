@@ -5,7 +5,7 @@
 #SBATCH -t 120
 #SBATCH -J hv-cap
 #SBATCH -o /scratch/tsingh65/cgm_work/hires_validation/logs/cap_%j.log
-# Fast vs Exact vs temet at pixel sizes far below the cell size (the 24-pixel support cap regime), on real bundles.
+# Fast vs Exact vs temet at pixel sizes far below the cell size, on real bundles.
 set -u; source /scratch/tsingh65/cgm_work/hires_validation/scripts/common.sh
 OUT=$V/out/${HV_TAG:-B}; BIN=$V/bin/cgs-server-${HV_BIN:-B}
 start_server cap $BIN ${SLURM_CPUS_PER_TASK} 8895 || exit 1

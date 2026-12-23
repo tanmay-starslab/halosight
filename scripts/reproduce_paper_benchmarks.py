@@ -11,7 +11,7 @@ Pure Python standard-library script (zero third-party dependencies) that:
 
 Usage:
   python3 scripts/reproduce_paper_benchmarks.py                # run Rust suite + validate + write reports
-  python3 scripts/reproduce_paper_benchmarks.py --verify-only  # validate CFF, paper.md, paper.bib & existing summary
+  python3 scripts/reproduce_paper_benchmarks.py --verify-only  # validate CFF, paper.md, paper.bib & existing summary; warns when it is older than the code
 """
 
 from __future__ import annotations
@@ -401,6 +401,36 @@ def validate_summary_schema(summary: dict[str, Any]) -> None:
         )
 
 
+# What the benchmark numbers depend on; a change here makes a recorded summary out of date.
+BENCHMARK_INPUTS = ("crates/cgs-core", "Cargo.lock")
+
+
+def _git_lines(*args: str) -> list[str]:
+    out = subprocess.run(
+        ["git", *args, "--", *BENCHMARK_INPUTS], cwd=REPO_ROOT, capture_output=True, text=True, check=True, timeout=60
+    )
+    return out.stdout.splitlines()
+
+
+def require_committed_inputs() -> None:
+    """Refuse to stamp HEAD on numbers that came from uncommitted code."""
+    dirty = _git_lines("status", "--porcelain")
+    if dirty:
+        raise RuntimeError(f"commit the benchmark inputs first, git_sha would name other code: {dirty[:5]}")
+
+
+def commits_since(sha: str) -> int | None:
+    """Commits after `sha` that touched the benchmark inputs; None when `sha` is not in this history."""
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+            cwd=REPO_ROOT, capture_output=True, check=True, timeout=60,
+        )
+        return len(_git_lines("rev-list", "--no-merges", f"{sha}..HEAD"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def git_sha() -> str:
     """HEAD SHA of the checkout the benchmarks ran on."""
     out = subprocess.run(
@@ -504,12 +534,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"[OK] Existing benchmark summary verified "
                 f"({existing['benchmark_count']} benchmarks PASS in {SUMMARY_JSON_PATH.relative_to(REPO_ROOT)})"
             )
+            behind = commits_since(existing["git_sha"])
+            if behind is None:
+                print(f"[WARN] Summary commit {existing['git_sha'][:9]} is not in this checkout's history.")
+            elif behind:
+                print(
+                    f"[WARN] Summary is from {existing['git_sha'][:9]}; {behind} later commits changed "
+                    "the benchmark inputs. Rerun without --verify-only before a release."
+                )
         else:
             raise FileNotFoundError(
                 f"Missing {SUMMARY_JSON_PATH}. Run without --verify-only first to generate benchmark summaries."
             )
         return 0
 
+    require_committed_inputs()
     benchmarks = run_rust_benchmarks()
     write_summary_reports(benchmarks, cff_info, paper_info)
     passed_count = sum(1 for b in benchmarks if b.get("status") == "PASS")

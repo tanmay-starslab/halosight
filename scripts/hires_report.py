@@ -143,10 +143,13 @@ def _is_truthy_ok(check: dict[str, Any]) -> bool:
     return bool(check.get("ok"))
 
 
+BUCKETS = ("direct", "part coarse (1 to 50 percent)", "mostly coarse (over 50 percent)")
+
+
 def _bucket_label_match(val: float, bucket: str) -> bool:
-    if bucket == "cap-free":
+    if bucket == BUCKETS[0]:
         return val < 0.01
-    if bucket == "cap bites (1 to 50 percent)":
+    if bucket == BUCKETS[1]:
         return 0.01 <= val < 0.5
     return val >= 0.5
 
@@ -209,6 +212,15 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
             ):
                 # Unweighted block mean of T and Z: informational, not a verdict.
                 c = dict(c, name="zoom_cross_res_TZ_informational")
+            if (
+                c["name"] == "zoom_same_grid"
+                and isinstance(key, (list, tuple))
+                and len(key) > 1
+                and key[1] != "nH"
+                and c.get("coarse_cells")
+            ):
+                # The coarse-grid error is documented for columns; no document bounds it for weighted T and Z.
+                c = dict(c, name="zoom_same_grid_coarse_TZ_informational")
             allchecks.append((oid, "extra", c))
 
     names = sorted({c["name"] for _, _, c in allchecks})
@@ -262,7 +274,10 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
     worst("convergence", "p50", lambda v: f"{v:.3f} dex")
     worst("zoom_cross_res", "p50", lambda v: f"{v:.3f} dex")
     worst("pixel_bruteforce", "p99", lambda v: f"{v:.2e} dex")
-    worst("kernel_truncation", "capped_mass_frac", lambda v: f"{v:.3f}")
+    worst("kernel_truncation", "support_capped_cells", lambda v: f"{v:.0f}", flt=lambda c: not _is_truthy_ok(c))
+    for name in ("zoom_same_grid", "zoom_same_grid_coarse_TZ_informational"):
+        worst(name, "max_frac_of_peak", lambda v: f"{v:.1e}", flt=lambda c: bool(c.get("coarse_cells")))
+    worst("zoom_same_grid_exact", "max_dex", lambda v: f"{v:.1e} dex")
     worst("orientation", "spread", lambda v: f"{v:.2e}")
 
     # --- performance
@@ -344,22 +359,21 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
             cnt[(m.get("status"), m.get("code"), m.get("n"), suite(o))] += 1
     table(["status", "code", "px", "suite", "count"], [[*k, v] for k, v in sorted(cnt.items(), key=str)])
 
-    # --- convergence and zoom split by whether the 24-pixel support cap bites
-    w("## Convergence and zoom, split by the 24-pixel kernel cap\n")
+    # --- convergence and zoom split by how much of the mass takes the coarse-grid path
+    w("## Convergence and zoom, split by the coarse-grid path\n")
     w(
-        "A map is cap-free when under 1 percent of the gas mass sits in cells whose kernel support exceeds "
-        "24 pixels at the finer of the two resolutions. Pass = median |delta| of the block-averaged fine map "
+        "The Fast deposit samples a cell wider than 48 pixels on a coarse grid and upsamples it. A map is direct when "
+        "under 1 percent of its gas mass sits in such cells at the finer of the two resolutions. Pass = median |delta| of the block-averaged fine map "
         "against the coarse map at most 0.02 dex and total mass within 0.2 percent.\n"
     )
-    buckets = ("cap-free", "cap bites (1 to 50 percent)", "cap dominates (over 50 percent)")
     rows = []
-    for bucket in buckets:
+    for bucket in BUCKETS:
         cs = []
         for _, _, c in allchecks:
             if c["name"] not in ("convergence", "convergence_floor"):
                 continue
-            cf = _finite_float(c.get("capped_mass_frac_fine"))
-            cc = _finite_float(c.get("capped_mass_frac_coarse"))
+            cf = _finite_float(c.get("coarse_mass_frac_fine"))
+            cc = _finite_float(c.get("coarse_mass_frac_coarse"))
             if cf is None or cc is None:
                 continue
             if _bucket_label_match(max(cf, cc), bucket):
@@ -378,10 +392,10 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
         )
 
     zs = [c for _, _, c in allchecks if c["name"] == "zoom_cross_res"]
-    for bucket in buckets:
+    for bucket in BUCKETS:
         cs = []
         for c in zs:
-            cf = _finite_float(c.get("capped_mass_frac_fine"))
+            cf = _finite_float(c.get("coarse_mass_frac_fine"))
             if cf is not None and _bucket_label_match(cf, bucket):
                 cs.append(c)
         p50 = _finite_values(c.get("p50") for c in cs)
@@ -398,7 +412,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
         )
     table(["check", "bucket", "n", "pass", "median of p50 dex", "p90 of p50 dex", "worst p50 dex"], rows)
 
-    w("Truncation prevalence: share of (bundle, view, fov, px) maps with over 1 percent of the mass in capped cells\n")
+    w("Coarse-grid prevalence: share of maps with over 1 percent of the mass in cells wider than 48 pixels\n")
     rows = []
     kt_checks = [
         c
@@ -409,7 +423,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
     for n in kt_px:
         for fov in (400.0, 100.0, 20.0):
             cs = [c for c in kt_checks if c["key"][3] == n and c["key"][2] == fov]
-            mf = _finite_values(c.get("capped_mass_frac") for c in cs)
+            mf = _finite_values(c.get("coarse_mass_frac") for c in cs)
             rows.append(
                 [
                     n,
@@ -420,7 +434,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
                     f"{pct(mf, 90):.3f}" if mf else "-",
                 ]
             )
-    table(["px", "fov kpc", "maps", "capped over 1 percent", "median capped mass fraction", "p90"], rows)
+    table(["px", "fov kpc", "maps", "coarse over 1 percent", "median coarse mass fraction", "p90"], rows)
 
     w("## Mass conservation, tight cases\n")
     mass_checks = [c for _, _, c in allchecks if c["name"] == "mass"]
@@ -542,7 +556,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
                         oid,
                         _fmt_int(r_.get("fov")),
                         r_.get("n"),
-                        _fmt_float(r_.get("capped_mass_frac"), ".2f"),
+                        _fmt_float(r_.get("coarse_mass_frac"), ".2f"),
                         _fmt_float(fe.get("p50"), ".3f", "nan"),
                         _fmt_float(fe.get("p99"), ".2f", "nan"),
                         _fmt_float(r_.get("peak_dex_fast_minus_exact"), "+.2f", "nan"),
@@ -557,7 +571,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
                 "object",
                 "fov",
                 "px",
-                "capped mass",
+                "coarse mass",
                 "fast-exact p50 dex",
                 "p99",
                 "peak fast-exact dex",
@@ -622,7 +636,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
                         oid,
                         _fmt_int(r_.get("fov")),
                         r_.get("deposition"),
-                        _fmt_float(r_.get("capped_mass_frac_2048"), ".2f"),
+                        _fmt_float(r_.get("coarse_mass_frac_2048"), ".2f"),
                         _fmt_float(r_.get("p50"), ".4f", "nan"),
                         _fmt_float(r_.get("p99"), ".3f", "nan"),
                         _fmt_float(r_.get("mass_rel"), "+.1e", "nan"),
@@ -634,7 +648,7 @@ def build_report(out_dir: str | os.PathLike[str], sample: dict[str, dict[str, An
                 "object",
                 "fov kpc",
                 "deposition",
-                "capped mass at 2048",
+                "coarse mass at 2048",
                 "median abs dex",
                 "p99 dex",
                 "mass change",
