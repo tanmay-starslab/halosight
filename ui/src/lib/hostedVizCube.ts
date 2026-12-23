@@ -632,6 +632,22 @@ function readRows(m: HostedVizManifest): Rows {
 }
 
 /**
+ * A library ray's catalog endpoints in the disk frame of the object's hosted gas cells. Rejects
+ * when the manifest states no frame: unrotated, the ray would cross other gas.
+ */
+export async function hostedRayInCellFrame(
+  obj: CosmicObject,
+  ends: { p0: Vec3; p1: Vec3 },
+  signal: AbortSignal,
+): Promise<{ p0: Vec3; p1: Vec3 }> {
+  if (!obj.vizManifestUrl) throw new Error('this object states no frame for its gas cells');
+  const m = await loadManifest(obj.vizManifestUrl, signal);
+  validateHostedManifestGalaxy(m, obj);
+  const rows = readRows(m);
+  return { p0: rotate(rows, ends.p0), p1: rotate(rows, ends.p1) };
+}
+
+/**
  * List all valid hosted gas levels available for `fieldKey` in `obj`'s manifest,
  * sorted coarsest to finest (descending `halfKpc`).
  */

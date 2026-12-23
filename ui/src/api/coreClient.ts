@@ -1,7 +1,16 @@
 import { hashSeed } from '../utils/sharedHelpers';
 import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
-import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
+import {
+  APP_VERSION,
+  EMISSION_LINE_MAP,
+  EMISSION_LINES_12,
+  FIELD_MAP,
+  IONS_16,
+  LIBRARY_SIIV_LINE,
+  SPECTRA_LINE_CATALOG,
+} from '../data/catalog';
+import { parseLineCatalog, setLineCatalog, type CatalogLine, type LineCatalog } from '../lib/lineCatalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
@@ -4055,6 +4064,132 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
     cellAttributionCache.delete(cellAttributionCache.keys().next().value as string);
   }
   return parsed;
+}
+
+let lineCatalogRequest: Promise<LineCatalog | null> | null = null;
+
+/** The server's line list, fetched once. Null from a server without `/api/lines` (the picker then keeps its built-in lines). */
+export function fetchLineCatalog(): Promise<LineCatalog | null> {
+  lineCatalogRequest ??= (async () => {
+    let catalog: LineCatalog | null = null;
+    try {
+      const res = await fetch(`${API_BASE}/api/lines`, { headers: { Accept: 'application/json' } });
+      if (res.ok) catalog = parseLineCatalog(await res.json(), [...SPECTRA_LINE_CATALOG, LIBRARY_SIIV_LINE]);
+      else if (res.status !== 404) lineCatalogRequest = null;
+    } catch {
+      // No server yet: the next caller asks again. A 404 is an older server and stays the answer.
+      lineCatalogRequest = null;
+    }
+    if (catalog) setLineCatalog(catalog);
+    return catalog;
+  })();
+  return lineCatalogRequest;
+}
+
+export interface LineCastParams extends RayCastParams {
+  engineMode: EngineMode;
+  model: 'c17-fg11' | 'c23-fg20';
+  /** `rayEndpoints` are a library entry's, in simulation-box axes; the gas cells are in the disk frame. */
+  boxFrame?: boolean;
+}
+
+const LINE_CACHE_MAX = 512;
+const lineSpectrumCache = new Map<string, IonSpectrum>();
+
+/** Everything a generated line depends on: the object, the ray, the model and the instrument settings. */
+export function lineCastKey(params: LineCastParams): string {
+  const { object, engineMode, model } = params;
+  const { rayPayload, synthesisPayload } = buildRayRequest(params);
+  return JSON.stringify([
+    engineMode,
+    object.id,
+    object.hdf5Path ?? null,
+    object.baseUrl ?? null,
+    rayPayload,
+    Boolean(params.boxFrame),
+    synthesisPayload,
+    model,
+  ]);
+}
+
+/** A line already generated for this ray and these settings. */
+export function cachedLineSpectrum(castKey: string, lineId: string): IonSpectrum | null {
+  return lineSpectrumCache.get(`${castKey}|${lineId}`) ?? null;
+}
+
+/** Drops generated lines: another file can be loaded under the same object id. */
+export function clearLineSpectrumCache(): void {
+  lineSpectrumCache.clear();
+}
+
+/**
+ * Generate `lines` on this ray (`lines` on `POST /api/ray/cast` for local snapshots and on
+ * `POST /api/hosted/raycast` for hosted gas cells) and cache each one. Rejects with the server's
+ * sentence; there is no procedural or client-side stand-in for a line. `rayEndpoints` must already
+ * be in the frame of the gas cells; `castKey` is the `lineCastKey` the results are cached under.
+ */
+export async function fetchLineSpectra(
+  params: Omit<LineCastParams, 'boxFrame'> & { castKey: string; lines: readonly CatalogLine[]; signal?: AbortSignal },
+): Promise<IonSpectrum[]> {
+  const { object, engineMode, model, rayEndpoints, castKey, lines, signal } = params;
+  const isLocalSnapshot =
+    engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
+  const { rayPayload, synthesisPayload, halfBoxKpc } = buildRayRequest(params);
+  const res = await fetch(`${API_BASE}${isLocalSnapshot ? '/api/ray/cast' : '/api/hosted/raycast'}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+    body: JSON.stringify({
+      ray: rayPayload,
+      model,
+      lines: lines.map((l) => l.serverId),
+      synthesis: synthesisPayload,
+      include_samples: false,
+      include_absorbers: false,
+      ...(isLocalSnapshot
+        ? {}
+        : {
+            object_id: object.id,
+            ...(object.baseUrl ? { base_url: object.baseUrl } : {}),
+            ...(rayEndpoints ? { p0: rayEndpoints.p0, p1: rayEndpoints.p1 } : {}),
+            scale: object.scale,
+            suite: object.suite,
+            box_size: halfBoxKpc * 2,
+          }),
+    }),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorMessage(res, { fields: ['fallback_reason', 'error'] }));
+  }
+  const json = await readPayload<any>(res);
+  if (!isLocalSnapshot && (json?.synthetic === true || json?.source !== 'hosted_option_b')) {
+    throw new Error('The server has no gas cells for this object');
+  }
+  const rows = new Map<string, Record<string, unknown>>(
+    (Array.isArray(json?.line_spectra) ? json.line_spectra : []).map((r: any) => [String(r?.line_id), r]),
+  );
+  const missing = lines.filter((l) => !rows.has(l.serverId));
+  if (missing.length > 0) throw new Error(`The server did not return ${missing.map((l) => l.label).join(', ')}`);
+  return lines.map((l) => {
+    const r = rows.get(l.serverId)!;
+    const spec: IonSpectrum = {
+      ...mapRustSpectraPayload([{ ...r, ion_id: l.id, label: l.label }])[0],
+      atom: { lam0_A: Number(r.lambda_a), f: Number(r.f_osc), gamma_s: Number(r.gamma_s) },
+      line: {
+        ionModel: String(r.ion_model ?? ''),
+        atomicSource: String(r.atomic_source ?? ''),
+        abundanceSource: String(r.abundance_source ?? ''),
+        notes: Array.isArray(r.notes) ? r.notes.map(String) : [],
+      },
+    };
+    const key = `${castKey}|${l.id}`;
+    lineSpectrumCache.delete(key);
+    lineSpectrumCache.set(key, spec);
+    if (lineSpectrumCache.size > LINE_CACHE_MAX) {
+      lineSpectrumCache.delete(lineSpectrumCache.keys().next().value as string);
+    }
+    return spec;
+  });
 }
 
 type RayCastParams = Pick<

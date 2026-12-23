@@ -65,6 +65,12 @@
   color: var(--text-secondary);
 }
 
+.inspector-line-source {
+  width: 100%;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .inspector-sep {
   width: 1px;
   height: 13px;

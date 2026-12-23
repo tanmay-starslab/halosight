@@ -1,0 +1,525 @@
+{
+ "count": 19,
+ "default_model": "c23-fg20",
+ "lines": [
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "H",
+   "f_osc": 0.07914,
+   "gamma_kind": "total",
+   "gamma_s": 189700000.0,
+   "id": "HI_1025",
+   "ion": "HI",
+   "lambda_a": 1025.7222,
+   "mass_amu": 1.00794,
+   "multiplet": true,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:22",
+   "stage": 1
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "H",
+   "f_osc": 0.4164,
+   "gamma_kind": "total",
+   "gamma_s": 626500000.0,
+   "id": "HI_1215",
+   "ion": "HI",
+   "lambda_a": 1215.67,
+   "mass_amu": 1.00794,
+   "multiplet": true,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:18",
+   "stage": 1
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "C",
+   "f_osc": 0.128,
+   "gamma_kind": "total",
+   "gamma_s": 288000000.0,
+   "id": "CII_1334",
+   "ion": "CII",
+   "lambda_a": 1334.5323,
+   "mass_amu": 12.0107,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:979",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "CII_1335 absorbs from an excited level (63.42 cm^-1 above the ground level); level populations are not modeled"
+    },
+    "c23-fg20": {
+     "available": false,
+     "reason": "CII_1335 absorbs from an excited level (63.42 cm^-1 above the ground level); level populations are not modeled"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 63.42,
+   "element": "C",
+   "f_osc": 0.0128,
+   "gamma_kind": "total",
+   "gamma_s": 288000000.0,
+   "id": "CII_1335",
+   "ion": "CII",
+   "lambda_a": 1335.6627,
+   "mass_amu": 12.0107,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:978",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "NII_1083 needs the ionization fraction of N stage 2, which only the c23-fg20 model has; c17-fg11 holds 16 ions. Request model=c23-fg20"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "stage_table"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "N",
+   "f_osc": 0.111,
+   "gamma_kind": "total",
+   "gamma_s": 374000000.0,
+   "id": "NII_1083",
+   "ion": "NII",
+   "lambda_a": 1083.9937,
+   "mass_amu": 14.0067,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:1078",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "NIII_989 needs the ionization fraction of N stage 3, which only the c23-fg20 model has; c17-fg11 holds 16 ions. Request model=c23-fg20"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "stage_table"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "N",
+   "f_osc": 0.123,
+   "gamma_kind": "total",
+   "gamma_s": 500000000.0,
+   "id": "NIII_989",
+   "ion": "NIII",
+   "lambda_a": 989.799,
+   "mass_amu": 14.0067,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:1100",
+   "stage": 3
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "O",
+   "f_osc": 0.1325,
+   "gamma_kind": "total",
+   "gamma_s": 414900000.0,
+   "id": "OVI_1031",
+   "ion": "OVI",
+   "lambda_a": 1031.9261,
+   "mass_amu": 15.9994,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:1474",
+   "stage": 6
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "O",
+   "f_osc": 0.0658,
+   "gamma_kind": "total",
+   "gamma_s": 407600000.0,
+   "id": "OVI_1037",
+   "ion": "OVI",
+   "lambda_a": 1037.6167,
+   "mass_amu": 15.9994,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:1473",
+   "stage": 6
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "X-ray",
+   "citation": "Verner, Verner & Ferland 1996, ADNDT 64, 1, Table 1",
+   "e_lower_cm1": 0.0,
+   "element": "O",
+   "f_osc": 0.277,
+   "gamma_kind": "A_ki",
+   "gamma_s": 2570000000000.0,
+   "id": "OVIII_18.967",
+   "ion": "OVIII",
+   "lambda_a": 18.9671,
+   "mass_amu": 15.9994,
+   "multiplet": false,
+   "source": "Verner1996",
+   "source_ref": "atom1.dat:1610",
+   "stage": 8
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "X-ray",
+   "citation": "Verner, Verner & Ferland 1996, ADNDT 64, 1, Table 1",
+   "e_lower_cm1": 0.0,
+   "element": "O",
+   "f_osc": 0.416,
+   "gamma_kind": "A_ki",
+   "gamma_s": 2570000000000.0,
+   "id": "OVIII_18.968",
+   "ion": "OVIII",
+   "lambda_a": 18.9689,
+   "mass_amu": 15.9994,
+   "multiplet": true,
+   "source": "Verner1996",
+   "source_ref": "atom1.dat:1608",
+   "stage": 8
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "X-ray",
+   "citation": "Verner, Verner & Ferland 1996, ADNDT 64, 1, Table 1",
+   "e_lower_cm1": 0.0,
+   "element": "O",
+   "f_osc": 0.139,
+   "gamma_kind": "A_ki",
+   "gamma_s": 2580000000000.0,
+   "id": "OVIII_18.972",
+   "ion": "OVIII",
+   "lambda_a": 18.9725,
+   "mass_amu": 15.9994,
+   "multiplet": false,
+   "source": "Verner1996",
+   "source_ref": "atom1.dat:1609",
+   "stage": 8
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "MgX_609 needs the ionization fraction of Mg stage 10, which only the c23-fg20 model has; c17-fg11 holds 16 ions. Request model=c23-fg20"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "stage_table"
+    }
+   },
+   "band": "EUV",
+   "citation": "Verner, Verner & Ferland 1996, ADNDT 64, 1, Table 1",
+   "e_lower_cm1": 0.0,
+   "element": "Mg",
+   "f_osc": 0.0842,
+   "gamma_kind": "A_ki",
+   "gamma_s": 755000000.0,
+   "id": "MgX_609",
+   "ion": "MgX",
+   "lambda_a": 609.793,
+   "mass_amu": 24.305,
+   "multiplet": false,
+   "source": "Verner1996",
+   "source_ref": "atom1.dat:3644",
+   "stage": 10
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "AlII_1670 needs the ionization fraction of Al stage 2, which no shipped table holds"
+    },
+    "c23-fg20": {
+     "available": false,
+     "reason": "AlII_1670 needs the ionization fraction of Al stage 2, which no shipped table holds"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Al",
+   "f_osc": 1.74,
+   "gamma_kind": "total",
+   "gamma_s": 1390000000.0,
+   "id": "AlII_1670",
+   "ion": "AlII",
+   "lambda_a": 1670.7886,
+   "mass_amu": 26.981538,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:1923",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Si",
+   "f_osc": 1.18,
+   "gamma_kind": "total",
+   "gamma_s": 2950000000.0,
+   "id": "SiII_1260",
+   "ion": "SiII",
+   "lambda_a": 1260.4221,
+   "mass_amu": 28.0855,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:2280",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Si",
+   "f_osc": 0.513,
+   "gamma_kind": "A_ki",
+   "gamma_s": 881000000.0,
+   "id": "SiIV_1393",
+   "ion": "SiIV",
+   "lambda_a": 1393.7602,
+   "mass_amu": 28.0855,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:2309",
+   "stage": 4
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Si",
+   "f_osc": 0.254,
+   "gamma_kind": "total",
+   "gamma_s": 862000000.0,
+   "id": "SiIV_1402",
+   "ion": "SiIV",
+   "lambda_a": 1402.7729,
+   "mass_amu": 28.0855,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:2308",
+   "stage": 4
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": false,
+     "reason": "SII_1259 needs the ionization fraction of S stage 2, which only the c23-fg20 model has; c17-fg11 holds 16 ions. Request model=c23-fg20"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "stage_table"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "S",
+   "f_osc": 0.0166,
+   "gamma_kind": "total",
+   "gamma_s": 46500000.0,
+   "id": "SII_1259",
+   "ion": "SII",
+   "lambda_a": 1259.518,
+   "mass_amu": 32.065,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:2743",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Fe",
+   "f_osc": 0.32,
+   "gamma_kind": "total",
+   "gamma_s": 313000000.0,
+   "id": "FeII_2382",
+   "ion": "FeII",
+   "lambda_a": 2382.7652,
+   "mass_amu": 55.845,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:5372",
+   "stage": 2
+  },
+  {
+   "availability": {
+    "c17-fg11": {
+     "available": true,
+     "via": "engine_ion"
+    },
+    "c23-fg20": {
+     "available": true,
+     "via": "engine_ion"
+    }
+   },
+   "band": "UV",
+   "citation": "Morton 2003, ApJS 149, 205, Table 2",
+   "e_lower_cm1": 0.0,
+   "element": "Fe",
+   "f_osc": 0.239,
+   "gamma_kind": "total",
+   "gamma_s": 270000000.0,
+   "id": "FeII_2600",
+   "ion": "FeII",
+   "lambda_a": 2600.1729,
+   "mass_amu": 55.845,
+   "multiplet": false,
+   "source": "Morton2003",
+   "source_ref": "morton03_table2.dat:5356",
+   "stage": 2
+  }
+ ],
+ "list": "halosight-v1",
+ "max_lines_per_request": 64,
+ "models": [
+  "c17-fg11",
+  "c23-fg20"
+ ]
+}

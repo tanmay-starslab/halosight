@@ -297,6 +297,11 @@ export const ENGINE_ONLY_LINES: IonTransition[] = [
   { id: 'FeII_2600', ion: 'FeII', wavelengthA: 2600.1729, label: 'FeII 2600', band: 'UV', logTpeak: 4.12, fOsc: 0.2394, gamma: 2.70e8, defaultEnabled: true },
 ];
 
+/** The Si IV member the sightline library holds; the engine's own Si IV line is 1394. */
+export const LIBRARY_SIIV_LINE: IonTransition = {
+  id: 'SiIV_1403', ion: 'SiIV', wavelengthA: 1402.7729, label: 'SiIV 1403', band: 'UV', logTpeak: 4.9, fOsc: 0.254, gamma: 8.63e8, defaultEnabled: true,
+};
+
 /** Every line the Spectra pane can name: the line picker reads labels and atomic data from here. */
 export const SPECTRA_LINE_CATALOG: IonTransition[] = [...IONS_16, ...ENGINE_ONLY_LINES];
 
