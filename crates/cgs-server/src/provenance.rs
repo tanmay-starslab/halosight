@@ -430,10 +430,20 @@ pub fn build_action(slug: &str, body: &Value, run_ms: u128) -> Value {
                 (!v.is_empty()).then(|| v.join(", "))
             }
         });
+    let builtin: Vec<String> = body
+        .get("engine_steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| str_of(s, "engine_mode") == Some("builtin_preview"))
+        .filter_map(|s| str_of(s, "step"))
+        .map(|s| s.replace('_', " "))
+        .collect();
+    let note = (!builtin.is_empty()).then(|| format!("Built-in: {}", builtin.join(", ")));
     json!({
         "kind": "upstream", "toolkit": slug, "package": pkg, "version": ver,
         "call": format!("upstream_{pkg}"), "run_ms": run_ms, "reason": null,
-        "install_group": null, "note": null,
+        "install_group": null, "note": note,
     })
 }
 
@@ -595,6 +605,9 @@ mod tests {
         assert_eq!(pv("rbcodes", json!({"engine_mode":"upstream","engine_package":"rbcodes","engine_version":"3.1.0"})), t("upstream", "rbcodes", "3.1.0"));
         assert_eq!(pv("halox", json!({"engine_mode":"upstream","engine_used":"halox","upstream_version":"2.1.1"})), t("upstream", "halox", "2.1.1"));
         assert_eq!(pv("vpfit", json!({"engine_mode":"builtin_preview","engine_package":"VoigtFit"})).0, "preview");
+        let hx = build_action("halox", &json!({"engine_mode":"upstream","engine_used":"halox","engine_steps":[
+            {"engine_mode":"builtin_preview","step":"potential_profile"},{"engine_mode":"upstream","step":"hmf_dn_dlog10m"}]}), 9);
+        assert_eq!(hx["note"], "Built-in: potential profile");
         let sed = build_action("dsps", &json!({"engine_mode":"analytical_preview","fallback_reason":"no SSP template HDF5 file"}), 9);
         assert_eq!((sed["kind"].as_str(), sed["reason"].as_str()), (Some("preview"), Some("no SSP template HDF5 file")));
         let out = splice_action(br#"{"engine_mode":"upstream","x":0.10}"#, "galfit", 9).unwrap();
@@ -879,7 +892,8 @@ mod http_tests {
         let mut bad = vec![];
         for (slug, _, _) in crate::toolkit_guard::ENGINE_POLICY.iter().filter(|p| p.2) {
             let j = run(st.clone(), slug, json!({})).await;
-            if j["engine_provenance"]["kind"] != "upstream" {
+            // dsps without its SSP templates is a preview by design, and the status says what is missing.
+            if j["engine_provenance"]["kind"] != "upstream" && missing_requirement(slug).is_none() {
                 bad.push(format!("{slug}: {}", j["engine_provenance"]));
             }
         }

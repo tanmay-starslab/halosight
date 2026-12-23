@@ -28,7 +28,7 @@ import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
 import { scheduleIdleWarmup } from './lib/idleWarmup';
 import { normalizeToolkitId } from './lib/toolkitIds';
-import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
+import { createToolkitPopoutActivator, openPoppedOutLab } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -6823,15 +6823,16 @@ function bootstrap(): () => void {
   // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
   let routedPopoutToolkit = false;
-  // A popped-out lab window opens the lab itself; the companion page stays behind it.
   const bootToolkitPopout = (toolkitId: string): void => {
     activateToolkitPopout(toolkitId, { updateUrl: false });
-    void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
-      const spec = getToolkitById(toolkitId);
-      if (!spec) return;
-      document.title = `${spec.name}, HaloSight`;
-      const preset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
-      if (spec.deepLinkLabId) openLabByDeepLinkId(spec.deepLinkLabId, preset);
+    void openPoppedOutLab({
+      toolkitId,
+      search: window.location.search,
+      loadRegistry: () => import('./lib/toolkitRegistry'),
+      setTitle: (title) => {
+        document.title = title;
+      },
+      openLab: openLabByDeepLinkId,
     });
   };
   if (initialToolkit) {

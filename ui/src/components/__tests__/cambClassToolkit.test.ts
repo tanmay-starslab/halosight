@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { Window } from 'happy-dom';
-import { CAMB_CLASS_PRESETS, CambClassToolkitModal } from '../CambClassToolkitModal';
+import { CAMB_CLASS_PRESETS, CambClassToolkitModal, ensureCambClassToolkitStyles } from '../CambClassToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import {
   generateCanonicalDeckPreview,
@@ -181,6 +181,24 @@ describe('CambClassToolkitModal registration, Dual-Engine wiring, and WCAG 2.2 A
     assert.match(mainSrc, /onOpenCambClassToolkit:\s*\(\)\s*=>\s*openCambClassToolkit\(\)/);
     assert.match(mainSrc, /case 'camb-class-toolkit':/);
     assert.match(mainSrc, /openCambClassToolkit\(\{\s*popout:\s*true/);
+  });
+
+  it('is one screen tall when opened from a link: --vh is a whole viewport height, not one percent', () => {
+    const { win, cleanup } = setupHappyDom();
+    try {
+      ensureCambClassToolkitStyles();
+      const css = Array.from(win.document.querySelectorAll('style')).map((e) => e.textContent).join('\n');
+      const rule = /\.is-popout \.camb-modal-panel \{([^}]*)\}/.exec(css)![1];
+      const sizes = [...rule.matchAll(/(?:max-)?height:\s*([^;]+);/g)].map((m) => m[1]);
+      assert.equal(sizes.length, 2);
+      for (const h of sizes) {
+        // Resolve as the browser does, with studio.css's --vh on a 900 px screen.
+        const px = h.replace(/var\(--vh[^)]*\)/g, '100vh').replace(/calc|vh/g, (t) => (t === 'vh' ? '*9' : ''));
+        assert.equal(Number(new Function(`return ${px}`)()), 900, h);
+      }
+    } finally {
+      cleanup();
+    }
   });
 
   it('defines all five cosmology benchmark presets with physically valid parameters', () => {

@@ -682,6 +682,8 @@ def test_review_regressions_emcee_eazy_halotools_rebound(monkeypatch, tmp_path: 
     mod_ht = _load_adapter("halotools")
     mod_ht.compute({}, _defaults("halotools", sat_conc_ratio=2.0, figure=False))
     hm_kw = calls_ht["halomod_kwargs"][-1]
+    # The table starts at k = 1e-3; halomod's own range starts at 1e-2, which left P(k) flat below it.
+    assert (hm_kw["hm_logk_min"], hm_kw["hm_logk_max"]) == (-3.0, 1.5)
     assert hm_kw["tracer_profile_model"] == "NFW"
     assert hm_kw["tracer_concentration_model"] == "Duffy08"
     assert hm_kw["tracer_concentration_params"] == {"norm": pytest.approx(2.0)}

@@ -380,12 +380,46 @@ async fn real_envs_agree() {
         }
         set_mode(&app, slug, "auto").await;
         // Not vacuous: the real package ran in some of the cases, and not in others.
-        if upstream_runs == 0 {
+        // A lab whose status names a missing file or model data has nothing upstream to compare; its
+        // cases above still check that it is never promised and never answers a required run with 200.
+        let needs = call(&app, Method::GET, &format!("/api/toolkit-engines?slug={slug}"), None).await.1["toolkits"][0]["needs"].clone();
+        report.push(format!("{slug}\tneeds={needs}\tupstream_runs={upstream_runs}"));
+        if upstream_runs == 0 && needs.is_null() {
             findings.push(format!("{slug}: the real upstream package never ran, so nothing was compared"));
         }
     }
     write_report(&report);
     assert!(findings.is_empty(), "{} disagreements:\n{}", findings.len(), findings.join("\n"));
+}
+
+/// The numbers of an empty-body Run in the labs that switched to upstream on 2026-12-23 (managed envs of
+/// that date). A change here changes what users get by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
+async fn real_envs_default_run_values_are_pinned() {
+    let (app, _) = real_app();
+    let mut bad = Vec::new();
+    for (slug, pins) in [
+        ("colossus", &[("/target_c200c", 4.63267), ("/target_r_sp_kpc_h", 1028.559)][..]),
+        ("halotools", &[("/summary/b_gal", 1.32763), ("/power_spectrum/0/p_gg", 5898.25), ("/projected_corr/0/wp_tot", 786.411)]),
+        ("pyigm", &[("/summary/l_z_lls", 1.136221), ("/summary/lambda_mfp_cddf_pmpc", 154.8706)]),
+        ("emcee-dynesty", &[("/parameters/0/mcmc_median", 54.8107), ("/parameters/0/mcmc_err_plus", 2.50662)]),
+        ("pyneb", &[("/te_primary_k", 8444.49), ("/ne_primary_cm3", 2949.585)]),
+        ("rbcodes", &[("/measurements/ew_rest_ma", 201.2158), ("/measurements/log_n_aodm", 14.344667)]),
+    ] {
+        let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;
+        if st != StatusCode::OK || ran(&v) != "upstream" {
+            bad.push(format!("{slug}: {st} {}", v["engine_provenance"]));
+            continue;
+        }
+        for (ptr, want) in pins {
+            let got = v.pointer(ptr).and_then(Value::as_f64).unwrap_or(f64::NAN);
+            if ((got - want) / want).abs() > 1e-3 || got.is_nan() {
+                bad.push(format!("{slug}{ptr}: {got}, pinned {want}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Run with `CGS_UPSTREAM_WORKER_TIMEOUT_SECS=1` so the first import of the real package cannot finish.

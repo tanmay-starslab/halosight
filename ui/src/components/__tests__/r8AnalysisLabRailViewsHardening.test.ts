@@ -323,6 +323,54 @@ describe('R8 Track 6 — RailSections hardening', () => {
 });
 
 describe('R8 Track 6 — LabView hardening', () => {
+  it('says optional once, and does not ask the server for a session that was never saved', async () => {
+    await withDom(async ({ document }) => {
+      const orig = { getLab: labApi.getLab, getSession: labApi.getSession, sessions: labApi.sessions };
+      const asked: string[] = [];
+      const input = (id: string, label: string, required = false) =>
+        ({ id, kind: 'sed_table', label, required, extensions: ['.csv'], max_bytes: 1000 }) as unknown as LabManifest['inputs'][number];
+      try {
+        labApi.getLab = async () => ({
+          manifest: makeManifest({
+            inputs: [
+              input('a', 'Photometry table (optional)'), input('b', 'Custom LAMDA datafile (.dat, optional)'),
+              input('c', 'Spectrum'), input('d', 'Snapshot', true),
+              { ...input('e', 'Output folder', true), extensions: [], input_kind: 'directory' },
+            ],
+          }),
+          engine: { available: true, version: '1.0.0', python: 'python3' },
+        });
+        labApi.getSession = async (sid) => {
+          asked.push(sid);
+          return null;
+        };
+        labApi.sessions = async () => [];
+        const mount = async () => {
+          const view = new LabView('test-lab');
+          document.body.appendChild(view.el);
+          await view.load();
+          return view;
+        };
+        localStorage.removeItem('halosight.lab.test-lab.session');
+        let view = await mount();
+        const label = (id: string) => view.el.querySelector(`[data-lab-input="${id}"] > span`)!.textContent;
+        assert.deepEqual(['a', 'b', 'c', 'd'].map(label), [
+          'Photometry table (optional)', 'Custom LAMDA datafile (.dat, optional)', 'Spectrum (optional)', 'Snapshot',
+        ]);
+        const pick = (id: string) => view.el.querySelector<HTMLButtonElement>(`[data-lab-input="${id}"] [data-lab-pick]`)!;
+        assert.deepEqual([pick('d').disabled, pick('e').disabled], [false, true], 'a folder input has no file picker');
+        assert.deepEqual(asked, []);
+        view.destroy();
+        localStorage.setItem('halosight.lab.test-lab.session', 'saved-session-1');
+        view = await mount();
+        assert.deepEqual(asked, ['saved-session-1']);
+        view.destroy();
+      } finally {
+        Object.assign(labApi, orig);
+      }
+    });
+  });
+
   it('rejects corrupt manifest, sanitizes corrupt session/job/table payloads, and prevents option min/max XSS', async () => {
     await withDom(async ({ document }) => {
       const origGetLab = labApi.getLab;

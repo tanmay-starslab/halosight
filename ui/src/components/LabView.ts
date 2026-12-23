@@ -538,7 +538,7 @@ export class LabView {
     const previewLines = Array.isArray(cur?.preview) ? cur.preview.filter((l): l is string => typeof l === 'string') : [];
     return `
       <div class="lab-field" data-lab-input="${safeSlot}">
-        <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required || /\(optional\b/i.test(spec.label) ? '' : ' (optional)'}</span>
+        <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required || /\boptional\)/i.test(spec.label) ? '' : ' (optional)'}</span>
         <div class="lab-file">
           <button type="button" class="lab-btn" data-lab-pick ${folder ? 'disabled data-tooltip="Reads a folder, not a single file"' : ''}>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${safeSlot}" hidden tabindex="-1" aria-hidden="true" />
           ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${safeSlot}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
