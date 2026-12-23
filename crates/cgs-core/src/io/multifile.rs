@@ -2291,6 +2291,7 @@ fn empty_snapshot_for_skipped_subvolume(
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc: Vec::new(),
         y_kpc: Vec::new(),
@@ -4151,6 +4152,7 @@ mod tests {
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         };
 
         let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);

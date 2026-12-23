@@ -29,6 +29,9 @@ pub struct SpectrumExportMeta {
     pub resolving_power: f64,
     /// Continuum signal-to-noise ratio per resolution element (`SNR` card).
     pub snr: f64,
+    /// Sightline estimator id (`ESTIMATR` card); empty when the caller does not say.
+    #[serde(default)]
+    pub estimator: String,
 }
 
 /// Astrophysical WCS & provenance metadata for an exported 2D projected sky map FITS file.
@@ -102,6 +105,7 @@ impl Default for SpectrumExportMeta {
             redshift: 0.0,
             resolving_power: 18_000.0,
             snr: 25.0,
+            estimator: String::new(),
         }
     }
 }
@@ -421,7 +425,7 @@ pub fn write_spectrum_fits_1d(
         clean_ion.as_str()
     };
 
-    let cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
+    let mut cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
         card_logical("SIMPLE", true, "Conforms to FITS standard"),
         card_int("BITPIX", -32, "IEEE single-precision floating point"),
         card_int("NAXIS", 2, "2D spectral array [n_pix x 4 rows]"),
@@ -446,6 +450,12 @@ pub fn write_spectrum_fits_1d(
         card_string("ORIGIN", "HaloSight", "FITS file originator"),
         finalize_card("END"),
     ];
+
+    let estimator = sanitize_fits_ascii(&meta.estimator, 64);
+    if !estimator.is_empty() {
+        let end = cards.len() - 1;
+        cards.insert(end, card_string("ESTIMATR", &estimator, "Sightline estimator"));
+    }
 
     let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
@@ -755,6 +765,10 @@ pub fn format_spectrum_ascii(
     let _ = writeln!(out, "# REDSHIFT: {:.6}", z_val);
     let _ = writeln!(out, "# RESOLV: {:.1}", r_val);
     let _ = writeln!(out, "# SNR: {:.2}", snr_val);
+    let estimator = sanitize_fits_ascii(&meta.estimator, 64);
+    if !estimator.is_empty() {
+        let _ = writeln!(out, "# Sightline estimator: {estimator}");
+    }
     let _ = writeln!(out, "# NPIX: {n}");
     let _ = writeln!(
         out,
@@ -795,6 +809,7 @@ mod tests {
             redshift: 0.25,
             resolving_power: 18_000.0,
             snr: 25.0,
+            estimator: String::new(),
         };
 
         let bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
@@ -860,6 +875,7 @@ mod tests {
             redshift: 0.5,
             resolving_power: 20_000.0,
             snr: 33.3,
+            estimator: String::new(),
         };
 
         let text = format_spectrum_ascii(&vel, &flux, &err, &tau, &meta);
@@ -997,6 +1013,7 @@ mod tests {
             redshift: f64::INFINITY,
             resolving_power: f64::NEG_INFINITY,
             snr: f64::NAN,
+            estimator: String::new(),
         };
         let text = format_spectrum_ascii(
             &[f64::NAN, f64::INFINITY],
@@ -1062,6 +1079,7 @@ mod tests {
             redshift: 0.1,
             resolving_power: 20000.0,
             snr: 10.0,
+            estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-10.0, 0.0, 10.0],
@@ -1280,6 +1298,7 @@ mod tests {
             redshift: 1e20,
             resolving_power: f64::NAN,
             snr: -5.0,
+            estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-1e308, 0.0, 1e308],

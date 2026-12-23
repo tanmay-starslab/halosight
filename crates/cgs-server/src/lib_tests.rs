@@ -7332,6 +7332,107 @@ with h5py.File(path, "w") as f:
     }
 
     #[tokio::test]
+    async fn every_ray_route_takes_and_reports_the_estimator() {
+        use cgs_core::kernel_ray::{GasKernel, KernelRadius, SmoothingKernel};
+        let app_with = |gas_kernel: Option<GasKernel>, tag: &str| {
+            let state = AppState::new("ui/dist", format!("/tmp/cgs-server-test-cache-estimator-{tag}"));
+            let mut snap = GasSnapshot::generate_synthetic_cgm(4000, 42);
+            snap.meta.gas_kernel = gas_kernel;
+            state.load_snapshot_blocking(snap, tag.to_string());
+            build_router(state)
+        };
+        let record = |radius| GasKernel {
+            code: "GIZMO MFM".into(),
+            kernel: SmoothingKernel::CubicSpline,
+            radius,
+            neighbour_number: Some(32.0),
+            sampling_factor: 1.0,
+            source: "no neighbour number published".into(),
+        };
+        let post = |app: Router, uri: &'static str, body: serde_json::Value| async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let ray = serde_json::json!({"origin_kpc": [-200.0, 5.0, 3.0], "direction": [1.0, 0.0, 0.0], "length_kpc": 400.0});
+        let routes = [
+            ("/api/ray/cast", serde_json::json!({ "ray": ray })),
+            ("/api/raycast/compound", serde_json::json!({"origin_kpc": [-200.0, 5.0, 3.0], "direction": [1.0, 0.0, 0.0], "total_length_kpc": 400.0})),
+            ("/api/simulation/cast-survey", serde_json::json!({"n_rays": 8})),
+            ("/api/survey/absorber-catalog", serde_json::json!({"num_rays": 8})),
+        ];
+        let particles = app_with(Some(record(KernelRadius::Stored)), "particles");
+        let unknown = app_with(Some(record(KernelRadius::Unknown)), "unknown");
+        let cells = app_with(None, "cells");
+        for (uri, body) in routes {
+            for (app, asked, want) in [
+                (&particles, None, "kernel_integral"),
+                (&particles, Some("nearest_cell"), "nearest_cell"),
+                (&unknown, None, "nearest_cell"),
+                (&cells, None, "nearest_cell"),
+            ] {
+                let mut body = body.clone();
+                if let Some(e) = asked {
+                    body["estimator"] = e.into();
+                }
+                let (status, text) = post(app.clone(), uri, body).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(json["estimator"]["id"], want, "{uri} asked {asked:?}");
+            }
+            for (app, why) in [(&unknown, "no neighbour number published"), (&cells, "no smoothing kernel is recorded")] {
+                let mut body = body.clone();
+                body["estimator"] = "kernel".into();
+                let (status, text) = post(app.clone(), uri, body).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {text}");
+                assert!(text.contains(why), "{uri}: {text}");
+            }
+        }
+        let csv = post(particles.clone(), "/api/survey/absorber-catalog?format=csv", serde_json::json!({"num_rays": 16})).await.1;
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().ends_with(",estimator"));
+        assert!(lines.all(|l| l.ends_with(",kernel_integral")));
+    }
+
+    /// The hosted files carry no kernel record: it comes from the registry, by object.
+    #[test]
+    fn hosted_objects_take_their_kernel_record_from_the_registry() {
+        use crate::hosted_raycast::hosted_gas_kernel;
+        use cgs_core::kernel_ray::{KernelRadius, SmoothingKernel};
+        let base = "https://huggingface.co/datasets/tanmay-starslab/";
+        let of = |path: &str| hosted_gas_kernel(&format!("{base}{path}"));
+        let patch = of("ism-fire2-web-0/resolve/main/fire2_m12i_centre/gas.cgs1").unwrap();
+        assert_eq!((patch.radius, patch.neighbour_number), (KernelRadius::Stored, Some(32.0)));
+        assert!(patch.is_usable());
+        assert_eq!(of("ism-fire2-web-0/resolve/main/fire2_m12i_centre"), Some(patch), "a pack folder is the same object");
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json")).unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        for o in &catalog {
+            let id = o["rawId"].as_str().unwrap();
+            let k = of(&format!("any/resolve/main/{id}/gas.cgs1"));
+            let label = k.map(|k| (k.radius, k.neighbour_number, k.kernel));
+            let suite = format!("{} {}", o["scale"].as_str().unwrap(), o["suite"].as_str().unwrap());
+            assert_eq!(*seen.entry(suite.clone()).or_insert(label), label, "{suite} {id}");
+        }
+        let from_volume = |n, k| Some((KernelRadius::FromVolume, Some(n), k));
+        assert_eq!(seen["CGM FIRE-2"], from_volume(32.0, SmoothingKernel::CubicSpline));
+        assert_eq!(seen["CGM SIMBA-100"], from_volume(64.0, SmoothingKernel::CubicSpline));
+        assert_eq!(seen["CGM CAMELS-CROCODILE"], from_volume(120.0, SmoothingKernel::WendlandC4));
+        assert_eq!(seen["CGM CAMELS-Astrid"].unwrap().0, KernelRadius::Unknown);
+        for cells in ["CGM TNG50-1", "CGM Auriga", "CGM Illustris-1", "ICM TNG-Cluster", "CGM DREAMS-CDM_SB5", "CGM CAMELS-IllustrisTNG", "ISM TIGRESS-R8", "ISM SILCC"] {
+            assert_eq!(seen[cells], None, "{cells}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_compound_periodic_raycast_endpoint_and_cddf_csv() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-compound-ray");
         let app = build_router(state);

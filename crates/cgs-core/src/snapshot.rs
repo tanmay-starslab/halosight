@@ -54,6 +54,11 @@ pub const CGS1_FLAG_FILE_BASIS: u32 = 1 << 11;
 pub const CGS1_FLAG_PERIODIC_ORIGIN: u32 = 1 << 12;
 /// CGS1 v4 optional metadata trailer: explicit crop / cutout radius `crop_radius_kpc` [1x f64].
 pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
+/// CGS1 v4 optional metadata trailer: smoothing-kernel record of particle gas
+/// ([`crate::kernel_ray::GasKernel`]) as UTF-8 JSON, preceded by its byte length [u32].
+pub const CGS1_FLAG_GAS_KERNEL: u32 = 1 << 14;
+/// Largest accepted kernel record [bytes].
+const MAX_GAS_KERNEL_JSON: u32 = 16 * 1024;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
@@ -385,6 +390,11 @@ pub struct SnapshotMeta {
     /// or sanitization (CONTRIBUTING invariant 5). Empty when all inputs were clean.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sanitized_counts: BTreeMap<String, usize>,
+    /// Set when the gas elements are recorded as particles with a smoothing kernel (SPH, MFM):
+    /// sightlines then integrate it. `None` for moving-mesh and grid cells and for any source that
+    /// does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_kernel: Option<crate::kernel_ray::GasKernel>,
 }
 
 impl SnapshotMeta {
@@ -1064,7 +1074,7 @@ impl GasSnapshot {
 
     /// Multiply the extensive per-cell fields (mass, SFR, dust mass) by `factor`, for a load that
     /// kept one cell in `factor`: totals are then those of the full set. Intensive fields are
-    /// untouched. Returns false (and does nothing) unless `factor` is finite and above 1.
+    /// untouched; a kernel record notes the factor, so sightlines widen the kernels to match. Returns false (and does nothing) unless `factor` is finite and above 1.
     pub fn rescale_extensive(&mut self, factor: f64) -> bool {
         if !(factor.is_finite() && factor > 1.0) {
             return false;
@@ -1073,6 +1083,9 @@ impl GasSnapshot {
             for v in field.iter_mut() {
                 *v = (f64::from(*v) * factor) as f32;
             }
+        }
+        if let Some(k) = &mut self.meta.gas_kernel {
+            k.sampling_factor *= factor;
         }
         true
     }
@@ -1200,13 +1213,19 @@ impl GasSnapshot {
         self.element_abundances.as_ref().map_or(f64::NAN, |el| el.h_mass_fraction(i))
     }
 
+    /// Whether cell `i` carries its own hydrogen mass fraction ([`Self::cell_x_h`] is not the default).
+    #[inline]
+    pub fn has_cell_x_h(&self, i: usize) -> bool {
+        let x_h = self.h_mass_fraction(i);
+        x_h.is_finite() && x_h > 0.1 && x_h <= 1.0
+    }
+
     /// Per-cell hydrogen mass fraction `X_H` used when `nh_cm3` was built, falling back to
     /// [`crate::ionization::X_H_DEFAULT`] (`0.76`) when absent or outside `(0.1, 1.0]`.
     #[inline]
     pub fn cell_x_h(&self, i: usize) -> f64 {
-        let x_h = self.h_mass_fraction(i);
-        if x_h.is_finite() && x_h > 0.1 && x_h <= 1.0 {
-            x_h
+        if self.has_cell_x_h(i) {
+            self.h_mass_fraction(i)
         } else {
             crate::ionization::X_H_DEFAULT
         }
@@ -1725,6 +1744,9 @@ impl GasSnapshot {
         {
             flags |= CGS1_FLAG_CROP_RADIUS;
         }
+        if self.meta.gas_kernel.is_some() {
+            flags |= CGS1_FLAG_GAS_KERNEL;
+        }
         flags
     }
 
@@ -1919,6 +1941,11 @@ impl GasSnapshot {
             if let Some(r) = self.meta.crop_radius_kpc {
                 w.write_f64::<LittleEndian>(r)?;
             }
+        }
+        if let Some(k) = &self.meta.gas_kernel {
+            let json = serde_json::to_vec(k).map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+            w.write_u32::<LittleEndian>(json.len() as u32)?;
+            w.write_all(&json)?;
         }
         Ok(())
     }
@@ -2239,8 +2266,23 @@ impl GasSnapshot {
             None
         };
 
+        let gas_kernel = if version >= 4 && (flags & CGS1_FLAG_GAS_KERNEL != 0) {
+            let len = r.read_u32::<LittleEndian>()?;
+            if len > MAX_GAS_KERNEL_JSON {
+                return Err(SnapshotError::InvalidFormat(format!("CGS1 kernel record of {len} bytes")));
+            }
+            let mut json = vec![0u8; len as usize];
+            r.read_exact(&mut json)?;
+            Some(serde_json::from_slice(&json).map_err(|e| {
+                SnapshotError::InvalidFormat(format!("CGS1 kernel record: {e}"))
+            })?)
+        } else {
+            None
+        };
+
         let snap = Self {
             meta: SnapshotMeta {
+                gas_kernel,
                 periodic,
                 periodic_origin_kpc,
                 crop_radius_kpc,
@@ -2766,6 +2808,7 @@ impl GasSnapshot {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,
@@ -3080,6 +3123,7 @@ impl GasSnapshot {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,
@@ -3217,6 +3261,7 @@ impl GasSnapshot {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,
@@ -3342,6 +3387,7 @@ impl GasSnapshot {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,
@@ -3468,6 +3514,7 @@ impl GasSnapshot {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc,
             y_kpc,

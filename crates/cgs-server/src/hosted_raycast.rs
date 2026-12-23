@@ -20,6 +20,7 @@ use cgs_core::{
         flag_sightline_anomalies_with_model, partial_cutout_coverage_anomaly,
         spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
     },
+    kernel_ray::{EstimatorRecord, RayEstimator},
     kinematics::SpectrumKinematics,
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
@@ -35,7 +36,7 @@ use crate::{
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
-        build_ray_from_angles, default_ray_length_kpc, resolve_hi_model,
+        build_ray_from_angles, check_estimator, default_ray_length_kpc, resolve_hi_model,
         resolve_ionization_model, trim_unrequested_flux_arrays, validate_attribution_request,
         validate_ray_spec, validate_synthesis_config, AttributionRequest,
         IonSpectrumWithKinematics, MAX_NUM_PIXELS,
@@ -96,6 +97,9 @@ pub struct HostedRayCastRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: RayEstimator,
     /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
     #[serde(default)]
     pub lines: Option<Vec<String>>,
@@ -135,6 +139,8 @@ pub struct HostedRayCastResponse {
     pub model: &'static str,
     pub model_label: &'static str,
     pub hi_source: &'static str,
+    /// Estimator of the path elements, with the smoothing kernel of particle data.
+    pub estimator: EstimatorRecord,
     pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
@@ -443,6 +449,52 @@ pub(crate) fn is_icm_cells_live_raw_id(raw_id: &str) -> bool {
 struct CatalogHfEntry {
     base_url: Option<String>,
     cells_url: Option<String>,
+}
+
+/// Smoothing-kernel record of a hosted bundle or pack, by its URL. The files do not carry one, so
+/// it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
+/// moving-mesh and grid cells have none.
+pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
+    type Records = std::collections::HashMap<String, cgs_core::kernel_ray::GasKernel>;
+    static BY_ID: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
+    #[derive(Deserialize)]
+    struct Registry {
+        datasets: Vec<Dataset>,
+    }
+    #[derive(Deserialize)]
+    struct Dataset {
+        scale: String,
+        suite: String,
+        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Object {
+        scale: String,
+        suite: String,
+        raw_id: String,
+    }
+    let by_id = BY_ID.get_or_init(|| {
+        let registry: Registry = serde_json::from_str(include_str!("../../../data/dataset_registry.json"))
+            .expect("embedded dataset_registry.json must be valid JSON");
+        let objects: Vec<Object> = serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
+            .expect("embedded catalog_901.json must be valid JSON");
+        let kernels: std::collections::HashMap<_, _> = registry
+            .datasets
+            .into_iter()
+            .filter_map(|d| Some(((d.scale, d.suite), d.gas_kernel?)))
+            .collect();
+        objects
+            .into_iter()
+            .filter_map(|o| Some((o.raw_id, kernels.get(&(o.scale, o.suite))?.clone())))
+            .collect()
+    });
+    let folder = url.trim_end_matches('/');
+    let folder = match folder.rsplit_once('/') {
+        Some((dir, file)) if file.contains(".cgs") => dir,
+        _ => folder,
+    };
+    by_id.get(folder.rsplit('/').next()?).cloned()
 }
 
 fn catalog_hf_entries(
@@ -1159,8 +1211,9 @@ async fn load_or_fetch_hosted_bundle(
         let loaded_res = tokio::task::spawn_blocking(move || {
             let confined = ensure_confined_cache_file(&load_root, &load_path)
                 .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
-            let snap = GasSnapshot::load_cgs1_file(&confined)
+            let mut snap = GasSnapshot::load_cgs1_file(&confined)
                 .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))?;
+            snap.meta.gas_kernel = snap.meta.gas_kernel.or_else(|| hosted_gas_kernel(&source_label));
             if snap.is_empty() {
                 return Err((true, "Option B CGS1 bundle contains zero gas cells".to_string()));
             }
@@ -1409,6 +1462,9 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(r) => r,
         Err(msg) => return bad(msg),
     };
+    if let Err(resp) = check_estimator(req.estimator, &loaded.snapshot, &ray_spec) {
+        return *resp;
+    }
     let requested_path_kpc = ray_spec.length_kpc;
     let support = loaded.index.support();
     let dir_norm = (ray_spec.direction[0].powi(2)
@@ -1454,7 +1510,7 @@ pub(crate) async fn hosted_raycast_handler(
         let mut rc: RayCastResult =
             loaded
                 .index
-                .cast_ray_with_hi_model(&loaded.snapshot, &ray_spec, hi_model);
+                .cast_ray_with_estimator(&loaded.snapshot, &ray_spec, hi_model, req.estimator);
         let covered_path_kpc = rc.multi_messenger.covered_path_kpc;
         if rc.samples.is_empty() || !covered_path_kpc.is_finite() || covered_path_kpc <= 0.0 {
             return Ok(None);
@@ -1550,6 +1606,7 @@ pub(crate) async fn hosted_raycast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            estimator: rc.estimator,
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,

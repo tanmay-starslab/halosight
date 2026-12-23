@@ -1319,6 +1319,7 @@ pub async fn execute_samp_broadcast(
                             redshift,
                             resolving_power: 18_000.0,
                             snr: 25.0,
+                            estimator: ray_res.estimator.id.clone(),
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,

@@ -1537,6 +1537,11 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "enum": ["snapshot", "cloudy", "eeos"],
                     "description": "H I neutral-fraction source ('snapshot' default, 'cloudy' or 'eeos').",
                 },
+                "estimator": {
+                    "type": "string",
+                    "enum": ["auto", "kernel", "nearest_cell"],
+                    "description": "Sightline estimator: 'auto' (default) integrates the smoothing kernel of particle data and uses the nearest cell otherwise.",
+                },
                 "include_absorbers": {
                     "type": "boolean",
                     "description": "Include SPICE absorber extraction for all ions.",
@@ -2905,6 +2910,14 @@ class CgsMcpServer:
                         "halosight_raycast_two_point 'hi_model' must be 'snapshot', 'cloudy' or 'eeos'",
                     )
                 payload["hi_model"] = raw_hi
+            if arguments.get("estimator") is not None:
+                if arguments["estimator"] not in ("auto", "kernel", "nearest_cell"):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_raycast_two_point 'estimator' must be 'auto', 'kernel' or 'nearest_cell'",
+                    )
+                payload["estimator"] = arguments["estimator"]
             if arguments.get("include_absorbers") is True:
                 payload["include_absorbers"] = True
             raw_spice = arguments.get("spice")

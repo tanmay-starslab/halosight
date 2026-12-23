@@ -383,7 +383,14 @@
       "time_myr=570.0 preserves the upstream snapshot-label convention (mhd_snapshot_570.hdf5); with GIZMO UnitLength=1 kpc and UnitVelocity=1 km/s (1 code_time = 977.79 Myr), Header.Time=0.57 corresponds physically to ~557 Myr (cited as ~556 Myr in Zenodo prose)"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours, not checked against the raw file"
+   }
   },
   {
    "id": "ism-wibking-krumholz-2023-mw-hydro",
@@ -451,7 +458,14 @@
       "time_myr=1000.0 preserves the upstream snapshot-label convention (hydro_snapshot_1000.hdf5); with GIZMO UnitLength=1 kpc and UnitVelocity=1 km/s (1 code_time = 977.79 Myr), Header.Time=1.0 corresponds physically to 977.79 Myr (cited as ~976 Myr in Zenodo prose)"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours, not checked against the raw file"
+   }
   },
   {
    "id": "ism-cosmicgrain-ii-cg10",
@@ -521,7 +535,13 @@
       "non-periodic 40.0 kpc face-on cube ([-20.0,+20.0]^3 kpc, rvir_kpc=20.0, periodic=false) centered on CG10 PartType4 stellar CoM (halo 441, FoF 1 / Subhalo 15), rotated via orthonormal FILE_BASIS matrix R (det=+1) with stellar bulk velocity vgal=[277.9114, -119.9594, 84.3596] km/s subtracted (vsys_kms=[0,0,0]); unmagnetized, PartType4 stars lack photometry (num_stars=0), primordial X_H=0.76"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GADGET-4 SPH",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel, not checked against the run's Config"
+   }
   },
   {
    "id": "ism-dhandha-2024-arepo-m57",
@@ -1253,7 +1273,14 @@
       "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; header Kernel_Function_ID 3 (cubic spline) and Effective_Kernel_NeighborNumber 32 (Grudic et al. 2021, MNRAS 506, 2199)"
+   }
   },
   {
    "id": "ism-silcc",
@@ -2103,7 +2130,14 @@
       "the patch's mean motion (-2.2, -1.2, 0.1) km/s in the disc frame is subtracted; shear and turbulence are kept"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "stored",
+    "neighbour_number": 32.0,
+    "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   }
   },
   {
    "id": "cgm-tng50-1",
@@ -2168,7 +2202,14 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GIZMO MFM",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 32.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   }
   },
   {
    "id": "cgm-simba-25",
@@ -2194,7 +2235,14 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+   }
   },
   {
    "id": "cgm-simba-100",
@@ -2220,7 +2268,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+   }
   },
   {
    "id": "cgm-agora-arepo",
@@ -2298,7 +2353,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+   }
   },
   {
    "id": "cgm-camels-astrid",
@@ -2324,7 +2386,13 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "MP-Gadget SPH",
+    "kernel": "quintic_spline",
+    "radius": "unknown",
+    "source": "the bundle stores only a volume-equivalent radius and the ASTRID paper (Bird et al. 2022, arXiv:2111.01160) gives the quintic spline kernel but no neighbour number"
+   }
   },
   {
    "id": "cgm-camels-swift-eagle",
@@ -2350,7 +2418,13 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SWIFT SPHENIX SPH",
+    "kernel": "quartic_spline",
+    "radius": "unknown",
+    "source": "the bundle stores only a volume-equivalent radius and the resolution parameter eta of these runs is not recorded with it"
+   }
   },
   {
    "id": "cgm-camels-crocodile",
@@ -2376,7 +2450,14 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "GADGET4-OSAKA SPH",
+    "kernel": "wendland_c4",
+    "radius": "from_volume",
+    "neighbour_number": 120.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324), not measured on a raw snapshot"
+   }
   },
   {
    "id": "cgm-camels-gz28",
@@ -3712,6 +3793,13 @@
     "icm-simba100_c10_h12": {
      "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c10_h12/"
     }
+   },
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
    }
   },
   {
@@ -3831,7 +3919,14 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "gas_kernel": {
+    "code": "SIMBA (GIZMO MFM)",
+    "kernel": "cubic_spline",
+    "radius": "from_volume",
+    "neighbour_number": 64.0,
+    "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1), not measured on a raw SIMBA snapshot"
+   }
   },
   {
    "id": "igm-camels-illustristng-l50n512",

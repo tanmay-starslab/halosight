@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Measure the sightline estimators of HaloSight on real particle data (docs/SIGHTLINE_ESTIMATORS.md).
+
+Every number comes from a running cgs-server and from an independent numpy sum over the same particles
+(no HaloSight code in it), or from yt. Subcommands, each writing one JSON file:
+
+  hosted   25 rays per hosted FIRE-2 / STARFORGE bundle: columns against the numpy kernel integral,
+           the Shepard-normalised estimator, equivalent widths with both estimators
+  yt       rays through public yt sample snapshots against yt's SPH ray, particle by particle
+  map      a small map pixel against the ray through its centre
+  mesh     moving-mesh and grid snapshots: this server against a server built before the change
+  radius   (4 pi / 3) H^3 rho / m in raw GIZMO snapshots, the relation behind `from_volume`
+
+The turbulent broadening is sent explicitly (5 km/s), so a change of its default does not move the widths.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+KPC, MSUN, M_P = 3.0856775814913673e21, 1.988409870698051e33, 1.67262192369e-24
+IONS = {"HI": 0, "CIV": None, "OVI": None}
+B_TURB = 5.0
+
+
+def post(url: str, body: dict, timeout: float = 900.0) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{url}: HTTP {e.code}: {e.read()[:400]!r}") from e
+
+
+# ---------------------------------------------------------------- independent kernel integral
+def cubic(q):
+    return 8 / np.pi * np.where(q < 0.5, 1 - 6 * q**2 + 6 * q**3, 2 * np.clip(1 - q, 0, None) ** 3)
+
+
+def column_table(w=cubic, n=4001):
+    """F(b): integral of the unit-support 3-D kernel along a chord at impact parameter b."""
+    b = np.linspace(0, 1, n)
+    x, gw = np.polynomial.legendre.leggauss(64)
+    f = np.zeros(n)
+    for i, bi in enumerate(b[:-1]):
+        zmax = np.sqrt(1 - bi**2)
+        knot = np.sqrt(max(0.25 - bi**2, 0.0))
+        for lo, hi in ((0.0, knot), (knot, zmax)):
+            z = 0.5 * (hi - lo) * x + 0.5 * (hi + lo)
+            f[i] += (hi - lo) * np.sum(gw * w(np.sqrt(bi**2 + z**2)))
+    return b, f
+
+
+TAB = column_table()
+
+
+def crossing(pos, h, o, d):
+    """Particles whose kernel the infinite line crosses: index, position along it, impact parameter / H."""
+    r = pos - o
+    s = r @ d
+    b = np.sqrt(np.maximum((r * r).sum(1) - s**2, 0.0))
+    i = np.flatnonzero(b < h)
+    return i, s[i], b[i] / h[i]
+
+
+def kernel_column(pos, h, mass_h_g, o, d):
+    i, _, q = crossing(pos, h, o, d)
+    return float(np.sum(mass_h_g[i] * np.interp(q, *TAB) / (h[i] * KPC) ** 2) / M_P)
+
+
+def shepard_column(pos, h, vol, nh, o, d, n=6000):
+    """Column with the kernel weights divided by their sum at every point of the ray."""
+    i, s, q = crossing(pos, h, o, d)
+    if i.size == 0:
+        return 0.0
+    half = h[i] * np.sqrt(1 - q**2)
+    t = np.linspace((s - half).min(), (s + half).max(), n)
+    num, den = np.zeros(n), np.zeros(n)
+    for j, sj, qj in zip(i, s, q):
+        w = vol[j] / h[j] ** 3 * cubic(np.sqrt(qj**2 + ((t - sj) / h[j]) ** 2))
+        num += nh[j] * w
+        den += w
+    return float(np.trapezoid(np.divide(num, den, out=np.zeros(n), where=den > 0), t) * KPC)
+
+
+# ---------------------------------------------------------------- hosted bundles
+def read_bundle(folder: Path):
+    man = json.loads((folder / "manifest.json").read_text())
+    head = struct.Struct("<4sIQddddddII")
+    path = folder / "gas.cgs1"
+    n = head.unpack(path.read_bytes()[: head.size])[2]
+    c = np.memmap(path, "<f4", "r", head.size, (12, n))
+    col = {k: np.asarray(c[i], float) for i, k in enumerate("x y z vx vy vz nh temp met h mass xhi".split())}
+    return man, col
+
+
+def stats(ratio):
+    r = np.asarray([v for v in ratio if np.isfinite(v)])
+    return {"n": int(r.size), "median": float(np.median(r)), "p16": float(np.percentile(r, 16)),
+            "p84": float(np.percentile(r, 84)), "min": float(r.min()), "max": float(r.max())}
+
+
+def ew(reply, ion):
+    sp = next(s for s in reply["spectra"] if str(s.get("ion", "")).upper().replace(" ", "").startswith(ion))
+    return float(sp["kinematics"]["ew_ma"])
+
+
+def column(reply, name):
+    sp = next(s for s in reply["spectra"] if str(s.get("ion", "")).upper().startswith(name))
+    return float(sp["log10_n_cm2"])
+
+
+def hosted(a):
+    out = {}
+    for folder in a.bundles:
+        folder = Path(folder)
+        man, c = read_bundle(folder)
+        pos = np.stack([c["x"], c["y"], c["z"]], 1)
+        # The hydrogen fraction is not in the bundle; the manifest has the mass-weighted mean.
+        x_h = man["physics_and_units"]["hydrogen_mass_fraction_mass_weighted"]
+        mass_h = c["mass"] * MSUN * x_h
+        vol = mass_h / (c["nh"] * M_P) / KPC**3
+        half = float(man["galaxy_compat"]["R200c_kpc"])  # half side of the patch
+        rows = []
+        for y in np.linspace(-0.4, 0.4, 5) * half:
+            for z in np.linspace(-0.4, 0.4, 5) * half:
+                o, d = np.array([-2.0 * half, y, z]), np.array([1.0, 0.0, 0.0])
+                body = {"object_id": f"ism-{folder.name}", "scale": "ISM", "include_samples": False,
+                        "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 4.0 * half},
+                        "synthesis": {"b_turb_kms": B_TURB, "resolving_power": 20000, "snr": 30, "num_pixels": 1201}}
+                new = post(f"{a.server}/api/hosted/raycast", body)
+                old = post(f"{a.server}/api/hosted/raycast", body | {"estimator": "nearest_cell"})
+                assert new["estimator"]["id"] == "kernel_integral" and old["estimator"]["id"] == "nearest_cell"
+                rows.append({
+                    "y_kpc": y, "z_kpc": z, "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"],
+                    "N_H_numpy": kernel_column(pos, c["h"], mass_h, o, d),
+                    "N_H_shepard": shepard_column(pos, c["h"], vol, c["nh"], o, d),
+                    "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS},
+                    "particles": new["num_cells_intersected"], "cells": old["num_cells_intersected"],
+                    "raycast_ms_kernel": new["raycast_ms"], "raycast_ms_nearest": old["raycast_ms"]})
+        col = lambda k: np.array([r[k] for r in rows])  # noqa: E731
+        rec = {"particles": len(pos), "record": new["estimator"]["gas_kernel"], "rays": rows,
+               "kernel_over_numpy": stats(col("N_H_kernel") / col("N_H_numpy")),
+               "nearest_over_numpy": stats(col("N_H_nearest") / col("N_H_numpy")),
+               "shepard_over_numpy": stats(col("N_H_shepard") / col("N_H_numpy")),
+               "sum_nearest_over_sum_numpy": float(col("N_H_nearest").sum() / col("N_H_numpy").sum()),
+               "sum_shepard_over_sum_numpy": float(col("N_H_shepard").sum() / col("N_H_numpy").sum())}
+        for k in IONS:
+            o_, n_ = (np.array([r[f][k] for r in rows]) for f in ("ew_ma_nearest", "ew_ma_kernel"))
+            use = o_ > 1.0
+            rec[f"ew_{k}"] = {"rays_above_1mA": int(use.sum()), "median_before_ma": float(np.median(o_)), "median_after_ma": float(np.median(n_)),
+                              **({"after_over_before": stats(n_[use] / o_[use])} if use.any() else {})}
+        out[folder.name] = rec
+        print(folder.name, {k: rec[k]["median"] for k in ("kernel_over_numpy", "nearest_over_numpy", "shepard_over_numpy")}, flush=True)
+    return out
+
+
+# ---------------------------------------------------------------- native snapshots
+def open_native(a, path, server=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import hdf5_mmap_bridge as bridge
+
+    post(f"{server or a.server}/api/simulation/open", {"path": path})
+    try:
+        meta, arr, *_ = bridge.load_parttype0_multifile(path)
+    except Exception:
+        meta, arr, *_ = bridge.load_amr_via_yt(path)
+    return meta, arr
+
+
+def ray_set(arr, k=5):
+    """k rays along x, y and z through mass-weighted percentiles of the gas, from outside the data."""
+    pos = np.stack([arr[c] for c in ("x_kpc", "y_kpc", "z_kpc")], 1).astype(float)
+    rng = np.random.default_rng(12)
+    r50 = float(np.median(np.linalg.norm(pos - np.median(pos, 0), axis=1)))
+    reach = float(np.abs(pos).max()) * 2.2
+    out = []
+    for ax in range(3):
+        d = np.eye(3)[ax]
+        for j in range(k):
+            p = np.median(pos, 0) + (0 if j == 0 else 1) * rng.normal(0, 0.6 * r50, 3)
+            p[ax] = -reach
+            out.append((p, d, 2 * reach))
+    return out
+
+
+def yt_rays(a):
+    import yt
+    from yt.utilities.lib.pixelization_routines import SPHKernelInterpolationTable
+
+    yt.set_log_level(40)
+    out = {}
+    for path in a.snapshots:
+        meta, arr = open_native(a, path)
+        ds = yt.load(path)
+        center, rot = np.array(meta["center_kpc"]), np.array(meta["file_to_local_basis"])
+        table = SPHKernelInterpolationTable("cubic")
+        h = arr["hsml_kpc"].astype(float)
+        x_h = arr["elem_h_frac"].astype(float) if "elem_h_frac" in arr else np.full(len(h), 0.76)
+        vol = arr["mass_msun"].astype(float) * MSUN * x_h / (arr["nh_cm3"].astype(float) * M_P) / KPC**3
+        pos = np.stack([arr[c] for c in ("x_kpc", "y_kpc", "z_kpc")], 1).astype(float)
+        rows = []
+        lo, hi = (np.asarray(v.to("kpc")) for v in (ds.domain_left_edge, ds.domain_right_edge))
+        for o, d, length in ray_set(arr):
+            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": {"b_turb_kms": B_TURB}}
+            new = post(f"{a.server}/api/ray/cast", body)
+            old = post(f"{a.server}/api/ray/cast", body | {"estimator": "nearest_cell"})
+            # yt's formula with yt's own table on the bridge's particles: same particles, yt's kernel integral.
+            i, _, q = crossing(pos, h, o, d)
+            ours_dl = {s["cell_index"]: s["dl_kpc"] for s in new["samples"]}
+            yt_dl = table.interpolate_array(q**2) * vol[i] / h[i] ** 2
+            row = {"origin_kpc": o.tolist(), "axis": int(np.argmax(d)), "log_N_H_kernel": float(np.log10(new["total_nh_cm2"])) if new["total_nh_cm2"] > 0 else None,
+                   "log_N_H_nearest": float(np.log10(old["total_nh_cm2"])) if old["total_nh_cm2"] > 0 else None,
+                   "log_N_H_yt_table": float(np.log10(np.sum(yt_dl * arr["nh_cm3"][i]) * KPC)) if i.size else None,
+                   "particles": len(new["samples"]), "particles_yt_table": int(i.size),
+                   "same_particles": sorted(ours_dl) == sorted(int(k) for k in i[yt_dl > 0])}
+            # and yt's ray object itself, on its own reading of the file (rays inside its domain)
+            p0, p1 = (center + (o + t * d) @ rot for t in (0.0, length))
+            u = (p1 - p0) / length
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t = np.stack([(lo - p0) / u, (hi - p0) / u])
+            t0, t1 = np.nanmax(np.min(t, 0)), np.nanmin(np.max(t, 0))
+            if a.yt_ray and t1 > t0:
+                eps = 1e-6 * (t1 - t0)
+                ray = ds.ray(ds.arr(p0 + (t0 + eps) * u, "kpc"), ds.arr(p0 + (t1 - eps) * u, "kpc"))
+                g = ds._sph_ptypes[0]
+                dl = (ray["dts"] * (t1 - t0 - 2 * eps)).astype(float)
+                n_yt = float(np.sum(np.asarray(ray[g, "density"].to("g/cm**3")) * np.asarray(dl)) * KPC / M_P)
+                rho = arr["nh_cm3"].astype(float) * M_P / x_h
+                n_us = float(sum(rho[s["cell_index"]] * s["dl_kpc"] for s in new["samples"]) * KPC / M_P)
+                row["log_mass_column_kernel_minus_yt_ray"] = float(np.log10(n_us / n_yt)) if n_yt > 0 and n_us > 0 else None
+            rows.append(row)
+        def diff(k, m):
+            v = [r[k] - r[m] for r in rows if r[k] is not None and r[m] is not None]
+            return {"rays": len(v), "median_dex": float(np.median(v)), "max_abs_dex": float(np.max(np.abs(v)))} if v else {"rays": 0}
+        ytray = [r["log_mass_column_kernel_minus_yt_ray"] for r in rows if r.get("log_mass_column_kernel_minus_yt_ray") is not None]
+        out[Path(path).name] = {"particles": len(h), "record": meta["gas_kernel"], "rays": rows,
+                                "kernel_minus_yt_table": diff("log_N_H_kernel", "log_N_H_yt_table"),
+                                "nearest_minus_yt_table": diff("log_N_H_nearest", "log_N_H_yt_table"),
+                                "same_particles_on_every_ray": all(r["same_particles"] for r in rows),
+                                "kernel_minus_yt_ray_object": {"rays": len(ytray), "median_dex": float(np.median(ytray)), "max_abs_dex": float(np.max(np.abs(ytray)))} if ytray else {"rays": 0}}
+        print(Path(path).name, {k: v for k, v in out[Path(path).name].items() if k.endswith(("table", "object", "ray"))}, flush=True)
+    return out
+
+
+def map_pixel(a):
+    out = {}
+    for path in a.snapshots:
+        meta, arr = open_native(a, path)
+        x_h = arr.get("elem_h_frac")
+        rows = []
+        r = np.quantile(np.abs(arr["x_kpc"]), 0.5)
+        for y, z in [(0, 0), (0.3, 0.1), (-0.2, 0.4), (0.5, -0.5), (-0.7, -0.1)]:
+            y, z = float(y * r), float(z * r)
+            reach = float(np.abs(arr["x_kpc"]).max() * 2.5)
+            ray = post(f"{a.server}/api/ray/cast", {"ray": {"origin_kpc": [-reach, y, z], "direction": [1, 0, 0], "length_kpc": 2 * reach}, "synthesis": {"b_turb_kms": B_TURB}})
+            row = {"y_kpc": y, "z_kpc": z, "log_N_H_ray": float(np.log10(ray["total_nh_cm2"]))}
+            # The map takes X_H = 0.76 for every cell volume, the ray the cell's own X_H: compare like with like.
+            row["log_N_H_ray_x076"] = float(np.log10(sum(s["nh_cm3"] * s["dl_kpc"] * (0.76 / float(x_h[s["cell_index"]]) if x_h is not None else 1.0) for s in ray["samples"]) * KPC))
+            for pix in a.pixels_pc:
+                m = post(f"{a.server}/api/maps/render", {"field": "nH", "method": "column", "deposition": "exact_cubic", "n_pix": 65, "half_extent_kpc": 65 * pix / 2000.0,
+                                                       "view": "yz", "center_shift_kpc": [y, z]})
+                row[f"map_{pix:g}pc"] = m["values"][65 * 32 + 32]
+                row["map_view"] = m.get("view")
+            rows.append(row)
+        out[Path(path).name] = {"x_h_recorded": x_h is not None, "rays": rows}
+        print(Path(path).name, json.dumps(rows), flush=True)
+    return out
+
+
+def mesh(a):
+    out = {}
+    for path in a.snapshots:
+        _, arr = open_native(a, path)
+        post(f"{a.before}/api/simulation/open", {"path": path})
+        same, n, rec = True, 0, None
+        for o, d, length in ray_set(arr, 8):
+            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": {"b_turb_kms": B_TURB}}
+            new, old = post(f"{a.server}/api/ray/cast", body), post(f"{a.before}/api/ray/cast", body)
+            rec = new["estimator"]
+            keys = ("total_nh_cm2", "column_densities_cm2", "samples", "los_profile", "multi_messenger", "spectra")
+            same &= all(new[k] == old[k] for k in keys)
+            n += len(new["samples"])
+        out[Path(path).name] = {"rays": 24, "path_elements": n, "identical": bool(same), "estimator": rec}
+        print(Path(path).name, out[Path(path).name], flush=True)
+    return out
+
+
+def radius(a):
+    import h5py
+
+    out = {}
+    for path in a.snapshots:
+        with h5py.File(path) as f:
+            g, s = f["PartType0"], slice(0, 2_000_000)
+            n = 4 * np.pi / 3 * g["SmoothingLength"][s].astype(float) ** 3 * g["Density"][s] / g["Masses"][s]
+        n = n[np.isfinite(n)]
+        out["/".join(Path(path).parts[-4:])] = {"particles": int(n.size), "p1_p16_p50_p84_p99": [round(float(v), 3) for v in np.percentile(n, [1, 16, 50, 84, 99])]}
+    print(json.dumps(out, indent=1))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("what", choices=["hosted", "yt", "map", "mesh", "radius"])
+    p.add_argument("paths", nargs="+", help="bundle folders (hosted) or snapshot files")
+    p.add_argument("--server", default="http://127.0.0.1:8811")
+    p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh)")
+    p.add_argument("--yt-ray", action="store_true", help="also build yt's own ray object (slow on large files)")
+    p.add_argument("--pixels-pc", type=float, nargs="+", default=[1000, 100, 10])
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    a.bundles = a.snapshots = a.paths
+    run = {"hosted": hosted, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "radius": radius}[a.what]
+    Path(a.out).write_text(json.dumps(run(a), indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()

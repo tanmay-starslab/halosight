@@ -274,7 +274,10 @@ pub async fn load_pack_entry(base: &str) -> Result<Option<PackEntry>, String> {
     let idx = get(&format!("{base}/{INDEX_FILE}"), None)
         .await?
         .ok_or_else(|| format!("{base}: {META_FILE} present but {INDEX_FILE} missing"))?;
-    let p = Arc::new(BrickedPack::parse(&meta, &idx)?);
+    let mut p = BrickedPack::parse(&meta, &idx)?;
+    let snap_meta = &mut p.meta.snapshot;
+    snap_meta.gas_kernel = snap_meta.gas_kernel.take().or_else(|| crate::hosted_raycast::hosted_gas_kernel(&base));
+    let p = Arc::new(p);
     let mut both = meta;
     both.extend_from_slice(&idx);
     let e = PackEntry {
@@ -447,10 +450,11 @@ pub async fn try_load(
         let spec = build_hosted_ray_spec(req, &empty)?;
         let st = Arc::new(Mutex::new(BrickedStats::default()));
         let (p2, st2, base2) = (pack.clone(), st.clone(), base.clone());
+        let estimator = req.estimator;
         let handle = tokio::runtime::Handle::current();
         let res = tokio::task::spawn_blocking(move || {
             let mut fetch = |ids: &[usize]| handle.block_on(fetch_bricks(&base2, &p2, ids, &st2));
-            p2.resolve_ray(&spec, hi_model, &mut fetch)
+            p2.resolve_ray(&spec, hi_model, estimator, &mut fetch)
         })
         .await
         .map_err(|e| format!("bricked worker failed: {e}"))??;
@@ -762,6 +766,7 @@ mod tests {
             synthesis: None,
             model: None,
             hi_model: None,
+            estimator: Default::default(),
             lines: None,
             line_list: None,
             include_samples: false,

@@ -5244,6 +5244,7 @@ mod tests {
             redshift: 0.15,
             resolving_power: 18_000.0,
             snr: 30.0,
+            estimator: String::new(),
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =

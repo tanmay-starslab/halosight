@@ -29,6 +29,7 @@ use cgs_core::{
     },
     frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
     ionization::{IonId, ALL_IONS},
+    kernel_ray::{EstimatorRecord, RayEstimator},
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     survey::{
         cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
@@ -1249,6 +1250,7 @@ fn fits_cube_to_gas_snapshot(
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc,
         y_kpc,
@@ -2354,6 +2356,9 @@ pub struct CastSurveyRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: RayEstimator,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2398,6 +2403,8 @@ pub struct CastSurveyResponse {
     pub galaxy: serde_json::Value,
     #[serde(default)]
     pub lut_out_of_range: cgs_core::LutOutOfRange,
+    /// Estimator every sightline of the survey was computed with.
+    pub estimator: EstimatorRecord,
 }
 
 fn static_all_ion_names() -> &'static [&'static str] {
@@ -2462,12 +2469,16 @@ pub(crate) async fn simulation_cast_survey_handler(
             .into_response();
     };
 
+    if let Err(e) = EstimatorRecord::select(req.estimator, loaded.snapshot.meta.gas_kernel.as_ref(), false) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response();
+    }
     let cfg = SurveyConfig {
         n_rays,
         b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
         b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
         seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
         ionization_model: model,
+        estimator: req.estimator,
     };
 
     let counters = state.counters.clone();
@@ -2528,6 +2539,7 @@ pub(crate) async fn simulation_cast_survey_handler(
             center_kpc: survey.center_kpc,
             galaxy,
             lut_out_of_range: survey.lut_out_of_range,
+            estimator: survey.estimator,
         }
     })
     .await;
@@ -2560,6 +2572,9 @@ pub struct SurveyAbsorberCatalogRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: RayEstimator,
     #[serde(default)]
     pub spice: Option<SpiceConfig>,
     #[serde(default)]
@@ -2691,6 +2706,9 @@ pub(crate) async fn survey_absorber_catalog_handler(
             .into_response();
     };
 
+    if let Err(e) = EstimatorRecord::select(req.estimator, loaded.snapshot.meta.gas_kernel.as_ref(), false) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e }))).into_response();
+    }
     let cfg = SurveyAbsorberCatalogConfig {
         survey: SurveyConfig {
             n_rays: num_rays,
@@ -2698,6 +2716,7 @@ pub(crate) async fn survey_absorber_catalog_handler(
             b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
             seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
             ionization_model: model,
+            estimator: req.estimator,
         },
         spice,
         ions,
@@ -2715,11 +2734,11 @@ pub(crate) async fn survey_absorber_catalog_handler(
             SurveyExportFormat::Json => Ok(result),
             SurveyExportFormat::CatalogCsv => Err((
                 "salsa_absorber_catalog.csv",
-                format_absorber_catalog_csv(&result.catalog),
+                format_absorber_catalog_csv(&result.catalog, &result.estimator.id),
             )),
             SurveyExportFormat::CddfCsv => Err((
                 "salsa_absorber_cddf.csv",
-                cgs_core::format_cddf_csv(&result.ion_summaries),
+                cgs_core::format_cddf_csv(&result.ion_summaries, &result.estimator.id),
             )),
         }
     })

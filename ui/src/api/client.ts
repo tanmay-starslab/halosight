@@ -42,6 +42,7 @@ export interface SpectrumExportParams {
   redshift: number;
   resolving_power: number;
   snr: number;
+  estimator?: string;
   vel_kms: ArrayLike<number>;
   flux: ArrayLike<number>;
   error?: ArrayLike<number>;
@@ -70,6 +71,7 @@ export async function exportSpectrumFile(
       redshift: params.redshift,
       resolving_power: params.resolving_power,
       snr: params.snr,
+      ...(params.estimator ? { estimator: params.estimator } : {}),
       vel_kms: Array.from(params.vel_kms),
       flux: Array.from(params.flux),
       error: params.error ? Array.from(params.error) : [],

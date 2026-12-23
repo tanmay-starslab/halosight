@@ -27,6 +27,9 @@ One record per catalog (scale, suite) in `data/dataset_registry.json`. Each capa
 Also required per record: `hf_repos`, `object_count` (must equal the catalog), `licence_key` (named in `USEOFDATA.md` Section 7 with the publisher's own terms and the date read, or "terms not found"),
 `atlas_parity` (`fixture:<dir under scripts/tests/fixtures>` or `none: reason`), `decisions` (owner decision or issue links).
 
+A dataset of SPH or meshless particles also needs `gas_kernel`: `code`, `kernel`, `radius` (`stored`, `from_volume` or `unknown`), `neighbour_number` and `source` with the reference.
+It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the stored `hsml` against the raw snapshot; when the support radius cannot be recovered, write `unknown` and say why in `source`.
+
 A capability declared `yes` that fails is an error. A `no` that turns out to be present is a warning: update the record.
 `SKIP` (needs `--server`) is never counted as a pass.
 

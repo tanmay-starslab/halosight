@@ -164,6 +164,7 @@ export function buildRayCastRequestPayload(
       num_samples: 256,
     },
     model: cloudyModel,
+    ...(spectraControls.estimator ? { estimator: spectraControls.estimator } : {}),
     synthesis: {
       v_min_kms: -spectraControls.velWindow,
       v_max_kms: spectraControls.velWindow,
