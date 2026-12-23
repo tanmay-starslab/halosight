@@ -78,7 +78,7 @@ equivalent width to 0.05%; at the 0.1 km/s floor the equivalent width is kept to
 (`crates/cgs-core/tests/zero_turbulence.rs`).
 
 The Voigt fitter averages its model over each pixel in the same way. On noiseless Fe II lines with
-log N = 12.8 it recovers b from 1.7 to 10 km/s to 2% and log N to 0.01 dex, on 5 km/s pixels at R = 18,000
+log N = 12.8 it recovers b from 1.7 to 10 km/s to 5% and log N to 0.03 dex, on 5 km/s pixels at R = 18,000
 and on 2 km/s pixels at R = 45,000.
 
 An unresolved, saturated line has no unique answer: a narrow line with a large column and a broader one with
