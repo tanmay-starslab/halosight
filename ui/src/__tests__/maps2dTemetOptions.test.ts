@@ -4,6 +4,7 @@ import { FitsWorkspace } from '../components/FitsWorkspace';
 import {
   applyMapOptions,
   DEFAULT_MAPS2D_PREFS,
+  hostedMapLimits,
   HSML_PRESETS,
   hsmlPresetOf,
   mapOptionTags,
@@ -16,6 +17,7 @@ import { MAP_2D_FIELD_BY_ID } from '../lib/fitsFieldMeta';
 import { buildLive2DMapRequest } from '../lib/fitsWorkspaceSync';
 import { store } from '../state/store';
 import { withDom } from '../test/domHarness';
+import type { CosmicObject } from '../types';
 
 const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 const realFetch = globalThis.fetch;
@@ -83,6 +85,21 @@ describe('2D maps temet options: request body', () => {
     assert.equal(sanitizeMaps2DPrefs({ cellSet: 'galaxy' }).cellSet, 'all');
     assert.equal(sanitizeMaps2DPrefs({ cellSet: 'fof' }).cellSet, 'fof');
     assert.deepEqual(parseMapsLimits({ ...LIMITS, cell_sets: 'x' }).cellSets, []);
+  });
+
+  it('temet maximum and minimum are sent with the smoothing factor and no kernel', () => {
+    const l = parseMapsLimits({ ...LIMITS, methods: [...LIMITS.methods, 'maxip_temet', 'minip_temet'] });
+    for (const method of ['maxip_temet', 'minip_temet'] as const) {
+      const b = applyMapOptions(body('T'), P({ method, hsmlFac: 1.25, deposition: 'exact_cubic' }), l);
+      assert.deepEqual([b.method, b.hsml_fac, 'deposition' in b], [method, 1.25, false]);
+      assert.equal(sanitizeMaps2DPrefs({ method }).method, method);
+      assert.equal(applyMapOptions(body('T'), P({ method }), lim).method, 'weighted');
+    }
+  });
+
+  it('a hosted object never gets a halo cell set, whatever local file the server holds', () => {
+    assert.deepEqual(hostedMapLimits(withSets).cellSets, []);
+    assert.equal('cell_set' in applyMapOptions(body(), P({ cellSet: 'subhalo' }), hostedMapLimits(withSets)), false);
   });
 
   it('the badge names the smoothing and the cell set only when they are not the defaults', () => {
@@ -172,6 +189,21 @@ describe('2D maps temet options: mounted workspace', () => {
       await choose(fw, 'cell-set-select', 'subhalo');
       assert.equal(last(calls)?.cell_set, 'subhalo');
       assert.equal(sel(fw, 'cell-set-select').getAttribute('data-tooltip'), 'Which cells are mapped');
+    });
+  });
+
+  for (const [what, next] of [['another object', { id: 'native-b', name: 'Native B' }], ['the same file with a crop', { cells: 1234 }]] as const)
+  it(`opening ${what} asks again which cell sets its data has`, async () => {
+    const live = { ...LIMITS, cell_sets: LIMITS.cell_sets };
+    await mount(live, async (fw, calls) => {
+      const off = () => sel(fw, 'cell-set-select').querySelector<HTMLOptionElement>('option[value="subhalo"]')!.disabled;
+      assert.equal(off(), true);
+      live.cell_sets = LIMITS.cell_sets.map((c) => ({ ...c, available: true }));
+      store.selectObject({ ...store.get().activeObject, ...next } as CosmicObject);
+      await tick(80);
+      assert.equal(off(), false);
+      await choose(fw, 'cell-set-select', 'subhalo');
+      assert.equal(last(calls)?.cell_set, 'subhalo');
     });
   });
 });

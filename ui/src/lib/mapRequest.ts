@@ -26,7 +26,7 @@ export interface MapUiState {
 
 export interface MapRenderBody {
   field: string;
-  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
+  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'maxip_temet' | 'minip_temet' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
   /** `mass`, `volume`, `none` or any volume field name. */
   weight: MapWeightUi | string;
   view: MapViewUi;

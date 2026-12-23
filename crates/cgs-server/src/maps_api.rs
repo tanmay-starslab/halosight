@@ -15,6 +15,7 @@ use cgs_core::maps::{
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
+use cgs_core::io::{CellRange, HaloCells};
 use cgs_core::maps_sky::Projection;
 use cgs_core::particle_maps::{particle_count, star_cells, star_fields, ParticleType, PartQty};
 use cgs_core::sph_deposit::Deposition;
@@ -113,7 +114,8 @@ pub struct MapRenderRequest {
     #[serde(default)]
     pub particle_types: Option<Vec<String>>,
     /// Which cells to map: `all` (default: every loaded cell), `fof` (the FoF halo) or `subhalo`
-    /// (bound to the subhalo). The last two need halo membership, which no loader stores yet (422).
+    /// (bound to the subhalo at the view centre). The last two need a local group-ordered snapshot with
+    /// its group catalogue beside it; without one they answer 422.
     #[serde(default)]
     pub cell_set: Option<String>,
 }
@@ -212,16 +214,40 @@ fn check_particles(
 const EXTRA_FIELDS: [&str; 7] =
     ["vrad", "vel_los", "velsigma_los", "xray_sb", "xray_hard_sb", "sigma_gas", "sigma_gas_cgs"];
 
-/// Why the FoF and subhalo cell sets cannot be mapped: no loader keeps halo membership per cell.
-const NO_MEMBERSHIP: &str = "not available for this data: no halo membership is stored with the cells";
+/// Why the FoF and subhalo cell sets cannot be mapped.
+const NO_HALO_CELLS: &str = "not available for this data: no group catalogue was read with the loaded snapshot";
+const NO_HALO_CELLS_HOSTED: &str = "not available for this data: hosted cells carry no halo membership";
+const NO_HALO_CELLS_STARS: &str = "not available for star maps: only gas cells carry halo membership";
 
 /// `cell_sets` of `GET /api/maps/limits`, shaped like `particle_types`.
-fn cell_sets_json() -> serde_json::Value {
+fn cell_sets_json(n_cells: usize, halo: Option<&HaloCells>) -> serde_json::Value {
+    let set = |id: &str, label: &str, cells: Option<(u64, &CellRange)>| {
+        let n = cells.map_or(0, |(_, c)| c.range[1] - c.range[0]);
+        serde_json::json!({
+            "id": id, "label": label, "available": n > 0, "count": n,
+            "halo_id": cells.map(|(i, _)| i), "complete": cells.map(|(_, c)| c.complete),
+            "reason": match cells {
+                None => Some(NO_HALO_CELLS),
+                Some(_) if n == 0 => Some("this halo has no loaded gas cells"),
+                Some(_) => None,
+            },
+        })
+    };
     serde_json::json!([
-        { "id": "all", "label": "All loaded cells", "available": true, "reason": null },
-        { "id": "fof", "label": "FoF halo", "available": false, "reason": NO_MEMBERSHIP },
-        { "id": "subhalo", "label": "Bound to subhalo", "available": false, "reason": NO_MEMBERSHIP },
+        { "id": "all", "label": "All loaded cells", "available": true, "count": n_cells, "reason": null },
+        set("fof", "FoF halo", halo.map(|h| (h.group_id, &h.fof))),
+        set("subhalo", "Bound to subhalo", halo.map(|h| (h.subhalo_id, &h.subhalo))),
     ])
+}
+
+/// The loaded cells of the FoF halo or subhalo, with the label of the map; `Err` is the reason in plain words.
+fn halo_cell_range(fof: bool, halo: Option<&HaloCells>) -> Result<([usize; 2], String), &'static str> {
+    let h = halo.ok_or(NO_HALO_CELLS)?;
+    let (name, id, cells) = if fof { ("FoF halo", h.group_id, &h.fof) } else { ("Subhalo", h.subhalo_id, &h.subhalo) };
+    if cells.range[0] >= cells.range[1] {
+        return Err("not available for this data: this halo has no loaded gas cells");
+    }
+    Ok((cells.range, format!("{name} {id}{}", if cells.complete { "" } else { ", partly loaded" })))
 }
 
 /// Smoothing presets: the factor on each cell's support `max(2 r_cell, hsml)`. temet's gas default
@@ -248,8 +274,8 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
         "max_pix": api_max_map_pix(),
         "mem_budget_mb": map_mem_budget_bytes() >> 20,
         "in_flight_mb": MAP_BYTES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) >> 20,
-        "methods": ["column", "weighted", "slice", "maxip", "minip", "histo", "histo_maxip", "histo_minip", "voronoi_slice"],
-        "cell_sets": cell_sets_json(),
+        "methods": ["column", "weighted", "slice", "maxip", "minip", "maxip_temet", "minip_temet", "histo", "histo_maxip", "histo_minip", "voronoi_slice"],
+        "cell_sets": cell_sets_json(snap.snapshot.len(), state.halo_cells_of(&snap).as_ref()),
         "depositions": ["fast", "exact_cubic", "exact_wendland"],
         "projections": Projection::NAMES,
         "weights": { "named": ["mass", "volume", "none"], "any_volume_field": true },
@@ -288,6 +314,7 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
             "hosted_preflight": true,
             "hosted_cells_bricked": true,
             "histo_extremes": true,
+            "temet_extremes": true,
             "gas_surface_density": true,
             "hsml_presets": true,
             "cell_sets": true,
@@ -512,21 +539,13 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         return Err(bad_request("width_rvir must be in [0.01, 20]".to_string()));
     }
     let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
-    match req.cell_set.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("all") => {}
-        Some(set @ ("fof" | "subhalo")) => {
-            let name = if set == "fof" { "FoF halo" } else { "subhalo" };
-            return Err(err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                serde_json::json!({
-                    "error": format!("The {name} cell set is {NO_MEMBERSHIP}"),
-                    "code": "cell_set_unavailable",
-                    "detail": { "requested": set, "available": ["all"] },
-                }),
-            ));
-        }
+    // `Some(true)`: the FoF halo, `Some(false)`: the subhalo
+    let halo_set = match req.cell_set.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("all") => None,
+        Some("fof") => Some(true),
+        Some("subhalo") => Some(false),
         Some(other) => return Err(bad_request(format!("Unsupported cell_set '{other}' (all, fof, subhalo)"))),
-    }
+    };
     let method_name = req.method.as_deref().unwrap_or("column");
     // Where the cells come from. A planned job does not download: it asks the host for the size.
     let mut bundle: Option<crate::maps_hosted::Bundle> = None;
@@ -598,6 +617,36 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
+    let mut cell_range = None;
+    let mut cell_set_label =
+        if sel.is_some() && particle == ParticleType::Gas { "All gas within 400 kpc" } else { "All loaded cells" }.to_string();
+    if let Some(fof) = halo_set {
+        let picked = if sel.is_some() {
+            Err(NO_HALO_CELLS_HOSTED)
+        } else if particle != ParticleType::Gas {
+            Err(NO_HALO_CELLS_STARS)
+        } else {
+            halo_cell_range(fof, state.halo_cells_of(&loaded).as_ref())
+        };
+        let (range, label) = picked.map_err(|why| {
+            let set = if fof { "FoF halo" } else { "subhalo" };
+            err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "error": format!("The {set} cell set is {why}"),
+                    "code": "cell_set_unavailable",
+                    "detail": { "requested": if fof { "fof" } else { "subhalo" }, "available": ["all"] },
+                }),
+            )
+        })?;
+        cell_range = Some(range);
+        cell_set_label = label;
+    }
+    let cell_set = match halo_set {
+        None => "all",
+        Some(true) => "fof",
+        Some(false) => "subhalo",
+    };
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
         .half_extent_kpc
@@ -841,6 +890,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             shift_kpc: shift,
             projection,
             center_kpc,
+            cell_range,
         };
         let t_render = std::time::Instant::now();
         let map = render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| {
@@ -878,8 +928,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
-                "smoothing_preset": smoothing_preset(method, hsml_fac), "cell_set": "all",
-                "cell_set_label": if hosted && particle == ParticleType::Gas { "All gas within 400 kpc" } else { "All loaded cells" },
+                "smoothing_preset": smoothing_preset(method, hsml_fac), "cell_set": cell_set,
+                "cell_set_label": cell_set_label,
             });
             let provenance = match (&sel, &bundle, support) {
                 (Some(sel), Some(bundle), Some((n_in_view, support))) => {
@@ -940,13 +990,13 @@ fn safe_name(map: &FieldMap, ext: &str) -> String {
 
 /// FITS header cards for a render: the settings plus the hosted-cell provenance cards.
 fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
-    const CARDS: [(&str, &str); 18] = [
+    const CARDS: [(&str, &str); 19] = [
         ("FIELD", "field"), ("WEIGHT", "weight"), ("METHOD", "method"), ("PROJ", "projection"),
         ("NPIXX", "n_pix_x"), ("NPIXY", "n_pix_y"), ("HALFX", "half_extent_kpc"),
         ("HALFY", "half_extent_y_kpc"), ("DEPTH", "depth_kpc"), ("HSMLFAC", "hsml_fac"),
         ("SMOOTH", "smooth_fwhm_kpc"), ("INCL", "inclination_deg"), ("AZIM", "azimuth_deg"),
         ("SHIFT", "center_shift_kpc"), ("CLOUDY", "model"), ("SNAP", "snapshot"),
-        ("SMOOTHPR", "smoothing_preset"), ("CELLSET", "cell_set"),
+        ("SMOOTHPR", "smoothing_preset"), ("CELLSET", "cell_set"), ("CELLNAME", "cell_set_label"),
     ];
     let mut cards: Vec<(String, String)> = CARDS
         .iter()
@@ -1772,7 +1822,7 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "{body}: {j}");
             assert_eq!((j["unit"].as_str(), j["smoothing_preset"].as_str()), (Some(unit), Some(preset)), "{body}");
         }
-        // no loader stores halo membership: the two halo cell sets say so plainly
+        // the demo halo has no group catalogue: the two halo cell sets say so plainly
         for set in ["fof", "subhalo"] {
             let (st, j) = render(serde_json::json!({ "field": "nH", "demo_scale": "cgm", "n_pix": 32, "cell_set": set })).await;
             assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1780,12 +1830,22 @@ mod tests {
             assert!(j["error"].as_str().unwrap().contains("not available for this data"), "{j}");
             assert_eq!(j["detail"]["available"], serde_json::json!(["all"]));
         }
+        // hosted cells never have them, and the answer comes before any download
+        let (st, j) = render(serde_json::json!({ "field": "nH", "source": "hosted_cells", "object_id": "488530", "cell_set": "subhalo" })).await;
+        assert_eq!((st, j["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("cell_set_unavailable")), "{j}");
+        assert!(j["error"].as_str().unwrap().contains("hosted cells"), "{j}");
+        for (method, temet_rule) in [("maxip_temet", "maxip"), ("minip_temet", "minip")] {
+            let body = |m: &str| serde_json::json!({ "field": "T", "method": m, "demo_scale": "cgm", "n_pix": 32 });
+            let ((st, a), (_, b)) = (render(body(method)).await, render(body(temet_rule)).await);
+            assert_eq!((st, a["method"].as_str(), a["smoothing_preset"].as_str()), (StatusCode::OK, Some(method), Some("halosight")));
+            assert_ne!(a["values"], b["values"], "{method}");
+        }
         let (st, _) = render(serde_json::json!({ "field": "nH", "demo_scale": "cgm", "cell_set": "galaxy" })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         // /limits lists all of it, and every method and extra field it lists is accepted
         let (_, _, b) = call("GET", "/api/maps/limits", serde_json::Value::Null).await;
         let lim = map_json(&b);
-        for key in ["histo_extremes", "gas_surface_density", "hsml_presets", "cell_sets"] {
+        for key in ["histo_extremes", "temet_extremes", "gas_surface_density", "hsml_presets", "cell_sets"] {
             assert_eq!(lim["capabilities"][key], true, "{key}");
         }
         assert_eq!(lim["ranges"]["hsml_fac"]["presets"], serde_json::json!([{ "id": "halosight", "hsml_fac": 1.0 }, { "id": "temet", "hsml_fac": 1.25 }]));
@@ -1801,6 +1861,74 @@ mod tests {
         let s = serde_json::json!({ "smoothing_preset": "temet", "cell_set": "all" });
         let cards = super::fits_cards_for(&s);
         assert!(cards.contains(&("SMOOTHPR".to_string(), "temet".to_string())) && cards.contains(&("CELLSET".to_string(), "all".to_string())));
+    }
+
+    /// A snapshot opened with a group catalogue: the halo sets map exactly their cells, name the halo, and
+    /// are dropped when another snapshot is loaded.
+    #[tokio::test]
+    async fn halo_cell_sets_map_the_cells_of_the_catalogue() {
+        let snap = cgs_core::GasSnapshot::load_preset("cgm", Some(4000)).unwrap();
+        let n = snap.len();
+        let mass = |a: usize, b: usize| snap.mass_msun[a..b].iter().map(|m| *m as f64).sum::<f64>();
+        let want = [("all", mass(0, n)), ("fof", mass(100, 2100)), ("subhalo", mass(100, 900))];
+        let state = AppState::new("nonexistent-ui-dir", crate::test_temp::unique_test_dir("cgs-maps-cellset"));
+        let load = |snap: &cgs_core::GasSnapshot| {
+            let index = cgs_core::raycast::SpatialIndex::build(snap);
+            state.set_loaded_snapshot_arc(std::sync::Arc::new(crate::LoadedSnapshot { snapshot: snap.clone(), index, source: "t".into(), version: 0 }))
+        };
+        let version = load(&snap);
+        state.set_halo_cells(Some(super::HaloCells {
+            group_id: 7,
+            subhalo_id: 42,
+            n_cells: n,
+            fof: super::CellRange { range: [100, 2100], complete: true },
+            subhalo: super::CellRange { range: [100, 900], complete: false },
+        }));
+        let app = build_router(state.clone());
+        let send = |method: &'static str, uri: &'static str, body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, "application/json");
+                let resp = app.oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let (st, h) = (resp.status(), resp.headers().clone());
+                (st, h, resp.into_body().collect().await.unwrap().to_bytes())
+            }
+        };
+        let body = |set: &str| serde_json::json!({ "field": "sigma_gas", "method": "histo", "n_pix": 64, "half_extent_kpc": 2000.0, "cell_set": set });
+        let labels = ["All loaded cells", "FoF halo 7", "Subhalo 42, partly loaded"];
+        for ((set, m), label) in want.iter().zip(labels) {
+            let (st, _, b) = send("POST", "/api/maps/render", body(set)).await;
+            let j = map_json(&b);
+            assert_eq!(st, StatusCode::OK, "{j}");
+            assert_eq!((j["cell_set"].as_str(), j["cell_set_label"].as_str()), (Some(*set), Some(label)));
+            let pix2 = j["pixel_scale_kpc"].as_f64().unwrap().powi(2);
+            let got: f64 = j["values"].as_array().unwrap().iter().filter_map(|v| v.as_f64()).map(|v| 10f64.powf(v) * pix2).sum();
+            assert!((got / m - 1.0).abs() < 1e-5, "{set}: map holds {got} Msun, its cells {m}");
+        }
+        // exports say which cells they hold
+        let mut b = body("fof");
+        b["format"] = "fits".into();
+        let (st, h, fits) = send("POST", "/api/maps/export", b).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(h["x-cgs-map-settings"].to_str().unwrap().contains("FoF halo 7"));
+        let text = String::from_utf8_lossy(&fits[..2880 * 2]).to_string();
+        assert!(text.contains("CELLSET = 'fof") && text.contains("FoF halo 7"), "{text}");
+        let sets = |b: &[u8]| {
+            let l = map_json(b);
+            l["cell_sets"].as_array().unwrap().iter().map(|c| (c["available"].as_bool().unwrap(), c["count"].as_u64().unwrap())).collect::<Vec<_>>()
+        };
+        let (_, _, b) = send("GET", "/api/maps/limits", serde_json::Value::Null).await;
+        assert_eq!(sets(&b), [(true, n as u64), (true, 2000), (true, 800)]);
+        // recentring keeps the cells and their order, so the sets stay
+        let (st, _, b) = send("POST", "/api/simulation/recenter", serde_json::json!({})).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_ne!(state.loaded.read().unwrap().as_ref().unwrap().version, version);
+        assert_eq!(send("POST", "/api/maps/render", body("subhalo")).await.0, StatusCode::OK);
+        // another snapshot of the same size must not inherit them
+        load(&snap);
+        assert_eq!(send("POST", "/api/maps/render", body("subhalo")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, _, b) = send("GET", "/api/maps/limits", serde_json::Value::Null).await;
+        assert_eq!(sets(&b)[1..], [(false, 0), (false, 0)]);
     }
 
     #[tokio::test]

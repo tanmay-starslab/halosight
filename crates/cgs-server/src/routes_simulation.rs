@@ -1022,6 +1022,7 @@ fn load_hdf5_via_bridge_generalized(
         reader: None,
         stride_factor: None,
         sampling: None,
+        halo_cells: None,
     });
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
@@ -2158,6 +2159,7 @@ fn open_simulation_blocking_with_roots(
                     reader: None,
                     stride_factor: None,
                     sampling: Some("full".to_string()),
+                    halo_cells: None,
                 },
             )
         };
@@ -2231,6 +2233,7 @@ fn open_simulation_blocking_with_roots(
                         reader: None,
                         stride_factor,
                         sampling: Some(if strided { "stride" } else { "full" }.to_string()),
+                        halo_cells: None,
                     },
                 )
             };
@@ -2286,7 +2289,9 @@ fn open_simulation_blocking_with_roots(
         );
     }
 
+    let halo_cells = streaming_stats.as_ref().and_then(|s| s.halo_cells.clone());
     let base = state.star_hsml.publish(state, deferred_star_hsml, snap, clean);
+    state.set_halo_cells(halo_cells);
     Ok(SimulationOpenResponse {
         status: base.status,
         source: base.source,
@@ -2791,6 +2796,7 @@ pub(crate) async fn simulation_recenter_handler(
             .recenter_loaded_snapshot_if_version(expected_version, &frame)
             .ok_or(StatusCode::CONFLICT)?;
         state.star_hsml.rebind_after_recenter(&state, star_ptr);
+        state.keep_halo_cells_after_recenter(expected_version);
         Ok(RecenterResponse { frame, meta })
     })
     .await;

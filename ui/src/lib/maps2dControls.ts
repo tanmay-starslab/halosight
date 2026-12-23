@@ -11,7 +11,7 @@ export const MAPS2D_PIX_PRESETS: readonly number[] = [128, 256, 512, 1024, 2048,
 export const MAPS2D_WIDTH_MIN = 0.01;
 export const MAPS2D_WIDTH_MAX = 20;
 
-export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
+export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'maxip_temet' | 'minip_temet' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
 export type MapCellSet = 'all' | 'fof' | 'subhalo';
 const CELL_SETS: readonly MapCellSet[] = ['all', 'fof', 'subhalo'];
 /** Smoothing presets: the factor on each cell's stored size (temet's gas default is 2.5 cell radii, HaloSight's 2). */
@@ -31,7 +31,7 @@ export type AutoRangeMode = 'p1_99' | 'minmax' | 'temet';
 const AUTO_RANGES: readonly AutoRangeMode[] = ['p1_99', 'minmax', 'temet'];
 
 const DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
-const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
+const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'maxip_temet', 'minip_temet', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
 const PROJECTIONS: readonly MapProjectionUi[] = ['ortho', 'equirectangular', 'mollweide', 'azimuthal'];
 const FOV_UNITS: readonly MapFovUnit[] = ['rvir', 'kpc', 'pc', 'arcsec', 'arcmin'];
 const EXPORT_FORMATS: readonly MapExportFormat[] = ['png', 'fits', 'npy'];
@@ -306,14 +306,15 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
 }
 
 /** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is the cap the server advertises for those maps. */
+/** Limits for a hosted object: its own pixel cap, and no halo cell sets (hosted cells carry no halo membership). */
 export function hostedMapLimits(lim: MapsLimits): MapsLimits {
   const hostedMax = lim?.hostedCells?.maxPix;
   if (typeof hostedMax === 'number' && Number.isFinite(hostedMax) && hostedMax >= MAPS2D_MIN_PIX) {
     const maxPix = Math.floor(hostedMax);
     const [minPix] = safePixBounds({ minPix: lim.minPix, maxPix });
-    return { ...lim, minPix, maxPix };
+    return { ...lim, minPix, maxPix, cellSets: [] };
   }
-  return lim;
+  return { ...lim, cellSets: [] };
 }
 
 /** True when this server advertises the capability (never true on a legacy server). */
@@ -471,7 +472,7 @@ export function saveMaps2DPrefs(p: Maps2DPrefs): void {
   }
 }
 
-const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
+const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'maxip_temet', 'minip_temet', 'histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
 /** Methods that bin or look up cell centres: no smoothing length at all. */
 const NO_HSML: readonly string[] = ['histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
 

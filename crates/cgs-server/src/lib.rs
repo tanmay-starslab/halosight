@@ -555,6 +555,8 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
+    /// Cells of the halo at the centre of the opened snapshot, with the snapshot version they describe.
+    pub halo_cells: Arc<RwLock<Option<(u64, cgs_core::io::HaloCells)>>>,
     pub superres_seq: Arc<AtomicU64>,
     pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
@@ -762,6 +764,7 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
+            halo_cells: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             superres_streams: Arc::new(Mutex::new(HashMap::new())),
             superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -1505,6 +1508,29 @@ impl AppState {
                 Some((meta, false))
             }
         }
+    }
+
+    /// Record the halo cell ranges of the snapshot that is loaded now (`None`: it has none).
+    pub(crate) fn set_halo_cells(&self, cells: Option<cgs_core::io::HaloCells>) {
+        let version = self.loaded.read().ok().and_then(|g| g.as_ref().map(|l| l.version));
+        if let Ok(mut g) = self.halo_cells.write() {
+            *g = version.zip(cells);
+        }
+    }
+
+    /// Recentring keeps the cells and their order but publishes a new version.
+    pub(crate) fn keep_halo_cells_after_recenter(&self, old_version: u64) {
+        let kept = self.halo_cells.read().ok().and_then(|g| g.clone()).filter(|(v, _)| *v == old_version);
+        if let Some((_, cells)) = kept {
+            self.set_halo_cells(Some(cells));
+        }
+    }
+
+    /// Halo cell ranges of `loaded`, only when they were recorded for exactly this snapshot.
+    pub(crate) fn halo_cells_of(&self, loaded: &LoadedSnapshot) -> Option<cgs_core::io::HaloCells> {
+        let g = self.halo_cells.read().ok()?;
+        let (version, cells) = g.as_ref()?;
+        (loaded.version == *version && cells.n_cells == loaded.snapshot.len()).then(|| cells.clone())
     }
 
     fn clear_local_viz_caches(&self) {

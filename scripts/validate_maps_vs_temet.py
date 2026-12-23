@@ -10,8 +10,13 @@ and subhalo selection. Without temet installed the script says so and exits 0.
                   --object 488530 --out benchmarks/results/maps_vs_temet_tng50_488530.json
             With --object the server maps the hosted cells of that object; without it, the snapshot it loaded
             (start it with CGS_SNAPSHOT=<the same bundle>).
+  cellsets  the FoF halo and subhalo cell sets on a real group-ordered snapshot (TNG `snapdir_NNN` with `groups_NNN`
+            beside it): the map's mass against the catalogue's, and its pixels against temet's sphMap on the raw file
+            rows that temet's `sphMap` and `sphMap_subhalo` read
+              validate_maps_vs_temet.py cellsets --server http://127.0.0.1:8801 --snapshot output/snapdir_091 \
+                  --subhalos 504,505 --out benchmarks/results/maps_cell_sets_tng50_4.json
   fixture   temet grids on the 2016-cell cloud of crates/cgs-core/tests/fixtures/temet_sphmap_2016.json, written
-            to temet_maps_parity_2016.json beside it (read by the Rust test `temet_parity_fixture`; no server)
+            to temet_maps_parity_2016.json beside it (read by the Rust tests `temet_parity_tests`; no server)
 
 temet venv: python -m venv venv && venv/bin/pip install temet
 """
@@ -147,7 +152,85 @@ def compare(args):
     run("maximum T", "T", "maxip", wq(T, 1.25, maxIntProj=True), hsml_fac=1.25,
         note="different definition: true extremum against the cell with the largest kernel x mass x value")  # fmt: skip
     run("minimum T", "T", "minip", wq(T, 1.25, minIntProj=True), hsml_fac=1.25, note="different definition")
+    run("maximum T, temet rule", "T", "maxip_temet", wq(T, 1.25, maxIntProj=True), hsml_fac=1.25)
+    run("minimum T, temet rule", "T", "minip_temet", wq(T, 1.25, minIntProj=True), hsml_fac=1.25)
     run("weighted v_z [km/s]", "vz", "weighted", wq(B.vz, 1.25), log=False, weight="mass", hsml_fac=1.25)
+    print("wrote", args.out)
+
+
+def _numbered(folder, prefix):
+    import glob
+
+    fs = glob.glob(os.path.join(folder, prefix + "*.hdf5"))
+    return sorted(fs, key=lambda f: int(f.split(".")[-2]) if f.split(".")[-2].isdigit() else 0)
+
+
+def cellsets(args):
+    import h5py
+
+    srv = Srv(args.server)
+    snaps = _numbered(args.snapshot, "snap")
+    nnn = os.path.basename(os.path.normpath(args.snapshot)).split("_")[-1]
+    groups = _numbered(os.path.join(os.path.dirname(os.path.normpath(args.snapshot)), f"groups_{nnn}"), "fof_subhalo_tab")
+    cat = {}
+    for f in groups:
+        with h5py.File(f) as h:
+            for g, keys in (("Group", ("GroupLenType", "GroupMassType")),
+                            ("Subhalo", ("SubhaloLenType", "SubhaloMassType", "SubhaloGrNr", "SubhaloPos"))):  # fmt: skip
+                for k in keys:
+                    if g in h and k in h[g]:
+                        cat.setdefault(k, []).append(h[g][k][()])
+    cat = {k: np.concatenate(v) for k, v in cat.items()}
+    with h5py.File(snaps[0]) as h:
+        hd = dict(h["Header"].attrs)
+        first = np.cumsum([0] + [int(h5py.File(f)["PartType0/Masses"].shape[0]) for f in snaps])
+    hh, a, box = float(hd["HubbleParam"]), 1.0 / (1.0 + float(hd["Redshift"])), float(hd["BoxSize"])
+    glen, slen = cat["GroupLenType"][:, 0].astype(int), cat["SubhaloLenType"][:, 0].astype(int)
+
+    def rows(key, r0, n):
+        out = []
+        for k, f in enumerate(snaps):
+            lo, hi = max(r0, first[k]), min(r0 + n, first[k + 1])
+            if lo < hi:
+                with h5py.File(f) as h:
+                    out.append(h["PartType0"][key][lo - first[k] : hi - first[k]])
+        return np.concatenate(out)
+
+    res = dict(snapshot=f"{args.name} snapshot {nnn}", temet=importlib.metadata.version("temet"), fov_kpc=args.width,
+               n_pix=args.npix, cases=[])  # fmt: skip
+    W, N = args.width, args.npix
+    for s in (int(v) for v in args.subhalos.split(",")):
+        g = int(cat["SubhaloGrNr"][s])
+        cen = cat["SubhaloPos"][s].astype("f8")
+        st, op, _ = srv.call("POST", "/api/simulation/open", dict(
+            path=os.path.abspath(args.snapshot), center_kpc=[float(v) for v in cen * a / hh], radius_kpc=args.radius))  # fmt: skip
+        assert st == 200, op
+        R = np.array(op["meta"]["file_to_local_basis"])
+        g0 = int(glen[:g].sum())
+        s0 = g0 + int(slen[np.searchsorted(cat["SubhaloGrNr"], g) : s].sum())
+        for name, r0, n, mcat, hid in (("fof", g0, int(glen[g]), cat["GroupMassType"][g, 0], g),
+                                       ("subhalo", s0, int(slen[s]), cat["SubhaloMassType"][s, 0], s)):  # fmt: skip
+            d = rows("Coordinates", r0, n).astype("f8") - cen
+            pos = (d - box * np.round(d / box)) * a / hh @ R.T
+            m = rows("Masses", r0, n).astype("f8") * 1e10 / hh
+            rho = rows("Density", r0, n).astype("f8") * 1e10 / hh / (a / hh) ** 3
+            # the server's cell volume: from mass and n_H at a hydrogen fraction of 0.76
+            H = 2.0 * np.cbrt(3.0 / (4.0 * np.pi) * m / rho * 0.76 / rows("GFM_Metals", r0, n)[:, 0])
+            view = dict(right=[1, 0, 0], up=[0, 1, 0], los=[0, 0, 1], n_pix=N, field="sigma_gas", cell_set=name)
+            whole = srv.map(dict(view, method="histo", half_extent_kpc=1.5 * args.radius))
+            assert whole["status"] == 200, whole
+            mmap = float(np.nansum(10 ** whole["vals"].astype("f8")) * whole["map"]["pixel_scale_kpc"] ** 2)
+            zoom = srv.map(dict(view, method="column", half_extent_kpc=W / 2, hsml_fac=1.25))
+            ref = temet_sph(pos, 1.25 * H, m, None, [0.0] * 3, W, BOX, N)[0]
+            row = dict(case=f"{name} of subhalo {s}", halo_id=hid, label=whole["map"]["cell_set_label"],
+                       cells_catalogue=n, cells_mapped=int(whole["map"]["cells_used"]),
+                       mass_over_file=mmap / m.sum(), mass_over_catalogue=mmap / (float(mcat) * 1e10 / hh))  # fmt: skip
+            row["sphMap"] = diff_stats(zoom["vals"].astype("f8"), log10(np.where(ref > 0, ref, np.nan)))
+            res["cases"].append(row)
+            print(json.dumps(row), flush=True)
+            with open(args.out, "w") as f:
+                json.dump(res, f, indent=1)
+                f.write("\n")
     print("wrote", args.out)
 
 
@@ -169,6 +252,10 @@ def fixture(args):
         sigma=grid(temet_sph(pos, H, mass, None, cen, W, all_los, n)[0]),
         sigma_hsml_fac_1p25=grid(temet_sph(pos, 1.25 * H, mass, None, cen, W, all_los, n)[0]),
         weighted_T=grid(temet_sph(pos, H, mass, T, cen, W, all_los, n)[1]),
+        max_T=grid(temet_sph(pos, H, mass, T, cen, W, all_los, n, maxIntProj=True)[1]),
+        min_T=grid(temet_sph(pos, H, mass, T, cen, W, all_los, n, minIntProj=True)[1]),
+        # 16 pixels at half the support: some cells are narrower than a pixel and get kernel weight 1
+        max_T_16_hsml_fac_0p5=grid(temet_sph(pos, 0.5 * H, mass, T, cen, W, all_los, 16, maxIntProj=True)[1]),
         histo_sigma_depth=grid(np.where((s := temet_histo(pos, mass, None, cen, W, D, n)[0]) > 0, s, np.nan)),
         histo_T_depth=grid(temet_histo(pos, mass, T, cen, W, D, n)[1]),
         histo_max_T_depth=grid(temet_histo(pos, mass, T, cen, W, D, n, "max")[1]),
@@ -192,6 +279,15 @@ def main(argv=None):
     c.add_argument("--width", type=float, default=200.0, help="field of view [kpc]")
     c.add_argument("--depth", type=float, default=200.0, help="line-of-sight depth [kpc]")
     c.add_argument("--npix", type=int, default=256)
+    g = sub.add_parser("cellsets")
+    g.add_argument("--server", required=True)
+    g.add_argument("--snapshot", required=True, help="snapdir_NNN with groups_NNN beside it")
+    g.add_argument("--name", default="TNG50-4")
+    g.add_argument("--subhalos", required=True, help="comma-separated subhalo ids")
+    g.add_argument("--radius", type=float, default=4000.0, help="crop radius around the subhalo [kpc]")
+    g.add_argument("--width", type=float, default=400.0, help="field of view of the pixel comparison [kpc]")
+    g.add_argument("--npix", type=int, default=256)
+    g.add_argument("--out", required=True)
     f = sub.add_parser("fixture")
     f.add_argument("--depth", type=float, default=30.0)
     f.add_argument("--out")
@@ -202,7 +298,7 @@ def main(argv=None):
     except ImportError as e:
         print(f"validate_maps_vs_temet: temet is not installed ({e}); nothing compared")
         return 0
-    {"compare": compare, "fixture": fixture}[args.cmd](args)
+    {"compare": compare, "cellsets": cellsets, "fixture": fixture}[args.cmd](args)
     return 0
 
 

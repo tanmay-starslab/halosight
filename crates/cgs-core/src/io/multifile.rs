@@ -83,6 +83,29 @@ pub struct StreamingLoadStats {
     /// Sampling mode (`"full"`, `"stride"`, or `"blocks"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<String>,
+    /// Cells of the halo at the view centre, when a group catalogue lies beside the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halo_cells: Option<HaloCells>,
+}
+
+/// Which loaded cells belong to the FoF halo, and are bound to the subhalo, at the view centre. TNG-style
+/// snapshots are group ordered and loading keeps the order, so each set is one index range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaloCells {
+    pub group_id: u64,
+    pub subhalo_id: u64,
+    /// Number of loaded cells the ranges refer to.
+    pub n_cells: usize,
+    pub fof: CellRange,
+    pub subhalo: CellRange,
+}
+
+/// Loaded cells `[start, end)` of one set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellRange {
+    pub range: [usize; 2],
+    /// Every cell the catalogue lists is loaded (not cut by the crop, not subsampled).
+    pub complete: bool,
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -2118,6 +2141,7 @@ impl SubvolumeChunkAccumulator {
             reader: None,
             stride_factor,
             sampling,
+            halo_cells: None,
         };
         (snap, stats)
     }
@@ -2942,6 +2966,7 @@ fn load_hdf5_subvolume_impl(
                 reader: None,
                 stride_factor: None,
                 sampling: Some("full".to_string()),
+                halo_cells: None,
             };
             return Ok((snap, stats, None));
         }
@@ -2992,6 +3017,7 @@ fn load_hdf5_subvolume_impl(
             reader: None,
             stride_factor: None,
             sampling: Some("full".to_string()),
+            halo_cells: None,
         }
     });
     stats.shards_total = shards_total;
@@ -3060,6 +3086,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        halo_cells: None,
                     };
                     return Ok((snap, stats));
                 }
@@ -3096,6 +3123,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         reader: None,
                         stride_factor: None,
                         sampling: Some("full".to_string()),
+                        halo_cells: None,
                     };
                     return Ok((snap, stats));
                 }

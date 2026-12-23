@@ -598,6 +598,20 @@ export interface FitsWorkspaceOptions {
   onStatusChange?: (status: FitsWorkspaceStatusSnapshot) => void;
 }
 
+/** Name of the method in the badge on a server map; anything else is a column. */
+const METHOD_TAGS: Readonly<Record<string, string>> = {
+  slice: 'Slice',
+  weighted: 'Density-Weighted',
+  maxip: 'Max',
+  minip: 'Min',
+  maxip_temet: 'Max temet rule',
+  minip_temet: 'Min temet rule',
+  histo: 'Nearest Bin',
+  histo_maxip: 'Nearest Bin Max',
+  histo_minip: 'Nearest Bin Min',
+  voronoi_slice: 'Voronoi Slice',
+};
+
 interface BackendFieldMapResponse {
   projection?: string;
   half_extent_y_kpc?: number;
@@ -2023,6 +2037,8 @@ export class FitsWorkspace {
               <option value="slice">Slice</option>
               <option value="maxip">Maximum</option>
               <option value="minip">Minimum</option>
+              <option value="maxip_temet">Maximum, temet rule</option>
+              <option value="minip_temet">Minimum, temet rule</option>
               <option value="histo">Nearest bin</option>
               <option value="histo_maxip">Nearest bin maximum</option>
               <option value="histo_minip">Nearest bin minimum</option>
@@ -4214,7 +4230,7 @@ export class FitsWorkspace {
     const axis = snap.axis;
     const meta = this.shownFieldMeta(field);
     const starMap = this.activeParticle() === 'star';
-    this.refreshParticleTypes(obj.id);
+    this.refreshParticleTypes(this.dataKey(obj));
 
     // A pinned Column falls back to Density-Weighted for intensive fields (a LOS integral of T has no meaning).
     const autoMode: Volume2DDisplayMode = this.ytModePinnedByUser
@@ -4356,24 +4372,7 @@ export class FitsWorkspace {
         this.showNoMap(obj, meta.label);
         return;
       }
-      const backendModeTag =
-        reqBody.method === 'slice'
-          ? 'Slice'
-          : reqBody.method === 'weighted'
-            ? 'Density-Weighted'
-            : reqBody.method === 'maxip'
-              ? 'Max'
-              : reqBody.method === 'minip'
-                ? 'Min'
-                : reqBody.method === 'histo'
-                  ? 'Nearest Bin'
-                  : reqBody.method === 'histo_maxip'
-                    ? 'Nearest Bin Max'
-                    : reqBody.method === 'histo_minip'
-                      ? 'Nearest Bin Min'
-                  : reqBody.method === 'voronoi_slice'
-                    ? 'Voronoi Slice'
-                    : 'Column';
+      const backendModeTag = METHOD_TAGS[reqBody.method] ?? 'Column';
 
       const ionTag = formatIon2DProvenanceTag(
         field,
@@ -5751,6 +5750,10 @@ export class FitsWorkspace {
   }
 
   private particleObjId = '';
+  /** A file opened again with another crop keeps its id, not its cell count. */
+  private dataKey(obj: CosmicObject): string {
+    return `${obj.id} ${obj.cells}`;
+  }
   /** What the server's snapshot holds depends on the object, so ask again when the object changes. */
   private refreshParticleTypes(objId: string): void {
     if (objId === this.particleObjId || !this.limitsLoaded || this.limits.legacy) return;
@@ -5758,11 +5761,11 @@ export class FitsWorkspace {
     const gen = ++this.particleLimitsGen;
     void fetchMapsLimits(API_BASE).then((lim) => {
       if (this.destroyed || gen !== this.particleLimitsGen || this.particleObjId !== objId) return;
-      const before = JSON.stringify(this.limits.particleTypes);
-      this.limits = { ...this.limits, particleTypes: lim.particleTypes };
-      if (JSON.stringify(lim.particleTypes) !== before) {
+      const before = JSON.stringify([this.limits.particleTypes, this.limits.cellSets]);
+      this.limits = { ...this.limits, particleTypes: lim.particleTypes, cellSets: lim.cellSets };
+      if (JSON.stringify([lim.particleTypes, lim.cellSets]) !== before) {
         this.syncSettingsColumn();
-        if (this.prefs.particle !== 'gas' && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
+        if ((this.prefs.particle !== 'gas' || this.prefs.cellSet !== 'all') && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
       }
     });
   }
@@ -5793,7 +5796,7 @@ export class FitsWorkspace {
       this.limitsLoaded = true;
       if (this.destroyed) return;
       this.limits = lim;
-      this.particleObjId = store.get().activeObject.id;
+      this.particleObjId = this.dataKey(store.get().activeObject);
       const cap = Math.max(lim.maxPix, lim.hostedCells?.maxPix ?? 0);
       const clamp = (n: number): number => Math.min(cap, Math.max(lim.minPix, n));
       this.prefs = {
@@ -5939,7 +5942,11 @@ export class FitsWorkspace {
     gate(
       'method-select',
       lim.legacy ? 'This server is older and lacks this option' : null,
-      p.method.startsWith('histo') ? 'Cells binned by centre with no smoothing, pixels finer than the cells stay empty' : 'How cells combine along the line of sight',
+      p.method.startsWith('histo')
+        ? 'Cells binned by centre with no smoothing, pixels finer than the cells stay empty'
+        : p.method.endsWith('_temet')
+          ? 'Value of the cell with the largest or smallest kernel times mass times value, as temet does'
+          : 'How cells combine along the line of sight',
     );
     q<HTMLSelectElement>('method-select')?.querySelectorAll('option').forEach((o) => {
       const v = o.value;
