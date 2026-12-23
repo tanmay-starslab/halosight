@@ -1028,7 +1028,7 @@ export class EmceeDynestyToolkitModal {
 
   /** The header says what the bar says: the engine of the result on screen. */
   private syncBridgePill(): void {
-    this.applyBridgePill(this.realToolsBar?.getEngineMode() ?? 'analytical_preview', this.realToolsBar?.getProvenance().engine_label);
+    this.applyBridgePill(this.realToolsBar?.getEngineMode() ?? 'analytical_preview', this.realToolsBar?.engineLabel());
   }
 
   private applyBridgePill(mode: EngineProvenanceMode, label?: string): void {

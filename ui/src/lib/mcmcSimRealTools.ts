@@ -699,6 +699,7 @@ export class McmcSimRealToolsBar {
   private exportCsvBtn!: HTMLButtonElement;
 
   private ranWith: string | null = null;
+  private ranNote: string | null = null;
   private readonly stopListening: () => void;
 
   constructor(cfg: McmcSimRealToolsConfig) {
@@ -713,12 +714,14 @@ export class McmcSimRealToolsBar {
     // The lab's plain Run may use upstream too: the badge says so, and which package.
     this.stopListening = onEngineRun(cfg.toolkit, (rec) => {
       this.ranWith = ranLabel(rec);
+      this.ranNote = rec.note ?? null;
       this.engineMode = this.ranWith ? 'upstream' : 'analytical_preview';
       this.renderState();
     });
   }
 
-  private engineLabel(envReady: boolean): string {
+  /** Badge text: the package that produced the result on screen. */
+  public engineLabel(envReady = this.envGroupState?.state === 'ready'): string {
     if (this.engineMode === 'upstream' && this.ranWith) return this.ranWith;
     return formatEngineProvenanceLabel(this.engineMode, this.cfg.upstreamLabel, this.cfg.envGroup, envReady);
   }
@@ -741,7 +744,8 @@ export class McmcSimRealToolsBar {
     return {
       toolkit: this.cfg.toolkit,
       engine_mode: this.engineMode,
-      engine_label: label,
+      // Exports carry what the package did not compute, as the line under the result does.
+      engine_label: this.engineMode === 'upstream' && this.ranWith && this.ranNote ? `${label}. ${this.ranNote}` : label,
       env_group: this.cfg.envGroup,
       packages: this.lastUpstream?.packages ?? [],
       input_file: this.upload?.filename ?? null,

@@ -83,7 +83,7 @@ describe('engine provenance line', () => {
     assert.equal(engineModeOf({}), 'analytical_preview');
     await withDom(async ({ window, document }) => {
       const w = window as unknown as Window & typeof globalThis;
-      let next = { ...up('galfit'), package: 'statmorph', version: '0.7.3' } as EngineProvenanceRecord;
+      let next = { ...up('galfit'), package: 'statmorph', version: '0.7.3', note: 'Built-in: colours' } as EngineProvenanceRecord;
       w.fetch = (async () => new Response(JSON.stringify({ engine_provenance: next }), { status: 200 })) as typeof fetch;
       installProvenanceLineHook(w);
       const labels: string[] = [];
@@ -98,6 +98,7 @@ describe('engine provenance line', () => {
       await w.fetch('/api/toolkits/galfit/run');
       assert.equal(badge(), 'Upstream (statmorph 0.7.3)');
       assert.equal(bar.getEngineMode(), 'upstream');
+      assert.equal(bar.getProvenance().engine_label, 'Upstream (statmorph 0.7.3). Built-in: colours', 'exports say what was built in');
       assert.equal(labels.at(-1), 'Upstream (statmorph 0.7.3)');
       bar.clearUpstreamResult();
       assert.equal(badge(), 'Upstream (statmorph 0.7.3)', 'the plain Run used upstream, so the badge stays');
