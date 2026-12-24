@@ -2387,8 +2387,7 @@ export class ExportModal {
   }
 
   private updateHeaderSubtitle(ctx: ExportContext): void {
-    const bStr = formatKpc(ctx.bKpc);
-    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}\u2003b = ${bStr} kpc`;
+    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}`;
   }
 
   private updateFigureMetaLine(): void {

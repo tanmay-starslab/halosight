@@ -12,6 +12,7 @@ import {
 } from '../api/client';
 import { SPECTRA_LINE_CATALOG } from '../data/catalog';
 import { sanitizeErrorMessage } from './ErrorBoundary';
+import { columnValue } from './spectra/columnLabel';
 import type { FitComponent, IonFit } from './spectra/sightlineFit';
 import { findCatalogLine } from '../lib/lineCatalog';
 import { settingsStore } from '../state/settingsStore';
@@ -4911,7 +4912,8 @@ export class IonZoomModal {
     try {
       fit = await ctx.requestRefit(spec, normalized);
     } catch (err) {
-      failed = sanitizeErrorMessage(err, 'the server gave no reason');
+      // A fetch that finds no server is a TypeError.
+      failed = err instanceof TypeError ? 'server not reachable' : sanitizeErrorMessage(err, 'the server gave no reason');
     }
     if (this.destroyed || token !== this.refitToken) return;
     this.resetRefitButton();
@@ -4960,13 +4962,14 @@ export class IonZoomModal {
     const kind = this.refit ? 'Fit ' : this.context?.spec.gasLogN ? 'True gas ' : '';
     const n = this.formatActiveLogN();
     if (/^\d/.test(n)) return `${kind}log₁₀ N = ${n} cm⁻²`;
-    return n.startsWith('>') ? `${kind}log₁₀ N ${n} cm⁻²` : `${kind}log₁₀ N ${n}`;
+    return /^[<>]/.test(n) ? `${kind}log₁₀ N ${n} cm⁻²` : `${kind}log₁₀ N ${n}`;
   }
 
   /** Total column as the app states it: a value, or a lower limit. */
   private formatActiveLogN(): string {
     if (this.refit?.column?.status === 'not_detected') return 'not detected';
-    if (!(this.activeLogNTotal > 0)) return this.refit ? 'not constrained' : '0.00';
+    if (!this.refit && this.context) return columnValue(this.context.spec, 2);
+    if (!(this.activeLogNTotal > 0)) return 'not constrained';
     return `${this.activeLogNIsLimit ? '> ' : ''}${this.activeLogNTotal.toFixed(2)}`;
   }
 
@@ -5056,7 +5059,7 @@ export class IonZoomModal {
     this.metricsEl.innerHTML = `
       <span>${formatMathHtml('R')} <strong>${finiteOr(this.activeR, 0).toLocaleString()}</strong></span>
       <span>S/N <strong>${escapeHtml(String(finiteOr(state.spectraControls.snr, 0)))}</strong></span>
-      ${spec.gasLogN ? `<span data-slot="gas-logn">True gas ${formatMathHtml('log10 N')} <strong>${spec.gasLogN.toFixed(2)}</strong></span>` : ''}
+      ${spec.gasLogN ? `<span data-slot="gas-logn">True gas ${formatMathHtml('log10 N')} <strong>${escapeHtml(columnValue(spec, 2))}</strong></span>` : ''}
       ${this.refit || !spec.gasLogN ? `<span data-slot="fit-logn">${this.refit ? 'Fit ' : ''}${formatMathHtml('log10 N')} <strong>${escapeHtml(this.formatActiveLogN())}</strong></span>` : ''}
       <span>EW <strong>${ewStr}</strong> mÅ</span>
       <span>${formatMathHtml('chi^2_nu')} <strong style="color:${chiCol};">${safeChi2Global.toFixed(2)}</strong></span>

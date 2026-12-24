@@ -85,6 +85,26 @@ describe('server not reachable', () => {
   });
 });
 
+describe('a slow answer', () => {
+  it("clears the last object's spectra before they stand under the new name", async () => {
+    await withPane(async (pane, inner) => {
+      globalThis.fetch = ((_: unknown, init?: RequestInit) =>
+        new Promise((_ok, no) => init?.signal?.addEventListener('abort', () => no(init.signal!.reason)))) as typeof fetch;
+      inner.lastCastParams = { object: CGM };
+      const first = pane.castRay();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(inner.spectra.length, 2, 'another ray of the same object keeps the picture');
+      inner.lastCastParams = { object: { ...CGM, id: 'cgm-1' } };
+      const cast = pane.castRay();
+      assert.equal(inner.spectra.length, 2, 'no flash on a quick answer');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(inner.spectra, []);
+      pane.destroy();
+      await Promise.all([first, cast]);
+    });
+  });
+});
+
 describe('ray sliders on a stored ray', () => {
   const FRAME = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]];
   const P0 = [30.4, 20.2, -200];

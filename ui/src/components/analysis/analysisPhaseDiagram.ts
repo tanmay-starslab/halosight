@@ -207,11 +207,16 @@ export function drawPlotNote(
 ): void {
   ctx.save();
   ctx.font = `500 12px ${UI_SANS}`;
-  ctx.fillStyle = pal.textSecondary;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   const text = 'No gas samples for this ray. Move a ray slider in Spectra to cast it';
-  ctx.fillText(text, plot.x + plot.w / 2, plot.y + plot.h / 2, plot.w - 12);
+  // On a plate above the middle, clear of the plots' own labels and zero lines.
+  const y = plot.y + plot.h * 0.3;
+  const w = Math.min(plot.w - 4, ctx.measureText(text).width + 16);
+  ctx.fillStyle = pal.cardBg;
+  ctx.fillRect(plot.x + (plot.w - w) / 2, y - 12, w, 24);
+  ctx.fillStyle = pal.textSecondary;
+  ctx.fillText(text, plot.x + plot.w / 2, y, plot.w - 12);
   ctx.restore();
 }
 

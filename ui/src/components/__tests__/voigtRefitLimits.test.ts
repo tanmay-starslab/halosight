@@ -129,6 +129,31 @@ describe('Refit Voigt', () => {
     });
   });
 
+  it('an absent ion reads "< 10" in the expanded view, as on its panel', async () => {
+    await withDom(async ({ document }) => {
+      globalThis.fetch = (async () => {
+        throw new TypeError('Failed to fetch');
+      }) as typeof fetch;
+      store.selectObject(CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!);
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const inner = pane as unknown as { spectra: IonSpectrum[]; zoomModal: IonZoomModal | null; openIonZoom(s: IonSpectrum): void };
+      inner.spectra = [{ ...mgII(), logNTotal: -1.9, gasLogN: -1.9, components: [] }];
+      try {
+        inner.openIonZoom(inner.spectra[0]);
+        await tick(200);
+        const el = (inner.zoomModal as unknown as { el: HTMLElement }).el;
+        assert.match(el.querySelector('[data-slot="gas-logn"]')!.textContent!, /< 10$/);
+        assert.doesNotMatch(el.textContent!, /-1\.90|0\.00Total/);
+        el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!.click();
+        await tick();
+        assert.match(el.textContent!, /Refit failed: server not reachable/);
+      } finally {
+        pane.destroy();
+      }
+    });
+  });
+
   it('a failed refit says so and keeps the catalogue fit', async () => {
     await withDom(async ({ document }) => {
       globalThis.fetch = (async () => Response.json({ error: 'fit diverged' }, { status: 400 })) as typeof fetch;

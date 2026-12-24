@@ -8896,6 +8896,13 @@ export class SpectraPane {
     if (this.retryBarEl) {
       this.retryBarEl.hidden = true;
     }
+    // On a slow link another object's spectra must not wait under the new name; a quick answer needs no flash.
+    const otherObject = this.lastCastParams && this.lastCastParams.object.id !== st.activeObject.id;
+    const clearTimer = otherObject
+      ? window.setTimeout(() => {
+          if (!this.destroyed && this.abortCtrl === ctrl) this.clearSpectra();
+        }, 250)
+      : undefined;
     try {
       const selectedSid = store.getSelectedSightlineId();
       const hasLocalSurvey =
@@ -9042,6 +9049,7 @@ export class SpectraPane {
       });
       if (unavailable?.unreachable) this.watchForServer();
     } finally {
+      window.clearTimeout(clearTimer);
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
       }
@@ -9062,6 +9070,12 @@ export class SpectraPane {
 
   /** A cast failed: the spectra of the previous ray must not stand under the new one's name, on screen or in a file. */
   private showNoSpectra(message: string): void {
+    this.retryMsgEl.textContent = message.slice(0, 160);
+    this.retryBarEl.hidden = false;
+    this.clearSpectra();
+  }
+
+  private clearSpectra(): void {
     this.spectra = [];
     this.activeHosted = null;
     this.lastCastParams = null;
@@ -9073,8 +9087,6 @@ export class SpectraPane {
     this.lastAnomalies = [];
     this.lastServerSource = null;
     this.lastServerSynthetic = false;
-    this.retryMsgEl.textContent = message.slice(0, 160);
-    this.retryBarEl.hidden = false;
     this.analysisView?.setLosProfile(null);
     if (this.zoomModal?.isOpen()) this.zoomModal.close();
     const st = store.get();
