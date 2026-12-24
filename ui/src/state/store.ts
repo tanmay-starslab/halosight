@@ -7,6 +7,7 @@ import {
   TRANSFER_PRESETS,
   ensureFullCatalogLoaded,
   isFullCatalogLoaded,
+  queueOpenNote,
   resolveRetiredPreset,
 } from '../data/catalog';
 import type {
@@ -26,6 +27,20 @@ import { uisfx } from '../utils/uisfx';
 import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
 import { isFavoritesFilter } from '../lib/objectFilter';
 import { loadLineSelection, sameLineIds, sanitizeLineIds, saveLineSelection } from '../lib/lineSelection';
+import {
+  getObservatoryState,
+  setObservatoryPreset,
+  setObservedRedshift,
+  subscribeObservatory,
+} from '../lib/observatories';
+import {
+  DEFAULT_R_EUV,
+  DEFAULT_R_XRAY,
+  readViewParams,
+  writeViewParams,
+  type LinkedInstrument,
+  type LinkedView,
+} from './viewLink';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
@@ -56,6 +71,45 @@ export interface PersistedWorkspaceState {
   experienceMode?: ExperienceMode;
   soundMuted: boolean;
   colorblindSafe?: boolean;
+  /** Sightline and instrument (`viewLink.ts`). */
+  view?: LinkedView;
+}
+
+interface PendingCatalogObject {
+  objectId: string;
+  scale: ScaleId | null;
+  view: LinkedView | null;
+}
+
+/** Slider drags change the address many times a second; browsers limit how often it may be written. */
+const VIEW_PERSIST_DELAY_MS = 300;
+const DEFAULT_RAY_AZIMUTH_DEG = 38;
+const DEFAULT_RAY_INCLINATION_DEG = 64;
+
+const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+
+const defaultRay = (scale: ScaleId): StudioState['ray'] => ({
+  impactB: SCALE_PHYSICS[scale].defaultImpactB,
+  azimuthDeg: DEFAULT_RAY_AZIMUTH_DEG,
+  inclinationDeg: DEFAULT_RAY_INCLINATION_DEG,
+});
+
+const clampRay = (ray: StudioState['ray']): StudioState['ray'] => ({
+  impactB: Math.max(0, Math.min(0.95, Number.isFinite(ray.impactB) ? ray.impactB : 0.28)),
+  azimuthDeg: ((Number.isFinite(ray.azimuthDeg) ? ray.azimuthDeg : 0) % 360 + 360) % 360,
+  inclinationDeg: Math.max(
+    5,
+    Math.min(175, Number.isFinite(ray.inclinationDeg) ? ray.inclinationDeg : DEFAULT_RAY_INCLINATION_DEG),
+  ),
+});
+
+/** Say what opened when a link or the last session named an object that is not here. */
+function noteMissingObject(objectId: string, shown: CosmicObject): void {
+  queueOpenNote(
+    objectId.startsWith('native-')
+      ? `The local file is not open. Open it again with File, Open Snapshot. Showing ${shown.name}`
+      : `No object "${objectId.slice(0, 60)}" in the catalogue. Showing ${shown.name}`,
+  );
 }
 
 export function isValidScale(v: unknown): v is ScaleId {
@@ -178,6 +232,8 @@ export function parseWorkspaceHash(
   if (params.get('ot') !== null && Number.isFinite(rawOt) && rawOt > 0 && rawOt <= 1e7) {
     (out as PersistedWorkspaceCameraFields).ot = Number(rawOt.toFixed(4));
   }
+  const view = readViewParams(params);
+  if (view) out.view = view;
 
   return out;
 }
@@ -205,10 +261,15 @@ export function buildWorkspaceHash(
   ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'> &
     PersistedWorkspaceCameraFields & {
       swapPanes?: boolean;
+      view?: LinkedView;
     },
 ): string {
   let hash = `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
   if (ws.swapPanes) hash += '&swap=1';
+  if (ws.view) {
+    const viewParams = writeViewParams(ws.view, SCALE_PHYSICS[ws.scale].defaultVelWindow);
+    if (viewParams) hash += `&${viewParams}`;
+  }
   if (ws.cam) hash += `&cam=${encodeURIComponent(ws.cam)}`;
   if (ws.pv) hash += `&pv=${encodeURIComponent(ws.pv)}`;
   if (ws.proj) hash += `&proj=${encodeURIComponent(ws.proj)}`;
@@ -345,6 +406,11 @@ function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
     if (typeof rawCvd === 'boolean') {
       out.colorblindSafe = rawCvd;
     }
+    const rawView = getOwnProp(parsed, 'view');
+    if (typeof rawView === 'string') {
+      const view = readViewParams(new URLSearchParams(rawView));
+      if (view) out.view = view;
+    }
     return out;
   } catch {
     return {};
@@ -460,7 +526,8 @@ export function resolveInitialWorkspace(): {
   hasExplicitExperienceMode: boolean;
   soundMuted: boolean;
   colorblindSafe: boolean;
-  pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null;
+  pendingCatalogObject: PendingCatalogObject | null;
+  view: LinkedView | null;
 } {
   const hashState = parseWorkspaceHash();
   const savedState = readPersistedWorkspace();
@@ -503,13 +570,17 @@ export function resolveInitialWorkspace(): {
         : !uisfx.isEnabled();
 
   let object: CosmicObject | null = null;
-  let pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null = null;
+  let pendingCatalogObject: PendingCatalogObject | null = null;
+  // The address wins as a whole: a link never picks up the sightline or instrument of the last session.
+  const view = (hashState.objectId || hashState.scale ? hashState.view : savedState.view) ?? null;
+  let sightlineObject: CosmicObject | null = null;
   if (hashState.objectId) {
-    object = findCatalogObject(hashState.objectId, hashState.scale);
+    object = sightlineObject = findCatalogObject(hashState.objectId, hashState.scale);
     if (!object && !isFullCatalogLoaded()) {
       pendingCatalogObject = {
         objectId: hashState.objectId,
         scale: hashState.scale ?? null,
+        view,
       };
     }
   }
@@ -518,10 +589,12 @@ export function resolveInitialWorkspace(): {
   }
   if (!object && savedState.objectId) {
     object = findCatalogObject(savedState.objectId, savedState.scale);
+    if (!hashState.objectId) sightlineObject = object;
     if (!object && !pendingCatalogObject && !isFullCatalogLoaded()) {
       pendingCatalogObject = {
         objectId: savedState.objectId,
         scale: savedState.scale ?? null,
+        view,
       };
     }
   }
@@ -532,6 +605,8 @@ export function resolveInitialWorkspace(): {
     const defaultScale = readPersistedDefaultScale();
     object = defaultScale ? getDefaultObjectForScale(defaultScale) : NATIVE_BENCHMARK_GALAXY;
   }
+  const wantedId = hashState.objectId ?? (hashState.scale ? undefined : savedState.objectId);
+  if (wantedId && !sightlineObject && !pendingCatalogObject) noteMissingObject(wantedId, object);
 
   return {
     object,
@@ -546,6 +621,8 @@ export function resolveInitialWorkspace(): {
     soundMuted,
     colorblindSafe,
     pendingCatalogObject,
+    // A sightline belongs to its own object; the instrument applies to whatever is shown.
+    view: view && !sightlineObject ? { ...view, sightlineId: null, customRay: false, ray: undefined } : view,
   };
 }
 
@@ -556,16 +633,21 @@ export class StudioStore {
   private customRayActive = false;
   private matchNearestSightline = false;
   private suppressHashSync = false;
-  private pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null = null;
+  private pendingCatalogObject: PendingCatalogObject | null = null;
   private pendingCatalogToken = 0;
   private hasExplicitExperienceMode = false;
+  private viewPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True when the link or the last session brought its own R and S/N, so the default instrument must not replace them. */
+  readonly restoredInstrument: boolean;
 
   constructor() {
     const initial = resolveInitialWorkspace();
     this.pendingCatalogObject = initial.pendingCatalogObject;
     this.hasExplicitExperienceMode = initial.hasExplicitExperienceMode;
     const scaleCfg = SCALE_PHYSICS[initial.scale];
-    const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
+    const isLocal = isLocalObject(initial.object);
+    const instrument = initial.view?.instrument;
+    this.restoredInstrument = Boolean(instrument);
 
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', initial.theme);
@@ -577,7 +659,8 @@ export class StudioStore {
       uisfx.setEnabled(!initial.soundMuted);
     }
 
-    this.customRayActive = isLocal;
+    this.customRayActive = isLocal || Boolean(initial.view?.customRay);
+    this.selectedSightlineId = isLocal ? null : initial.view?.sightlineId ?? null;
     this.state = {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       uiMode: initial.uiMode,
@@ -618,15 +701,11 @@ export class StudioStore {
       },
       autoOrbit: false,
       handsFree: false,
-      ray: {
-        impactB: scaleCfg.defaultImpactB,
-        azimuthDeg: 38,
-        inclinationDeg: 64,
-      },
+      ray: clampRay(initial.view?.ray ?? defaultRay(initial.scale)),
       spectraControls: {
         rUV: 18000,
-        rEUV: 6000,
-        rXray: 2500,
+        rEUV: DEFAULT_R_EUV,
+        rXray: DEFAULT_R_XRAY,
         snr: 25,
         velWindow: scaleCfg.defaultVelWindow,
         bTurbKms: DEFAULT_B_TURB_KMS,
@@ -660,6 +739,7 @@ export class StudioStore {
       sortBy: 'default',
       nativeSnapshots: [],
     };
+    if (instrument) this.applyInstrument(instrument);
 
     this.persistWorkspace(true);
     if (this.pendingCatalogObject) {
@@ -668,6 +748,47 @@ export class StudioStore {
     uisfx.subscribe(() => {
       this.persistWorkspace(false);
     });
+    subscribeObservatory(() => this.scheduleViewPersist());
+  }
+
+  private scheduleViewPersist(): void {
+    if (this.viewPersistTimer !== null) return;
+    this.viewPersistTimer = setTimeout(() => {
+      this.viewPersistTimer = null;
+      this.persistWorkspace(true);
+    }, VIEW_PERSIST_DELAY_MS);
+  }
+
+  /** The sightline and instrument on screen, as links, reloads and sessions carry them. */
+  getLinkedView(): LinkedView {
+    const { spectraControls, ray, activeObject } = this.state;
+    const { presetId, zObs } = getObservatoryState();
+    const local = isLocalObject(activeObject);
+    return {
+      sightlineId: local ? null : this.selectedSightlineId,
+      customRay: local || this.customRayActive,
+      ray: { ...ray },
+      instrument: { controls: { ...spectraControls }, observatoryId: presetId, zObs },
+    };
+  }
+
+  /** `getLinkedView` written as address fields. */
+  getViewParams(): string {
+    return writeViewParams(this.getLinkedView(), SCALE_PHYSICS[this.state.activeScale].defaultVelWindow);
+  }
+
+  private applyInstrument(instrument: LinkedInstrument): void {
+    // The preset first: selecting one also sets its own R and S/N.
+    setObservatoryPreset(instrument.observatoryId);
+    // A link leaves out the velocity window when it is the scale's own.
+    const velWindow = SCALE_PHYSICS[this.state.activeScale].defaultVelWindow;
+    this.updateSpectraControls({ velWindow, ...instrument.controls });
+    setObservedRedshift(instrument.zObs);
+  }
+
+  /** True while the object a link names is still being looked up and a stand-in is on screen. */
+  isStandInShown(): boolean {
+    return this.pendingCatalogObject !== null;
   }
 
   private schedulePendingCatalogReconcile(): void {
@@ -684,15 +805,17 @@ export class StudioStore {
           target.scale,
           this.state.nativeSnapshots,
         );
-        if (resolved && resolved.id !== this.state.activeObject.id) {
-          this.selectObject(resolved);
+        if (resolved) {
+          this.openLinked(resolved, target.view);
         } else {
+          noteMissingObject(target.objectId, this.state.activeObject);
           this.persistWorkspace(true);
         }
       })
       .catch(() => {
         if (this.pendingCatalogToken === token) {
           this.pendingCatalogObject = null;
+          queueOpenNote(`The full catalogue could not be read. Showing ${this.state.activeObject.name}`);
         }
       });
   }
@@ -719,6 +842,7 @@ export class StudioStore {
       layoutMode: this.state.layoutMode,
       theme: this.state.theme,
       swapPanes: this.state.swapPanes,
+      view: this.getLinkedView(),
     });
   }
 
@@ -792,8 +916,10 @@ export class StudioStore {
 
   private persistWorkspace(syncHash: boolean): void {
     const pendingObj = this.pendingCatalogObject;
-    const payload: PersistedWorkspaceState = {
-      scale: pendingObj?.scale ?? this.state.activeScale,
+    const scale = pendingObj?.scale ?? this.state.activeScale;
+    const view = pendingObj ? pendingObj.view : this.getLinkedView();
+    const payload: Omit<PersistedWorkspaceState, 'view'> & { view?: string } = {
+      scale,
       objectId: pendingObj?.objectId ?? this.state.activeObject.id,
       theme: this.state.theme,
       layoutMode: this.state.layoutMode,
@@ -803,6 +929,7 @@ export class StudioStore {
       ...(this.hasExplicitExperienceMode ? { experienceMode: this.state.experienceMode } : {}),
       soundMuted: !uisfx.isEnabled(),
       colorblindSafe: this.state.colorblindSafe,
+      ...(view ? { view: writeViewParams(view, SCALE_PHYSICS[scale].defaultVelWindow) } : {}),
     };
 
     try {
@@ -891,10 +1018,13 @@ export class StudioStore {
           this.pendingCatalogObject = {
             objectId: parsed.objectId,
             scale: parsed.scale ?? null,
+            view: parsed.view ?? null,
           };
           deferredHashObject = true;
         }
       }
+      const linkedView = targetObj ? parsed.view ?? null : null;
+      const missingId = targetObj || deferredHashObject ? undefined : parsed.objectId;
       if (!targetObj && !deferredHashObject && parsed.scale && parsed.scale !== this.state.activeScale) {
         targetObj = getDefaultObjectForScale(parsed.scale);
       }
@@ -903,17 +1033,31 @@ export class StudioStore {
         this.pendingCatalogObject = null;
         this.pendingCatalogToken += 1;
       }
-      if (targetObj && targetObj.id !== this.state.activeObject.id) {
-        this.selectObject(targetObj);
+      if (targetObj) {
+        this.openLinked(targetObj, linkedView);
       } else if (deferredHashObject) {
         this.schedulePendingCatalogReconcile();
       }
+      if (missingId) noteMissingObject(missingId, this.state.activeObject);
     } finally {
       this.suppressHashSync = prevSuppress;
     }
 
     this.persistWorkspace(true);
     return true;
+  }
+
+  /** Put a stored sightline and instrument on the object that is open now. */
+  applyLinkedView(view: LinkedView): void {
+    this.openLinked(this.state.activeObject, view);
+  }
+
+  /** Open what an address names; without view fields (an old link) the instrument stays as it is. */
+  private openLinked(obj: CosmicObject, view: LinkedView | null): void {
+    if (obj.id !== this.state.activeObject.id) this.selectObject(obj, view);
+    else if (view?.customRay && view.ray) this.updateRay({ ...view.ray, custom: true });
+    else if (view?.sightlineId) this.selectSightline(view.sightlineId, view.ray);
+    if (view?.instrument) this.applyInstrument(view.instrument);
   }
 
   patch(partial: Partial<StudioState>): void {
@@ -973,6 +1117,8 @@ export class StudioStore {
       changed.has('colorblindSafe')
     ) {
       this.persistWorkspace(true);
+    } else if (changed.has('ray') || changed.has('spectraControls')) {
+      this.scheduleViewPersist();
     }
 
     const snapshot = Array.from(this.listeners);
@@ -1065,19 +1211,98 @@ export class StudioStore {
     return next;
   }
 
-  selectObject(obj: CosmicObject): void {
+  private snapshotOpener: ((obj: CosmicObject) => Promise<CosmicObject>) | null = null;
+  private objectTurn = 0;
+  private reopening = 0;
+  /** The first of `nativeSnapshots`, once the server is known to hold it no more. */
+  private lostFile: CosmicObject | null = null;
+  private reopenQueue: Promise<void> = Promise.resolve();
+
+  /** How to load a local file again; it rejects with the reason. */
+  setSnapshotOpener(open: ((obj: CosmicObject) => Promise<CosmicObject>) | null): void {
+    this.snapshotOpener = open;
+  }
+
+  /** Resolves once every local file asked for so far has been loaded or has failed. */
+  objectReady(): Promise<void> {
+    return this.reopenQueue;
+  }
+
+  /** The local file the server holds now, whatever is on screen. */
+  heldFile(): CosmicObject | null {
+    const held = this.state.nativeSnapshots[0];
+    return held && held !== this.lostFile ? held : null;
+  }
+
+  /**
+   * The server restarted, or another window opened its own file there (`replacedBy`). A file on screen is loaded
+   * again after a restart; it gives way to the other window's, or the two would take turns for ever.
+   */
+  localFileLost(replacedBy?: string): void {
+    const held = this.state.nativeSnapshots[0];
+    if (!held || held.id === replacedBy) return;
+    this.lostFile = held;
+    const shown = this.state.activeObject;
+    if (!isLocalObject(shown)) return;
+    if (replacedBy) this.closeLocalFile(`Another window opened a different local file, so ${shown.name} was closed here`);
+    else this.selectObject(shown, this.getLinkedView());
+  }
+
+  private closeLocalFile(why: string): void {
+    this.showObject(getDefaultObjectForScale(this.state.activeObject.scale));
+    queueOpenNote(`${why}. Showing ${this.state.activeObject.name}`);
+  }
+
+  /**
+   * Show an object. The server holds one local file at a time, the first of `nativeSnapshots`; any other one is
+   * loaded again first, so a name never stands over another file's gas.
+   */
+  selectObject(obj: CosmicObject, view?: LinkedView | null): void {
+    const turn = ++this.objectTurn;
+    const loaded = this.reopening === 0 && this.heldFile()?.id === obj.id;
+    if (!this.snapshotOpener || !obj.hdf5Path || loaded) {
+      this.showObject(obj, view);
+      return;
+    }
+    const open = this.snapshotOpener;
+    this.reopening += 1;
+    this.reopenQueue = this.reopenQueue.then(async () => {
+      try {
+        if (turn !== this.objectTurn) return;
+        // Clicked twice while it loaded: the first click has already brought it in.
+        const opened = this.heldFile()?.id === obj.id ? obj : await open(obj);
+        this.lostFile = null;
+        const rest = this.state.nativeSnapshots.filter((o) => o.id !== opened.id);
+        this.patch({ nativeSnapshots: [opened, ...rest] });
+        // Something else was picked meanwhile: a hosted object stays, a local one has just lost its data.
+        if (turn === this.objectTurn || isLocalObject(this.state.activeObject)) this.showObject(opened, view);
+      } catch (err) {
+        const why = `Could not open ${obj.name}. ${err instanceof Error ? err.message : String(err)}`;
+        const shown = this.state.activeObject;
+        if (isLocalObject(shown) && this.heldFile()?.id !== shown.id) this.closeLocalFile(why);
+        else queueOpenNote(why);
+      } finally {
+        this.reopening -= 1;
+      }
+    });
+  }
+
+  private showObject(obj: CosmicObject, view?: LinkedView | null): void {
     this.pendingCatalogObject = null;
     this.pendingCatalogToken++;
     const scaleChanged = obj.scale !== this.state.activeScale;
     const keepSaved = isFavoritesFilter(this.state.suiteFilter);
-    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    this.selectedSightlineId = null;
-    this.customRayActive = isLocal;
+    const isLocal = isLocalObject(obj);
+    this.selectedSightlineId = isLocal ? null : view?.sightlineId ?? null;
+    this.customRayActive = isLocal || Boolean(view?.customRay);
     this.matchNearestSightline = false;
     const scaleCfg = SCALE_PHYSICS[obj.scale];
-    const nextRay = scaleChanged
-      ? { ...this.state.ray, impactB: scaleCfg.defaultImpactB }
-      : { ...this.state.ray, impactB: Math.max(0, Math.min(0.92, this.state.ray.impactB)) };
+    // A new object starts on its own default ray, whatever was open before; a re-framed one keeps the ray.
+    const nextRay = view?.ray
+      ? clampRay(view.ray)
+      : obj.id !== this.state.activeObject.id
+        ? defaultRay(obj.scale)
+        : { ...this.state.ray };
     const nextSpectraControls = scaleChanged
       ? { ...this.state.spectraControls, velWindow: scaleCfg.defaultVelWindow }
       : {
@@ -1192,8 +1417,7 @@ export class StudioStore {
   }
 
   setCustomRayMode(active: boolean): void {
-    const isLocal =
-      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    const isLocal = isLocalObject(this.state.activeObject);
     const nextCustom = isLocal ? true : active;
     if (this.customRayActive === nextCustom && (!nextCustom || this.selectedSightlineId === null)) {
       return;
@@ -1218,22 +1442,14 @@ export class StudioStore {
       this.updateRay({ ...(ray ?? {}), custom: true });
       return;
     }
-    const isLocal =
-      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    const isLocal = isLocalObject(this.state.activeObject);
     this.selectedSightlineId = cleanSid;
     this.customRayActive = isLocal && cleanSid === null;
     this.matchNearestSightline = !isLocal && cleanSid === null && Boolean(opts?.matchNearest);
 
     const merged = { ...this.state.ray, ...(ray ?? {}) };
     this.patch({
-      ray: {
-        impactB: Math.max(0, Math.min(0.95, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
-        azimuthDeg: ((Number.isFinite(merged.azimuthDeg) ? merged.azimuthDeg : 0) % 360 + 360) % 360,
-        inclinationDeg: Math.max(
-          5,
-          Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64),
-        ),
-      },
+      ray: clampRay(merged),
     });
   }
 
@@ -1244,8 +1460,7 @@ export class StudioStore {
       custom?: boolean;
     },
   ): void {
-    const isLocal =
-      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    const isLocal = isLocalObject(this.state.activeObject);
     const rawSid =
       typeof partial.sid === 'string'
         ? partial.sid.trim()
@@ -1269,14 +1484,7 @@ export class StudioStore {
 
     const merged = { ...this.state.ray, ...partial };
     this.patch({
-      ray: {
-        impactB: Math.max(0, Math.min(0.95, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
-        azimuthDeg: ((Number.isFinite(merged.azimuthDeg) ? merged.azimuthDeg : 0) % 360 + 360) % 360,
-        inclinationDeg: Math.max(
-          5,
-          Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64),
-        ),
-      },
+      ray: clampRay(merged),
     });
   }
 

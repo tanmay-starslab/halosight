@@ -2868,6 +2868,7 @@ export class Hdf5Modal {
       this.feedbackEl.dataset.streamingStats = JSON.stringify(streamingStats);
     }
 
+    object.openedWith = { ...filter };
     const existing = store.get().nativeSnapshots.filter((s) => s.id !== object.id);
     store.patch({
       engineMode: 'rust-local',

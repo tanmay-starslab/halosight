@@ -619,7 +619,7 @@ impl BrickedPack {
         let mut got: BTreeMap<usize, Arc<Vec<u8>>> = BTreeMap::new();
         let empty = self.assemble(&got)?;
         let est = index0.resolve_estimator(&empty, estimator, spec.step_kpc.is_some());
-        if let Some(gas) = est.gas_kernel.as_ref().filter(|_| est.is_kernel()) {
+        if let Some(gas) = est.gas_kernel.as_ref().filter(|_| est.uses_tree()) {
             let to_h = gas.radius_per_hsml() * (1.0 + 1e-6);
             let reach = |i: usize| self.meta.brick_max_size_kpc[i] as f64 * to_h;
             let need = self.corridor_by(spec.origin_kpc, dir, spec.length_kpc, reach);
@@ -894,18 +894,26 @@ pub(crate) mod tests {
     }
 
     /// Particle data: the corridor holds every particle whose kernel the ray crosses, so columns
-    /// equal those of the full snapshot, with stored and with volume-derived support radii.
+    /// equal those of the full snapshot, with stored and with volume-derived support radii. The same
+    /// for grid cells and the boxes the ray crosses.
     #[test]
     fn kernel_corridor_equals_the_full_snapshot() {
         use crate::kernel_ray::{GasKernel, KernelRadius, SmoothingKernel};
-        for (radius, n_ngb) in [(KernelRadius::Stored, None), (KernelRadius::FromVolume, Some(64.0))] {
+        for (kernel, radius, n_ngb, id) in [
+            (SmoothingKernel::CubicSpline, KernelRadius::Stored, None, "kernel_integral"),
+            (SmoothingKernel::CubicSpline, KernelRadius::FromVolume, Some(64.0), "kernel_integral"),
+            (SmoothingKernel::Cube, KernelRadius::CellSide, None, "grid_cell_intersection"),
+        ] {
             let mut full = cloud(8000);
+            // One large element beside the ray: its seed is far, its extent is not.
+            (full.x_kpc[0], full.y_kpc[0], full.z_kpc[0], full.hsml_kpc[0]) = (0.0, 50.0, 0.0, 110.0);
             full.meta.gas_kernel = Some(GasKernel {
                 code: "test".into(),
-                kernel: SmoothingKernel::CubicSpline,
+                kernel,
                 radius,
                 neighbour_number: n_ngb,
                 sampling_factor: 1.0,
+                lattice: None,
                 source: "test".into(),
             });
             let dir = std::env::temp_dir().join(format!("cgsb_kernel_{}_{radius:?}", std::process::id()));
@@ -932,7 +940,7 @@ pub(crate) mod tests {
                 let want = index.cast_ray(&full, &spec);
                 let r = pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut fetch).unwrap();
                 let got = r.index.cast_ray(&r.snapshot, &spec);
-                assert_eq!(got.estimator.id, "kernel_integral");
+                assert_eq!(got.estimator.id, id);
                 assert_eq!(want.samples.len(), got.samples.len());
                 assert!((want.total_nh_cm2 / got.total_nh_cm2 - 1.0).abs() < 1e-12);
                 assert!(r.bricks_used < r.bricks_total);

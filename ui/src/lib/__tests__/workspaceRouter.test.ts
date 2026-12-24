@@ -420,6 +420,7 @@ test('WorkspaceRouter sends current state snapshot on hello-ack handshake', () =
     initialWorkspace: 'spectra',
     senderId: 'popout-tab',
     autoConnect: false,
+    companion: true,
   });
   const received: WorkspaceSyncPayload[] = [];
   popoutTab.onRemoteSync((payload) => {
@@ -436,6 +437,54 @@ test('WorkspaceRouter sends current state snapshot on hello-ack handshake', () =
 
   mainTab.disconnectChannel();
   popoutTab.disconnectChannel();
+});
+
+test('an ordinary tab opened from a link keeps its own object and only learns which file is loaded', () => {
+  const factory = new MockBroadcastHub().createFactory();
+  const open = new WorkspaceRouter({ senderId: 'tab-1', channelFactory: factory });
+  const file = { id: 'native-1', name: 'snap', suite: 'AREPO', redshift: 0, scale: 'CGM', boxSize: 100, unit: 'kpc', cells: 10, hdf5Path: '/d/snap.hdf5' };
+  open.setStateProvider(() => ({ objectId: 'cgm-1', theme: 'light', nativeSnapshot: file as never }));
+  const linked = new WorkspaceRouter({ senderId: 'tab-2', autoConnect: false });
+  const received: WorkspaceSyncPayload[] = [];
+  linked.onRemoteSync((payload) => received.push(payload));
+  linked.connectChannel(factory);
+  assert.equal(received.length, 1);
+  assert.deepEqual(Object.keys(received[0]), ['nativeSnapshot']);
+  open.disconnectChannel();
+  linked.disconnectChannel();
+});
+
+test('two tabs that pick at the same moment settle on the later pick', () => {
+  const queue: Array<() => void> = [];
+  const hub = new MockBroadcastHub();
+  const direct = hub.deliver.bind(hub);
+  hub.deliver = (...args) => {
+    queue.push(() => direct(...args));
+  };
+  const factory = hub.createFactory();
+  const shown: Record<string, string> = {};
+  const tab = (senderId: string) => {
+    const router = new WorkspaceRouter({ senderId, channelFactory: factory });
+    router.onRemoteSync((payload) => {
+      if (payload.objectId) shown[senderId] = payload.objectId;
+    });
+    return (objectId: string) => {
+      shown[senderId] = objectId;
+      router.broadcastState({ objectId });
+    };
+  };
+  const now = Date.now;
+  try {
+    const [pickA, pickB] = [tab('tab-a'), tab('tab-b')];
+    Date.now = () => 1000;
+    pickA('cgm-1');
+    Date.now = () => 1001;
+    pickB('cgm-2');
+    while (queue.length) queue.shift()!();
+    assert.deepEqual(shown, { 'tab-a': 'cgm-2', 'tab-b': 'cgm-2' });
+  } finally {
+    Date.now = now;
+  }
 });
 
 test('parseSimpleFits2D rejects invalid BITPIX and excessive dimensions/pixel counts', () => {

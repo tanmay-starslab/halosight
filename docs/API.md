@@ -47,7 +47,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 ### Sightline estimator
 
 Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`. `provenance.column_estimator` repeats the id.
-`auto` integrates the smoothing kernel of each particle when the data records one and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
+`auto` integrates the smoothing kernel of each particle when the data records one, crosses each cell's own box when it records cubic grid cells, and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
 Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
@@ -219,6 +219,7 @@ Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scrip
   - `set_camera` — updates projection (`perspective` / `ortho`), `fov`, `azimuth`, `elevation`, `distance`, or preset.
   - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes (`nx`, `ny`, optional `field`, `components`, `sequence`).
 - **Monotonic Ordering:** Passing `sequence` rejects stale out-of-order updates with JSON-RPC error `-32001` (`Superseded`).
+- **Own changes:** `sync_ui_state` and `set_field` take an optional `origin` (any short client id). The `state_updated` they cause carries it back in `params.origin`, so a client can tell its own change from someone else's.
 
 ```python
 from scripts.cgs_live_client import HaloSightLiveClient

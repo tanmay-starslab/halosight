@@ -2230,8 +2230,8 @@ export class SettingsStore {
         'experienceMode',
         'colorblindSafe',
         'soundEnabled',
-        'defaultInstrument',
-        'lsfMode',
+        // A link or reload that carries its own R and S/N keeps them.
+        ...(store.restoredInstrument ? [] : (['defaultInstrument', 'lsfMode'] as const)),
         'cacheQuotaMb',
       ]),
     );

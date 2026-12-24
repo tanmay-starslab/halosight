@@ -1635,7 +1635,8 @@ class CgsClient:
 
         ``hi_model`` selects the H I neutral-fraction source (``"snapshot"`` default or
         ``"cloudy"``). ``estimator`` is ``"auto"`` (default: the line integral of each particle's
-        smoothing kernel for particle data that records it, the nearest cell otherwise),
+        smoothing kernel for particle data that records it, the box of each cell for recorded
+        grids, the nearest cell otherwise),
         ``"kernel"`` or ``"nearest_cell"``; the reply's ``estimator`` says which one was used and
         why. ``salsa_compat=True`` opts into literal ``biboyd/SALSA`` SPICE
         extraction via ``spice.salsa_compat`` (which also enables SPICE absorber extraction).

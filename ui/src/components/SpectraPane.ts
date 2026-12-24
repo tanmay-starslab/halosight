@@ -217,7 +217,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { DEFAULT_B_TURB_KMS, IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { DEFAULT_B_TURB_KMS, IONS_16, queueOpenNote, SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   getLineCatalog,
   lineProvenanceText,
@@ -4317,7 +4317,7 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Sightline Ray</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Moving-mesh and grid codes: the nearest cell at every point.">
+                    <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Grid codes: the path through the box of each cell. Moving-mesh codes: the nearest cell at every point.">
                       <option value="">Kernel for particles, cells otherwise</option>
                       <option value="nearest_cell">Nearest cell</option>
                     </select>
@@ -7517,7 +7517,10 @@ export class SpectraPane {
     const st = store.get();
     // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
     if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
-    if (store.getSelectedSightlineId() === hosted.sid) return;
+    const wanted = store.getSelectedSightlineId();
+    // Any other sightline of this library is a newer pick whose own cast is on its way.
+    if (wanted && hosted.entryIds.includes(wanted)) return;
+    if (wanted) queueOpenNote('That sightline is not in this library. Showing its default sightline');
     store.selectSightline(
       hosted.sid,
       hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),
