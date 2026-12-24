@@ -1450,7 +1450,7 @@ pub(crate) async fn hosted_raycast_handler(
                     )
                 } else {
                     format!(
-                        "No Option B CGS1 gas bundle is published on Hugging Face yet for {object_id}. Use procedural preview or open a local HDF5 cutout."
+                        "No gas cells are published for {object_id}. Open a local HDF5 cutout to cast rays."
                     )
                 };
                 return (

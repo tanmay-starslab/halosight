@@ -80,6 +80,11 @@ describe('no spectrum is ever invented', () => {
     await assert.rejects(cast(object), failure(/500.*ray cast failed/, false));
   });
 
+  it('a restarted server that lost the file says to open it again', async () => {
+    stubFetch(412, { error: 'No snapshot loaded. Call POST /api/snapshot/open first or pass object_id.' });
+    await assert.rejects(cast(object), failure(/^The server no longer holds this file\. Open it again$/, false));
+  });
+
   it('an unreachable server gives no spectrum for a library ray, a moved ray or a local file', async () => {
     globalThis.fetch = (async () => {
       throw new TypeError('Failed to fetch');

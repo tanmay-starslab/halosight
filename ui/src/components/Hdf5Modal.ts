@@ -2846,12 +2846,13 @@ export class Hdf5Modal {
   }
 
   private commitLoadedSnapshot(
-    object: CosmicObject,
+    opened: CosmicObject,
     latencyMs: number,
     streamingStats?: StreamingLoadStats,
     filter: SubvolumeFilterOptions = {},
     wallMs?: number,
   ): void {
+    const object = { ...opened, loadSampling: loadSamplingLabel(streamingStats) || undefined };
     const summary = this.formatStreamingTelemetry(
       streamingStats,
       filter,

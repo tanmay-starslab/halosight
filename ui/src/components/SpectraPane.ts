@@ -3546,7 +3546,7 @@ export class SpectraPane {
   /** A moved library ray is a new cast, often with another ion table than the stored spectra: say so where its b is. */
   private newRayText(st: StudioState): string {
     const base = this.rayBase;
-    if (!base?.boxFrame || base.objectId !== st.activeObject.id || !store.isCustomRayActive()) return '';
+    if (!base || base.objectId !== st.activeObject.id || !store.isCustomRayActive()) return '';
     const table = (name: string): string => /FG\d+|HM\d+/.exec(name)?.[0] ?? '';
     const now = table(this.lastSource === 'rust-local' ? this.getShownIonModel() : '');
     const then = table(base.ionModel ?? '');
@@ -8098,7 +8098,8 @@ export class SpectraPane {
     }
 
     if (this.snapHostedBtn) {
-      this.snapHostedBtn.hidden = isLocal || !store.isCustomRayActive();
+      const fromStored = this.rayBase?.objectId === state.activeObject.id;
+      this.snapHostedBtn.hidden = !store.isCustomRayActive() || (isLocal && !fromStored);
     }
 
     if (this.allBandBtn) {
@@ -8960,7 +8961,8 @@ export class SpectraPane {
         this.activeHosted = res.hosted;
         this.adoptHostedAsSelection(res.hosted, st.activeObject.id);
       } else if (hasLocalSurvey) {
-        const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
+        // A ray moved off a survey ray is none of them.
+        const activeIdx = matchedLocalIdx >= 0 || rayEndpoints ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
         this.activeHosted = activeEntry
           ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx, customRayOutcome(res).cells ?? null)

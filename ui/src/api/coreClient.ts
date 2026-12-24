@@ -1,5 +1,4 @@
 import { hashSeed } from '../utils/sharedHelpers';
-import { loadSamplingLabel } from '../lib/loadSampling';
 import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import {
@@ -1387,7 +1386,6 @@ export async function openNativeSnapshot(
       ...base,
       cells: Number(meta.num_cells ?? data.cells ?? base.cells),
       hdf5Path: pathOrPreset,
-      loadSampling: (streamingStats && loadSamplingLabel(streamingStats)) || undefined,
       ...(reader ? { reader } : {}),
     },
     latencyMs,
@@ -4392,10 +4390,12 @@ async function castSightlineRayInternal(params: {
         const cast = parseRustRayCastResponse(json, t0, hostedFallbackReason);
         if (!cast.serverSynthetic || demo) return cast;
         // A restarted server holds its demo gas, not the file this object came from.
-        lastError = 'The server no longer holds this file. Open it again';
+        lastError = FILE_GONE;
       } else {
         lastError = 'Server returned no spectra';
       }
+    } else if (isLocalSnapshot && res.status === 412) {
+      lastError = FILE_GONE;
     } else {
       lastError = await readApiErrorMessage(res, { includeStatusPrefix: true });
     }
@@ -4406,6 +4406,8 @@ async function castSightlineRayInternal(params: {
 
   throw await spectraUnavailable(lastError, true, signal);
 }
+
+const FILE_GONE = 'The server no longer holds this file. Open it again';
 
 async function spectraUnavailable(
   reason: string | undefined,

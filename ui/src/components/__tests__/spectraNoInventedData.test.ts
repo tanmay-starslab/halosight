@@ -158,6 +158,48 @@ describe('ray sliders on a stored ray', () => {
   });
 });
 
+describe('ray sliders on a survey ray of a local file', () => {
+  it('a moved ray is cast on displaced end points and is not called one of the survey rays', async () => {
+    await withPane(async (pane, inner) => {
+      const local = { ...CGM, id: 'native-1', name: 'snapshot_600', suite: 'GIZMO', hdf5Path: '/data/s.hdf5', baseUrl: undefined };
+      store.selectObject(local);
+      const origins: number[][] = [];
+      globalThis.fetch = (async (u: unknown, init?: RequestInit) => {
+        if (!String(u).endsWith('/api/ray/cast')) return new Response('', { status: 404 });
+        origins.push(JSON.parse(String(init?.body)).ray.origin_kpc);
+        return Response.json({
+          source: 'rust-loaded', synthetic: false, provenance: { snapshot_format: 'Gizmo' },
+          spectra: [{ name: 'HI', velocity_kms: [-100, 0, 100], flux_true: [1, 0.4, 1], flux_lsf: [1, 0.5, 1], flux_observed: [1, 0.5, 1], log10_n_cm2: 14 }],
+        });
+      }) as typeof fetch;
+      const entries = [0, 1].map((k) => ({ id: `r${k}`, b_kpc: 30, azimuth_deg: 40, inclination_deg: 90, p0: [-100, 23 + k, 19], p1: [100, 23 + k, 19] }));
+      const p = pane as unknown as { localSurveyObjectId: string; localSurveyEntries: unknown[]; activeHosted: { sid: string } | null };
+      p.localSurveyObjectId = local.id;
+      p.localSurveyEntries = entries;
+      store.selectSightline('r1', { impactB: 0.1, azimuthDeg: 40, inclinationDeg: 90 });
+      await pane.castRay();
+      assert.equal(p.activeHosted?.sid, 'r1');
+      const az = pane.el.querySelector<HTMLInputElement>('[data-slider="azimuth"]')!;
+      const slide = async (v: string) => {
+        az.value = v;
+        az.dispatchEvent(new (az.ownerDocument.defaultView as any).Event('input'));
+        await new Promise((r) => setTimeout(r, 300));
+      };
+      await slide('41');
+      assert.equal(p.activeHosted, null);
+      assert.match(pane.el.querySelector('[data-slot="sightline-b-solo"]')!.textContent!, /^New ray, b/);
+      const at = origins.at(-1)!;
+      const off = Math.hypot(at[0] + 100, at[1] - 24, at[2] - 19);
+      assert.ok(off > 0.1 && off < 2, `moved ${off} kpc`);
+      await slide('40');
+      assert.equal(store.getSelectedSightlineId(), 'r1');
+      assert.deepEqual(origins.at(-1), [-100, 24, 19]);
+      assert.equal(inner.spectra.length, 1);
+      store.selectObject(CGM);
+    });
+  });
+});
+
 describe('small Spectra rows', () => {
   it('an arrow key moves R to the next round value, also at the bounds (row 38)', () => {
     assert.deepEqual([stepR(18000, 1), stepR(18000, -1), stepR(10000, -1), stepR(9990, 1), stepR(1000, -1)], [19000, 17000, 9750, 10000, 950]);
