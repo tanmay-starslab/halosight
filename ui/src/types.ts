@@ -127,11 +127,11 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
+  reader?: string;
   /** Centre of a local file's view in the file's own coordinates, and how it was chosen. */
   centerKpc?: [number, number, number];
   centerSource?: string;
-  /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
-  reader?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
   baseUrl?: string;
   /** Hosted gas-cell bundle or bricked pack base URL (when hosted separately from `baseUrl`). */
