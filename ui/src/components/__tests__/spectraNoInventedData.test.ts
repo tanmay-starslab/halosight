@@ -5,7 +5,8 @@ import { CATALOG_OBJECTS, SPECTRA_LINE_CATALOG } from '../../data/catalog';
 import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
-import { SpectraPane } from '../SpectraPane';
+import { SpectraPane, stepR } from '../SpectraPane';
+import { absorbsOutsideWindow, columnLabel } from '../spectra/columnLabel';
 import { StatusBar } from '../StatusBar';
 
 const CGM = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
@@ -14,7 +15,7 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-export function spectrum(ionId: string): IonSpectrum {
+function spectrum(ionId: string): IonSpectrum {
   const meta = SPECTRA_LINE_CATALOG.find((t) => t.id === ionId)!;
   const flat = new Float32Array([1, 0.5, 1]);
   return {
@@ -153,6 +154,40 @@ describe('ray sliders on a stored ray', () => {
       slide('90');
       pane.el.querySelector<HTMLButtonElement>('[data-action="snap-hosted"]')!.click();
       assert.equal(store.getSelectedSightlineId(), entry.id, 'Catalog returns to the ray you left');
+    });
+  });
+});
+
+describe('small Spectra rows', () => {
+  it('an arrow key moves R to the next round value, also at the bounds (row 38)', () => {
+    assert.deepEqual([stepR(18000, 1), stepR(18000, -1), stepR(10000, -1), stepR(9990, 1), stepR(1000, -1)], [19000, 17000, 9750, 10000, 950]);
+    assert.deepEqual([stepR(300, -1), stepR(150000, 1)], [300, 150000]);
+  });
+
+  it('a column no line could show is a bound, and the gas column is named (rows 20, 106)', () => {
+    const s = spectrum('HI_1216');
+    assert.equal(columnLabel({ ...s, gasLogN: 14, logNTotal: 14 }, 1).full, 'gas log₁₀ N 14.0');
+    assert.equal(columnLabel({ ...s, logNTotal: 3.1 }, 1).full, 'log₁₀ N < 10');
+  });
+
+  it('a flat panel over a strong column says the absorption is outside the window (row 34)', () => {
+    const flat = new Float32Array([1, 1, 1]);
+    const s = { ...spectrum('SiIII_1206'), intrinsic: flat, gasLogN: 15.7, logNTotal: 15.7 };
+    assert.equal(absorbsOutsideWindow(s), true);
+    assert.equal(absorbsOutsideWindow({ ...s, gasLogN: 11 }), false);
+    assert.equal(absorbsOutsideWindow({ ...s, intrinsic: new Float32Array([1, 0.4, 1]) }), false);
+  });
+
+  it('ten quick clicks move ten sightlines (row 24)', async () => {
+    await withPane(async (pane, inner) => {
+      globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
+      const entryIds = Array.from({ length: 20 }, (_, i) => `s${i}`);
+      inner.activeHosted = {
+        sid: 's3', bKpc: 1, azimuthDeg: 0, inclinationDeg: 20, orientation: 'random', vSys: 0, totalComponents: 0, catalogSize: 20,
+        sightlineIndex: 3, entryIds, entries: [], provenanceLabel: '', cacheStatus: '', componentsByIonId: {},
+      };
+      for (let i = 0; i < 10; i++) pane.stepSightline(1);
+      assert.equal(store.getSelectedSightlineId(), 's13');
     });
   });
 });

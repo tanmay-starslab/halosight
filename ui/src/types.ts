@@ -127,6 +127,8 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** How the opened file was thinned by the cell budget; absent for a full load. */
+  loadSampling?: string;
   /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
   reader?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */

@@ -1,4 +1,5 @@
 import { hashSeed } from '../utils/sharedHelpers';
+import { loadSamplingLabel } from '../lib/loadSampling';
 import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import {
@@ -1386,6 +1387,7 @@ export async function openNativeSnapshot(
       ...base,
       cells: Number(meta.num_cells ?? data.cells ?? base.cells),
       hdf5Path: pathOrPreset,
+      loadSampling: (streamingStats && loadSamplingLabel(streamingStats)) || undefined,
       ...(reader ? { reader } : {}),
     },
     latencyMs,

@@ -114,12 +114,26 @@ describe('turbulent broadening', () => {
         ...mapRustSpectraPayload([{ name: 'OVI', velocity_kms: [0], flux_true: [1], flux_observed: [1], b_turb_kms: 5 }])[0],
         estimator: 'kernel_integral',
       };
-      assert.throws(() => exportSpectraCsvDownload(store.get(), [spec], () => ({}) as never), /stop before/);
+      const source = {
+        sightline: 'rand_b050_a084_s17452',
+        bKpc: 49.522,
+        ends: { p0: [1, 2, 3], p1: [4, 5, 6] },
+        provenance: 'Library',
+        ionModel: 'CLOUDY FG11',
+        zObs: 0.2,
+      };
+      assert.throws(() => exportSpectraCsvDownload(store.get(), [spec], () => ({}) as never, source), /stop before/);
     } finally {
       URL.createObjectURL = realCreate;
     }
-    const [head, first] = (await csv!.text()).split('\n').map((l) => l.split(','));
+    const lines = (await csv!.text()).split('\n');
+    const about = lines.filter((l) => l.startsWith('#')).join('\n');
+    for (const said of ['rand_b050_a084_s17452', 'b = 49.52 kpc', '(1.00 2.00 3.00) to (4.00 5.00 6.00)', 'S/N', `UV ${store.get().spectraControls.rUV}`, 'CLOUDY FG11']) {
+      assert.ok(about.includes(said), `${said} missing in ${about}`);
+    }
+    const [head, first] = lines.filter((l) => !l.startsWith('#')).map((l) => l.split(','));
     assert.equal(first.length, head.length);
+    assert.ok(head.includes('flux_err'));
     assert.deepEqual([first[head.indexOf('b_turb_kms')], first[head.indexOf('estimator')]], ['5', 'kernel_integral']);
   });
 

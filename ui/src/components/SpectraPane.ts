@@ -243,6 +243,8 @@ import {
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
+import type { SpectraFileSource } from './spectra/caliperExportTools';
+import { absorbsOutsideWindow, columnLabel, columnValue } from './spectra/columnLabel';
 import {
   fillInclinations,
   formatHostedImpactKpc,
@@ -675,7 +677,7 @@ export interface SpectraPaneOptions {
   /** Defer initial `/api/ray` / hosted-catalog fetch until the Spectra pane becomes visible. */
   deferInitialCast?: boolean;
   /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
-  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
+  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null; zObs: number }) => void;
   /** Optional verifier ensuring `postMessage` events originate from the active 3D viewport iframe. */
   isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
 }
@@ -989,6 +991,14 @@ function logSliderToR(val: number): number {
   return Math.round(r / 1000) * 1000;
 }
 
+/** The next round R in a direction: the slider's own steps are finer than the values it rounds to. */
+export function stepR(r: number, dir: 1 | -1): number {
+  const at = dir > 0 ? r : r - 1;
+  const step = at < 1000 ? 50 : at < 10000 ? 250 : 1000;
+  const next = dir > 0 ? (Math.floor(r / step) + 1) * step : (Math.ceil(r / step) - 1) * step;
+  return Math.max(300, Math.min(150000, next));
+}
+
 function rToLogSlider(r: number): number {
   if (!Number.isFinite(r) || r <= 0) return 0;
   const minLog = Math.log10(300);
@@ -1184,6 +1194,8 @@ export interface SpectraProvenanceInput {
   spectraCount: number;
   physB: number;
   unit: CosmicObject['unit'];
+  /** How the opened file was thinned, '' or absent when it was not. */
+  loadSampling?: string;
 }
 
 export interface SpectraProvenanceDisplay {
@@ -1380,7 +1392,7 @@ export function resolveSpectraProvenanceDisplay(
       badgeColor,
       badgeTipTitle,
       badgeTip,
-      detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span>${input.loadSampling ? `<span>${escapeHtml(input.loadSampling)}</span><span class="v-sep" aria-hidden="true"></span>` : ''}<span>b = ${escapeHtml(bTxt)}</span>`,
       detailText: null,
       detailTipTitle: 'Local HDF5 Synthesis',
       detailTip: 'Live Rust KD-tree SALSA + CLOUDY synthesis.',
@@ -1644,7 +1656,7 @@ export class SpectraPane {
   private salsaClearBtn!: HTMLButtonElement;
   private externalSalsaPayload: TngSpectrumPayload | null = null;
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
-  private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
+  private lastControlStatus: { lsfLabel: string; frameReason: string | null; zObs: number } | null = null;
   private onControlStatus?: SpectraPaneOptions['onControlStatus'];
   private isTrustedViewportMessage?: SpectraPaneOptions['isTrustedViewportMessage'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
@@ -1672,6 +1684,7 @@ export class SpectraPane {
   private controlsPopover!: HTMLElement;
   private controlsOpen = false;
   private copyLatexBtn!: HTMLButtonElement;
+  private castNowBtn!: HTMLButtonElement;
   private copyLatexTimer: number | null = null;
   private abortCtrl: AbortController | null = null;
   private xcorrAbort: AbortController | null = null;
@@ -3589,7 +3602,7 @@ export class SpectraPane {
     if (this.isSightlineFilterActive()) {
       const matches = this.finderMatches;
       if (matches.length === 0) return;
-      const curSid = this.activeHosted.sid;
+      const curSid = store.getSelectedSightlineId() ?? this.activeHosted.sid;
       const pos = matches.findIndex((m) => m.id === curSid);
       let nextPos: number;
       if (pos >= 0) {
@@ -3605,7 +3618,9 @@ export class SpectraPane {
       return;
     }
     const n = this.activeHosted.entryIds.length;
-    const nextIdx = (this.activeHosted.sightlineIndex + delta + n) % n;
+    // Count from the sightline asked for, which may still be loading.
+    const asked = this.activeHosted.entryIds.indexOf(store.getSelectedSightlineId() ?? '');
+    const nextIdx = ((asked >= 0 ? asked : this.activeHosted.sightlineIndex) + delta + n) % n;
     this.selectHostedSightline({ index: nextIdx }, { dispatchEvent: true });
   }
 
@@ -5056,6 +5071,7 @@ export class SpectraPane {
     this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
     this.bTurbInput = this.el.querySelector('[data-slider="bTurb"]')!;
     this.velInput = this.el.querySelector('[data-slider="velWindow"]')!;
+    this.castNowBtn = this.el.querySelector('[data-action="cast-now"]')!;
     this.impactInput = this.el.querySelector('[data-slider="impactB"]')!;
     this.azInput = this.el.querySelector('[data-slider="azimuth"]')!;
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
@@ -6346,7 +6362,7 @@ export class SpectraPane {
         <span class="mono inspector-metrics">
           <span>${formatMathHtml('λ')} <strong>${waveStr} Å</strong></span>
           ${obsWaveHtml}
-          <span>${formatMathHtml('log10 N')} <strong>${safeFixed(spec.logNTotal, 2)}</strong> ${formatMathHtml('cm^-2')}</span>
+          <span data-slot="column">${spec.gasLogN ? 'True gas ' : ''}${formatMathHtml('log10 N')} <strong>${escapeHtml(columnValue(spec, 2))}</strong> ${formatMathHtml('cm^-2')}</span>
           <span>EW <strong>${ewStr}</strong> mÅ</span>
           <span>${formatMathHtml('b_eff')} <strong>${safeFixed(m.bEff, 1)}</strong> ${formatMathHtml('km s^-1')}</span>
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
@@ -6490,6 +6506,15 @@ export class SpectraPane {
       e.stopPropagation();
       this.resetZoomView();
     });
+    for (const [input, key] of [[this.rUvInput, 'rUV'], [this.rEuvInput, 'rEUV'], [this.rXrayInput, 'rXray']] as const) {
+      input.addEventListener('keydown', (e) => {
+        const dir = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key] as 1 | -1 | undefined;
+        if (!dir) return;
+        e.preventDefault();
+        store.updateSpectraControls({ [key]: stepR(store.get().spectraControls[key], dir) });
+        this.syncHistoryButtons();
+      });
+    }
     this.impactInput.addEventListener('input', () => {
       const bounds = getPhysicalRayBounds(store.get().activeObject);
       const physB = Number(this.impactInput.value);
@@ -6869,7 +6894,7 @@ export class SpectraPane {
       store.updateSpectraControls({ showFitComponents: next });
       this.syncInspector();
     });
-    this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
+    this.castNowBtn.addEventListener('click', () => {
       uisfx.play('ray');
       void this.castRay();
     });
@@ -7448,7 +7473,7 @@ export class SpectraPane {
               ),
             );
             const flux = spec.voigtFit[pix] ?? spec.intrinsic[pix] ?? 1;
-            let extraTxt = `logN ${spec.logNTotal.toFixed(2)}`;
+            let extraTxt = `logN ${columnValue(spec, 2)}`;
             if (this.caliperRange) {
               const kin = computeWindowedKinematicsForIon(
                 spec,
@@ -7470,7 +7495,7 @@ export class SpectraPane {
             setElementCursor(this.canvas, resolveSpectraCursor({ hoveringMarker: true }));
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
-            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${columnValue(spec, 2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
@@ -7913,6 +7938,7 @@ export class SpectraPane {
       provenanceCapsule: this.lastProvenanceCapsule,
       serverSource: this.lastServerSource,
       serverSynthetic: this.lastServerSynthetic,
+      loadSampling: state.activeObject.loadSampling,
       hostedFallbackReason: this.lastHostedFallbackReason,
       isLocal,
       isCustomRay: store.isCustomRayActive(),
@@ -8116,6 +8142,7 @@ export class SpectraPane {
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
     gateControl(this.bTurbInput, rules.bTurb);
+    gateControl(this.castNowBtn, this.lastSource === 'hf-cloud' && this.activeHosted ? 'Stored ray. Move a ray slider to cast a new one' : null);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8189,8 +8216,8 @@ export class SpectraPane {
     if (this.telemetryPillEl) {
       this.telemetryPillEl.innerHTML = `<span>${escapeHtml(lsfLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
     }
-    const status = { lsfLabel, frameReason: rules.frame };
-    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason) {
+    const status = { lsfLabel, frameReason: rules.frame, zObs: getObservatoryState().zObs };
+    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason || status.zObs !== this.lastControlStatus?.zObs) {
       this.lastControlStatus = status;
       this.onControlStatus?.(status);
     }
@@ -9039,6 +9066,19 @@ export class SpectraPane {
     }, 4000);
   }
 
+  /** Which ray the drawn spectra belong to, for files. */
+  private exportSource(): SpectraFileSource {
+    const line = this.lastCastParams?.rayEndpoints ?? this.activeHosted?.entries?.find((e) => e.id === this.activeHosted?.sid);
+    return {
+      sightline: this.activeHosted?.sid ?? null,
+      bKpc: this.activeHosted?.bKpc ?? null,
+      ends: line?.p0 && line.p1 ? { p0: line.p0, p1: line.p1 } : null,
+      provenance: this.lastProvenance,
+      ionModel: this.getShownIonModel(),
+      zObs: getObservatoryState().zObs,
+    };
+  }
+
   /** The state the drawn spectra were cast with; the store may already be on the next ray. */
   private drawnState(): StudioState {
     const st = store.get();
@@ -9159,13 +9199,13 @@ export class SpectraPane {
     if (visible.length === 0) return;
     const st = this.drawnState();
     if (this.caliperExportMod) {
-      this.caliperExportMod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+      this.caliperExportMod.exportSpectraCsvDownload(st, visible, computeIonMetrics, this.exportSource());
       return;
     }
     void this.ensureCaliperExportTools()
       .then((mod) => {
         if (!this.destroyed) {
-          mod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+          mod.exportSpectraCsvDownload(st, visible, computeIonMetrics, this.exportSource());
         }
       })
       .catch(() => {});
@@ -10161,6 +10201,15 @@ export class SpectraPane {
         ctx.fillText(oobText, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
         ctx.restore();
       }
+      if (!outOfBand && absorbsOutsideWindow(spec)) {
+        const text = `absorbs outside ±${Math.round(c.velWindow)} km/s`;
+        ctx.save();
+        ctx.font = `500 11px ${UI_FONT}`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(text, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
+        ctx.restore();
+      }
       let isSaturated = false;
       const checkFlux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
       for (let fi = 0; fi < checkFlux.length; fi++) {
@@ -10202,10 +10251,8 @@ export class SpectraPane {
 
       const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
-      const fullLogN = `log₁₀ N ${spec.logNTotal.toFixed(1)}`;
-      const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
-      const useFullLogN = pw >= 148;
-      const rightLabel = useFullLogN ? fullLogN : shortLogN;
+      const column = columnLabel(spec, 1);
+      const rightLabel = pw >= 148 ? column.full : column.short;
       const rightW = measureMathText(ctx, rightLabel).width;
       const rightEdge = x0 + pw - 7;
 

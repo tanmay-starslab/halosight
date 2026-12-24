@@ -68,6 +68,8 @@ export interface StatusBarSpectraState {
   lsfLabel?: string;
   /** Why the Rest/Obs toggle does nothing now (z_obs = 0), or null. */
   frameReason?: string | null;
+  /** Redshift the absorber is observed at, when one is set. */
+  zObs?: number;
 }
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
@@ -1000,7 +1002,7 @@ export class StatusBar {
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
       const ionLabelText = spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' '));
-      const redshiftText = `z = ${obj.redshift.toFixed(2)}`;
+      const redshiftText = `z = ${(this.spectraState.zObs || obj.redshift).toFixed(2)}`;
 
       const existingIonSlot =
         this.renderedLeftWs === 'spectra'
