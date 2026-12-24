@@ -37,6 +37,7 @@ import {
   type ObsCrossmatchResult,
   type ObsPoint,
   type ObsSurvey,
+  isDemoObject,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { coveringCurveKpc } from '../lib/columnStats';
@@ -1944,6 +1945,11 @@ export class AnalysisView {
     this.mapPanel.update({
       objectId: u.state.activeObject.id,
       scale: u.state.activeObject.scale,
+      gas: isDemoObject(u.state.activeObject)
+        ? 'demo'
+        : u.state.activeObject.hdf5Path || u.state.activeObject.id.startsWith('native-')
+          ? 'file'
+          : 'hosted',
       lastSource: u.lastSource,
       theme: u.state.theme,
       model: this.selectedCloudyModel,
