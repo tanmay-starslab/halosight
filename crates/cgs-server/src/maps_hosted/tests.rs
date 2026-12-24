@@ -279,7 +279,7 @@ fn req(body: Value) -> MapRenderRequest {
 
 async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     match render_inner(state, req(body), RenderMode::Run).await {
-        Ok(Outcome::Done(r)) => Ok(Arc::into_inner(r).unwrap()),
+        Ok(Outcome::Done(r, _)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();
@@ -293,7 +293,7 @@ async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered,
 async fn run_job(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     let mode = RenderMode::Job(Arc::new(std::sync::atomic::AtomicBool::new(false)), None);
     match render_inner(state, req(body), mode).await {
-        Ok(Outcome::Done(r)) => Ok(Arc::into_inner(r).unwrap()),
+        Ok(Outcome::Done(r, _)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();
@@ -1393,22 +1393,29 @@ mod kept {
         }
         /// Save a map; also says how many maps were rendered for it.
         async fn save(&self, body: &Value, format: &str, job: Option<&str>) -> (Vec<u8>, u64) {
+            let (bytes, _, n) = self.save_with_header(body, format, job).await;
+            (bytes, n)
+        }
+        /// `save`, with the settings of the response header.
+        async fn save_with_header(&self, body: &Value, format: &str, job: Option<&str>) -> (Vec<u8>, Value, u64) {
             let before = self.state.kept_map.renders.load(SeqCst);
             let mut b = with(body, json!({ "format": format }));
             if let Some(id) = job {
                 b["job"] = id.into();
             }
-            let (s, _, bytes) = call(&self.app, "POST", "/api/maps/export", b).await;
+            let (s, h, bytes) = call(&self.app, "POST", "/api/maps/export", b).await;
             assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
-            (bytes, self.state.kept_map.renders.load(SeqCst) - before)
+            let header = serde_json::from_str(h["x-cgs-map-settings"].to_str().unwrap()).unwrap();
+            (bytes, untimed(header), self.state.kept_map.renders.load(SeqCst) - before)
         }
         /// All three formats: the kept map gives the files a fresh render gives.
         async fn assert_same_files(&self, body: &Value, job: &str) {
             for format in ["fits", "npy", "png"] {
-                let (kept, n) = self.save(body, format, Some(job)).await;
+                let (kept, header, n) = self.save_with_header(body, format, Some(job)).await;
                 assert_eq!(n, 0, "{format}: saving rendered the map again");
-                let (fresh, n) = self.save(body, format, None).await;
+                let (fresh, fresh_header, n) = self.save_with_header(body, format, None).await;
                 assert_eq!(n, 1, "{format}: without the job id the map is rendered");
+                assert_eq!(header, fresh_header, "{format}: the settings in the header differ");
                 if format == "png" {
                     let ((a, ta), (b, tb)) = (png_parts(&kept), png_parts(&fresh));
                     assert!(a == b, "the pixels differ");
@@ -1426,7 +1433,16 @@ mod kept {
         b
     }
 
-    /// Every chunk of a PNG but its text, and the settings text without how long that one render took.
+    /// Settings without how long that one render took.
+    fn untimed(mut settings: Value) -> Value {
+        if let Some(p) = settings.get_mut("provenance").and_then(Value::as_object_mut) {
+            p.remove("elapsed_ms");
+            p.remove("cache");
+        }
+        settings
+    }
+
+    /// Every chunk of a PNG but its text, and the settings text (`untimed`).
     fn png_parts(png: &[u8]) -> (Vec<u8>, Value) {
         let (mut rest, mut settings, mut at) = (Vec::new(), Value::Null, 8);
         while at < png.len() {
@@ -1439,11 +1455,7 @@ mod kept {
             at += 12 + len;
         }
         assert!(settings.is_object(), "the PNG carries its settings");
-        if let Some(p) = settings.get_mut("provenance").and_then(Value::as_object_mut) {
-            p.remove("elapsed_ms");
-            p.remove("cache");
-        }
-        (rest, settings)
+        (rest, untimed(settings))
     }
 
     fn hosted(id: &str) -> Value {

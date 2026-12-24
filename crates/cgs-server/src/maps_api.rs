@@ -442,19 +442,19 @@ pub struct Rendered {
     pub settings: serde_json::Value,
     /// Where the cells came from; present when the request carried `source`.
     pub provenance: Option<serde_json::Value>,
-    pub(crate) made_from: MadeFrom,
 }
 
 /// Everything a map depends on: the parsed snapshot, and the request with what the server added to it.
 pub(crate) struct MadeFrom {
-    /// Weak, so that a kept map neither holds a closed snapshot in memory nor blocks a recentre.
+    /// Weak, so that a kept map neither holds a closed snapshot in memory nor blocks a recentre. Even so it
+    /// stops `Arc::get_mut` (`star_hsml::install`), so nothing but the one kept map may hold on to it.
     pub snapshot: std::sync::Weak<LoadedSnapshot>,
     /// `Debug` text: it covers every field, also ones added later, and tells -0 from 0.
     inputs: String,
 }
 
 impl MadeFrom {
-    fn same(&self, other: &MadeFrom) -> bool {
+    pub fn same(&self, other: &MadeFrom) -> bool {
         self.snapshot.ptr_eq(&other.snapshot) && self.inputs == other.inputs
     }
 }
@@ -507,7 +507,7 @@ fn unprocessable(msg: String) -> Box<Response> {
 
 async fn render(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Arc<Rendered>, Box<Response>> {
     match render_inner(state, req, mode).await? {
-        Outcome::Done(r) => Ok(r),
+        Outcome::Done(r, _) => Ok(r),
         Outcome::Planned { .. } => unreachable!("only RenderMode::Plan plans"),
     }
 }
@@ -533,7 +533,7 @@ pub(crate) struct HostedPlan {
 }
 
 pub(crate) enum Outcome {
-    Done(Arc<Rendered>),
+    Done(Arc<Rendered>, MadeFrom),
     Planned { est_bytes: u64, mpix: f64, hosted: Option<HostedPlan> },
 }
 
@@ -905,8 +905,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         ),
     };
     if let RenderMode::Save(kept) = &mode {
-        if kept.map.made_from.same(&made_from) {
-            return Ok(Outcome::Done(kept.map.clone()));
+        if kept.made_from.same(&made_from) {
+            return Ok(Outcome::Done(kept.map.clone(), made_from));
         }
         // another map: let go of the kept one, its memory may be needed
         mode = RenderMode::Run;
@@ -1059,7 +1059,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
-            Ok(Outcome::Done(Arc::new(Rendered { map, settings, provenance, made_from })))
+            Ok(Outcome::Done(Arc::new(Rendered { map, settings, provenance }), made_from))
         }
         Ok(Err((status, body))) => Err(err_json(status, body)),
         Err(e) => Err(Box::new(

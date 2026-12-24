@@ -8,7 +8,7 @@
 //! The map of the last finished job outlives its job for a while ([`KeptSlot`]), so that saving the map
 //! on screen does not render it again.
 
-use crate::maps_api::{render_inner, reserve_map_bytes, MapRenderRequest, MemReservation, Outcome, RenderMode, Rendered};
+use crate::maps_api::{render_inner, reserve_map_bytes, MadeFrom, MapRenderRequest, MemReservation, Outcome, RenderMode, Rendered};
 use crate::maps_hosted::Stages;
 use crate::AppState;
 use axum::{
@@ -110,6 +110,7 @@ pub(crate) struct KeptMap {
     /// The job id. It is random and only the client that made the map was told it.
     id: String,
     pub map: Arc<Rendered>,
+    pub made_from: MadeFrom,
     at: Instant,
     /// Its bytes count against the map memory budget.
     _held: MemReservation,
@@ -130,15 +131,15 @@ impl KeptSlot {
     }
 
     /// Keep `map` in place of the last one, unless its snapshot is gone or the memory budget is taken.
-    fn keep(self: &Arc<Self>, id: &str, map: &Arc<Rendered>) {
+    fn keep(self: &Arc<Self>, id: &str, map: &Arc<Rendered>, made_from: MadeFrom) {
         let mut slot = self.lock();
         *slot = None;
-        if map.made_from.snapshot.strong_count() == 0 {
+        if made_from.snapshot.strong_count() == 0 {
             return;
         }
         let bytes = std::mem::size_of_val(map.map.values.as_slice()) as u64;
         let Some(held) = reserve_map_bytes(bytes, map_mem_budget_bytes()) else { return };
-        *slot = Some(Arc::new(KeptMap { id: id.to_string(), map: map.clone(), at: Instant::now(), _held: held }));
+        *slot = Some(Arc::new(KeptMap { id: id.to_string(), map: map.clone(), made_from, at: Instant::now(), _held: held }));
         // give the memory back without waiting for another request
         let (me, id) = (Arc::downgrade(self), id.to_string());
         tokio::spawn(async move {
@@ -155,7 +156,7 @@ impl KeptSlot {
     /// closed or evicted.
     pub(crate) fn get(&self, id: &str) -> Option<Arc<KeptMap>> {
         let mut slot = self.lock();
-        if slot.as_ref().is_some_and(|k| k.at.elapsed() >= RESULT_TTL || k.map.made_from.snapshot.strong_count() == 0) {
+        if slot.as_ref().is_some_and(|k| k.at.elapsed() >= RESULT_TTL || k.made_from.snapshot.strong_count() == 0) {
             *slot = None;
         }
         slot.as_ref().filter(|k| k.id == id).cloned()
@@ -250,7 +251,7 @@ pub async fn maps_estimate_handler(Query(q): Query<EstimateQuery>) -> Response {
 pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): Json<MapRenderRequest>) -> Response {
     let (est_bytes, mpix, hosted) = match render_inner(&state, req.clone(), RenderMode::Plan).await {
         Ok(Outcome::Planned { est_bytes, mpix, hosted }) => (est_bytes, mpix, hosted),
-        Ok(Outcome::Done(_)) => unreachable!("RenderMode::Plan never renders"),
+        Ok(Outcome::Done(..)) => unreachable!("RenderMode::Plan never renders"),
         Err(resp) => return *resp,
     };
     let id = {
@@ -301,13 +302,13 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
         }
         let task_stages = stages.clone();
         let out = match render_inner(&state, req, RenderMode::Job(cancel, stages)).await {
-            Ok(Outcome::Done(r)) => {
+            Ok(Outcome::Done(r, made_from)) => {
                 if let Some(st) = &task_stages {
                     st.finish(2);
                     st.begin(3);
                     st.finish(3);
                 }
-                Ok(r)
+                Ok((r, made_from))
             }
             Ok(Outcome::Planned { .. }) => unreachable!(),
             Err(resp) => {
@@ -323,8 +324,8 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
             return; // cancelled meanwhile: drop the result
         }
         match out {
-            Ok(r) => {
-                state.kept_map.keep(&task_id, &r);
+            Ok((r, made_from)) => {
+                state.kept_map.keep(&task_id, &r, made_from);
                 j.result = Some(r);
                 j.finish(JobState::Done);
             }
