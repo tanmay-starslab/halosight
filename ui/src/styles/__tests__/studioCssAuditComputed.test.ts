@@ -1502,7 +1502,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
   it('never lets a full lens lab column squeeze the picture away', async () => {
     await withDom(({ document }) => {
       loadSheets(document, ['studio.css', 'lenstronomy-toolkit-modal.css']);
-      assert.equal(getComputedStyle(nest(document, '.lenstronomy-stage', '.lenstronomy-canvas-wrap')).flex, 'none');
+      assert.equal(getComputedStyle(nest(document, '.lenstronomy-stage', '.lenstronomy-canvas-wrap')).flexShrink, '0');
     });
   });
 
