@@ -307,7 +307,17 @@ impl LiveRpcHub {
     }
 
     fn broadcast_state_update(&self, change: &str, state: &LiveSessionState) {
-        let notification = serde_json::json!({
+        self.broadcast_state_update_from(change, state, None);
+    }
+
+    /// `origin` names the client that made the change, so it can tell its own change coming back.
+    fn broadcast_state_update_from(
+        &self,
+        change: &str,
+        state: &LiveSessionState,
+        origin: Option<&str>,
+    ) {
+        let mut notification = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "state_updated",
             "params": {
@@ -315,6 +325,9 @@ impl LiveRpcHub {
                 "state": state,
             }
         });
+        if let Some(origin) = origin {
+            notification["params"]["origin"] = origin.into();
+        }
         if let Ok(text) = serde_json::to_string(&notification) {
             let _ = self.broadcast_tx.send(text);
         }
@@ -999,6 +1012,9 @@ struct SyncStateParams {
     start_dist: Option<f64>,
     #[serde(default)]
     dist_max: Option<f64>,
+    /// Opaque id of the sending client, repeated in the `state_updated` it causes.
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1490,6 +1506,21 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                 None => None,
             };
 
+            let origin_val = match params.origin.as_deref() {
+                Some(raw) => match validate_bounded_str("origin", raw) {
+                    Ok(s) if !s.is_empty() => Some(s.to_string()),
+                    Ok(_) => None,
+                    Err(msg) => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None))
+                        };
+                    }
+                },
+                None => None,
+            };
+
             let mut guard = match hub.state.write() {
                 Ok(g) => g,
                 Err(_) => {
@@ -1546,7 +1577,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
 
             updated.connected_clients = hub.connected_count();
             updated.capabilities = LiveCapabilities::with_auth(effective_auth_enabled);
-            hub.broadcast_state_update("field", &updated);
+            hub.broadcast_state_update_from("field", &updated, origin_val.as_deref());
 
             rpc_ok(id, serde_json::to_value(updated).unwrap_or_default())
         }
@@ -4085,6 +4116,33 @@ mod tests {
         assert_eq!(bcast_json["params"]["change"], "field");
         assert_eq!(bcast_json["params"]["state"]["field"], "T");
         assert_eq!(bcast_json["params"]["state"]["object_id"], "icm-001");
+        assert!(bcast_json["params"].get("origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_ui_state_names_the_client_that_made_the_change() {
+        let state = test_app_state();
+        let mut rx = state.live_rpc.subscribe();
+        dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","method":"sync_ui_state","params":{"field":"T","origin":"tab-a"}}"#,
+        )
+        .await;
+        let sent: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("must broadcast")).unwrap();
+        assert_eq!(sent["params"]["origin"], "tab-a");
+
+        let long = "x".repeat(MAX_LIVE_STRING_FIELD_BYTES + 1);
+        let refused = dispatch_jsonrpc_message(
+            &state,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"sync_ui_state","params":{{"field":"Z","origin":"{long}"}}}}"#
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(refused.contains("error"));
+        assert!(rx.try_recv().is_err(), "a refused change must not broadcast");
     }
 
     #[tokio::test]

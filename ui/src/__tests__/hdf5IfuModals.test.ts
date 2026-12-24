@@ -278,6 +278,8 @@ describe('Hdf5Modal hardening (offline)', () => {
         const pathInput = modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!;
         pathInput.value = '/scratch/halo.hdf5';
         modal.el.querySelector<HTMLButtonElement>('[data-action="inspect-path"]')!.click();
+        // A set budget opens at once; Auto would first wait for the hanging inspect.
+        modal.el.querySelector<HTMLButtonElement>('[data-budget-preset="1m"]')!.click();
         modal.el.querySelector<HTMLButtonElement>('[data-action="submit-path"]')!.click();
 
         modal.close({ silent: true });

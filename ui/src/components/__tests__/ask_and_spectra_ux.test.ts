@@ -119,7 +119,7 @@ describe('Ask AI Copilot UX polish', () => {
     assert.ok(askSrc.includes('data-ask-skeleton'), 'must render skeleton loader');
     assert.ok(askSrc.includes('data-ask-phase'), 'must render phase progress text');
     assert.ok(!askSrc.includes('@keyframes ask-spin'), 'must not use static spinner animation');
-    assert.ok(askSrc.includes("draftTag.textContent = 'AI draft';"), 'must tag assistant output as AI draft');
+    assert.ok(askSrc.includes("reply.fromModel ? 'AI draft' : 'Built-in text'"), 'only model output is tagged as AI draft');
     assert.ok(askSrc.includes('data-ask-copy'), 'must provide Copy affordance');
     assert.ok(askSrc.includes('data-ask-reask'), 'must provide Re-ask affordance');
     assert.ok(askSrc.includes('@media (prefers-reduced-motion: reduce)'), 'must honor prefers-reduced-motion');

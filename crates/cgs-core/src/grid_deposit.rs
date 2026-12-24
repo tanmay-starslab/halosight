@@ -16,11 +16,11 @@ use crate::projections::ProjectionCamera;
 use crate::snapshot::GasSnapshot;
 
 /// `FieldMap::deposition` of a map along the grid axes.
-pub const DEPOSIT_ALIGNED: &str = "grid_cells_exact";
+pub(crate) const DEPOSIT_ALIGNED: &str = "grid_cells_exact";
 /// `FieldMap::deposition` of a tilted view.
-pub const DEPOSIT_TILTED: &str = "grid_cells_tilted";
+pub(crate) const DEPOSIT_TILTED: &str = "grid_cells_tilted";
 /// `FieldMap::deposition` of a sky projection.
-pub const DEPOSIT_SKY: &str = "grid_cells_sky";
+pub(crate) const DEPOSIT_SKY: &str = "grid_cells_sky";
 
 /// Tilted cells narrower than this many pixels are clipped to the pixels they touch.
 const NARROW_PIX: f64 = 0.1;

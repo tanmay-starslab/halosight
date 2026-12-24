@@ -1,6 +1,14 @@
 import '../styles/multi-sim-compare-modal.css';
 import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import {
+  downloadLine,
+  errorCodeOf,
+  HOSTED_CONFIRM_BYTES,
+  hostedErrorInfo,
+  megabytes,
+  parsePreflight,
+} from '../lib/hostedCells';
 import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
@@ -198,30 +206,45 @@ interface ComparePresetSpec {
   defaultView: CompareViewId;
 }
 
+const TNG50_MW: SimTargetPayload = {
+  id: 'cgm-488530',
+  name: 'TNG50-1 Subhalo 488530',
+  suite: 'TNG50-1',
+  scale: 'CGM',
+  m200c_msun: 1.595e12,
+  mstar_msun: 1.114e11,
+  r200c_kpc: 246.4,
+  sfr_msun_yr: 7.08,
+  redshift: 0.0,
+};
+
+const TNG100_GALAXY: SimTargetPayload = {
+  id: 'cgm-tng100_sub433936',
+  name: 'TNG100-1 Subhalo 433936',
+  suite: 'TNG100-1',
+  scale: 'CGM',
+  m200c_msun: 2.458e12,
+  mstar_msun: 8.488e10,
+  r200c_kpc: 284.5,
+  sfr_msun_yr: 0.8,
+  redshift: 0.0,
+};
+
+/** Both sides of every preset have hosted cells the server can hold in memory (checked with `/api/maps/hosted/preflight`). */
 const MASS_MATCHED_PRESETS: readonly ComparePresetSpec[] = [
   {
-    id: 'mw_tng50_fire2',
-    label: 'MW-Mass: TNG50-1 488530 vs FIRE-2 m12i',
-    simA: {
-      id: 'cgm-488530',
-      name: 'TNG50-1 Subhalo 488530',
-      suite: 'TNG50-1',
-      scale: 'CGM',
-      m200c_msun: 1.595e12,
-      mstar_msun: 1.114e11,
-      r200c_kpc: 246.4,
-      sfr_msun_yr: 7.08,
-      redshift: 0.0,
-    },
+    id: 'feedback_tng100_illustris',
+    label: 'Feedback: TNG100-1 vs Illustris-1',
+    simA: TNG100_GALAXY,
     simB: {
-      id: 'cgm-m12i',
-      name: 'FIRE-2 Halo m12i',
-      suite: 'FIRE-2',
+      id: 'cgm-illustris1_sub360380',
+      name: 'Illustris-1 Subhalo 360380',
+      suite: 'Illustris-1',
       scale: 'CGM',
-      m200c_msun: 7.83e11,
-      mstar_msun: 7.085e10,
-      r200c_kpc: 189.8,
-      sfr_msun_yr: 9.24,
+      m200c_msun: 2.345e12,
+      mstar_msun: 8.473e10,
+      r200c_kpc: 273.0,
+      sfr_msun_yr: 19.24,
       redshift: 0.0,
     },
     defaultField: 'nH',
@@ -229,19 +252,9 @@ const MASS_MATCHED_PRESETS: readonly ComparePresetSpec[] = [
     defaultView: 'face_on',
   },
   {
-    id: 'agn_tng100_simba100',
-    label: 'AGN Feedback: TNG100-1 vs SIMBA-100',
-    simA: {
-      id: 'cgm-tng100_sub363736',
-      name: 'TNG100-1 Subhalo 363736',
-      suite: 'TNG100-1',
-      scale: 'CGM',
-      m200c_msun: 5.75e12,
-      mstar_msun: 8.74e10,
-      r200c_kpc: 377.7,
-      sfr_msun_yr: 0.15,
-      redshift: 0.0,
-    },
+    id: 'feedback_tng100_simba100',
+    label: 'Feedback: TNG100-1 vs SIMBA-100',
+    simA: TNG100_GALAXY,
     simB: {
       id: 'cgm-simba100_g723',
       name: 'SIMBA-100 Galaxy #723',
@@ -258,19 +271,28 @@ const MASS_MATCHED_PRESETS: readonly ComparePresetSpec[] = [
     defaultView: 'edge_on',
   },
   {
-    id: 'mw_tng50_eagle',
-    label: 'MW Halo: TNG50-1 488530 vs EAGLE MW56',
-    simA: {
-      id: 'cgm-488530',
-      name: 'TNG50-1 Subhalo 488530',
-      suite: 'TNG50-1',
+    id: 'mw_tng50_agora',
+    label: 'MW Mass: TNG50-1 488530 vs AGORA',
+    simA: TNG50_MW,
+    simB: {
+      id: 'cgm-agora_arepo_mw',
+      name: 'AGORA CosmoRun AREPO-T MW',
+      suite: 'AGORA-AREPO',
       scale: 'CGM',
-      m200c_msun: 1.595e12,
-      mstar_msun: 1.114e11,
-      r200c_kpc: 246.4,
-      sfr_msun_yr: 7.08,
+      m200c_msun: 1.346e12,
+      mstar_msun: 9.521e10,
+      r200c_kpc: 227.3,
+      sfr_msun_yr: 1.11,
       redshift: 0.0,
     },
+    defaultField: 'T',
+    defaultScaleMode: 'virial',
+    defaultView: 'face_on',
+  },
+  {
+    id: 'mw_tng50_eagle',
+    label: 'MW Mass: TNG50-1 488530 vs EAGLE MW56',
+    simA: TNG50_MW,
     simB: {
       id: 'cgm-camels_eagle_mw56',
       name: 'CAMELS-Swift-EAGLE MW56',
@@ -279,7 +301,7 @@ const MASS_MATCHED_PRESETS: readonly ComparePresetSpec[] = [
       m200c_msun: 1.569e12,
       mstar_msun: 3.321e10,
       r200c_kpc: 246.5,
-      sfr_msun_yr: 1.49,
+      sfr_msun_yr: 0.0,
       redshift: 0.0,
     },
     defaultField: 'OVI',
@@ -287,61 +309,10 @@ const MASS_MATCHED_PRESETS: readonly ComparePresetSpec[] = [
     defaultView: 'face_on',
   },
   {
-    id: 'cluster_cc_vs_ncc',
-    label: 'Cluster: Cool-Core vs Non-Cool-Core',
-    simA: {
-      id: 'icm-tngc_h252455',
-      name: 'TNG-Cluster FoF 252455 (CC)',
-      suite: 'TNG-Cluster',
-      scale: 'ICM',
-      m200c_msun: 2.523e15,
-      mstar_msun: 1.133e13,
-      r200c_kpc: 2870.5,
-      sfr_msun_yr: 12.4,
-      redshift: 0.0,
-      cool_core: true,
-    },
-    simB: {
-      id: 'icm-tngc_h692426',
-      name: 'TNG-Cluster FoF 692426 (NCC)',
-      suite: 'TNG-Cluster',
-      scale: 'ICM',
-      m200c_msun: 2.297e15,
-      mstar_msun: 1.187e13,
-      r200c_kpc: 2782.2,
-      sfr_msun_yr: 0.08,
-      redshift: 0.0,
-      cool_core: false,
-    },
-    defaultField: 'K',
-    defaultScaleMode: 'virial',
-    defaultView: 'face_on',
-  },
-  {
     id: 'self_check_zero',
-    label: 'Null Test: TNG50-1 vs TNG50-1 (Delta = 0)',
-    simA: {
-      id: 'cgm-488530',
-      name: 'TNG50-1 Subhalo 488530',
-      suite: 'TNG50-1',
-      scale: 'CGM',
-      m200c_msun: 1.595e12,
-      mstar_msun: 1.114e11,
-      r200c_kpc: 246.4,
-      sfr_msun_yr: 7.08,
-      redshift: 0.0,
-    },
-    simB: {
-      id: 'cgm-488530',
-      name: 'TNG50-1 Subhalo 488530',
-      suite: 'TNG50-1',
-      scale: 'CGM',
-      m200c_msun: 1.595e12,
-      mstar_msun: 1.114e11,
-      r200c_kpc: 246.4,
-      sfr_msun_yr: 7.08,
-      redshift: 0.0,
-    },
+    label: 'Null Test: TNG100-1 vs itself',
+    simA: TNG100_GALAXY,
+    simB: TNG100_GALAXY,
     defaultField: 'nH',
     defaultScaleMode: 'virial',
     defaultView: 'face_on',
@@ -436,6 +407,21 @@ function colormapForField(field: CompareFieldId, cvdSafe: boolean): readonly Rgb
   }
 }
 
+/** Profiles run to 1.25 R200c and the hosted cells end 400 kpc from the centre. */
+const MAX_COMPARE_R200C_KPC = 320;
+
+/**
+ * Whether the server can compare this object from its real cells: a galaxy inside the 400 kpc cutout whose
+ * cells are hosted as one file that fits in memory.
+ * shortcut: the ids without such a file are listed here, as preflight reported them on 2026-12-24; the server
+ * refuses any other. Read a catalogue flag instead once there is one.
+ */
+export function hasComparableCells(obj: Pick<CosmicObject, 'id' | 'scale' | 'suite' | 'r200c'>): boolean {
+  if (obj.scale !== 'CGM' || !obj.r200c || obj.r200c > MAX_COMPARE_R200C_KPC) return false;
+  if (obj.suite === 'FIRE-2') return /^cgm-m11[bdehi]$/.test(obj.id);
+  return !/^cgm-(dreams_|Au\d+_L3$)/.test(obj.id);
+}
+
 function buildCuratedPickerObjects(): SimTargetPayload[] {
   const seen = new Set<string>();
   const list: SimTargetPayload[] = [];
@@ -446,14 +432,16 @@ function buildCuratedPickerObjects(): SimTargetPayload[] {
     list.push(s);
   };
 
-  // Active local snapshot option
-  pushSpec({
-    id: 'active',
-    name: 'Active Local Snapshot (Loaded)',
-    suite: 'Local Snapshot',
-    scale: 'CGM',
-    use_active_snapshot: true,
-  });
+  const opened = store.get().activeObject;
+  if (opened.hdf5Path) {
+    pushSpec({
+      id: 'active',
+      name: opened.name,
+      suite: 'Opened File',
+      scale: opened.scale,
+      use_active_snapshot: true,
+    });
+  }
 
   // Featured preset objects first
   for (const preset of MASS_MATCHED_PRESETS) {
@@ -464,6 +452,7 @@ function buildCuratedPickerObjects(): SimTargetPayload[] {
   // Representative cross-suite objects from the 945-object catalog (guaranteed diverse suites)
   const suiteQuota: Record<string, number> = {};
   for (const obj of CATALOG_OBJECTS) {
+    if (!hasComparableCells(obj)) continue;
     const suite = obj.suite || 'Other';
     // FIRE-2 exists at two scales (CGM halos, ISM disc patches): the quota is per scale and suite.
     const quotaKey = `${obj.scale}/${suite}`;
@@ -615,8 +604,9 @@ function renderFloatMapToOffscreen(
   const span = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : 1e-6;
   const total = safeSize * safeSize;
   for (let i = 0; i < total; i++) {
-    const rawVal = data[i];
-    const v = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : safeLo;
+    const v = data[i];
+    // null: no gas cell reaches this pixel, leave it transparent
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
     const t = clampUnit((v - safeLo) / span);
     const [r, g, b] = sampleRgb(stops, t);
     const o = i * 4;
@@ -639,6 +629,19 @@ function arrayFiniteMinMax(values: readonly number[]): { min: number; max: numbe
     if (v > max) max = v;
   }
   return min <= max ? { min, max } : null;
+}
+
+/** The server's reason for not comparing, in the words the 2D maps use for the same codes. */
+class CompareRefusal extends Error {
+  readonly retry: boolean;
+  constructor(body: unknown, status: number, who = '') {
+    const coded = errorCodeOf(body);
+    const info = coded ? hostedErrorInfo(coded.code, coded.detail) : null;
+    const raw = body && typeof body === 'object' ? (body as { error?: unknown }).error : body;
+    const text = info?.text ?? (typeof raw === 'string' && raw ? raw : `HTTP ${status}`);
+    super(who ? `${who}: ${text}` : text);
+    this.retry = info ? info.action === 'retry' : status >= 500 || status === 408;
+  }
 }
 
 export class MultiSimCompareModal {
@@ -689,6 +692,7 @@ export class MultiSimCompareModal {
   private simBSelectEl!: HTMLSelectElement;
   private stageCanvasEl!: HTMLCanvasElement;
   private readoutEl!: HTMLElement;
+  private emptyEl!: HTMLElement;
   private scorecardEl!: HTMLElement;
   private radialCanvasEl!: HTMLCanvasElement;
   private bottomCanvasEl!: HTMLCanvasElement;
@@ -835,6 +839,10 @@ export class MultiSimCompareModal {
           <div class="ms-stage-col">
             <div class="ms-canvas-card">
               <canvas role="img" class="ms-stage-canvas" data-slot="ms-stage-canvas" aria-label="Multi Sim Compare ms stage plot"></canvas>
+              <div class="ms-empty" data-slot="ms-empty" role="status" hidden>
+                <span data-slot="ms-empty-text"></span>
+                <button type="button" class="ms-action-btn" data-action="load-cells" hidden></button>
+              </div>
               <div class="ms-readout-bar mono" data-slot="ms-readout">
                 Hover synchronized viewports to inspect matched coordinates and ${formatMathHtml('Δ(A − B)')} residual (wheel = zoom, drag = pan)
               </div>
@@ -883,6 +891,7 @@ export class MultiSimCompareModal {
     this.simBSelectEl = this.el.querySelector('[data-slot="ms-sim-b"]')!;
     this.stageCanvasEl = this.el.querySelector('[data-slot="ms-stage-canvas"]')!;
     this.readoutEl = this.el.querySelector('[data-slot="ms-readout"]')!;
+    this.emptyEl = this.el.querySelector('[data-slot="ms-empty"]')!;
     this.scorecardEl = this.el.querySelector('[data-slot="ms-scorecard"]')!;
     this.radialCanvasEl = this.el.querySelector('[data-slot="ms-radial-canvas"]')!;
     this.bottomCanvasEl = this.el.querySelector('[data-slot="ms-bottom-canvas"]')!;
@@ -905,6 +914,9 @@ export class MultiSimCompareModal {
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), listenerOpts);
+    this.el
+      .querySelector('[data-action="load-cells"]')
+      ?.addEventListener('click', (e) => void this.fetchComparison((e.currentTarget as HTMLElement).textContent === 'Download'), listenerOpts);
 
     this.presetSelectEl.addEventListener('change', () => {
       const preset = MASS_MATCHED_PRESETS.find((p) => p.id === this.presetSelectEl.value);
@@ -1182,9 +1194,12 @@ export class MultiSimCompareModal {
   private refreshPickerOptions(): void {
     const next = buildCuratedPickerObjects();
     const have = new Set(next.map((o) => o.id));
-    if (!have.has(this.simA.id)) next.push(this.simA);
-    if (!have.has(this.simB.id)) next.push(this.simB);
+    for (const sim of [this.simA, this.simB]) if (!sim.use_active_snapshot && !have.has(sim.id)) next.push(sim);
     this.pickerObjects = next;
+    // another file may be open by now, or none
+    const opened = next.find((o) => o.use_active_snapshot);
+    if (this.simA.use_active_snapshot) this.simA = { ...(opened ?? MASS_MATCHED_PRESETS[0].simA) };
+    if (this.simB.use_active_snapshot) this.simB = { ...(opened ?? MASS_MATCHED_PRESETS[0].simB) };
     if (this.simASelectEl) this.simASelectEl.innerHTML = this.buildObjectOptionsHtml(this.simA.id);
     if (this.simBSelectEl) this.simBSelectEl.innerHTML = this.buildObjectOptionsHtml(this.simB.id);
   }
@@ -1297,6 +1312,11 @@ export class MultiSimCompareModal {
     }
     this.cancelScheduledFrames();
     this.openState = true;
+    const d = this.data;
+    // a choice made just before closing never got its answer: do not show the older one under it
+    const answered = d && d.field === this.field && d.scale_mode === this.scaleMode && d.view === this.view;
+    if (!answered || [this.simA, this.simB].some((sim) => sim.use_active_snapshot)) this.data = null;
+    this.refreshPickerOptions();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate({
@@ -1392,15 +1412,57 @@ export class MultiSimCompareModal {
     this.el.remove();
   }
 
-  private async fetchComparison(): Promise<void> {
+  /** No comparison to show: say why in place of the picture, with at most one button. */
+  private showEmpty(text: string, button = ''): void {
+    this.data = null;
+    this.emptyEl.hidden = false;
+    this.emptyEl.querySelector('[data-slot="ms-empty-text"]')!.textContent = text;
+    const btn = this.emptyEl.querySelector<HTMLButtonElement>('[data-action="load-cells"]')!;
+    btn.textContent = button;
+    btn.hidden = !button;
+    this.renderScorecard();
+    this.readoutEl.textContent = '';
+    this.drawAllCanvases();
+  }
+
+  /** The hosted sides that are not on this server yet, in bytes; throws the reason when one has no real cells. */
+  private async bytesToDownload(signal: AbortSignal): Promise<number> {
+    const hosted = new Map([this.simA, this.simB].filter((sim) => !sim.use_active_snapshot).map((sim) => [sim.id, sim]));
+    const sizes = await Promise.all(
+      [...hosted].map(async ([id, sim]) => {
+        const resp = await fetch(`${API_BASE}/api/maps/hosted/preflight?object_id=${encodeURIComponent(id)}`, { signal });
+        const raw: unknown = await resp.json();
+        const pf = parsePreflight(raw);
+        if (!resp.ok || !pf) throw new CompareRefusal(raw, resp.status, sim.name ?? id);
+        if (!pf.fitsInMemory) throw new CompareRefusal({ error: 'Too many cells to compare' }, resp.status, sim.name ?? id);
+        return pf.cached ? 0 : pf.bytes;
+      }),
+    );
+    return sizes.reduce((sum, bytes) => sum + bytes, 0);
+  }
+
+  private async fetchComparison(confirmed = false): Promise<void> {
     if (this.disposed || !this.openState) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
+    const stale = () => seq !== this.reqSeq || this.disposed || !this.openState || ctrl.signal.aborted;
 
-    if (this.statusEl) this.statusEl.textContent = 'Computing 128x128…';
+    this.statusEl.textContent = 'Loading';
     try {
+      const shown = this.data;
+      if (!shown || shown.sim_a.id !== this.simA.id || shown.sim_b.id !== this.simB.id) {
+        this.showEmpty('Loading real gas cells');
+        const bytes = await this.bytesToDownload(ctrl.signal);
+        if (stale()) return;
+        if (bytes > HOSTED_CONFIRM_BYTES && !confirmed) {
+          this.statusEl.textContent = 'Ready';
+          this.showEmpty(downloadLine(bytes), 'Download');
+          return;
+        }
+        if (bytes > 0) this.showEmpty(`Downloading ${megabytes(bytes)} MB of real gas cells`);
+      }
       const resp = await fetch(`${API_BASE}/api/compare/multisim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1417,32 +1479,27 @@ export class MultiSimCompareModal {
           phase_bins: 48,
         }),
       });
-      if (seq !== this.reqSeq || this.disposed || !this.openState || ctrl.signal.aborted) return;
-      if (!resp.ok) {
-        const text = await resp.text().catch(() => '');
-        const safeSnippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
-        throw new Error(safeSnippet ? `HTTP ${resp.status}: ${safeSnippet}` : `HTTP ${resp.status}`);
-      }
-      const rawPayload: unknown = await resp.json();
-      if (seq !== this.reqSeq || this.disposed || !this.openState || ctrl.signal.aborted) return;
-      if (!isValidCompareResponse(rawPayload)) {
-        throw new Error('Malformed comparison response');
-      }
-      const payload = rawPayload;
+      if (stale()) return;
+      const payload: unknown = await resp.json();
+      if (stale()) return;
+      if (!resp.ok) throw new CompareRefusal(payload, resp.status);
+      if (!isValidCompareResponse(payload)) throw new Error('Malformed comparison response');
       this.data = payload;
+      this.emptyEl.hidden = true;
       this.offscreenKey = '';
       const elapsedMs = finiteOr(payload.elapsed_ms, 0);
-      if (this.statusEl) {
-        this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size}, ${Math.max(0, elapsedMs).toFixed(0)} ms`;
-      }
+      this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size}, ${Math.max(0, elapsedMs).toFixed(0)} ms`;
       this.renderScorecard();
       this.updateHoverReadout();
       this.drawAllCanvases();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
-      if (seq !== this.reqSeq || this.disposed || !this.openState) return;
-      if (this.statusEl) this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('Multi-Sim Comparison failed', sanitizeNotifyError(err));
+      if (stale() || (err as Error)?.name === 'AbortError') return;
+      this.statusEl.textContent = 'Error';
+      // TypeError is what fetch throws when there is no server
+      const text = err instanceof TypeError ? 'The HaloSight server did not answer' : sanitizeNotifyError(err);
+      const canRetry = !(err instanceof CompareRefusal) || err.retry;
+      this.showEmpty(text, canRetry ? 'Try Again' : '');
+      this.opts.onNotify?.('Multi-Sim Comparison failed', text);
     }
   }
 
@@ -1457,7 +1514,7 @@ export class MultiSimCompareModal {
       return;
     }
     this.offscreenKey = key;
-    const stops = colormapForField(this.field, cvd);
+    const stops = colormapForField(d.field as CompareFieldId, cvd);
     const sharedMin = finiteOr(d.shared_min, 0);
     const sharedMax = finiteOr(d.shared_max, sharedMin + 1);
     const loA = this.lockBounds ? sharedMin : finiteOr(d.a_min, sharedMin);
@@ -1480,10 +1537,11 @@ export class MultiSimCompareModal {
 
   private renderScorecard(): void {
     const d = this.data;
-    if (!d || !this.scorecardEl) return;
-    const sc = d.scorecard;
-    const simALabel = escapeMathHtml(d.sim_a.suite ?? '');
-    const simBLabel = escapeMathHtml(d.sim_b.suite ?? '');
+    // without a comparison the tiles are empty and hidden, so the plots below keep their place
+    this.scorecardEl.style.visibility = d ? '' : 'hidden';
+    const sc = d?.scorecard ?? ({} as Partial<MultiSimScorecard> as MultiSimScorecard);
+    const simALabel = escapeMathHtml(d?.sim_a.suite ?? this.simA.suite ?? '');
+    const simBLabel = escapeMathHtml(d?.sim_b.suite ?? this.simB.suite ?? '');
 
     const kpiHtml = [
       {
@@ -1648,10 +1706,6 @@ export class MultiSimCompareModal {
 
     const d = this.data;
     if (!d) {
-      ctx.fillStyle = muted;
-      ctx.font = `12px ${UI_SANS}`;
-      ctx.textAlign = 'center';
-      ctx.fillText('Loading synchronized multi-simulation comparison…', w / 2, h / 2);
       return;
     }
 
@@ -1880,7 +1934,7 @@ export class MultiSimCompareModal {
       });
     };
 
-    const stopsField = colormapForField(this.field, cvd);
+    const stopsField = colormapForField(d.field as CompareFieldId, cvd);
     const divStops = isLight ? CMAP_DIVERGING : CMAP_DIVERGING_DARK;
     const barGap = 24;
     const halfW = Math.min(250, Math.floor((w - 28 - barGap) * 0.48));
@@ -2446,7 +2500,7 @@ export class MultiSimCompareModal {
     }
     if (!url || typeof document === 'undefined' || !document.body) return;
     const safeFilename = sanitizeExportFilename(
-      `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}_2x.png`,
+      `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.data.field}_2x.png`,
       'halosight_compare_2x.png',
     );
     const a = document.createElement('a');

@@ -313,6 +313,9 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
         },
       };
       modal.getSubvolumeFilter = () => ({});
+      modal.inspectionOf = () => ({});
+      modal.centerProblem = () => null;
+      for (const name of ['claimRegionFor', 'startLoadFeedback', 'stopLoadPoll']) modal[name] = () => {};
       modal.buildCosmicObjectFromOpenResponse = (path: string) => ({
         object: { id: path, name: path, cells: 100 },
         latencyMs: 5,

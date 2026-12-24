@@ -3247,6 +3247,74 @@ impl AiWorkspaceInner {
     }
 }
 
+/// A long server job listed in Activity. Its flag is the one the row's Cancel button sets, and
+/// dropping the job before `finish` counts as a cancel.
+pub(crate) struct ActivityJob {
+    ws: AiWorkspaceState,
+    id: String,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+impl ActivityJob {
+    fn update(&self, change: impl FnOnce(&mut AiTask)) {
+        if let Ok(mut tasks) = self.ws.inner.tasks.write() {
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == self.id && !t.status.is_terminal()) {
+                change(t);
+                t.updated_at_ms = now_ms();
+            }
+        }
+    }
+
+    pub(crate) fn set_progress(&self, percent: u8) {
+        self.update(|t| t.progress = percent.min(100));
+    }
+
+    /// Record the outcome; a cancelled job stays cancelled.
+    pub(crate) fn finish(&self, outcome: Result<(), &str>) {
+        self.update(|t| match outcome {
+            Ok(()) => {
+                t.status = AiTaskStatus::Completed;
+                t.progress = 100;
+            }
+            Err(e) => {
+                t.status = AiTaskStatus::Failed;
+                t.summary = e.to_string();
+            }
+        });
+    }
+}
+
+impl Drop for ActivityJob {
+    fn drop(&mut self) {
+        self.update(|t| t.status = AiTaskStatus::Cancelled);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+impl AiWorkspaceState {
+    pub(crate) fn start_job(&self, title: String) -> ActivityJob {
+        let id = self.alloc_id("task");
+        let ts = now_ms();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.inner.insert_task(
+            AiTask {
+                id: id.clone(),
+                title,
+                status: AiTaskStatus::Running,
+                progress: 0,
+                skill_id: None,
+                automation_id: None,
+                summary: String::new(),
+                tool_trace: Vec::new(),
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            },
+            Arc::clone(&cancel),
+        );
+        ActivityJob { ws: self.clone(), id, cancel }
+    }
+}
+
 impl Default for AiWorkspaceState {
     fn default() -> Self {
         Self::new(default_skills_dir())
@@ -10384,6 +10452,29 @@ mod tests {
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }
+    }
+
+    #[test]
+    fn a_dropped_job_is_cancelled_and_a_finished_one_keeps_its_outcome() {
+        let ws = AiWorkspaceState::default();
+        let last = |ws: &AiWorkspaceState| ws.inner.tasks.read().unwrap().last().unwrap().clone();
+
+        let job = ws.start_job("Open snapshot_600.hdf5".into());
+        let flag = Arc::clone(&job.cancel);
+        job.set_progress(37);
+        assert_eq!((last(&ws).status, last(&ws).progress), (AiTaskStatus::Running, 37));
+        drop(job); // the browser went away
+        assert!(flag.load(Ordering::SeqCst), "the reader must be told");
+        assert_eq!(last(&ws).status, AiTaskStatus::Cancelled);
+
+        let job = ws.start_job("Open b.hdf5".into());
+        job.finish(Err("No gas"));
+        drop(job);
+        assert_eq!((last(&ws).status, last(&ws).summary.as_str()), (AiTaskStatus::Failed, "No gas"));
+        let job = ws.start_job("Open c.hdf5".into());
+        job.finish(Ok(()));
+        drop(job);
+        assert_eq!((last(&ws).status, last(&ws).progress), (AiTaskStatus::Completed, 100));
     }
 
     #[tokio::test]

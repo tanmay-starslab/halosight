@@ -862,16 +862,16 @@ plt.show()
         },
         NotebookSnippet {
             id: "multisim_entropy_compare".to_string(),
-            title: "Compare TNG50 vs FIRE-2 Radial Entropy".to_string(),
+            title: "Compare TNG50 vs SIMBA-100 Radial Entropy".to_string(),
             category: "Cross-Suite Comparison".to_string(),
-            description: "Run a synchronized TNG50-1 vs FIRE-2 multi-sim comparison on gas entropy K and plot radial profiles + KS discrepancy.".to_string(),
+            description: "Run a synchronized TNG50-1 vs SIMBA-100 multi-sim comparison on gas entropy K and plot radial profiles + KS discrepancy.".to_string(),
             produces_plot: true,
-            code: r##"# Synchronized TNG50-1 vs FIRE-2 Multi-Simulation Entropy Comparison
+            code: r##"# Synchronized TNG50-1 vs SIMBA-100 Multi-Simulation Entropy Comparison
 cmp_res = cgs.multisim_compare(field="K", grid_size=48, n_radial_bins=16)
 sim_a = cmp_res.get("sim_a", {})
 sim_b = cmp_res.get("sim_b", {})
 sc = cmp_res.get("scorecard", {})
-print(f"Sim A: {sim_a.get('label', 'TNG50-1')} vs Sim B: {sim_b.get('label', 'FIRE-2')}")
+print(f"Sim A: {sim_a.get('name', 'TNG50-1')} vs Sim B: {sim_b.get('name', 'SIMBA-100')}")
 print(f"KS D = {sc.get('ks_stat_field', 0.0):.3f} | Phase EMD W1 = {sc.get('emd_phase_w1', 0.0):.3f} dex | SSIM = {sc.get('ssim', 0.0):.3f}")
 
 bins = cmp_res.get("radial_profiles", [])
@@ -882,11 +882,11 @@ prof_b = [b["log_k_b"] for b in bins]
 if r_norm and prof_a and prof_b:
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(6.8, 3.1), dpi=135)
-    ax.plot(r_norm, prof_a, "-o", ms=3.5, color="#0284c7", lw=2.0, label=sim_a.get("label", "TNG50-1"))
-    ax.plot(r_norm, prof_b, "-s", ms=3.5, color="#ea580c", lw=2.0, label=sim_b.get("label", "FIRE-2"))
+    ax.plot(r_norm, prof_a, "-o", ms=3.5, color="#0284c7", lw=2.0, label=sim_a.get("name", "TNG50-1"))
+    ax.plot(r_norm, prof_b, "-s", ms=3.5, color="#ea580c", lw=2.0, label=sim_b.get("name", "SIMBA-100"))
     ax.set_xlabel("r / R_200c")
     ax.set_ylabel("log10 Entropy K [keV cm^2]")
-    ax.set_title("TNG50-1 vs FIRE-2 CGM Radial Entropy Profile")
+    ax.set_title("TNG50-1 vs SIMBA-100 CGM Radial Entropy Profile")
     ax.legend(frameon=False, fontsize=8.5)
     ax.grid(alpha=0.25)
     fig.tight_layout()

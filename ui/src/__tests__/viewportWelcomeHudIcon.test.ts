@@ -180,7 +180,7 @@ describe('WelcomeCard hardening', () => {
       const card = new WelcomeCard({
         onOpenGalaxy: () => calls.push('open-galaxy'),
         onLoadFile: () => calls.push('load-file'),
-        onTryExample: () => calls.push('try-example'),
+        onTakeTour: () => calls.push('take-tour'),
       });
       document.body.appendChild(card.el);
       const retainedEl = card.el;
@@ -242,7 +242,7 @@ describe('WelcomeCard hardening', () => {
       const card = new WelcomeCard({
         onOpenGalaxy: () => {},
         onLoadFile: () => {},
-        onTryExample: () => {},
+        onTakeTour: () => {},
       });
       document.body.appendChild(card.el);
       let parentSawEsc = false;

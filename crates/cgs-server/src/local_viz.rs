@@ -601,47 +601,9 @@ async fn ensure_active_snapshot(
         return Ok((existing, ver));
     }
 
-    // Lazily bootstrap the default TNG50-like Milky Way CGM preset so Local 3D renders immediately.
-    let state_clone = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        // Fast-path re-check before generating demo particles.
-        if let Some(existing) = state_clone.loaded.read().ok().and_then(|g| g.clone()) {
-            let ver = if existing.version != 0 {
-                existing.version
-            } else {
-                state_clone.current_snapshot_version()
-            };
-            return (existing, ver);
-        }
-        let snap = GasSnapshot::load_preset("demo-cgm", Some(60_000)).unwrap_or_else(|| {
-            GasSnapshot::generate_for_object(
-                "cgm-488530",
-                Some("CGM"),
-                Some("TNG50-1"),
-                Some(492.8),
-                60_000,
-            )
-        });
-        let index = cgs_core::SpatialIndex::build(&snap);
-        let candidate = Arc::new(crate::LoadedSnapshot {
-            snapshot: snap,
-            index,
-            source: "demo-cgm".to_string(),
-            version: 0,
-        });
-        state_clone.set_loaded_snapshot_if_empty(candidate)
-    })
-    .await;
-
-    res.map_err(|e| {
-        Box::new(
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Default snapshot bootstrap failed: {e}") })),
-            )
-                .into_response(),
-        )
-    })
+    // Never a demo in its place: the page asks for the file the user opened, and draws the answer under that name.
+    let body = serde_json::json!({ "error": "No snapshot is open", "code": "no_snapshot" });
+    Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
 }
 
 /// `GET /api/local-viz/manifest_v2.json`
@@ -2078,6 +2040,17 @@ mod tests {
         assert_eq!(active_after.version, v_new);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// After a restart the page still names the file it had open. The answer must be "nothing is open", not a demo galaxy.
+    #[tokio::test]
+    async fn no_open_snapshot_is_an_error_never_a_demo() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-local-viz-none-open");
+        let state = AppState::new("ui/dist", &tmp);
+        let empty: LocalVizQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        let resp = manifest_v2_handler(State(state.clone()), Query(empty)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(state.loaded.read().unwrap().is_none(), "nor is one left behind as the opened snapshot");
     }
 
     #[tokio::test]

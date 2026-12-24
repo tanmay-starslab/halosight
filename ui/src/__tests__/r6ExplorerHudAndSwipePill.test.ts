@@ -321,6 +321,80 @@ describe('R6 Track 7 PR A — ExplorerHud keyboard, mode-switch, stale-cast & cl
     });
   });
 
+  it('fires every beam along another real sightline, and the store holds exactly that one', async () => {
+    await withDom(async ({ document }) => {
+      const snap = saveStoreSnapshot();
+      const origFetch = globalThis.fetch;
+      const entries = [20, 60, 110, 150, 40].flatMap((b, i) =>
+        [38, 112, 215, 304, 165].map((az) => ({ id: `s${i}-${az}`, b_kpc: b, azimuth_deg: az, inclination_deg: 64 })),
+      );
+      globalThis.fetch = (async () => new Response(JSON.stringify({ entries }), { status: 200 })) as typeof fetch;
+      store.patch({
+        uiMode: 'explorer',
+        activeObject: { ...snap.activeObject, id: 'cgm-beams', baseUrl: 'https://example.test/beams/', nRays: entries.length },
+      });
+      const hud = new ExplorerHud(
+        makeActions({ onShootBeam: () => fired.push([store.getSelectedSightlineId(), store.get().ray.impactB]) }),
+      );
+      const fired: Array<[string | null, number]> = [];
+      document.body.appendChild(hud.el);
+      try {
+        for (let i = 0; i < 4; i++) {
+          hud.shootStarlightBeam();
+          for (let t = 0; t < 50 && fired.length <= i; t++) await new Promise((r) => setTimeout(r, 1));
+        }
+        assert.equal(fired.length, 4);
+        assert.equal(new Set(fired.map(([sid]) => sid)).size, 4, JSON.stringify(fired));
+        const halfBoxKpc = store.get().activeObject.boxSize * 0.5;
+        for (const [sid, impactB] of fired) {
+          const entry = entries.find((e) => e.id === sid)!;
+          assert.ok(Math.abs(impactB * halfBoxKpc - entry.b_kpc) < 1e-6, 'Save / Share reads the b of the line that was cast');
+        }
+      } finally {
+        hud.destroy();
+        globalThis.fetch = origFetch;
+        store.selectSightline(null);
+        restoreStoreSnapshot(snap);
+      }
+    });
+  });
+
+  it('shows no colour scale before the picture has changed, nor for starlight', async () => {
+    await withDom(async ({ window, document }) => {
+      const snap = saveStoreSnapshot();
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = mockEmptyFetch();
+      store.patch({ uiMode: 'explorer' });
+      const hud = new ExplorerHud(makeActions());
+      document.body.appendChild(hud.el);
+      const legend = (species: string) => ({ species, mode: 'integral', cmap: 'viridis', lo: 1, hi: 2, isLog: true, units: 'cm^-2' });
+      const report = (drawn: string) =>
+        window.dispatchEvent(
+          new window.CustomEvent('cgs:view3d-rules', {
+            detail: { rules: {}, view: { mode: 'integral', legend: legend(drawn), explorerLegends: { temperature: legend('T') } } },
+          }) as never,
+        );
+      const slot = (name: string) => hud.el.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+      try {
+        report('nH');
+        hud.selectLayer('temperature');
+        assert.equal(slot('legend-low').textContent, 'Loading');
+        assert.equal(slot('legend-high').textContent, '');
+        report('T');
+        assert.equal(slot('legend-low').textContent, '1.0');
+        assert.equal(slot('legend-high').textContent, '2.0');
+        hud.selectLayer('starlight');
+        assert.equal(slot('legend-strip').style.visibility, 'hidden');
+        hud.selectLayer('temperature');
+        assert.equal(slot('legend-strip').style.visibility, '');
+      } finally {
+        hud.destroy();
+        globalThis.fetch = origFetch;
+        restoreStoreSnapshot(snap);
+      }
+    });
+  });
+
   it('keeps story card aria-label and focus consistent across tour/beam open-close and ignores stale casts', async () => {
     await withDom(async ({ document }) => {
       const snap = saveStoreSnapshot();

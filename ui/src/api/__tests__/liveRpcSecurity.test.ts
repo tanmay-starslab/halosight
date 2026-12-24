@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import { initLiveRpcSync, LiveRpcClient, liveRpcClient, resolveLiveWsUrl } from '../liveRpc';
 import { configureEmbeddedServer, getDesktopBackendError, initDesktopBackend } from '../client';
 import { store } from '../../state/store';
+import { workspaceRouter } from '../../state/workspaceRouter';
 import { buildWorkflowShareUrl } from '../../state/workflowEngine';
 
 const originalWindow = (globalThis as Record<string, unknown>).window;
@@ -205,6 +206,17 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(scheduled.length, 0, 'reconnect loop must stop after consecutive handshake failures');
     assert.ok(dispatchedEvents.includes('cgs:live-auth-failed'));
     client.disconnect();
+
+    // One that has worked keeps trying: the server may be restarting for longer than five attempts take.
+    const lived = new LiveRpcClient();
+    lived.connect('tok-v2');
+    instances[instances.length - 1].emit('open');
+    for (let i = 0; i < 12; i++) {
+      instances[instances.length - 1].emit('close');
+      assert.equal(scheduled.length, 1, `attempt ${i + 1}`);
+      scheduled.shift()!();
+    }
+    lived.disconnect();
   });
 
   it('skips WebSocket connection and ws://localhost fallback when desktop backend startup fails', async () => {
@@ -255,8 +267,9 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(reconnectsScheduled, 0, 'failed desktop backend must not schedule WS reconnects');
   });
 
-  it('suppresses sync_ui_state echo while applying server-pushed field updates', () => {
+  it('suppresses sync_ui_state echo while applying server-pushed field updates', async () => {
     const sentPayloads: Array<Record<string, unknown>> = [];
+    const windowEvents: string[] = [];
     const prevState = store.get();
     const prevScale = prevState.activeScale;
     const prevObject = prevState.activeObject;
@@ -275,7 +288,10 @@ describe('live_token and OAuth code URL scrubbing', () => {
       localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
       setTimeout: () => 1,
       clearTimeout: () => undefined,
-      dispatchEvent: () => true,
+      dispatchEvent: (ev: Event) => {
+        windowEvents.push(ev.type);
+        return true;
+      },
     };
     (globalThis as Record<string, unknown>).window = mockWindow;
     (globalThis as Record<string, unknown>).document = {
@@ -324,6 +340,16 @@ describe('live_token and OAuth code URL scrubbing', () => {
       const sock = sockets[0];
       sock.readyState = MockWebSocket.OPEN;
       sock.emit('open');
+      const origin = (sentPayloads[0].params as Record<string, unknown>).origin;
+      const server = {
+        halo: prevObject.id,
+        projection: 'perspective',
+        depth_bounds: { start_dist: 0, dist_max: 1 },
+      };
+      const push = (params: Record<string, unknown>) =>
+        sock.emit('message', { data: JSON.stringify({ jsonrpc: '2.0', method: 'state_updated', params }) });
+      const own = { ...server, sequence: 1, scale: prevScale, object_id: prevObject.id, field: prevField };
+      push({ change: 'field', origin, state: own });
       // Clear initial handshake sync_ui_state push
       sentPayloads.length = 0;
 
@@ -377,6 +403,66 @@ describe('live_token and OAuth code URL scrubbing', () => {
       assert.equal(sentPayloads.length, 1);
       assert.equal(sentPayloads[0].method, 'sync_ui_state');
       assert.equal((sentPayloads[0].params as Record<string, unknown>).field, localField);
+
+      // Someone else's change that the server took before ours must not undo ours, nor may our own older echo.
+      push({ change: 'field', origin: 'other', state: { ...own, sequence: 3, field: remoteField } });
+      assert.equal(store.get().activeField, localField);
+      store.patch({ activeField: 'OVI' });
+      push({ change: 'field', origin, state: { ...own, sequence: 4, field: localField } });
+      assert.equal(store.get().activeField, 'OVI', 'an older echo of our own change is not applied');
+      push({ change: 'field', origin, state: { ...own, sequence: 5, field: 'OVI' } });
+
+      // A change from outside goes out on neither channel, and leaves the camera alone unless the projection changed.
+      sentPayloads.length = 0;
+      windowEvents.length = 0;
+      let applyingBoth = false;
+      const unsub = store.subscribe(() => {
+        applyingBoth = workspaceRouter.isApplyingRemoteSync() && liveRpcClient.isApplyingRemoteState();
+      });
+      push({ change: 'field', origin: 'other', state: { ...own, sequence: 6, field: 'T' } });
+      unsub();
+      assert.equal(store.get().activeField, 'T');
+      assert.equal(applyingBoth, true, 'the tab channel must know this change came from outside');
+      assert.equal(sentPayloads.length, 0);
+      assert.deepEqual(windowEvents, [], 'setting the same projection again would cancel a camera move');
+      push({ change: 'field', origin: 'other', state: { ...own, sequence: 7, field: 'T', projection: 'ortho' } });
+      assert.deepEqual(windowEvents, ['cgs:set-projection']);
+
+      // And what the tab channel delivered is not sent to the server again.
+      workspaceRouter.runWithRemoteSyncSuppression(() => store.patch({ activeField: 'nH' }));
+      assert.equal(sentPayloads.length, 0);
+
+      // Opening a link whose galaxy is still being looked up: the stand-in on screen is nobody else's business.
+      const standIn = store.isStandInShown;
+      store.isStandInShown = () => true;
+      try {
+        sock.emit('open');
+        store.patch({ activeField: 'OVI' });
+        assert.equal(sentPayloads.length, 0, 'a stand-in must not move the other windows');
+      } finally {
+        store.isStandInShown = standIn;
+      }
+
+      // The server holds one local file: another client's file, or a restart, takes ours away.
+      const lost: unknown[] = [];
+      const { localFileLost } = store;
+      const realFetch = globalThis.fetch;
+      store.localFileLost = (by) => void lost.push(by ?? 'restart');
+      store.patch({ nativeSnapshots: [{ ...prevObject, id: 'native-ours' }] });
+      try {
+        push({ change: 'field', origin: 'other', state: { ...own, sequence: 8, object_id: 'native-theirs' } });
+        assert.deepEqual(lost, ['native-theirs']);
+        for (const active_snapshot of [{ name: 'fire' }, null, { name: 'demo-cgm (halo)' }]) {
+          globalThis.fetch = (async () => Response.json({ active_snapshot })) as typeof fetch;
+          sock.emit('open');
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.deepEqual(lost, ['native-theirs', 'restart', 'restart'], 'a short break alone changes nothing');
+      } finally {
+        store.localFileLost = localFileLost;
+        globalThis.fetch = realFetch;
+        store.patch({ nativeSnapshots: [] });
+      }
     } finally {
       stop();
       liveRpcClient.disconnect();

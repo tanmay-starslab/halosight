@@ -2,6 +2,7 @@ import '../styles/explorer-mode-shell.css';
 import '../styles/explorer-hud.css';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { fetchHostedCatalog, hostedEntryInclinationDeg, hostedSelectionRay, selectHostedSightlineEntry } from '../api/client';
 import { store } from '../state/store';
 import {
   activityStore,
@@ -27,6 +28,7 @@ import {
   buildLayerLegendReadout,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
+  layerIsDrawn,
   nextPickerOptionIndex,
   SPECTRA_CAST_EVENT,
   type SpectraCastDetail,
@@ -922,6 +924,10 @@ export class ExplorerHud {
     }
   }
 
+  getActiveLayer(): ExplorerLayerId {
+    return this.activeLayer;
+  }
+
   selectLayer(layerId: ExplorerLayerId): void {
     if (this.destroyed) return;
     this.activeLayer = layerId;
@@ -952,9 +958,12 @@ export class ExplorerHud {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
-    const legend = buildLayerLegendReadout(spec.id, this.view3dView);
-    this.legendLowEl.textContent = legend.lowLabel;
-    this.legendHighEl.textContent = legend.highLabel;
+    const drawn = layerIsDrawn(spec.id, this.view3dView);
+    const legend = buildLayerLegendReadout(spec.id, drawn ? this.view3dView : null);
+    // starlight is a colour composite of the stars: the gas colour scale does not describe it
+    this.legendStripEl.style.visibility = spec.id === 'starlight' ? 'hidden' : '';
+    this.legendLowEl.textContent = drawn ? legend.lowLabel : 'Loading';
+    this.legendHighEl.textContent = drawn ? legend.highLabel : '';
     this.legendUnitEl.textContent = legend.unitLabel;
     this.legendUnitEl.hidden = !legend.unitLabel;
     this.legendBarEl.style.background = legend.gradient;
@@ -1073,16 +1082,26 @@ export class ExplorerHud {
     if (!store.get().layers.sightline) {
       store.updateLayers({ sightline: true });
     }
-    store.updateRay({
-      impactB: preset.impactB,
-      azimuthDeg: preset.azimuthDeg,
-      inclinationDeg: preset.inclinationDeg,
-    });
     this.beamCardOpen = true;
     this.beamCardEl.hidden = this.pickerOpen;
     this.beamPending = true;
     this.refreshBeamReadout();
-    this.actions.onShootBeam();
+    const obj = store.get().activeObject;
+    void fetchHostedCatalog(obj)
+      .catch(() => null)
+      .then((catalog) => {
+        if (this.destroyed || store.get().activeObject.id !== obj.id) return;
+        const picked = catalog && selectHostedSightlineEntry(catalog, obj, preset, null, true);
+        if (picked) {
+          // One record for the 3D line, the card and Save / Share: the library sightline nearest the preset, as it is.
+          const e = picked.entry;
+          const azimuth = Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0;
+          store.selectSightline(e.id, hostedSelectionRay(obj, e.b_kpc, azimuth, hostedEntryInclinationDeg(e)));
+        } else {
+          store.updateRay({ ...preset });
+        }
+        this.actions.onShootBeam();
+      });
   }
 
   private refreshBeamReadout(): void {

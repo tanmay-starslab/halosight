@@ -3,7 +3,7 @@
  * leftover rail height and scroll inside; a collapsed one is a thin header. Open state persists.
  */
 import { API_BASE } from '../api/coreClient';
-import { findCatalogObjectAsync, resolveRetiredPreset } from '../data/catalog';
+import { findCatalogObjectAsync, queueOpenNote, resolveRetiredPreset } from '../data/catalog';
 import { gpuTierText } from '../lib/gpuTierInfo';
 import { shortSuiteLabel } from '../lib/objectFilter';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
@@ -13,7 +13,7 @@ import {
 } from '../state/railSections';
 import { store } from '../state/store';
 import { SPECTRA_SOURCE_LABEL } from './explorerHudModel';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatCenterKpc } from '../utils/mathFormat';
 import '../styles/rail-sections.css';
 
 const TITLES: Record<SectionId, string> = { recent: 'Recent', activity: 'Activity', session: 'Session' };
@@ -199,10 +199,14 @@ export class RailSections {
       ['3D tier', gpuTierText() ?? 'Not reported yet'],
       ['Server', a === null ? 'Checking' : a ? 'Online' : 'Offline'],
     ];
+    const c = st?.activeObject?.hdf5Path ? st.activeObject.centerKpc : undefined;
+    const center = c
+      ? `<button type="button" class="rail-kv rail-kv-btn" data-change-center data-tooltip="Choose another centre"><span>Centre</span><span class="rail-kv-v">${escapeHtml(formatCenterKpc(c))}</span><span class="rail-kv-v rail-kv-note">${escapeHtml(st?.activeObject?.centerSource ?? '')}</span></button>`
+      : '';
     return {
       html: rows
         .map(([k, v]) => `<div class="rail-kv" data-tooltip="${escapeHtml(v)}"><span>${escapeHtml(k)}</span><span class="rail-kv-v">${escapeHtml(v)}</span></div>`)
-        .join(''),
+        .join('') + center,
       count: '',
     };
   }
@@ -223,6 +227,10 @@ export class RailSections {
       writeOpen(this.open);
       this.renderAll();
       if (this.open[id] && id === 'activity') void activityStore.pollNow();
+      return;
+    }
+    if (raw.closest('[data-change-center]')) {
+      store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'local' });
       return;
     }
     const cancel = raw.closest('[data-cancel]');
@@ -254,6 +262,9 @@ export class RailSections {
       ?? (await findCatalogObjectAsync((o) => o.id === id).catch(() => null));
     if (this.destroyed || seq !== this.reopenSeq) return;
     if (obj) store.selectObject(obj);
+    else if (id.startsWith('native-')) {
+      queueOpenNote(`${this.recent.find((e) => e.id === id)?.name ?? 'This file'} is no longer open. Open it with File, Open Snapshot`);
+    } else queueOpenNote('This object is not in the catalogue, or the server cannot be reached');
   }
 
   private onKey(e: KeyboardEvent): void {
