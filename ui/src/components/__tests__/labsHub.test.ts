@@ -240,10 +240,6 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
     assert.ok(modalSrc.includes('new ModalFocusTrap(this.el)'), 'LabsHubModal must delegate Tab trapping to ModalFocusTrap');
     assert.ok(!modalSrc.includes("if (e.key === 'Tab')"), 'LabsHubModal must not duplicate Tab trapping alongside ModalFocusTrap');
     assert.ok(modalSrc.includes('tabindex="-1"'), '.labs-hub-window must be programmatically focusable as fallback');
-    assert.ok(
-      modalSrc.includes('this.toolkitsGridEl.querySelector<HTMLButtonElement>(\'[data-action="open-toolkit"]\')'),
-      'Search Enter/ArrowDown must target toolkitsGridEl open-toolkit button',
-    );
   });
 
   it('handles open/close/single-Tab-trap, handoff restoreFocus:false, rAF guard, and destroy cleanup in happy-dom', async () => {
@@ -903,6 +899,42 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         // Press Enter from search -> triggers open-toolkit on top toolkit
         searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         assert.deepEqual(openedToolkits, ['cloudy']);
+      } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('lists the lab named in the search first, so Enter opens that lab', async () => {
+    await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      const opened: string[] = [];
+      const hub = new LabsHubModal({
+        ...createStubActions(),
+        onOpenDmHaloLab: () => opened.push('dm-halo'),
+        onOpenToolkit: (id) => opened.push(id),
+      });
+      document.body.appendChild(hub.el);
+      try {
+        for (const [query, expected] of [
+          ['dark matter halo', 'dm-halo'],
+          ['matter dark', 'dm-halo'],
+          ['colossus', 'colossus'],
+          ['lenstronomy', 'lenstronomy'],
+        ]) {
+          hub.open();
+          const input = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+          input.value = query;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const first = hub.el.querySelector<HTMLElement>('.labs-hub-body .labs-hub-toolkit-open, .labs-hub-body .labs-hub-card')!;
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+          assert.ok(document.activeElement === first, `${query}: ArrowDown goes to the first row`);
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          assert.equal(opened.pop(), expected, query);
+          assert.deepEqual(opened, []);
+        }
       } finally {
         hub.destroy();
       }

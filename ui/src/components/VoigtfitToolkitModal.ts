@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { labInputRangeError } from '../lib/labInputRange';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -1064,6 +1065,8 @@ function ensureStyles(): void {
   color: #0f172a;
   border-color: #cbd5e1;
 }
+.vf-tk-main.is-out-of-date > #vf-main-pane-fit { opacity: 0.35; }
+.vf-tk-input[aria-invalid="true"] { border-color: #f87171; }
 [data-theme="light"] .vf-tk-error {
   background: #fee2e2;
   color: #991b1b;
@@ -1988,7 +1991,16 @@ export class VoigtfitToolkitModal {
     const gen = ++this.runRequestGen;
 
     const errBox = this.q<HTMLDivElement>('#vf-error');
-    if (errBox) errBox.style.display = 'none';
+    // The fit on screen belongs to the last run that worked, not to settings that were refused.
+    const showError = (message: string) => {
+      this.q('.vf-tk-main')?.classList.toggle('is-out-of-date', Boolean(message));
+      if (!errBox) return;
+      errBox.textContent = message;
+      errBox.style.display = message ? 'block' : 'none';
+    };
+    const rangeError = labInputRangeError(this.q('.vf-tk-sidebar'));
+    showError(rangeError ?? '');
+    if (rangeError) return;
     const upBtn = this.q<HTMLButtonElement>('#vf-run-upstream');
     if (withUpstream && upBtn) {
       upBtn.disabled = true;
@@ -2011,10 +2023,7 @@ export class VoigtfitToolkitModal {
       const payload = await res.json();
       if (gen !== this.runRequestGen) return;
       if (!res.ok) {
-        if (errBox) {
-          errBox.textContent = String(payload?.error ?? `VoigtFit request failed (${res.status})`);
-          errBox.style.display = 'block';
-        }
+        showError(String(payload?.error ?? `VoigtFit request failed (${res.status})`));
         if (!this.lastResult) {
           this.clearColdSkeletons();
         }
@@ -2033,10 +2042,7 @@ export class VoigtfitToolkitModal {
       this.renderResult();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
-      if (errBox) {
-        errBox.textContent = `VoigtFit error: ${(err as Error)?.message ?? 'network failure'}`;
-        errBox.style.display = 'block';
-      }
+      showError(`VoigtFit error: ${(err as Error)?.message ?? 'network failure'}`);
       if (!this.lastResult) {
         this.clearColdSkeletons();
       }

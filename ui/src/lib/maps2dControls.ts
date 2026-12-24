@@ -364,17 +364,17 @@ export function parseWidthRvir(text: string): number | null {
   return n === null ? null : Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, n));
 }
 
-/** Field of view width in the chosen unit: above 0, finite, capped at 1e9. */
+/** Field of view width in the chosen unit: above 0, finite, capped at 1e9; null for anything else. */
 export function parseFovWidth(text: string, unit: MapFovUnit): number | null {
   const n = num(text);
-  if (n === null) return null;
+  if (n === null || n <= 0) return null;
   return unit === 'rvir' ? Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, n)) : Math.min(1e9, Math.max(1e-6, n));
 }
 
 /** Smoothing factor above 0. */
 export function parseHsmlFac(text: string): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(100, Math.max(0.01, n));
+  return n === null || n <= 0 ? null : Math.min(100, Math.max(0.01, n));
 }
 
 /** Gaussian smoothing FWHM in kpc, 0 or more. */

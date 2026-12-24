@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { CATALOG_OBJECTS, SPECTRA_LINE_CATALOG } from '../../data/catalog';
 import { store } from '../../state/store';
+import { readViewParams } from '../../state/viewLink';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
 import { SpectraPane, stepR } from '../SpectraPane';
@@ -88,8 +89,8 @@ describe('server not reachable', () => {
 describe('a slow answer', () => {
   it("clears the last object's spectra before they stand under the new name", async () => {
     await withPane(async (pane, inner) => {
-      globalThis.fetch = ((_: unknown, init?: RequestInit) =>
-        new Promise((_ok, no) => init?.signal?.addEventListener('abort', () => no(init.signal!.reason)))) as typeof fetch;
+      const waiting: Array<(e: Error) => void> = [];
+      globalThis.fetch = (() => new Promise((_ok, no) => waiting.push(no))) as typeof fetch;
       inner.lastCastParams = { object: CGM };
       const first = pane.castRay();
       await new Promise((r) => setTimeout(r, 300));
@@ -100,6 +101,8 @@ describe('a slow answer', () => {
       await new Promise((r) => setTimeout(r, 300));
       assert.deepEqual(inner.spectra, []);
       pane.destroy();
+      // Shared catalogue requests outlive this test unless they are answered.
+      for (const no of waiting) no(new TypeError('stop'));
       await Promise.all([first, cast]);
     });
   });
@@ -129,6 +132,7 @@ describe('ray sliders on a stored ray', () => {
             spectra: [{ name: 'HI', velocity_kms: [-100, 0, 100], flux_true: [1, 0.4, 1], flux_lsf: [1, 0.5, 1], flux_observed: [1, 0.5, 1], log10_n_cm2: 14 }],
           });
         }
+        if (url.includes('catalog.json')) return Response.json({ galaxy: { subhalo_id: 488530 }, entries: [entry] });
         return new Response('', { status: 404 });
       }) as typeof fetch;
       const entry = { id: 'rand_b030_a084', b_kpc: 49.522, azimuth_deg: 84.069, inclination_deg: 32.8, p0: P0, p1: P1 };
@@ -165,6 +169,16 @@ describe('ray sliders on a stored ray', () => {
       assert.ok(off(moved.p1, disk(P0)) < 5, 'and keeps the library velocity sign');
       assert.match(pane.el.querySelector('[data-slot="sightline-b-solo"]')!.textContent!, /New ray/);
       assert.equal(inner.activeHosted, null);
+
+      // Reload, link and session: a window that never drew the stored ray casts the same line.
+      const address = store.getViewParams();
+      assert.match(address, /from=rand_b030_a084/);
+      store.setRayBaseId(null);
+      (p as { rayBase: unknown }).rayBase = null;
+      store.applyLinkedView(readViewParams(new URLSearchParams(address))!);
+      await pane.castRay();
+      const again = casts[casts.length - 1];
+      assert.ok(casts.length > 1 && off(again.p0, moved.p0) < 0.01 && off(again.p1, moved.p1) < 0.01, 'the same line, not another with its angles');
 
       slide('84');
       assert.equal(store.getSelectedSightlineId(), entry.id, 'the stored ray itself, not a cast near it');

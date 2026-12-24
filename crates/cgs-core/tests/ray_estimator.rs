@@ -1,7 +1,7 @@
 //! Sightline estimators: moving-mesh and grid codes keep the cell tracing bit for bit, particle
 //! codes integrate the smoothing kernel (`docs/SIGHTLINE_ESTIMATORS.md`).
 
-use cgs_core::kernel_ray::{EstimatorRecord, GasKernel, KernelRadius, RayEstimator, SmoothingKernel};
+use cgs_core::kernel_ray::{CellLattice, EstimatorRecord, GasKernel, KernelRadius, RayEstimator, SmoothingKernel};
 use cgs_core::maps::{
     render_field_map, render_field_map_opts, render_panel_grid, MapField, MapMethod, MapOpts, MapRequest, MapWeight,
     PanelGridItem, PanelGridRequest, PanelKind,
@@ -162,6 +162,7 @@ fn gas_kernel(kernel: SmoothingKernel, radius: KernelRadius, n: Option<f64>) -> 
         radius,
         neighbour_number: n,
         sampling_factor: 1.0,
+        lattice: None,
         source: "test".into(),
     }
 }
@@ -606,4 +607,238 @@ fn the_kernel_record_survives_a_cgs1_round_trip() {
     let plain = cloud(200, 10.0, SimFormat::ArepoTng, 61);
     let bytes = plain.to_cgs1_bytes().unwrap();
     assert!(GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap().meta.gas_kernel.is_none());
+}
+
+/// Cells `(lower corner, side)` of an octree: `m^3` root cells of side `dx` from `lo`, about a third
+/// of them split, and a third of their children again.
+fn octree(m: usize, dx: f64, lo: [f64; 3], seed: u64) -> Vec<([f64; 3], f64)> {
+    let mut r = Lcg(seed);
+    let mut todo: Vec<([f64; 3], f64, u32)> = (0..m * m * m)
+        .map(|i| ([i % m, i / m % m, i / (m * m)], i))
+        .map(|(k, _)| (std::array::from_fn(|a| lo[a] + k[a] as f64 * dx), dx, 0))
+        .collect();
+    let mut leaves = Vec::new();
+    while let Some((c, side, level)) = todo.pop() {
+        if level < 2 && r.range(0.0, 1.0) < 0.33 {
+            let h = 0.5 * side;
+            todo.extend((0..8).map(|k| ([c[0] + (k & 1) as f64 * h, c[1] + (k >> 1 & 1) as f64 * h, c[2] + (k >> 2) as f64 * h], h, level + 1)));
+        } else {
+            leaves.push((c, side));
+        }
+    }
+    leaves
+}
+
+/// The cells as a reader stores them: f32 centres, size of the sphere of equal volume, and the record.
+fn amr(cells: &[([f64; 3], f64)], lattice: Option<CellLattice>) -> GasSnapshot {
+    let mut s = cloud(cells.len(), 10.0, SimFormat::Ramses, 5);
+    assert_eq!(s.len(), cells.len());
+    for (i, (c, side)) in cells.iter().enumerate() {
+        s.x_kpc[i] = (c[0] + 0.5 * side) as f32;
+        s.y_kpc[i] = (c[1] + 0.5 * side) as f32;
+        s.z_kpc[i] = (c[2] + 0.5 * side) as f32;
+        s.hsml_kpc[i] = (side * (6.0 / PI).cbrt()) as f32;
+    }
+    let mut g = gas_kernel(SmoothingKernel::Cube, KernelRadius::CellSphere, None);
+    g.lattice = lattice;
+    s.meta.gas_kernel = Some(g);
+    s
+}
+
+/// Path length in every cell by testing each box on its own, images included.
+fn chords(cells: &[([f64; 3], f64)], spec: &RaySpec, period: Option<f64>) -> Vec<f64> {
+    let l = period.unwrap_or(0.0);
+    let images: Vec<f64> = if period.is_some() { (-3..=3).map(|k| k as f64 * l).collect() } else { vec![0.0] };
+    let mut out = vec![0.0; cells.len()];
+    for (i, (c, side)) in cells.iter().enumerate() {
+        for x in &images {
+            for y in &images {
+                for z in &images {
+                    let (mut a, mut b) = (0.0_f64, spec.length_kpc);
+                    for (k, sh) in [x, y, z].into_iter().enumerate() {
+                        let (lo, o, d) = (c[k] + sh, spec.origin_kpc[k], spec.direction[k]);
+                        if d == 0.0 {
+                            if o < lo || o >= lo + side {
+                                b = a;
+                            }
+                        } else {
+                            let (t0, t1) = ((lo - o) / d, (lo + side - o) / d);
+                            a = a.max(t0.min(t1));
+                            b = b.min(t0.max(t1));
+                        }
+                    }
+                    out[i] += (b - a).max(0.0);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assert_chords(rc: &RayCastResult, want: &[f64], tol: f64, what: &str) {
+    let mut got = vec![0.0; want.len()];
+    rc.samples.iter().for_each(|c| got[c.cell_index] += c.dl_kpc);
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!((g - w).abs() < tol, "{what}: cell {i} has {g}, not {w}");
+    }
+}
+
+/// Every cell gets the chord through its own box, on random rays and on rays along faces, edges and
+/// through corners. The box sits 40 Mpc from the origin of the file, so f32 centres alone are 2 pc off.
+#[test]
+fn grid_rays_cross_every_cell_at_its_own_box() {
+    let (m, dx) = (6, 2.0);
+    let half = 0.5 * m as f64 * dx;
+    for off in [0.0, 40_000.0_f64] {
+        let lo = [off - half; 3];
+        let cells = octree(m, dx, lo, 17);
+        let s = amr(&cells, Some(CellLattice::At { origin_kpc: lo, unit_kpc: dx }));
+        let index = SpatialIndex::build(&s);
+        let shifted = |o: [f64; 3], d, len| along(o.map(|v| v + off), d, len);
+        let mut specs: Vec<RaySpec> = rays(half, 40, 23)
+            .into_iter()
+            .map(|mut r| {
+                r.origin_kpc = r.origin_kpc.map(|v| v + off);
+                r
+            })
+            .collect();
+        let random = specs.len();
+        specs.push(shifted([-9.0, 0.5, 0.5], [1.0, 0.0, 0.0], 18.0)); // edges of the finest cells
+        specs.push(shifted([-9.0, 0.0, 0.7], [1.0, 0.0, 0.0], 18.0)); // a face
+        specs.push(shifted([9.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 18.0)); // an edge, backwards
+        specs.push(shifted([-8.0, -8.0, 0.0], [1.0, 1.0, 0.0], 24.0)); // in a face, through edges
+        specs.push(shifted([-8.0; 3], [1.0; 3], 30.0)); // corners
+        specs.push(shifted([-6.0, -6.0, -6.0], [0.0, 0.0, 1.0], 12.0)); // an edge of the box
+        let mut wrong = 0;
+        for (k, spec) in specs.iter().enumerate() {
+            let rc = index.cast_ray(&s, spec);
+            assert_eq!(rc.estimator.id, "grid_cell_intersection");
+            let want = chords(&cells, spec, None);
+            // At a shared corner the direct sum rounds each box alone, hence the tolerance.
+            assert_chords(&rc, &want, 1e-9 * (1.0 + off), &format!("offset {off}, ray {k}"));
+            let inside: f64 = chords(&[(lo, 2.0 * half)], spec, None)[0];
+            let sum: f64 = rc.samples.iter().map(|c| c.dl_kpc).sum();
+            assert!((sum - inside).abs() < 1e-9 * (1.0 + off), "ray {k}: {sum} of {inside}");
+            assert!((rc.multi_messenger.covered_path_kpc - sum).abs() < 1e-9);
+            // Nearest centres give part of the path to the wrong cell: the error this replaces.
+            let old = index.cast_ray_with_estimator(&s, spec, HiModel::Snapshot, RayEstimator::NearestCell);
+            let mut by_cell = vec![0.0; cells.len()];
+            old.samples.iter().for_each(|c| by_cell[c.cell_index] += c.dl_kpc);
+            wrong += usize::from(k < random && by_cell.iter().zip(&want).any(|(a, b)| (a - b).abs() > 0.05));
+        }
+        assert!(wrong > random / 2, "{wrong} of {random}");
+    }
+}
+
+/// A periodic box whose faces cut through cells, as a reader leaves it after recentring.
+#[test]
+fn periodic_grid_rays_wrap_through_cells_on_the_box_face() {
+    let (m, dx) = (4, 2.0);
+    let l = m as f64 * dx;
+    let cells: Vec<_> = octree(m, dx, [0.3, -1.1, 0.0], 29)
+        .into_iter()
+        .map(|(c, side)| (c.map(|v| (v + 0.5 * side).rem_euclid(l) - 0.5 * side), side))
+        .collect();
+    let mut s = amr(&cells, Some(CellLattice::At { origin_kpc: [0.3, -1.1, 0.0], unit_kpc: dx }));
+    s.meta.periodic = true;
+    s.meta.box_size_kpc = l;
+    let index = SpatialIndex::build(&s);
+    for (k, mut spec) in rays(0.5 * l, 25, 31).into_iter().enumerate() {
+        spec.origin_kpc = spec.origin_kpc.map(|v| v.rem_euclid(l));
+        spec.length_kpc = 11.0;
+        let rc = index.cast_ray_periodic(&s, &spec);
+        assert_chords(&rc, &chords(&cells, &spec, Some(l)), 1e-6, &format!("ray {k}"));
+        assert!((rc.multi_messenger.covered_path_kpc - 11.0).abs() < 1e-6);
+    }
+}
+
+/// A missing cell is a gap, not its neighbours' path; where a parent was kept with its children the
+/// children own the path; without a lattice a ray along a face still has one owner.
+#[test]
+fn grid_gaps_overlaps_and_rounded_faces() {
+    let cells: Vec<([f64; 3], f64)> = (0..4).filter(|&k| k != 2).map(|k| ([k as f64, 0.0, 0.0], 1.0)).collect();
+    let spec = along([-1.0, 0.4, 0.4], [1.0, 0.0, 0.0], 9.0);
+    let cast = |cells: &[([f64; 3], f64)], lattice, spec: &RaySpec| {
+        let s = amr(cells, lattice);
+        SpatialIndex::build(&s).cast_ray(&s, spec)
+    };
+    let at = Some(CellLattice::At { origin_kpc: [0.0; 3], unit_kpc: 1.0 });
+    let gap = cast(&cells, at, &spec);
+    assert!((gap.multi_messenger.covered_path_kpc - 3.0).abs() < 1e-12 && gap.samples.len() == 3);
+
+    let mut both = vec![([0.0; 3], 1.0)];
+    both.extend((0..2).map(|k| ([0.25 + 0.25 * k as f64, 0.25, 0.25], 0.25)));
+    let own = cast(&both, at, &spec);
+    assert_chords(&own, &[0.5, 0.25, 0.25], 1e-12, "overlap");
+    assert!((own.multi_messenger.covered_path_kpc - 1.0).abs() < 1e-12);
+
+    // Sides of a third: no f32 centre or size is exact.
+    let side = 1.0 / 3.0;
+    let slab: Vec<_> = (0..6 * 36).map(|i| ([i % 6, i / 6 % 6, i / 36].map(|k| (k as f64 - 3.0) * side), side)).collect();
+    for lattice in [None, Some(CellLattice::CentredBox)] {
+        let mut s = amr(&slab, lattice);
+        s.meta.box_size_kpc = 2.0;
+        let rc = SpatialIndex::build(&s).cast_ray(&s, &along([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], 6.0));
+        assert!((rc.multi_messenger.covered_path_kpc - 2.0).abs() < 5e-6, "{}", rc.multi_messenger.covered_path_kpc);
+        assert!(rc.samples.iter().all(|c| (c.dl_kpc - side).abs() < 5e-6) && rc.samples.len() == 6);
+    }
+}
+
+/// On a uniform grid nearest centre and own box are the same cell. Only the ends differ: the nearest-cell
+/// path runs on past the outer faces, to the padded support of the data.
+#[test]
+fn uniform_grids_agree_with_nearest_cells_between_the_outer_faces() {
+    let (m, dx) = (12, 1.5);
+    let mut s = grid(m, dx);
+    let mut g = gas_kernel(SmoothingKernel::Cube, KernelRadius::CellSide, None);
+    g.lattice = Some(CellLattice::CentredBox);
+    s.meta.gas_kernel = Some(g);
+    let index = SpatialIndex::build(&s);
+    let mut inner = rays(0.2 * m as f64 * dx, 30, 37);
+    inner.iter_mut().for_each(|r| {
+        r.origin_kpc = r.origin_kpc.map(|v| v.clamp(-4.0, 4.0));
+        r.length_kpc = 4.5;
+    });
+    for spec in &inner {
+        let new = index.cast_ray(&s, spec);
+        let old = index.cast_ray_with_estimator(&s, spec, HiModel::Snapshot, RayEstimator::NearestCell);
+        assert!(rel(new.total_nh_cm2, old.total_nh_cm2) < 1e-6, "{} {}", new.total_nh_cm2, old.total_nh_cm2);
+    }
+    let through = along([-20.0, 0.4, 0.4], [1.0, 0.0, 0.0], 40.0);
+    let new = index.cast_ray(&s, &through).multi_messenger.covered_path_kpc;
+    let old = index.cast_ray_with_estimator(&s, &through, HiModel::Snapshot, RayEstimator::NearestCell);
+    assert!((new - m as f64 * dx).abs() < 1e-9 && old.multi_messenger.covered_path_kpc > new + 0.5);
+}
+
+#[test]
+fn grid_records_that_cannot_give_boxes_use_the_nearest_cell_and_say_why() {
+    let mut s = amr(&octree(3, 1.0, [0.0; 3], 3), Some(CellLattice::At { origin_kpc: [0.0; 3], unit_kpc: 1.0 }));
+    let back = GasSnapshot::from_cgs1_bytes(&s.to_cgs1_bytes().unwrap(), "x".into()).unwrap();
+    assert_eq!(back.meta.gas_kernel, s.meta.gas_kernel);
+    let g = s.meta.gas_kernel.clone().unwrap();
+    assert!(g.is_grid() && !g.is_usable());
+    let kernel = EstimatorRecord::select(RayEstimator::Kernel, Some(&g), false).unwrap_err();
+    assert!(kernel.contains("grid cells"), "{kernel}");
+    let mut unknown = g.clone();
+    unknown.radius = KernelRadius::Unknown;
+    unknown.source = "the sides of a cell differ in length".into();
+    let r = EstimatorRecord::select(RayEstimator::Auto, Some(&unknown), false).unwrap();
+    assert!(r.id == "nearest_cell" && r.reason.contains("differ in length"), "{}", r.reason);
+    // One cell in eight: boxes would leave most of the ray empty.
+    assert!(s.rescale_extensive(8.0));
+    let rc = SpatialIndex::build(&s).cast_ray(&s, &along([-1.0, 1.4, 1.4], [1.0, 0.0, 0.0], 5.0));
+    assert!(rc.estimator.id == "nearest_cell" && rc.estimator.reason.contains("8.000"), "{}", rc.estimator.reason);
+}
+
+/// Recentring moves the cells but not the lattice of their record: the stored centres then decide.
+#[test]
+fn a_stale_lattice_does_not_move_the_boxes() {
+    let (m, dx) = (6, 2.0);
+    let shift = [0.37, -0.81, 0.23];
+    let cells = octree(m, dx, shift.map(|v| v - 6.0), 41);
+    let s = amr(&cells, Some(CellLattice::At { origin_kpc: [-6.0; 3], unit_kpc: dx }));
+    let index = SpatialIndex::build(&s);
+    for (k, spec) in rays(6.0, 40, 43).iter().enumerate() {
+        assert_chords(&index.cast_ray(&s, spec), &chords(&cells, spec, None), 2e-5, &format!("ray {k}"));
+    }
 }

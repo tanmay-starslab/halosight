@@ -83,6 +83,10 @@ export interface WorkspaceSyncPayload {
   theme?: ThemeMode;
   colorblindSafe?: boolean;
   ray?: RayGeometry;
+  /** Which object and sightline `ray` belongs to: a tab on another object must not take it. */
+  rayObjectId?: string;
+  sightlineId?: string;
+  customRay?: boolean;
   workspace?: WorkspaceId;
   toolkit?: string;
   fitsPath?: string;
@@ -553,6 +557,16 @@ export function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
     const cleanedPath = sanitizeSyncText(r.hdf5Path, MAX_SYNC_FITS_PATH_LEN);
     if (cleanedPath) obj.hdf5Path = cleanedPath;
   }
+  if (hasOwn(r, 'openedWith') && r.openedWith && typeof r.openedWith === 'object') {
+    const { center_kpc: c, radius_kpc: rad, max_cells: max } = r.openedWith as Record<string, unknown>;
+    obj.openedWith = {
+      ...(Array.isArray(c) && c.length === 3 && c.every(Number.isFinite)
+        ? { center_kpc: [c[0], c[1], c[2]] as [number, number, number] }
+        : {}),
+      ...(typeof rad === 'number' && rad > 0 ? { radius_kpc: rad } : {}),
+      ...(typeof max === 'number' && max > 0 ? { max_cells: max } : {}),
+    };
+  }
   if (hasOwn(r, 'isNativeBenchmark') && typeof r.isNativeBenchmark === 'boolean') {
     obj.isNativeBenchmark = r.isNativeBenchmark;
   }
@@ -614,6 +628,12 @@ export function sanitizeSyncPayload(raw: unknown): WorkspaceSyncPayload | null {
     if (ray) {
       out.ray = ray;
       hasAny = true;
+      for (const key of ['rayObjectId', 'sightlineId'] as const) {
+        const raw = hasOwn(src, key) ? src[key] : undefined;
+        const id = typeof raw === 'string' ? sanitizeSyncText(raw, MAX_SYNC_OBJECT_ID_LEN) : '';
+        if (id && !isForbiddenRouterKey(id)) out[key] = id;
+      }
+      if (hasOwn(src, 'customRay') && src.customRay === true) out.customRay = true;
     }
   }
   if (hasOwn(src, 'workspace') && typeof src.workspace === 'string') {
@@ -670,6 +690,7 @@ export class WorkspaceRouter {
   private active: WorkspaceId;
   private activeToolkit: string | null;
   private readonly senderId: string;
+  private readonly companion: boolean;
   private channel: BroadcastChannelLike | null = null;
   private readonly peers = new Set<string>();
   private readonly workspaceListeners = new Set<(ws: WorkspaceId) => void>();
@@ -680,6 +701,8 @@ export class WorkspaceRouter {
   private unloadHandler: (() => void) | null = null;
   private applyingRemote = false;
   private externalRemoteSyncDepth = 0;
+  /** The newest object pick seen on the channel, own or not; an older one arriving late is dropped. */
+  private lastPick = { ts: 0, senderId: '' };
 
   constructor(opts?: {
     initialWorkspace?: WorkspaceId;
@@ -687,6 +710,8 @@ export class WorkspaceRouter {
     channelFactory?: BroadcastChannelFactory;
     senderId?: string;
     autoConnect?: boolean;
+    /** A pop-out or toolkit window mirrors the window that opened it from the start. Read from the address if unset. */
+    companion?: boolean;
   }) {
     this.active =
       opts?.initialWorkspace !== undefined
@@ -700,6 +725,10 @@ export class WorkspaceRouter {
       typeof opts?.senderId === 'string' && opts.senderId.trim()
         ? opts.senderId.trim()
         : generateTabId();
+    this.companion =
+      opts?.companion ??
+      (Boolean(this.activeToolkit) ||
+        (typeof window !== 'undefined' && isPopoutSearch(window.location?.search ?? '')));
     const shouldAutoConnect =
       opts?.autoConnect === true ||
       (opts?.autoConnect !== false && (Boolean(opts?.channelFactory) || typeof window !== 'undefined'));
@@ -722,6 +751,11 @@ export class WorkspaceRouter {
 
   getPeerCount(): number {
     return this.peers.size;
+  }
+
+  /** True when that window shares this browser's channel, so its object and sightline arrive there. */
+  hasPeer(senderId: string): boolean {
+    return this.peers.has(senderId);
   }
 
   runWithRemoteSyncSuppression(fn: () => void): void {
@@ -884,9 +918,11 @@ export class WorkspaceRouter {
     if (this.isApplyingRemoteSync()) return false;
     const clean = sanitizeSyncPayload(payload);
     if (!clean) return false;
+    const ts = Date.now();
+    if (clean.objectId) this.lastPick = { ts, senderId: this.senderId };
     return this.postRaw({
       senderId: this.senderId,
-      ts: Date.now(),
+      ts,
       kind: 'state-sync',
       payload: clean,
     });
@@ -1034,8 +1070,19 @@ export class WorkspaceRouter {
     }
 
     const rawPayload = hasOwn(msg, 'payload') ? msg.payload : undefined;
-    const payload = sanitizeSyncPayload(rawPayload);
+    let payload = sanitizeSyncPayload(rawPayload);
     if (!payload) return;
+
+    if (kind === 'hello-ack' && !this.companion) {
+      // An ordinary tab shows what its own address says; it only learns about files that are open.
+      if (!payload.nativeSnapshot) return;
+      payload = { nativeSnapshot: payload.nativeSnapshot };
+    }
+    if (kind === 'state-sync' && payload.objectId && typeof msg.ts === 'number') {
+      const last = this.lastPick;
+      if (msg.ts < last.ts || (msg.ts === last.ts && senderId < last.senderId)) return;
+      this.lastPick = { ts: msg.ts, senderId };
+    }
 
     this.applyRemotePayload(payload);
   }

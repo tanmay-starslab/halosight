@@ -56,6 +56,9 @@ YR_TO_S = 3.15576e7
 # Tiny positive guard so degenerate/coincident cells never yield 0.0 kpc metadata,
 # while preserving sub-kpc ISM boxes (e.g. 0.01-0.5 kpc = 10-500 pc).
 MIN_POSITIVE_EXTENT_KPC = 1.0e-6
+# Floor of the stored size of a grid cell, and that size (sphere of equal volume) per cell side.
+MIN_CELL_HSML_KPC = 1.0e-3
+SPHERE_DIAMETER_PER_SIDE = (6.0 / math.pi) ** (1.0 / 3.0)
 
 # CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
 CGS1_VERSION = 4
@@ -342,6 +345,31 @@ def _yt_gas_kernel_record(ds) -> Optional[dict]:
         source = "SmoothingLength of the snapshot; cubic spline is Gadget's kernel (Springel 2005)"
         return {"code": "Gadget (binary)", "kernel": "cubic_spline", "radius": "stored", "source": source}
     return None
+
+
+def _yt_grid_record(ds, side_kpc, center_kpc) -> dict:
+    """The leaf cells of a grid code as cubes (cgs-core `GasKernel`, kernel `cube`), so sightlines
+    cross each cell's own box. `side_kpc` holds the cube roots of the cell volumes. A grid whose
+    cells are not known cubes gets radius `unknown` and the reason."""
+    import numpy as np
+
+    root = ds.domain_width.to("kpc").d / np.asarray(ds.domain_dimensions, dtype=np.float64)
+    n = np.maximum(np.rint(root[0] / side_kpc), 1.0)
+    record = {"code": type(ds).__name__.replace("Dataset", ""), "kernel": "cube", "radius": "unknown"}
+    if not np.allclose(root, root[0], rtol=1e-6, atol=0.0):
+        record["source"] = "the sides of a cell differ in length"
+    elif np.any(np.abs(root[0] / n / side_kpc - 1.0) > 1e-5):
+        record["source"] = "cell sizes are not whole fractions of the root cell"
+    elif SPHERE_DIAMETER_PER_SIDE * float(side_kpc.min()) <= MIN_CELL_HSML_KPC:
+        record["source"] = f"cells are smaller than the {MIN_CELL_HSML_KPC:g} kpc floor of the stored size"
+    else:
+        origin = ds.domain_left_edge.to("kpc").d - center_kpc
+        record.update(
+            radius="cell_sphere",
+            lattice={"at": {"origin_kpc": [float(v) for v in origin], "unit_kpc": float(root[0])}},
+            source=f"leaf cells and root grid read by yt ({type(ds).__name__})",
+        )
+    return record
 
 
 def _ensure_entry_inside_dir(real_dir: str, candidate: str) -> None:
@@ -5547,7 +5575,7 @@ def amr_cells_from_yt(
     if ptype is None:
         vol_kpc3 = cols["cell_volume"]
         # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
-        hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+        hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), MIN_CELL_HSML_KPC)
     else:
         hsml_kpc = np.maximum(cols["cell_volume"], 1e-3)  # SmoothingLength, as in the HDF5 path
     masses_msun = cols["mass"]
@@ -5623,7 +5651,7 @@ def amr_cells_from_yt(
     }
     achieved_stride = max(float(n_raw) / float(n), 1.0) if (step > 1 and n > 0) else None
     extensive_rescaled = achieved_stride is not None and _rescale_extensive(arrays, achieved_stride)
-    gas_kernel = _yt_gas_kernel_record(ds) if ptype is not None else None
+    gas_kernel = _yt_gas_kernel_record(ds) if ptype is not None else _yt_grid_record(ds, np.cbrt(vol_kpc3), center)
     if gas_kernel is not None:
         if extensive_rescaled:
             gas_kernel["sampling_factor"] = achieved_stride

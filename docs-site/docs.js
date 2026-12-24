@@ -408,19 +408,20 @@
         textNormalized: normalizeSearchText(combined),
       });
 
-      // Index each subsection h3[id]
-      const subHeadings = Array.from(sec.querySelectorAll('h3[id]'));
+      // Index each subsection h3[id] and each word of the word list
+      const subHeadings = Array.from(sec.querySelectorAll('h3[id], dt[id]'));
       subHeadings.forEach((h3) => {
         const chunks = [];
         let node = h3.nextElementSibling;
-        while (node && node.tagName !== 'H3' && node.tagName !== 'H2') {
+        while (node && node.tagName !== 'H3' && node.tagName !== 'H2' && node.tagName !== 'DT') {
           chunks.push(node.textContent || '');
           node = node.nextElementSibling;
         }
         const subTitle = h3.textContent.trim();
-        const subKeywords = `${keywords} ${h3.getAttribute('data-keywords') || ''}`.trim();
+        const subKeywords = h3.tagName === 'DT' ? '' : `${keywords} ${h3.getAttribute('data-keywords') || ''}`.trim();
         const subText = chunks.join(' ').replace(/\s+/g, ' ').trim();
-        const subCombined = `${subTitle} ${secTitle} ${subKeywords} ${subText}`;
+        // A word is found by its name; its definition would crowd out the pages that use other words.
+        const subCombined = h3.tagName === 'DT' ? subTitle : `${subTitle} ${secTitle} ${subKeywords} ${subText}`;
         entries.push({
           id: h3.id,
           title: subTitle,
@@ -477,11 +478,20 @@
     return `${prefix}${highlightTerms(raw, terms)}${suffix}`;
   }
 
+  const QUESTION_WORDS = new Set('a an the is are do does i my to of what where how why'.split(' '));
+
+  /** "what is a sightline?" asks about "sightline". */
+  function queryTerms(query) {
+    const words = query.split(/[\s?]+/).filter(Boolean);
+    const asked = words.filter((w) => !QUESTION_WORDS.has(w));
+    return asked.length ? asked : words;
+  }
+
   function searchEntries(rawQuery, entries) {
     const query = (rawQuery || '').trim().toLowerCase();
     if (!query) return [];
 
-    const terms = query.split(/\s+/).filter(Boolean);
+    const terms = queryTerms(query);
     const scored = [];
 
     for (const entry of entries) {
@@ -535,7 +545,7 @@
       return;
     }
 
-    const terms = query.split(/\s+/).filter(Boolean);
+    const terms = queryTerms(query);
     const scored = searchEntries(query, searchIndex);
     currentMatches = scored.slice(0, 12).map((s) => s.entry);
     selectedIdx = currentMatches.length > 0 ? 0 : -1;

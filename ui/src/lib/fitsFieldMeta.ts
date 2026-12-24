@@ -54,6 +54,11 @@ export const MAP_2D_FIELD_BY_ID: Readonly<Record<Map2DFieldId, Map2DFieldMeta>> 
     ),
   );
 
+/** Name of what a map shows: a column field averaged or sliced along the line of sight is a density. */
+export function mapQuantityLabel(label: string, unit: string): string {
+  return /⁻³|\^-3/.test(unit) ? label.replace(/ Column$| \(X-Ray\)$/, ' Density').replace('Surface Density', 'Density') : label;
+}
+
 /** Map a 3D View `FieldId` to the same 2D field, or null when 2D Maps has no map of that quantity (never a proxy). */
 export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId | null {
   switch (field) {

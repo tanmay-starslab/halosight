@@ -149,6 +149,7 @@ export interface SpectraFacts {
 /** Short name of a server estimator id, for the line that says how a sightline was made. */
 export function estimatorLabel(id: string | undefined): string {
   if (id === 'kernel_integral') return 'Kernel integral';
+  if (id === 'grid_cell_intersection') return 'Grid cells';
   return id?.startsWith('nearest_cell') ? 'Nearest cell' : '';
 }
 

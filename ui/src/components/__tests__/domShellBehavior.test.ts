@@ -34,6 +34,49 @@ function makeHeaderActions(overrides: Partial<TopHeaderActions> = {}): TopHeader
 }
 
 describe('Shell DOM behavior (happy-dom)', () => {
+  it('folds the drawer when the window or zoom gets narrower than 820 px and brings it back after', async () => {
+    await withDom(async ({ window }) => {
+      const origMatch = globalThis.matchMedia;
+      let width = 1024;
+      const resizeTo = (w: number) => {
+        width = w;
+        window.dispatchEvent(new window.Event('resize') as never);
+      };
+      window.matchMedia = ((q: string) => ({ matches: width <= Number(/(\d+)px/.exec(q)?.[1]) })) as never;
+      globalThis.window.matchMedia = window.matchMedia as never;
+      try {
+        store.patch({ railCollapsed: false });
+        const rail = new ScaleRail({});
+        assert.equal(store.get().railCollapsed, false);
+        resizeTo(819);
+        assert.equal(store.get().railCollapsed, true, 'folded at 125 percent zoom');
+        store.patch({ railCollapsed: false }); // opened on purpose
+        resizeTo(700);
+        assert.equal(store.get().railCollapsed, false, 'a drawer opened by hand stays open');
+        store.patch({ railCollapsed: true });
+        resizeTo(1024);
+        assert.equal(store.get().railCollapsed, false, 'back with the space');
+        rail.destroy();
+
+        width = 819;
+        const again = new ScaleRail({}); // reload with an open drawer saved
+        assert.equal(store.get().railCollapsed, true);
+        again.destroy();
+        resizeTo(1024);
+        assert.equal(store.get().railCollapsed, true, 'no listener left behind');
+        const wide = new ScaleRail({}); // closed while narrow, opened again in a wide window
+        assert.equal(store.get().railCollapsed, false, 'the fold does not outlive the narrow window');
+        wide.destroy();
+        store.patch({ railCollapsed: true }); // closed on purpose
+        new ScaleRail({}).destroy();
+        assert.equal(store.get().railCollapsed, true, 'a drawer closed by hand stays closed');
+      } finally {
+        globalThis.matchMedia = origMatch;
+        store.patch({ railCollapsed: false });
+      }
+    });
+  });
+
   it('TopHeader toggles theme, switches Explorer/Research mode, and opens/dismisses menus with keyboard and click', async () => {
     await withDom(async ({ window, document }) => {
       const prevTheme = store.get().theme;

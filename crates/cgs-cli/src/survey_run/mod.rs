@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use self::output::write_atomic;
 use self::record::{build_record, error_from_reply, request_for};
 use self::spec::{RayPlan, Spec};
-use crate::{AppState, CliError};
+use crate::{CliError, LocalApi};
 
 /// `git rev-parse HEAD` at build time (`unknown` outside a git checkout).
 pub const GIT_COMMIT: &str = match option_env!("CGS_GIT_COMMIT") {
@@ -87,7 +87,8 @@ pub struct RunArgs {
 }
 
 enum Transport {
-    Local(Box<AppState>),
+    /// One router for the whole run, shared by all workers.
+    Local(LocalApi),
     Remote {
         client: reqwest::Client,
         base: String,
@@ -98,7 +99,7 @@ enum Transport {
 impl Transport {
     fn new(spec: &Spec, token: Option<&str>) -> Result<Self, CliError> {
         match &spec.server.url {
-            None => Ok(Transport::Local(Box::new(crate::local_app_state()))),
+            None => Ok(Transport::Local(LocalApi::new(crate::local_app_state()))),
             Some(u) => Ok(Transport::Remote {
                 client: crate::build_remote_http_client(spec.server.timeout_ms)?,
                 base: u.clone(),
@@ -143,9 +144,7 @@ impl Transport {
 
     async fn post(&self, path: &str, body: Value) -> Result<(u16, Value), String> {
         match self {
-            Transport::Local(state) => {
-                crate::invoke_local_api_json((**state).clone(), "POST", path, Some(body)).await
-            }
+            Transport::Local(api) => api.json("POST", path, Some(body)).await,
             Transport::Remote {
                 client,
                 base,

@@ -1547,7 +1547,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "estimator": {
                     "type": "string",
                     "enum": ["auto", "kernel", "nearest_cell"],
-                    "description": "Sightline estimator: 'auto' (default) integrates the smoothing kernel of particle data and uses the nearest cell otherwise.",
+                    "description": "Sightline estimator: 'auto' (default) integrates the smoothing kernel of particle data, crosses the boxes of grid cells, and uses the nearest cell otherwise.",
                 },
                 "include_absorbers": {
                     "type": "boolean",

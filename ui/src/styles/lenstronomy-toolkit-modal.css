@@ -214,6 +214,7 @@
 }
 
 .lenstronomy-canvas-wrap {
+  flex: none; /* a full column must scroll, not squeeze the picture to nothing */
   width: 100%;
   height: 340px;
   border-radius: 10px;

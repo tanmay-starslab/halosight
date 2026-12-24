@@ -178,6 +178,14 @@ function sortByRankPreservingOrder<T>(items: readonly T[], getRank: (item: T) =>
     .map((x) => x.item);
 }
 
+/** How well a lab's name answers a search: the typed phrase, every typed word, or only its description. */
+export function labNameRank(name: string, query: string): number {
+  const n = name.toLowerCase();
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (n.includes(words.join(' '))) return 0;
+  return words.every((w) => n.includes(w)) ? 1 : 2;
+}
+
 function buildLabsByIdMap(payload: LabsListPayload | null): Map<string, LabListEntry> {
   const map = new Map<string, LabListEntry>();
   if (!Array.isArray(payload?.labs)) return map;
@@ -780,13 +788,9 @@ export class LabsHubModal {
         return;
       }
       if (e.key === 'Enter' || e.key === 'ArrowDown') {
-        const firstTarget =
-          (!this.toolkitsEl.hidden
-            ? this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]')
-            : null) ??
-          (!this.toolkitsOnly && !this.gridEl.hidden
-            ? this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card')
-            : null);
+        const firstTarget = Array.from(
+          this.bodyEl.querySelectorAll<HTMLButtonElement>('.labs-hub-toolkit-open, .labs-hub-card'),
+        ).find((el) => !el.closest('[hidden]'));
         if (firstTarget) {
           e.preventDefault();
           if (e.key === 'Enter') {
@@ -1127,7 +1131,7 @@ export class LabsHubModal {
   private renderToolkitsSection(
     labsById: ReadonlyMap<string, LabListEntry>,
     labsProbed: boolean,
-  ): { count: number; favoriteKeys: string[] } {
+  ): { count: number; favoriteKeys: string[]; bestRank: number } {
     const favorites = getLabFavorites();
     const allToolkits = getToolkitRegistry();
     const catMap = this.getToolkitCategoryMap();
@@ -1145,14 +1149,17 @@ export class LabsHubModal {
       const ctx = buildStatusContext(spec, labsById, labsProbed);
       return labsHubStatusRank(labsHubStatusText(prov, ctx));
     });
-    const visibleToolkits = this.starredOnly
-      ? realFirst.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
-      : sortWithFavoritesFirst(realFirst, (spec) => favoriteKeyForToolkit(spec.id), favorites);
+    const visibleToolkits = sortByRankPreservingOrder(
+      this.starredOnly
+        ? realFirst.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
+        : sortWithFavoritesFirst(realFirst, (spec) => favoriteKeyForToolkit(spec.id), favorites),
+      (spec) => labNameRank(spec.name, this.searchQuery),
+    );
     const showSection = this.toolkitsOnly || visibleToolkits.length > 0;
     this.toolkitsEl.hidden = !showSection;
     if (!showSection) {
       this.toolkitsGridEl.innerHTML = '';
-      return { count: 0, favoriteKeys: [] };
+      return { count: 0, favoriteKeys: [], bestRank: Infinity };
     }
 
     this.toolkitsGridEl.innerHTML = visibleToolkits
@@ -1200,6 +1207,7 @@ export class LabsHubModal {
     return {
       count: visibleToolkits.length,
       favoriteKeys: visibleToolkits.map((spec) => favoriteKeyForToolkit(spec.id)),
+      bestRank: visibleToolkits.length > 0 ? labNameRank(visibleToolkits[0].name, this.searchQuery) : Infinity,
     };
   }
 
@@ -1444,7 +1452,7 @@ export class LabsHubModal {
     const labsPayload = getCachedLabsList();
     const labsProbed = labsPayload !== null;
     const labsById = buildLabsByIdMap(labsPayload);
-    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } =
+    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys, bestRank: bestToolkitRank } =
       this.renderToolkitsSection(labsById, labsProbed);
     this.syncStarredFilterBtn();
     this.syncToolkitsFilterBtn();
@@ -1491,9 +1499,18 @@ export class LabsHubModal {
       if (entry.id.startsWith('upstream-')) return 2;
       return 5;
     });
-    const visible = this.starredOnly
-      ? realFirst.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
-      : sortWithFavoritesFirst(realFirst, (entry) => favoriteKeyForLab(entry.id), favorites);
+    const visible = sortByRankPreservingOrder(
+      this.starredOnly
+        ? realFirst.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
+        : sortWithFavoritesFirst(realFirst, (entry) => favoriteKeyForLab(entry.id), favorites),
+      (entry) => labNameRank(entry.title, this.searchQuery),
+    );
+    // Enter opens the first row, so the section holding the best name match goes on top.
+    if (visible.length > 0 && labNameRank(visible[0].title, this.searchQuery) < bestToolkitRank) {
+      this.toolkitsEl.before(this.gridEl);
+    } else {
+      this.toolkitsEl.after(this.gridEl);
+    }
     const hasSearch = this.searchQuery.trim().length > 0;
     this.missionsEl.hidden = this.starredOnly || this.activeCategory !== 'all' || hasSearch;
     if (this.starredOnly) {
@@ -1543,10 +1560,13 @@ export class LabsHubModal {
           </div>`,
         );
       }
-      for (const cat of LABS_HUB_CATEGORIES) {
-        if (cat.id === 'all') continue;
+      const cats = LABS_HUB_CATEGORIES.filter((cat) => unstarredEntries.some((entry) => entry.category === cat.id));
+      if (hasSearch) {
+        const firstHit = (id: string) => unstarredEntries.findIndex((entry) => entry.category === id);
+        cats.sort((a, b) => firstHit(a.id) - firstHit(b.id));
+      }
+      for (const cat of cats) {
         const catEntries = unstarredEntries.filter((entry) => entry.category === cat.id);
-        if (catEntries.length === 0) continue;
         groups.push(
           `<div class="labs-hub-group" data-group-category="${escapeHtml(cat.id)}">
             <h3 class="labs-hub-group-title">${escapeHtml(cat.label)}</h3>

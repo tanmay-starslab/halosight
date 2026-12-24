@@ -70,6 +70,7 @@ export interface ProjectBundleModalOptions {
     session: WorkspaceSessionBundleV1,
   ) => WorkspaceSessionRestoreSummary | Promise<WorkspaceSessionRestoreSummary>;
   onCopyText: (text: string) => Promise<boolean>;
+  onSavePicture?: () => void;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
@@ -629,6 +630,9 @@ export class ProjectBundleModal {
                   <button type="button" class="pb-btn pb-btn-primary" data-action="copy-deeplink">
                     <span>Copy Shareable Deep-Link URL</span>
                   </button>
+                  <button type="button" class="pb-btn" data-action="save-picture">
+                    <span>Save Picture</span>
+                  </button>
                 </div>
 
                 <div class="pb-section-head" style="margin-top: 6px;">
@@ -825,6 +829,10 @@ export class ProjectBundleModal {
       void this.saveCurrentToLocalLibrary();
     });
 
+    this.el.querySelector('[data-action="save-picture"]')?.addEventListener('click', () => {
+      this.close();
+      this.opts.onSavePicture?.();
+    });
     this.el.querySelector('[data-action="copy-deeplink"]')?.addEventListener('click', () => {
       void this.copyCurrentDeepLink();
     });
@@ -949,6 +957,9 @@ export class ProjectBundleModal {
 
   private renderLiveSummary(): void {
     const b = this.draftBundle;
+    // A picture can only be taken while the 3D View is on screen behind this window, as it always is in Explorer.
+    this.el.querySelector<HTMLElement>('[data-action="save-picture"]')!.style.display =
+      this.opts.onSavePicture && b.ui_mode === 'explorer' ? '' : 'none';
     const ions = Array.isArray(b.sightline?.ions) ? b.sightline.ions : [];
     const impactVal = Number.isFinite(b.sightline?.impact_kpc) ? b.sightline.impact_kpc : 0;
     const ionsText =

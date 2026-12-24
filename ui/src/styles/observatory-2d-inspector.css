@@ -108,9 +108,9 @@
   font-size: 9.5px;
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
-}
-.obs2d-clear-count:empty {
-  display: none;
+  /* Room for "(1)" from the start, so drawing a region moves nothing. */
+  display: inline-block;
+  min-width: 3ch;
 }
 .obs2d-chip-btn.active {
   border-color: var(--accent-border);

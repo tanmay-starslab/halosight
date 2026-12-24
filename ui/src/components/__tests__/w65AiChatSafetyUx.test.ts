@@ -125,8 +125,8 @@ describe('w65 AI Chat, Agentic Loop & Streaming Safety/UX fixes', () => {
       'AskChatDrawer must surface error notices and clear remoteAvailable on failure',
     );
     assert.ok(
-      src.includes('Local Physics mode active (no server ANTHROPIC_API_KEY detected)'),
-      'AskChatDrawer must guide users when no server ANTHROPIC_API_KEY is configured',
+      src.includes('No AI key on this server, so answers are built-in text.'),
+      'AskChatDrawer must say in plain words that no AI key is configured',
     );
   });
 

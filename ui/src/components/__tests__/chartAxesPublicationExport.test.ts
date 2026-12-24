@@ -112,7 +112,7 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
       'FitsWorkspace exportCanvasPng must render at 2x HiDPI offscreen',
     );
     assert.ok(
-      src.includes('X (${coordUnit})') && src.includes('Y (${coordUnit})'),
+      src.includes('${across} (${coordUnit})') && src.includes('${up} (${coordUnit})'),
       'FitsWorkspace exportCanvasPng must draw coordinate axis labels',
     );
   });

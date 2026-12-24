@@ -845,6 +845,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         .iter()
         .map(|e| match e.as_str() {
             cgs_core::kernel_ray::ESTIMATOR_KERNEL => "the line integral of each particle's smoothing kernel",
+            cgs_core::kernel_ray::ESTIMATOR_GRID_CELLS => "the exact path through every grid cell",
             cgs_core::kernel_ray::ESTIMATOR_NEAREST_CELL => "the nearest gas cell at every point of the path",
             other => other,
         })

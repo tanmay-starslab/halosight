@@ -475,14 +475,18 @@
 }
 
 @media (max-width: 1120px) {
-  .pdisk-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .pdisk-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .pdisk-dual-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .pdisk-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

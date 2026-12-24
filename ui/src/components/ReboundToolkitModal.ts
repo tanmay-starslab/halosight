@@ -363,7 +363,24 @@ export function buildReboundCsvExport(resp: ReboundToolkitResponse): string {
     }
     rows.push(row);
   }
-  return buildCsvContent(headers, rows);
+  const csv = buildCsvContent(headers, rows);
+  return isReliable(resp.diagnostics) ? csv : `# ${reboundWarnings(resp)[0]}\n${csv}`;
+}
+
+/** 0.001 is the loosest energy error the engine's own tests accept. Past it the orbit is a numerical accident. */
+function isReliable(d: ReboundDiagnostics): boolean {
+  return d.max_rel_energy_error < 1e-3;
+}
+
+/** The warnings shown in the window and written into the files. */
+function reboundWarnings(resp: ReboundToolkitResponse): string[] {
+  const warnings = [...(resp.warnings ?? [])];
+  if (!isReliable(resp.diagnostics)) {
+    warnings.unshift(
+      `This orbit is not reliable: energy drifted by ${formatSci(resp.diagnostics.max_rel_energy_error, 2)} of its starting value (it should stay below 0.001). Use a shorter timestep or span.`,
+    );
+  }
+  return warnings;
 }
 
 /**
@@ -391,7 +408,7 @@ export function buildReboundJsonExport(resp: ReboundToolkitResponse): Record<str
     t_end: resp.t_end,
     dt: resp.dt,
     tracked_body_index: resp.tracked_body_index ?? 1,
-    warnings: resp.warnings ?? [],
+    warnings: reboundWarnings(resp),
     diagnostics: resp.diagnostics,
     times: resp.times,
     rel_energy_error: resp.rel_energy_error,
@@ -680,6 +697,7 @@ function ensureStyles(): void {
   display: block;
 }
 .rebound-tk-table-wrap {
+  flex: none;
   border-radius: 9px;
   border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
   overflow-x: auto;
@@ -1645,7 +1663,9 @@ export class ReboundToolkitModal {
     }
     this.updateEngineBadge(bridge, resp.execution_mode);
 
-    const warnings = resp.warnings ?? [];
+    const d = resp.diagnostics;
+    const reliable = isReliable(d);
+    const warnings = reboundWarnings(resp);
     if (warnings.length > 0) {
       this.warningsEl.textContent = warnings.join(' ');
       this.warningsEl.classList.add('visible');
@@ -1669,9 +1689,9 @@ export class ReboundToolkitModal {
 
     this.syncControlReadouts();
 
-    const d = resp.diagnostics;
-    const lyapText =
-      d.lyapunov_time !== null && Number.isFinite(d.lyapunov_time)
+    const lyapText = !reliable
+      ? '--'
+      : d.lyapunov_time !== null && Number.isFinite(d.lyapunov_time)
         ? `${formatSci(d.lyapunov_time, 2)} ${escapeHtml(resp.time_unit)}`
         : 'Regular';
 
@@ -1686,11 +1706,11 @@ export class ReboundToolkitModal {
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">MEGNO &lt;Y&gt;</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(formatFinite(d.megno_mean_final, 2))}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? escapeHtml(formatFinite(d.megno_mean_final, 2)) : '--'}</div>
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">Dynamical Regime</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(d.chaos_regime)}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? escapeHtml(d.chaos_regime) : 'Not reliable'}</div>
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">Lyapunov Timescale</div>
@@ -1698,22 +1718,23 @@ export class ReboundToolkitModal {
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">${escapeHtml(d.tracked_body_name)} e Range</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(formatFinite(d.kozai_e_min, 3))} to ${escapeHtml(formatFinite(d.kozai_e_max, 3))}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? `${escapeHtml(formatFinite(d.kozai_e_min, 3))} to ${escapeHtml(formatFinite(d.kozai_e_max, 3))}` : '--'}</div>
       </div>
     `;
 
     this.elemTableBody.innerHTML = resp.bodies
       .map((b) => {
         const el = b.final_elements;
+        const cell = (n: number, digits: number) => (reliable ? escapeHtml(formatFinite(n, digits)) : '--');
         return `<tr>
           <td><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${escapeHtml(b.color)};margin-right:6px;"></span>${escapeHtml(b.name)}</td>
           <td>${escapeHtml(formatSci(b.mass, 2))}</td>
-          <td>${el ? escapeHtml(formatFinite(el.a, 3)) : 'Central'}</td>
-          <td>${el ? escapeHtml(formatFinite(el.e, 4)) : 'N/A'}</td>
-          <td>${el ? escapeHtml(formatFinite(el.inc_deg, 2)) : 'N/A'}</td>
-          <td>${el ? escapeHtml(formatFinite(el.omega_deg, 1)) : 'N/A'}</td>
-          <td>${el ? escapeHtml(formatFinite(el.big_omega_deg, 1)) : 'N/A'}</td>
-          <td>${el ? escapeHtml(formatFinite(el.kozai_integral, 3)) : 'N/A'}</td>
+          <td>${el ? cell(el.a, 3) : 'Central'}</td>
+          <td>${el ? cell(el.e, 4) : 'N/A'}</td>
+          <td>${el ? cell(el.inc_deg, 2) : 'N/A'}</td>
+          <td>${el ? cell(el.omega_deg, 1) : 'N/A'}</td>
+          <td>${el ? cell(el.big_omega_deg, 1) : 'N/A'}</td>
+          <td>${el ? cell(el.kozai_integral, 3) : 'N/A'}</td>
         </tr>`;
       })
       .join('');

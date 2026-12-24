@@ -223,7 +223,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { DEFAULT_B_TURB_KMS, IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { DEFAULT_B_TURB_KMS, IONS_16, queueOpenNote, SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   getLineCatalog,
   lineProvenanceText,
@@ -584,6 +584,8 @@ const SIGHTLINE_FINDER_IONS: ReadonlyArray<{ id: SightlineFinderIon; label: stri
 const SIGHTLINE_FINDER_ION_LABEL = new Map<SightlineFinderIon, string>(
   SIGHTLINE_FINDER_IONS.map((item) => [item.id, item.label]),
 );
+
+const sameSlider = (a: number, b: number): boolean => Math.abs(a - b) < 1e-4;
 
 /** As the store keeps a ray. */
 function clampRay(r: RayGeometry): RayGeometry {
@@ -3539,8 +3541,8 @@ export class SpectraPane {
     }
     const from = store.isCustomRayActive() && !store.getSelectedSightlineId() ? store.get().ray : base.ray;
     const next = { ...from, [key]: shown === this.rayRest?.[key] ? base.ray[key] : value };
-    // The store wraps angles, which can move their last digit.
-    const home = (Object.keys(base.ray) as Array<keyof RayGeometry>).every((k) => Math.abs(next[k] - base.ray[k]) < 1e-9);
+    // The store wraps angles and a link rounds them, which can move their last digits.
+    const home = (Object.keys(base.ray) as Array<keyof RayGeometry>).every((k) => sameSlider(next[k], base.ray[k]));
     if (home) store.selectSightline(base.sid, base.ray);
     else store.updateRay({ ...next, custom: true });
   }
@@ -3571,6 +3573,7 @@ export class SpectraPane {
       ionModel: library ? hosted.ionModel : undefined,
     };
     this.rayRest = null;
+    store.setRayBaseId(library ? hosted.sid : null);
     const base = this.rayBase;
     if (library && publishesGasCells(st.activeObject)) {
       void libraryRayForCast(st.activeObject, base, new AbortController().signal)
@@ -3579,9 +3582,44 @@ export class SpectraPane {
     }
   }
 
+  /** A link, reload or session names the stored ray its moved ray started from. */
+  private async restoreRayBase(st: StudioState, signal: AbortSignal): Promise<void> {
+    const sid = store.getRayBaseId();
+    const obj = st.activeObject;
+    if (!sid || (this.rayBase?.objectId === obj.id && this.rayBase.sid === sid) || !publishesGasCells(obj)) return;
+    const catalog = await fetchHostedCatalog(obj, signal);
+    const entry = catalog?.entries.find((e) => e.id === sid);
+    if (!entry?.p0 || !entry.p1) throw new Error('The sightline this ray was moved from is not in this library');
+    await fillInclinations(obj, [entry], signal);
+    if (signal.aborted) return;
+    const inclinationDeg = hostedEntryInclinationDeg(entry);
+    const at: RayAngles = { bKpc: entry.b_kpc, azimuthDeg: entry.azimuth_deg ?? 0, inclinationDeg };
+    const ray = clampRay(hostedSelectionRay(obj, at.bKpc, at.azimuthDeg, at.inclinationDeg));
+    this.rayBase = {
+      objectId: obj.id,
+      sid,
+      ray,
+      angles: at,
+      p0: entry.p0,
+      p1: entry.p1,
+      boxFrame: true,
+    };
+    this.rayRest = this.sliderText(ray, getPhysicalRayBounds(obj).halfBox);
+  }
+
+  private sliderText(ray: RayGeometry, halfBox: number): Record<keyof RayGeometry, string> {
+    // The slider snaps to its own steps, so its text is read back from it.
+    const shown = this.impactInput.value;
+    this.impactInput.value = String(Number((ray.impactB * halfBox).toPrecision(4)));
+    const impactB = this.impactInput.value;
+    this.impactInput.value = shown;
+    return { impactB, azimuthDeg: String(Math.round(ray.azimuthDeg)), inclinationDeg: String(Math.round(ray.inclinationDeg)) };
+  }
+
   /** End points of the ray the sliders ask for, or null when its angles are all there is (a local file without a survey). */
   private async movedRayEnds(st: StudioState, signal: AbortSignal): Promise<{ p0: Vec3; p1: Vec3 } | null> {
     const obj = st.activeObject;
+    await this.restoreRayBase(st, signal);
     const base = this.rayBase?.objectId === obj.id ? this.rayBase : null;
     const bounds = getPhysicalRayBounds(obj);
     const angles = (r: RayGeometry): RayAngles => ({
@@ -3592,9 +3630,9 @@ export class SpectraPane {
     const to = angles(st.ray);
     if (base) {
       // A slider that was not touched keeps the ray's own value.
-      if (st.ray.impactB === base.ray.impactB) to.bKpc = base.angles.bKpc;
-      if (st.ray.azimuthDeg === base.ray.azimuthDeg) to.azimuthDeg = base.angles.azimuthDeg;
-      if (st.ray.inclinationDeg === base.ray.inclinationDeg) to.inclinationDeg = base.angles.inclinationDeg;
+      if (sameSlider(st.ray.impactB, base.ray.impactB)) to.bKpc = base.angles.bKpc;
+      if (sameSlider(st.ray.azimuthDeg, base.ray.azimuthDeg)) to.azimuthDeg = base.angles.azimuthDeg;
+      if (sameSlider(st.ray.inclinationDeg, base.ray.inclinationDeg)) to.inclinationDeg = base.angles.inclinationDeg;
     }
     let cells: { p0: Vec3; p1: Vec3 };
     let drawn: { p0: Vec3; p1: Vec3 };
@@ -4398,8 +4436,8 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Sightline Ray</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Moving-mesh and grid codes: the nearest cell at every point.">
-                      <option value="">Estimator: kernel, or nearest cell</option>
+                    <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Grid codes: the path through the box of each cell. Moving-mesh codes: the nearest cell at every point.">
+                      <option value="">Estimator: kernel, or cells</option>
                       <option value="nearest_cell">Estimator: nearest cell</option>
                     </select>
                   </div>
@@ -7610,7 +7648,10 @@ export class SpectraPane {
     const st = store.get();
     // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
     if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
-    if (store.getSelectedSightlineId() === hosted.sid) return;
+    const wanted = store.getSelectedSightlineId();
+    // Any other sightline of this library is a newer pick whose own cast is on its way.
+    if (wanted && hosted.entryIds.includes(wanted)) return;
+    if (wanted) queueOpenNote('That sightline is not in this library. Showing its default sightline');
     store.selectSightline(
       hosted.sid,
       hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),
