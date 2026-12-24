@@ -57,6 +57,6 @@ describe('v0.9.0 lag regressions', () => {
 
   test('the host hides the old Refining pill when the stage reloads', () => {
     const s = read('ui/src/components/Viewport3D.ts');
-    assert.ok(/if \(this\.lodHudEl\) this\.lodHudEl\.hidden = true;\n\s+this\.iframe\.src = url\.toString\(\);/.test(s));
+    assert.ok(/if \(this\.lodHudEl\) this\.lodHudEl\.hidden = true;\n\s+this\.navigateFrame\(url\.toString\(\)\);/.test(s));
   });
 });

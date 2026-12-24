@@ -10632,7 +10632,8 @@ function view3dFacts() {
     species: activeSpecies,
     projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
-    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
+    // a gas-only pack still carries a stars block, with no levels in it (same test as hasStars in viewer3d.js)
+    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) && viewer.manifest.stars.levels?.length !== 0 : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
