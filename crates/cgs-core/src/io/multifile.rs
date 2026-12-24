@@ -2465,6 +2465,7 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .get("star_stride_factor")
             .and_then(|f| f.as_f64())
             .filter(|f| f.is_finite() && *f > 1.0);
+        stats.center_source = v.get("center_source").and_then(|r| r.as_str()).map(str::to_string);
         stats.star_sampling = v.get("star_sampling").and_then(|r| r.as_str()).map(str::to_string);
         if stats.reader.is_some()
             || !stats.unit_warnings.is_empty()
@@ -3391,7 +3392,7 @@ mod tests {
             "CGS_STREAM_STATS:{{\"shards_total\": 2, \"shards_read\": 2, \"shards_skipped\": 0, \
              \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
              \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
-             \"reader\": \"yt 4.4.0 (flash_hdf5)\", \
+             \"reader\": \"yt 4.4.0 (flash_hdf5)\", \"center_source\": \"typed\", \
              \"halo_cells\": {{\"group_id\": 2, \"subhalo_id\": 504, \"n_cells\": 10, \
              \"fof\": {{\"range\": [0, 9], \"complete\": true}}, \
              \"subhalo\": {{\"range\": [1, 7], \"complete\": false}}}}, \
@@ -3403,6 +3404,7 @@ mod tests {
         assert_eq!(core.unit_warnings, want);
         assert_eq!(core.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         assert_eq!(core.cells_loaded, 10);
+        assert_eq!(core.center_source.as_deref(), Some("typed"));
         let halo = HaloCells {
             group_id: 2,
             subhalo_id: 504,
