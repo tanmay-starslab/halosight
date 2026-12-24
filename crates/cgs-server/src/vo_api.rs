@@ -462,10 +462,11 @@ fn build_votable_for_request(
     }
 }
 
-/// Id of the estimator of a sightline cast for this export.
+/// Id of the estimator of a sightline cast for this export, then the star-forming gas rule of its cells.
 fn estimator_used(loaded: Option<&LoadedSnapshot>) -> Option<String> {
-    let gas = loaded?.snapshot.meta.gas_kernel.as_ref();
-    Some(EstimatorRecord::select(RayEstimator::Auto, gas, false).ok()?.id)
+    let snap = &loaded?.snapshot;
+    let id = EstimatorRecord::select(RayEstimator::Auto, snap.meta.gas_kernel.as_ref(), false).ok()?.id;
+    Some(format!("{id}. Star-forming gas: {}", snap.cold_phase()))
 }
 
 /// Say what made the spectra behind a table: for a sightline cast here what was used, for rows sent
@@ -1368,6 +1369,7 @@ pub async fn execute_samp_broadcast(
                             snr: 25.0,
                             b_turb_kms: sp.b_turb_kms,
                             estimator: ray_res.estimator.id.clone(),
+                            cold_phase: loaded.snapshot.cold_phase(),
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,

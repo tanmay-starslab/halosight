@@ -143,6 +143,8 @@ pub struct HostedRayCastResponse {
     pub model: &'static str,
     pub model_label: &'static str,
     pub hi_source: &'static str,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
     /// Estimator of the path elements, with the smoothing kernel of particle data.
     pub estimator: EstimatorRecord,
     pub abundance_source: &'static str,
@@ -455,11 +457,19 @@ struct CatalogHfEntry {
     cells_url: Option<String>,
 }
 
-/// Smoothing-kernel or grid-cell record of a hosted bundle or pack, by its URL. The files do not
-/// carry one, so it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
-/// moving-mesh cells have none.
-pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
-    type Records = std::collections::HashMap<String, cgs_core::kernel_ray::GasKernel>;
+/// What the dataset registry states about a hosted object's gas and the files do not carry.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct HostedGasRecord {
+    /// Smoothing kernel or grid cells; datasets of moving-mesh cells have none.
+    pub(crate) gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+    /// Whether star-forming gas sits on an effective equation of state, and how it is recognised.
+    pub(crate) sf_gas: Option<cgs_core::snapshot::SfGasRecord>,
+}
+
+/// The record of a hosted bundle or pack, by its URL: the object's dataset in
+/// `data/dataset_registry.json`, with the object's own `object_overrides` first.
+pub(crate) fn hosted_gas_record(url: &str) -> HostedGasRecord {
+    type Records = std::collections::HashMap<String, HostedGasRecord>;
     static BY_ID: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
     #[derive(Deserialize)]
     struct Registry {
@@ -469,14 +479,10 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
     struct Dataset {
         scale: String,
         suite: String,
-        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+        #[serde(flatten)]
+        gas: HostedGasRecord,
         #[serde(default)]
-        object_overrides: std::collections::HashMap<String, Override>,
-    }
-    /// An object whose record differs from the rest of its suite.
-    #[derive(Deserialize)]
-    struct Override {
-        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+        object_overrides: Records,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -492,14 +498,21 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
         let objects: Vec<Object> = serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
             .expect("embedded catalog_901.json must be valid JSON");
         let mut own = Records::new();
-        let mut kernels = std::collections::HashMap::new();
+        let mut suites = std::collections::HashMap::new();
         for d in registry.datasets {
-            own.extend(d.object_overrides.into_iter().filter_map(|(id, o)| Some((id, o.gas_kernel?))));
-            kernels.extend(d.gas_kernel.map(|k| ((d.scale, d.suite), k)));
+            own.extend(d.object_overrides);
+            suites.insert((d.scale, d.suite), d.gas);
         }
         objects
             .into_iter()
-            .filter_map(|o| Some((o.raw_id, own.remove(&o.id).or_else(|| kernels.get(&(o.scale, o.suite)).cloned())?)))
+            .filter_map(|o| {
+                let suite = suites.get(&(o.scale, o.suite))?.clone();
+                let own = own.remove(&o.id).unwrap_or_default();
+                Some((o.raw_id, HostedGasRecord {
+                    gas_kernel: own.gas_kernel.or(suite.gas_kernel),
+                    sf_gas: own.sf_gas.or(suite.sf_gas),
+                }))
+            })
             .collect()
     });
     let folder = url.trim_end_matches('/');
@@ -507,7 +520,24 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
         Some((dir, file)) if file.contains(".cgs") => dir,
         _ => folder,
     };
-    by_id.get(folder.rsplit('/').next()?).cloned()
+    folder.rsplit('/').next().and_then(|id| by_id.get(id)).cloned().unwrap_or_default()
+}
+
+/// [`HostedGasRecord::gas_kernel`] of a hosted bundle or pack.
+pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
+    hosted_gas_record(url).gas_kernel
+}
+
+/// Load a downloaded hosted CGS1 bundle: its cells in the state a local file gets, with what the
+/// registry states about them. `label` is its URL.
+pub(crate) fn load_hosted_cgs1(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<GasSnapshot, cgs_core::SnapshotError> {
+    let record = hosted_gas_record(label);
+    let mut snap = GasSnapshot::load_cgs1_file_with(path, record.sf_gas)?;
+    snap.meta.gas_kernel = snap.meta.gas_kernel.or(record.gas_kernel);
+    Ok(snap)
 }
 
 fn catalog_hf_entries(
@@ -1249,9 +1279,8 @@ async fn load_or_fetch_hosted_bundle(
         let loaded_res = tokio::task::spawn_blocking(move || {
             let confined = ensure_confined_cache_file(&load_root, &load_path)
                 .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
-            let mut snap = GasSnapshot::load_cgs1_file(&confined)
+            let snap = load_hosted_cgs1(&confined, &source_label)
                 .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))?;
-            snap.meta.gas_kernel = snap.meta.gas_kernel.or_else(|| hosted_gas_kernel(&source_label));
             if snap.is_empty() {
                 return Err((true, "Option B CGS1 bundle contains zero gas cells".to_string()));
             }
@@ -1653,6 +1682,7 @@ pub(crate) async fn hosted_raycast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            cold_phase: loaded.snapshot.cold_phase(),
             estimator: rc.estimator,
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,

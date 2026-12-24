@@ -971,7 +971,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "half_extent_kpc": map.half_extent_kpc, "half_extent_y_kpc": map.half_extent_y_kpc,
                 "depth_kpc": map.depth_kpc, "hsml_fac": hsml_fac, "smooth_fwhm_kpc": smooth_fwhm_kpc,
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
-                "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
+                "center_shift_kpc": shift, "model": map.model, "cold_phase": map.cold_phase, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
                 "smoothing_preset": smoothing_preset(method, hsml_fac, kernel_support), "cell_set": cell_set,
                 "cell_set_label": cell_set_label,
@@ -1058,6 +1058,7 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
             (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
         })
         .collect();
+    cards.extend(cgs_core::io::fits_writer::long_text_cards("SFGAS", settings["cold_phase"].as_str().unwrap_or("")));
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
     let ls = &settings["provenance"]["load_sampling"];
     if ls.is_object() {

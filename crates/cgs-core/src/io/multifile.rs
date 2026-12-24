@@ -1136,7 +1136,7 @@ pub fn build_sidecar_index(
             Ok((target, dir))
         }
         FileFormat::CgsSnap => {
-            let snap = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let snap = GasSnapshot::load_cgs1_file_as_stored(&shard_set.shards[0])?;
             let dir = build_brick_directory_from_snapshot(&snap, &shard_set, chunk_size)
                 .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
             let target = write_sidecar_index_for_shard_set(&shard_set, &dir)
@@ -2316,6 +2316,7 @@ fn empty_snapshot_for_skipped_subvolume(
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc: Vec::new(),
         y_kpc: Vec::new(),
@@ -3156,7 +3157,7 @@ pub fn load_multifile_subvolume_with_bbox(
                     return Ok((snap, stats));
                 }
             }
-            let raw = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let raw = GasSnapshot::load_cgs1_file_as_stored(&shard_set.shards[0])?;
             let (snap, mut stats) = filter_snapshot_subvolume_with_bbox(&raw, &clean, bbox)?;
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
@@ -4246,6 +4247,7 @@ mod tests {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         };
 
         let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);

@@ -17,6 +17,7 @@ import {
   type MapViewUi,
   type MapWeightUi,
 } from '../lib/mapRequest';
+import { coldPhaseWarning } from '../lib/mapSpectraRules';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
@@ -37,6 +38,8 @@ interface FieldMapResponse {
   model?: string;
   /** `snapshot_x_HI` when H I comes from the snapshot's own neutral fraction. */
   hi_source?: string;
+  /** Rule the server followed for star-forming gas on an effective equation of state. */
+  cold_phase?: string;
 }
 
 export interface MapPanelUpdate {
@@ -597,7 +600,7 @@ export class MapPanel {
     ctx.textAlign = 'right';
     const snapName = typeof this.data.snapshot_name === 'string' ? this.data.snapshot_name : '';
     ctx.fillText(
-      [snapName, ionSourceTag(this.data)].filter(Boolean).join('  '),
+      [snapName, ionSourceTag(this.data), coldPhaseWarning(this.data.cold_phase)].filter(Boolean).join('  '),
       x0 + side,
       y0 + side + 3,
     );

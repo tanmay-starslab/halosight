@@ -45,6 +45,7 @@ export interface SpectrumExportParams {
   /** Turbulent broadening the spectrum was made with [km/s]; absent when not known. */
   b_turb_kms?: number;
   estimator?: string;
+  cold_phase?: string;
   vel_kms: ArrayLike<number>;
   flux: ArrayLike<number>;
   error?: ArrayLike<number>;
@@ -75,6 +76,7 @@ export async function exportSpectrumFile(
       snr: params.snr,
       b_turb_kms: params.b_turb_kms,
       ...(params.estimator ? { estimator: params.estimator } : {}),
+      ...(params.cold_phase ? { cold_phase: params.cold_phase } : {}),
       vel_kms: Array.from(params.vel_kms),
       flux: Array.from(params.flux),
       error: params.error ? Array.from(params.error) : [],

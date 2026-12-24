@@ -551,7 +551,7 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
         let nh_floor = model.sf_nh_floor_cm3(cell.z_zsun);
         sfr.is_finite() && sfr > 0.0 && nh >= nh_floor
     } else {
-        model.is_nosfr_cold_phase(nh, cell.temp_k, eeos_applied)
+        snapshot.is_nosfr_cold_phase(cell.cell_index, model, nh, cell.temp_k, eeos_applied)
     }
 }
 
@@ -701,7 +701,7 @@ fn flag_anomalies_impl(
                     let sfr = sfr_slice.get(cell.cell_index).copied().unwrap_or(0.0);
                     sfr.is_finite() && sfr > 0.0 && nh >= sf_model.sf_nh_floor_cm3(z_met)
                 } else {
-                    sf_model.is_nosfr_cold_phase(nh, temp, eeos_applied)
+                    snapshot.is_nosfr_cold_phase(cell.cell_index, sf_model, nh, temp, eeos_applied)
                 };
                 if is_eeos {
                     eeos_cells += 1;

@@ -61,6 +61,7 @@ fn make_snapshot_from_cells(
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc,
         y_kpc,

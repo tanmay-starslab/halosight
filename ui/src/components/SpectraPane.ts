@@ -244,6 +244,7 @@ import {
   cosTableCovers,
   effectiveUvLsf,
   OFFLINE_TURB_REASON,
+  coldPhaseWarning,
   estimatorLabel,
   rayLabels,
   scaleHasDisk,
@@ -7906,6 +7907,7 @@ export class SpectraPane {
             ? ''
             : this.getShownIonModel().split(' + ')[0] + turbulenceText(this.spectra.find((s) => !s.line)?.bTurbKms);
         const estimator = ionModel ? estimatorLabel(this.spectra[0]?.estimator) : '';
+        const coldPhase = ionModel ? this.spectra[0]?.coldPhase : undefined;
         // First, because a narrow split view clips the end of the line.
         this.provenanceDetailEl.innerHTML =
           (ionModel
@@ -7913,6 +7915,9 @@ export class SpectraPane {
             : '') +
           (estimator
             ? `<span data-slot="estimator">${estimator}</span><span class="v-sep" aria-hidden="true"></span>`
+            : '') +
+          (coldPhaseWarning(coldPhase)
+            ? `<span data-slot="cold-phase">${coldPhaseWarning(coldPhase)}</span><span class="v-sep" aria-hidden="true"></span>`
             : '') +
           display.detailHtml;
         if (display.detailTipTitle) {
@@ -8522,7 +8527,7 @@ export class SpectraPane {
         `Provenance: ${cap.snapshot_format}`,
         cap.cloudy_table,
         `Stars: ${cap.stars_source}`,
-        `eEOS: ${cap.eeos_applied ? 'applied' : 'off'}`,
+        `Star-forming gas: ${this.spectra[0]?.coldPhase ?? (cap.eeos_applied ? 'cold phase applied' : 'no cold phase')}`,
         `LUT clamped: ${lutDetail}`,
       );
     }

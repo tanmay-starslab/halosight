@@ -65,6 +65,10 @@ pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// genuinely star-forming cells can sit at n_H ~ 0.093.
 pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
+/// Hottest gas [K] taken for gas on the effective equation of state when no SFR is recorded. The
+/// SH03 temperature stays below 10^5.6 K at every density of the hosted TNG, Illustris and Auriga
+/// cells; denser gas above it is cluster-core or black-hole-heated gas, whose recorded SFR is zero.
+pub const EEOS_NOSFR_MAX_TEMP_K: f64 = 5.0e5;
 /// SIMBA / MUFASA pressurized-ISM hydrogen number-density threshold [cm^-3]
 /// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.4).
 pub const SIMBA_ISM_NH_THRESHOLD_CM3: f32 = 0.13;
@@ -182,7 +186,7 @@ impl SfGasModel {
         match self {
             Self::None => false,
             Self::SpringelHernquist03 | Self::EaglePolytrope => {
-                nh_cm3 >= (EEOS_NH_THRESHOLD_CM3 as f64)
+                (nh_cm3 >= (EEOS_NH_THRESHOLD_CM3 as f64) && temp_k <= EEOS_NOSFR_MAX_TEMP_K)
                     || (eeos_applied
                         && temp_k.is_finite()
                         && temp_k <= (EEOS_TCOLD_K as f64) + 5.0
@@ -199,6 +203,21 @@ impl SfGasModel {
             }
         }
     }
+}
+
+/// What a dataset states about its star-forming gas. It takes precedence over the file's format id,
+/// which names the file layout: every hosted AREPO-layout bundle says `ArepoTng`, whatever ran it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SfGasRecord {
+    /// `None` when the suite has an effective equation of state but neither the bundle nor the
+    /// suite records which cells are on it: the rule is then not applied, and replies say so.
+    pub model: Option<SfGasModel>,
+    /// The suite's stated star-formation threshold when it is not the model's default, as total gas
+    /// density in units of n_H at `X_H = 0.76` [cm^-3]. Used where no SFR is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nh_threshold_cm3: Option<f64>,
+    /// Where the statement comes from, or why the rule cannot be applied.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +414,9 @@ pub struct SnapshotMeta {
     /// does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_kernel: Option<crate::kernel_ray::GasKernel>,
+    /// The dataset's own statement about its star-forming gas; `None` follows `format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sf_gas: Option<SfGasRecord>,
 }
 
 impl SnapshotMeta {
@@ -1136,14 +1158,45 @@ impl GasSnapshot {
 
     /// Effective sub-grid star-forming / pressurized-ISM model for this snapshot.
     #[inline]
-    pub const fn sf_gas_model(&self) -> SfGasModel {
-        self.meta.format.sf_gas_model()
+    pub fn sf_gas_model(&self) -> SfGasModel {
+        match &self.meta.sf_gas {
+            Some(r) => r.model.unwrap_or(SfGasModel::None),
+            None => self.meta.format.sf_gas_model(),
+        }
+    }
+
+    /// The cold-phase rule this snapshot's gas state follows, in words: the model, how its
+    /// star-forming cells are recognised, and the temperature they get. Every reply carries it.
+    pub fn cold_phase(&self) -> String {
+        let model = self.sf_gas_model();
+        let Some(t) = model.cold_phase_temp_k() else {
+            return match &self.meta.sf_gas {
+                Some(SfGasRecord { model: None, source, .. }) => format!("not applied: {source}"),
+                Some(r) => format!("none: {}", r.source),
+                None => format!("none: {:?} data has no effective equation of state", self.meta.format),
+            };
+        };
+        let threshold = self.meta.sf_gas.as_ref().and_then(|r| r.nh_threshold_cm3);
+        let cells = match (self.has_sfr(), model) {
+            (true, SfGasModel::SimbaPressurizedIsm) => "SFR > 0 and n_H >= 0.13 cm^-3".into(),
+            (true, _) => "SFR > 0".into(),
+            (false, SfGasModel::SimbaPressurizedIsm) => {
+                "n_H >= 0.13 cm^-3 near the pressure floor (no SFR recorded)".to_string()
+            }
+            (false, _) => format!(
+                "n_H >= {:.2} cm^-3{} and T <= {EEOS_NOSFR_MAX_TEMP_K:.0e} K (no SFR recorded)",
+                threshold.unwrap_or(EEOS_NH_THRESHOLD_CM3 as f64),
+                if threshold.is_some() { " at X_H = 0.76" } else { "" }
+            ),
+        };
+        format!("{}: cells with {cells} at {t:.0} K", model.as_str())
     }
 
     /// Star-forming / pressurized-ISM cell under this snapshot's [`SfGasModel`].
     ///
     /// - `SpringelHernquist03` / `EaglePolytrope`: with per-cell SFR, `SFR > 0` and
-    ///   `n_H >= model.sf_nh_floor_cm3(Z)`; without SFR, `n_H >= 0.10 cm^-3`.
+    ///   `n_H >= model.sf_nh_floor_cm3(Z)`; without SFR, `n_H >= 0.10 cm^-3` and
+    ///   `T <=` [`EEOS_NOSFR_MAX_TEMP_K`].
     /// - `SimbaPressurizedIsm`: with per-cell SFR, `SFR > 0` and `n_H >= 0.13 cm^-3`;
     ///   without SFR, `n_H >= 0.13 cm^-3` and `T` within `0.5 dex` of SIMBA's `gamma_eos = 4/3`
     ///   Jeans-pressurized floor `T_floor(n_H) = 10^4 (n_H / 0.13)^(1/3) K`
@@ -1166,8 +1219,16 @@ impl GasSnapshot {
             self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
         } else {
             let temp = self.temp_k.get(i).copied().unwrap_or(f32::NAN) as f64;
-            model.is_nosfr_cold_phase(nh as f64, temp, false)
+            self.is_nosfr_cold_phase(i, model, nh as f64, temp, false)
         }
+    }
+
+    /// [`SfGasModel::is_nosfr_cold_phase`] with the dataset's own density threshold, when it states one.
+    #[inline]
+    pub fn is_nosfr_cold_phase(&self, i: usize, model: SfGasModel, nh_cm3: f64, temp_k: f64, eeos_applied: bool) -> bool {
+        let threshold = self.meta.sf_gas.as_ref().and_then(|r| r.nh_threshold_cm3);
+        threshold.is_none_or(|t| nh_cm3 * crate::ionization::X_H_DEFAULT / self.cell_x_h(i) >= t)
+            && model.is_nosfr_cold_phase(nh_cm3, temp_k, eeos_applied)
     }
 
     /// Replace `dens[HI]` of cell `i` with `n_H x_HI` when the snapshot carries `x_HI`, so rays,
@@ -1491,7 +1552,7 @@ impl GasSnapshot {
             .to_ascii_lowercase();
 
         let mut snap = match ext.as_str() {
-            "cgs-snap" | "cgs1" | "bin" => Self::load_cgs1_file(path)?,
+            "cgs-snap" | "cgs1" | "bin" => return Self::load_cgs1_file(path),
             "npz" => Self::load_npz_file(path)?,
             "hdf5" | "h5" | "athdf" => Self::load_hdf5_via_bridge(path, None)?,
             other => return Err(SnapshotError::UnsupportedExtension(other.to_string())),
@@ -1950,7 +2011,7 @@ impl GasSnapshot {
         Ok(())
     }
 
-    /// Read snapshot from a `CGS1` v1, v2, or v3 binary stream.
+    /// Read a snapshot from a `CGS1` stream as stored; see [`Self::load_cgs1_file`] for the state calculations use.
     pub fn read_cgs1<R: Read>(mut r: R, name: String) -> Result<Self, SnapshotError> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
@@ -2283,6 +2344,7 @@ impl GasSnapshot {
         let snap = Self {
             meta: SnapshotMeta {
                 gas_kernel,
+                sf_gas: None,
                 periodic,
                 periodic_origin_kpc,
                 crop_radius_kpc,
@@ -2603,7 +2665,23 @@ impl GasSnapshot {
         })
     }
 
+    /// Load a CGS1 file in the gas state every calculation uses: decoded, then
+    /// [`Self::apply_eeos_cold_phase`].
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
+        Self::load_cgs1_file_with(path, None)
+    }
+
+    /// [`Self::load_cgs1_file`] for a file whose dataset states its star-forming gas model.
+    pub fn load_cgs1_file_with(path: &Path, sf_gas: Option<SfGasRecord>) -> Result<Self, SnapshotError> {
+        let mut snap = Self::load_cgs1_file_as_stored(path)?;
+        snap.meta.sf_gas = sf_gas;
+        snap.apply_eeos_cold_phase();
+        Ok(snap)
+    }
+
+    /// The cells exactly as stored, star-forming gas still at its effective temperature. Only for
+    /// writers of new files and for callers that select cells first and apply the rule afterwards.
+    pub fn load_cgs1_file_as_stored(path: &Path) -> Result<Self, SnapshotError> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let name = path
@@ -2809,6 +2887,7 @@ impl GasSnapshot {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3124,6 +3203,7 @@ impl GasSnapshot {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3262,6 +3342,7 @@ impl GasSnapshot {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3388,6 +3469,7 @@ impl GasSnapshot {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3515,6 +3597,7 @@ impl GasSnapshot {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -4044,6 +4127,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Five cells of a file without SFR: diffuse, just above 0.10, above 0.13, cluster-core hot, dense.
+    fn no_sfr_cells() -> GasSnapshot {
+        let mut s = GasSnapshot::load_preset("demo-cgm", Some(5)).unwrap();
+        s.meta.format = SimFormat::ArepoTng;
+        s.nh_cm3 = vec![0.01, 0.11, 0.2, 0.2, 5.0];
+        s.temp_k = vec![1.0e4, 1.1e4, 2.0e4, 3.0e7, 9.0e4];
+        s.sfr_msun_yr.clear();
+        s.ne_cm3 = vec![0.01; 5];
+        s.element_abundances = None;
+        s.eeos_hi = None;
+        s
+    }
+
+    /// Every way of reading a CGS1 file gives one gas state: the plain loader, the path loader, the
+    /// loader with a dataset record, and a bricked pack of the stored cells.
+    #[test]
+    fn every_cgs1_reader_gives_the_same_gas_state() {
+        let dir = std::env::temp_dir().join(format!("cgs_one_gas_state_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gas.cgs1");
+        std::fs::write(&path, no_sfr_cells().to_cgs1_bytes().unwrap()).unwrap();
+        let want = [1.0e4, 1.0e3, 1.0e3, 3.0e7, 1.0e3];
+        let local = GasSnapshot::load_from_path(&path).unwrap();
+        assert_eq!(local.temp_k, want);
+        assert_eq!(GasSnapshot::load_cgs1_file(&path).unwrap().temp_k, want);
+        assert_eq!(GasSnapshot::load_multifile_subvolume(&path, &Default::default()).unwrap().0.temp_k, want);
+        let stored = GasSnapshot::load_cgs1_file_as_stored(&path).unwrap();
+        assert_eq!(stored.temp_k, no_sfr_cells().temp_k);
+
+        crate::bricked::write_pack(&stored, &dir, 2).unwrap();
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+        let pack = crate::bricked::BrickedPack::parse(&read(crate::bricked::META_FILE), &read(crate::bricked::INDEX_FILE)).unwrap();
+        let data = read(crate::bricked::DATA_FILE);
+        let got = (0..pack.dir.bricks.len())
+            .map(|i| (i, std::sync::Arc::new(data[pack.span(i).0 as usize..pack.span(i).1 as usize].to_vec())))
+            .collect();
+        let packed = pack.assemble(&got).unwrap();
+        let state = |s: &GasSnapshot| {
+            let hi = s.eeos_hi.as_ref().unwrap();
+            let mut v: Vec<_> = (0..5).map(|i| [s.nh_cm3[i], s.temp_k[i], hi.f_cold[i], hi.f_h2[i]].map(f32::to_bits)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(state(&packed), state(&local));
+        assert_eq!(packed.meta.eeos_reconstructed_cells, 3);
+        assert_eq!(packed.cold_phase(), local.cold_phase());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A dataset's statement outranks the format id written in the file, and the reply says which rule ran.
+    #[test]
+    fn a_dataset_record_decides_the_cold_phase_rule() {
+        let run = |model: Option<SfGasModel>, nh_threshold_cm3: Option<f64>| {
+            let mut s = no_sfr_cells();
+            s.meta.sf_gas = Some(SfGasRecord { model, nh_threshold_cm3, source: "why".into() });
+            let n = s.apply_eeos_cold_phase();
+            (n, s.temp_k.clone(), s.cold_phase())
+        };
+        let sh03 = Some(SfGasModel::SpringelHernquist03);
+        assert_eq!(run(Some(SfGasModel::None), None), (0, no_sfr_cells().temp_k, "none: why".into()));
+        assert_eq!(run(None, None), (0, no_sfr_cells().temp_k, "not applied: why".into()));
+        let (n, t, text) = run(sh03, None);
+        assert_eq!((n, t[1]), (3, 1.0e3));
+        assert_eq!(text, "sh03_eeos: cells with n_H >= 0.10 cm^-3 and T <= 5e5 K (no SFR recorded) at 1000 K");
+        // Illustris states 0.13 cm^-3 for X_H = 0.76
+        let (n, t, text) = run(sh03, Some(0.13));
+        assert_eq!((n, t[1]), (2, 1.1e4));
+        assert!(text.contains("n_H >= 0.13 cm^-3 at X_H = 0.76"), "{text}");
+        // a recorded SFR is used instead of any threshold
+        let mut s = no_sfr_cells();
+        s.sfr_msun_yr = vec![0.0, 0.0, 1.0, 0.0, 0.0];
+        assert_eq!(s.apply_eeos_cold_phase(), 1);
+        assert_eq!(s.cold_phase(), "sh03_eeos: cells with SFR > 0 at 1000 K");
     }
 
     #[test]
