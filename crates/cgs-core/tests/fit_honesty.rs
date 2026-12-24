@@ -2,7 +2,7 @@
 //! (`cgs_core::voigt_fit::fit_check`, `docs/LINE_WIDTHS.md`).
 use cgs_core::voigt_fit::fit_check::{check_column, weaker_lines, ColumnStatus};
 use cgs_core::voigt::{synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, AMU_G};
-use cgs_core::voigt_fit::TransitionSpectrumInput;
+use cgs_core::voigt_fit::{evaluate_voigt_transition_flux_with_lsf_at_z, TransitionSpectrumInput, MASKED_FLUX_ERR};
 use cgs_core::{IonId, RayCellSample};
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
@@ -130,4 +130,65 @@ fn spectra_that_cannot_give_a_column_say_why() {
     spike[300] = 0.8;
     assert_eq!(why(spike, &[(0.0, 12.5, 0.5)]).status, ColumnStatus::NotDetected);
     assert_eq!(why(vec![1.0; 601], &[]).status, ColumnStatus::NotDetected);
+}
+
+const OVI: [(&str, f64, f64, f64); 2] = [("OVI_1032", 1031.9261, 0.1325, 4.149e8), ("OVI_1037", 1037.6167, 0.0658, 4.076e8)];
+
+/// One O VI component seen without noise, with the photon error `err`, and all atomic data given.
+fn ovi(line: usize, comp: (f64, f64, f64), err: f64) -> TransitionSpectrumInput {
+    let (id, lambda, f_osc, gamma) = OVI[line];
+    let vel_kms: Vec<f64> = (0..601).map(|i| -600.0 + 2.0 * i as f64).collect();
+    let flux = evaluate_voigt_transition_flux_with_lsf_at_z(lambda, f_osc, gamma, &vel_kms, &[comp], Some(20_000.0), None, 0.0);
+    TransitionSpectrumInput {
+        line_id: Some(id.into()),
+        label: None,
+        lambda_rest_a: Some(lambda),
+        f_osc: Some(f_osc),
+        gamma_s: Some(gamma),
+        flux_err: vec![err; flux.len()],
+        vel_kms,
+        flux,
+        resolving_power: Some(20_000.0),
+        lsf: None,
+        redshift: None,
+    }
+}
+
+/// A weaker line sent by name only is tested with its own strength, not that of the fitted line.
+#[test]
+fn a_weaker_line_sent_by_name_uses_its_own_atomic_data() {
+    let comp = (0.0, 14.0, 25.0);
+    let given = check_column(&ovi(0, comp, 0.02), &[comp], [ovi(1, comp, 0.02)]);
+    assert_eq!((given.status, given.weaker_line.as_deref()), (ColumnStatus::Measured, Some("OVI_1037")), "{given:?}");
+    let named = |id: &str| TransitionSpectrumInput { line_id: Some(id.into()), lambda_rest_a: None, f_osc: None, gamma_s: None, ..ovi(1, comp, 0.02) };
+    let by_name = check_column(&ovi(0, comp, 0.02), &[comp], [named("OVI_1037")]);
+    assert_eq!((by_name.status, by_name.weaker_line), (given.status, given.weaker_line), "{:?}", by_name.reasons);
+    let unknown = check_column(&ovi(0, comp, 0.02), &[comp], [named("no such line")]);
+    assert_eq!(unknown, check_column(&ovi(0, comp, 0.02), &[comp], None));
+}
+
+/// A weaker line with no usable pixel under the absorption is no evidence.
+#[test]
+fn a_masked_weaker_line_tests_nothing() {
+    let comp = (0.0, 14.35, 25.0);
+    let line = ovi(0, comp, 0.02);
+    let alone = check_column(&line, &[comp], None);
+    assert_eq!(alone.status, ColumnStatus::LowerLimit, "{alone:?}");
+    assert!(alone.reasons.iter().any(|r| r.starts_with("No weaker line")), "{alone:?}");
+    assert_eq!(check_column(&line, &[comp], [ovi(1, comp, MASKED_FLUX_ERR)]), alone);
+    assert_eq!(check_column(&line, &[comp], [ovi(1, comp, 0.02)]).status, ColumnStatus::Measured);
+}
+
+/// The limit is two sigma below the apparent column, and a weaker line that shows more raises it.
+#[test]
+fn the_limit_allows_for_noise_and_takes_the_weaker_line() {
+    let (seen, fitted) = ((0.0, 14.0, 25.0), (0.0, 13.6, 25.0));
+    let limit = |err: f64| check_column(&ovi(0, seen, err), &[fitted], None).log10_n_limit.unwrap();
+    assert!(limit(0.05) < limit(0.02) - 0.01 && limit(0.02) < 14.0, "{} {}", limit(0.05), limit(0.02));
+    let comp = (0.0, 15.0, 15.0);
+    let low = (0.0, 14.4, 25.0);
+    let (alone, both) = (check_column(&ovi(0, comp, 0.02), &[low], None), check_column(&ovi(0, comp, 0.02), &[low], [ovi(1, comp, 0.02)]));
+    assert!(both.reasons.iter().any(|r| r.contains("stronger than this fit predicts")), "{both:?}");
+    let (alone, both) = (alone.log10_n_limit.unwrap(), both.log10_n_limit.unwrap());
+    assert!(both > alone + 0.05 && both < 15.0, "alone {alone}, with the weaker line {both}");
 }

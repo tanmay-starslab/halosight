@@ -390,13 +390,20 @@ mod tests {
     /// the same cells in the same order), over random frames, sizes, methods, fields, kernels.
     #[test]
     fn footprint_map_equals_full_map_bitwise() {
-        footprint_equals_full(&world(12_000), "eq");
+        footprint_equals_full(&world(12_000), 64, "eq");
     }
 
     /// The packed bound knows neither the recorded kernel nor the cell's own hydrogen fraction.
     #[test]
     fn footprint_map_equals_full_map_for_particle_data_and_stored_x_h() {
-        let mut snap = world(12_000);
+        let mut snap = crate::bricked::tests::cloud(12_000);
+        // `hsml` twice the cell radius, as the hosted bundles store it: the recorded kernel then
+        // reaches 2.5 times the packed bound.
+        for i in 0..snap.len() {
+            snap.mass_msun[i] /= 30.0;
+            let (_, h) = crate::volume::cell_volume_and_h_kpc_pub(snap.mass_msun[i], snap.nh_cm3[i], 0.0);
+            snap.hsml_kpc[i] = h as f32;
+        }
         snap.meta.gas_kernel = Some(crate::kernel_ray::GasKernel {
             code: "test".into(),
             kernel: crate::kernel_ray::SmoothingKernel::WendlandC4,
@@ -405,18 +412,19 @@ mod tests {
             sampling_factor: 1.0,
             source: "test".into(),
         });
-        footprint_equals_full(&snap, "kernel");
+        footprint_equals_full(&snap, 64, "kernel");
         snap.meta.gas_kernel = None;
         let zero = vec![0.0; snap.len()];
         snap.element_abundances = Some(crate::snapshot::ElementAbundances {
             c_frac: zero.clone(), n_frac: zero.clone(), o_frac: zero.clone(), ne_frac: zero.clone(),
             mg_frac: zero.clone(), si_frac: zero.clone(), fe_frac: zero, h_frac: vec![0.99; snap.len()],
         });
-        footprint_equals_full(&snap, "xh");
+        // one cell per brick: the 9 percent wider reach would hide in the size of a larger brick
+        footprint_equals_full(&snap, 1, "xh");
     }
 
-    fn footprint_equals_full(snap: &GasSnapshot, tag: &str) {
-        let p = packed(snap, 64, tag);
+    fn footprint_equals_full(snap: &GasSnapshot, brick: usize, tag: &str) {
+        let p = packed(snap, brick, tag);
         let full = all_cells(&p);
         let mut r = Rng(7);
         let (mut tested, mut dropped_cells) = (0, 0usize);

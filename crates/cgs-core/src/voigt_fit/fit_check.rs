@@ -7,8 +7,10 @@
 //! with it ([`GasComparison`]) is separate. Rules and measured rates: `docs/LINE_WIDTHS.md`.
 
 use crate::kinematics::{AOD_CONST, C_KMS};
-use crate::line_catalog::{line_catalog, LineSpec};
-use crate::voigt_fit::{evaluate_voigt_transition_flux_with_lsf_at_z, TransitionSpectrumInput, MASKED_FLUX_ERR};
+use crate::line_catalog::{find_line, line_catalog, LineSpec};
+use crate::voigt_fit::{
+    evaluate_voigt_transition_flux_with_lsf_at_z, lookup_line, TransitionSpectrumInput, MASKED_FLUX_ERR,
+};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -100,6 +102,20 @@ pub fn weaker_lines(ion: &str, lambda_a: f64, f_osc: f64) -> Vec<&'static LineSp
         .collect();
     out.sort_by(|a, b| strength(a).total_cmp(&strength(b)));
     out
+}
+
+/// `t` with the atomic data of its `line_id` where the caller sent none. `None` for an unknown line:
+/// without its strength it tests nothing.
+fn with_atomic_data(mut t: TransitionSpectrumInput) -> Option<TransitionSpectrumInput> {
+    let listed = t.line_id.as_deref().and_then(|id| {
+        lookup_line(id)
+            .map(|l| (l.lambda_rest_a, l.f_osc, l.gamma_s))
+            .or_else(|| find_line(id).map(|l| (l.lambda_a, l.f_osc, l.gamma_s)))
+    });
+    t.lambda_rest_a = t.lambda_rest_a.or(listed.map(|l| l.0));
+    t.f_osc = t.f_osc.or(listed.map(|l| l.1));
+    t.gamma_s = t.gamma_s.or(listed.map(|l| l.2));
+    (t.lambda_rest_a.is_some() && t.f_osc.is_some()).then_some(t)
 }
 
 fn usable(t: &TransitionSpectrumInput) -> Vec<usize> {
@@ -237,9 +253,12 @@ pub fn check_column(
     let own = Sums::over(line, |i| model[i] < 0.99);
     let mut limit = own.n_aod;
     let (mut tested, mut detected, mut confirmed) = (false, false, false);
-    for w in weaker.into_iter().take_while(|_| !damped) {
+    for w in weaker.into_iter().take_while(|_| !damped).filter_map(with_atomic_data) {
         // where the fitted line absorbs, on the pixels of this one
         let (span, expect) = (model_on(line, &w.vel_kms), model_on(&w, &w.vel_kms));
+        if !usable(&w).iter().any(|&i| span[i] < 0.99) {
+            continue; // masked or outside its window: no evidence either way
+        }
         let seen = Sums::over(&w, |i| span[i] < 0.99);
         let predicted: f64 =
             usable(&w).into_iter().filter(|&i| span[i] < 0.99).map(|i| 1.0 - expect[i]).sum::<f64>() * pixel_kms(&w);

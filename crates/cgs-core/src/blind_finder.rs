@@ -2169,7 +2169,9 @@ fn sort_spectrum_ascending(
 fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendRequest) -> Option<crate::voigt_fit::fit_check::ColumnCheck> {
     let t = best.transitions.iter().min_by(|a, b| (a.f_osc * a.lambda_rest_a).total_cmp(&(b.f_osc * b.lambda_rest_a)))?;
     // resolving power and LSF of this line as the caller sent them
-    let sent = req.transitions.iter().find(|i| i.lambda_rest_a.is_some_and(|l| (l - t.lambda_rest_a).abs() < 1e-6));
+    let sent = req.transitions.iter().find(|i| {
+        i.line_id.as_deref() == Some(t.line_id.as_str()) || i.lambda_rest_a.is_some_and(|l| (l - t.lambda_rest_a).abs() < 1e-6)
+    });
     let line = TransitionSpectrumInput {
         line_id: Some(t.line_id.clone()),
         label: Some(t.label.clone()),
