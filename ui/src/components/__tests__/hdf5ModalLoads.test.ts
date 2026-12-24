@@ -137,9 +137,17 @@ describe('Open Simulation loads', () => {
 
   it('forgets a centre typed for another file and refuses one outside the box', async () => {
     await withModal(
-      ({ url, body }) => (url.includes('/inspect') ? json(inspection(String(body.path), 10)) : url.includes('/open') ? json(opened()) : undefined),
+      ({ url, body }) => {
+        const path = String(body.path);
+        const yt = path.includes('enzo') ? { format: 'AmrYt', box_size_kpc: 1000 } : {};
+        return url.includes('/inspect') ? json(inspection(path, 10, yt)) : url.includes('/open') ? json(opened()) : undefined;
+      },
       async (m, calls) => {
-        const type = (values: string[]) => ['region-cx', 'region-cy', 'region-cz'].forEach((s, i) => { m.field(s).value = values[i]; });
+        const type = (values: string[]) => ['region-cx', 'region-cy', 'region-cz'].forEach((s, i) => {
+          m.field(s).value = values[i];
+          m.field(s).dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        m.field('path-input').value = '/sims/fire.hdf5';
         type(['1000', '2000', '3000']);
         m.field('region-radius').value = '250';
         await m.open('/sims/fire.hdf5');
@@ -157,6 +165,11 @@ describe('Open Simulation loads', () => {
         type(['100', '', '']);
         await m.open('/sims/arepo.hdf5');
         assert.equal(m.feedback(), 'Type all three centre values, or none.');
+        // RAMSES, Enzo and other files read through yt have a box too.
+        m.field('path-input').value = '/sims/enzo';
+        type(['40843', '45936', '46326']);
+        await m.open('/sims/enzo');
+        assert.equal(m.feedback(), "This centre is outside the file's box (1000 kpc wide).");
       },
     );
   });
@@ -184,6 +197,18 @@ describe('Open Simulation loads', () => {
         m.el.querySelector<HTMLButtonElement>('[data-region-preset="cgm-500"]')!.click();
         await m.open('/sims/fourth.hdf5');
         assert.equal(radii()[3], 500);
+        // A preset for the next file does not take the last file's centre along.
+        const c = () => opens(calls).map((x) => x.body.center_kpc);
+        path.value = '/sims/fifth.hdf5';
+        ['region-cx', 'region-cy', 'region-cz'].forEach((s) => {
+          m.field(s).value = '2000';
+          m.field(s).dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await m.open('/sims/fifth.hdf5');
+        path.value = '/sims/sixth.hdf5';
+        m.el.querySelector<HTMLButtonElement>('[data-region-preset="halo-250"]')!.click();
+        await m.open('/sims/sixth.hdf5');
+        assert.deepEqual([c()[4], c()[5], radii()[5]], [[2000, 2000, 2000], undefined, 250]);
       },
     );
   });
@@ -215,6 +240,8 @@ describe('Open Simulation loads', () => {
         if (url.includes('/open')) return json({ error: `ERROR: failed to load snapshot ${path}: file signature not found` }, 400);
         if (!url.includes('/inspect')) return undefined;
         if (path.includes('cut')) return json(inspection(path, 0, { warnings: [cut] }));
+        // What the server answers for a file no reader recognised.
+        if (path.includes('pdf')) return json(inspection(path, 0, { format: 'AmrYt', sim_code: 'YtGeneric', box_size_kpc: null }));
         return json(inspection(path, path.includes('enzo') ? 0 : 753_678));
       },
       async (m) => {
@@ -225,6 +252,9 @@ describe('Open Simulation loads', () => {
         await m.inspect('/sims/enzo');
         assert.equal(card.querySelector('.sim-stat-tile'), null);
         assert.match(card.textContent ?? '', /Cells are counted when the file opens/);
+        await m.inspect('/sims/referee.pdf');
+        assert.match(card.textContent ?? '', /Unknown format.*Inspect could not read this file/s);
+        assert.doesNotMatch(card.textContent ?? '', /Read via yt|Cells are counted/);
 
         await m.open('/sims/bytes.hdf5');
         assert.equal(m.feedback(), 'This is not an HDF5 file. Pick another file.');

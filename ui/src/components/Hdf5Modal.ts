@@ -1129,8 +1129,9 @@ export class Hdf5Modal {
   private lastStreamingSummary: string | null = null;
   private lastLoadPath = '';
   private lastLoadWarnings: string[] = [];
-  /** File the typed centre and radius belong to. */
-  private regionPath = '';
+  /** Files the typed centre and the radius belong to; '' for whichever is opened next. */
+  private centerPath = '';
+  private radiusPath = '';
   private loadPoll: ReturnType<typeof setInterval> | null = null;
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
@@ -1806,7 +1807,7 @@ export class Hdf5Modal {
         uisfx.play('click');
         const radiusStr = btn.dataset.radius ?? '';
         this.regionRadiusInput.value = radiusStr;
-        this.noteRegionEdit();
+        this.radiusPath = '';
         this.syncRegionPresetPills();
         this.updateRegionSummaryBadge();
       });
@@ -1814,7 +1815,7 @@ export class Hdf5Modal {
 
     this.regionRadiusInput.addEventListener('input', () => {
       if (this.destroyed) return;
-      this.noteRegionEdit();
+      this.radiusPath = '';
       this.syncRegionPresetPills();
       this.updateRegionSummaryBadge();
     });
@@ -1822,7 +1823,7 @@ export class Hdf5Modal {
     for (const inp of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) {
       inp.addEventListener('input', () => {
         if (this.destroyed) return;
-        this.noteRegionEdit();
+        this.centerPath = this.pathInput.value.trim();
         this.updateRegionSummaryBadge();
       });
     }
@@ -2413,6 +2414,9 @@ export class Hdf5Modal {
     const hasPartCounts =
       info.gasCount > 0 || info.dmCount > 0 || info.starsCount > 0 || info.bhCount > 0;
 
+    const recognised =
+      hasPartCounts || info.isFitsCube || info.fields.length > 0 || info.boxSizeKpc !== null || info.redshift !== null;
+
     const firstTileLabel = !hasPartCounts && info.isFitsCube ? 'Voxels' : 'Gas';
     const firstTileCount = !hasPartCounts && info.isFitsCube ? info.voxelCount : info.gasCount;
 
@@ -2480,7 +2484,7 @@ export class Hdf5Modal {
     this.inspectCardEl.innerHTML = `
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
-          <span class="sim-code-badge" data-sim-code>${escapeHtml(info.code)}</span>
+          <span class="sim-code-badge" data-sim-code>${escapeHtml(recognised ? info.code : 'Unknown format')}</span>
           <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
@@ -2498,7 +2502,7 @@ export class Hdf5Modal {
 
       ${firstTileCount > 0 || hasPartCounts
         ? `<div class="sim-stats-grid" data-sim-parttypes>${tilesHtml}</div>`
-        : '<div class="sim-inspect-path" data-sim-parttypes>Cells are counted when the file opens.</div>'}
+        : `<div class="sim-inspect-path" data-sim-parttypes>${recognised ? 'Cells are counted when the file opens.' : 'Inspect could not read this file. Open it to see whether HaloSight can.'}</div>`}
 
       ${fieldsHtml}
 
@@ -2672,20 +2676,15 @@ export class Hdf5Modal {
     this.updateRegionSummaryBadge();
   }
 
-  /** A new radius is for whichever file is opened next; a typed centre is for the file in the path field. */
-  private noteRegionEdit(): void {
-    const centre = [this.regionCxInput, this.regionCyInput, this.regionCzInput].some((el) => el.value.trim());
-    this.regionPath = centre ? this.pathInput.value.trim() : '';
-  }
-
   /** A centre or radius used for one file must not crop the next one. */
   private claimRegionFor(path: string): void {
-    if (this.regionPath && this.regionPath !== path) {
-      for (const el of [this.regionRadiusInput, this.regionCxInput, this.regionCyInput, this.regionCzInput]) el.value = '';
-      this.syncRegionPresetPills();
-      this.updateRegionSummaryBadge();
+    if (this.centerPath && this.centerPath !== path) {
+      for (const el of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) el.value = '';
     }
-    this.regionPath = path;
+    if (this.radiusPath && this.radiusPath !== path) this.regionRadiusInput.value = '';
+    this.syncRegionPresetPills();
+    this.updateRegionSummaryBadge();
+    this.centerPath = this.radiusPath = path;
     this.syncCenterInUse(path);
   }
 
@@ -2712,7 +2711,7 @@ export class Hdf5Modal {
     if (typed.every((v) => !v)) return null;
     if (typed.some((v) => !v)) return 'Type all three centre values, or none.';
     const info = this.inspectionOf(path);
-    const box = info && /^hdf5/i.test(info.format) && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
+    const box = info && !info.isFitsCube && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
     // Isolated runs are centred on 0, so a negative value inside the box size is fine.
     return box && typed.some((v) => Math.abs(Number(v)) > box)
       ? `This centre is outside the file's box (${Math.round(box)} kpc wide).`
