@@ -116,8 +116,8 @@ const POW2: [[u64; 2]; 128] = [
 mod tests {
     use super::transmission_into;
 
-    /// The library's last bit is not specified, so only its bound is asserted here. On glibc 2.28
-    /// all of 1.6e9 values agreed to the bit.
+    /// The library's last bit is not specified: on glibc 2.28 all of 1.6e9 values agreed to the bit, on Windows 0.15%
+    /// of the values here do not. So elsewhere only the bound of one unit is asserted.
     #[test]
     fn transmission_matches_the_library_exponential() {
         let mut tau: Vec<f64> = (0..400_000).map(|i| (i as f64 * 0.618_033_988_749_895).fract()).collect();
@@ -135,7 +135,9 @@ mod tests {
         let ulps = |t: f64, o: f64| (o.to_bits() as i64 - (-t.min(500.0)).exp().to_bits() as i64).abs();
         assert!(tau.iter().zip(&out).all(|(&t, &o)| ulps(t, o) <= 1));
         let differ = tau.iter().zip(&out).filter(|&(&t, &o)| ulps(t, o) != 0).count();
-        assert!(differ < tau.len() / 10_000, "{differ} of {} values differ from f64::exp", tau.len());
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            assert!(differ < tau.len() / 10_000, "{differ} of {} values differ from f64::exp", tau.len());
+        }
         assert_eq!(out[400_000..400_002], [1.0, 1.0]);
     }
 }
