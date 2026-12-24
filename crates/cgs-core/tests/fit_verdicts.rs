@@ -170,6 +170,31 @@ fn saturated_lines_side_by_side_are_not_damped() {
     assert!(c.reasons.iter().any(|r| r == "The line is saturated."), "{c:?}");
 }
 
+/// Neither fit reports a line in pure noise.
+#[test]
+fn noise_has_no_line() {
+    let mocks = [2000.0, 20_000.0].into_iter().flat_map(|r| (1..21).map(move |seed| Mock { ion: IonId::CIV, lines: vec![], r, snr: 10.0, seed }));
+    for (m, v) in all(mocks.collect()) {
+        assert_eq!(v, [None, None], "R {} seed {}", m.r, m.seed);
+    }
+}
+
+/// The ray request starts from peaks. Noise makes several of one broad line, and hides a shallow line altogether; its
+/// column must still be that of the pane.
+#[test]
+fn peaks_in_the_noise_do_not_decide_the_column() {
+    let broad = |seed| Mock::one(IonId::HI, 15.0, 40.0, 100_000.0, 5.0, seed);
+    let shallow = |seed| {
+        let lines = vec![(-150.0, 13.5, 12.0), (100.0, 14.0, 60.0)];
+        Mock { ion: IonId::NV, lines, r: 20_000.0, snr: 15.0, seed }
+    };
+    for (m, v) in all((1..13).flat_map(|seed| [broad(seed), shallow(seed)]).collect()) {
+        let [pane, ray] = v.map(|c| c.unwrap());
+        assert_eq!(pane.status, ray.status, "{:?} {}: {pane:?} {ray:?}", m.ion, m.seed);
+        assert!((pane.log10_n_fit - ray.log10_n_fit).abs() < 0.05, "{:?} {}: {pane:?} {ray:?}", m.ion, m.seed);
+    }
+}
+
 /// One spectrum, one verdict, whichever fit reads it: weak, strong, blended and absent lines.
 #[test]
 fn both_fits_give_the_same_verdict() {

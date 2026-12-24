@@ -1,0 +1,542 @@
+{
+ "about": "480,000 mock spectra (one Voigt line, scipy, no HaloSight code; paper numerics audit of 2026-12-24) and 15,000 damped H I ones. missed: called measured and more than 0.3 dex off; needless: not called measured but within 0.3 dex. The rule was chosen on the choosing half.",
+ "before": "#3305 (80276a1ab)",
+ "choosing_half": {
+  "spectra_pane": {
+   "before": {
+    "all": {
+     "fits": 155736,
+     "measured": 58906,
+     "missed": 3903,
+     "missed1": 1315,
+     "near": 119342,
+     "needless": 64339,
+     "lim>true": 88
+    },
+    "R 2000": {
+     "fits": 17039,
+     "measured": 5565,
+     "missed": 2270,
+     "missed1": 884,
+     "near": 6724,
+     "needless": 3429
+    },
+    "R 5000": {
+     "fits": 26047,
+     "measured": 8038,
+     "missed": 1244,
+     "missed1": 358,
+     "near": 13769,
+     "needless": 6975
+    },
+    "R 20000": {
+     "fits": 35272,
+     "measured": 13172,
+     "missed": 251,
+     "missed1": 69,
+     "near": 27492,
+     "needless": 14571
+    },
+    "R 50000": {
+     "fits": 38317,
+     "measured": 15221,
+     "missed": 79,
+     "missed1": 0,
+     "near": 34288,
+     "needless": 19146
+    },
+    "R 100000": {
+     "fits": 39061,
+     "measured": 16910,
+     "missed": 59,
+     "missed1": 4,
+     "near": 37069,
+     "needless": 20218
+    }
+   },
+   "now": {
+    "all": {
+     "fits": 155736,
+     "measured": 47520,
+     "missed": 76,
+     "missed1": 4,
+     "near": 119350,
+     "needless": 71906,
+     "lim>true": 268
+    },
+    "R 2000": {
+     "fits": 17039,
+     "measured": 730,
+     "missed": 18,
+     "missed1": 2,
+     "near": 6723,
+     "needless": 6011
+    },
+    "R 5000": {
+     "fits": 26047,
+     "measured": 3654,
+     "missed": 22,
+     "missed1": 2,
+     "near": 13781,
+     "needless": 10149
+    },
+    "R 20000": {
+     "fits": 35272,
+     "measured": 12409,
+     "missed": 19,
+     "missed1": 0,
+     "near": 27492,
+     "needless": 15102
+    },
+    "R 50000": {
+     "fits": 38317,
+     "measured": 14965,
+     "missed": 10,
+     "missed1": 0,
+     "near": 34285,
+     "needless": 19330
+    },
+    "R 100000": {
+     "fits": 39061,
+     "measured": 15762,
+     "missed": 7,
+     "missed1": 0,
+     "near": 37069,
+     "needless": 21314
+    }
+   }
+  },
+  "ray_request": {
+   "before": {
+    "all": {
+     "fits": 152264,
+     "measured": 54964,
+     "missed": 3576,
+     "missed1": 1299,
+     "near": 107854,
+     "needless": 56466,
+     "lim>true": 88
+    },
+    "R 2000": {
+     "fits": 16384,
+     "measured": 5018,
+     "missed": 2043,
+     "missed1": 800,
+     "near": 6413,
+     "needless": 3438
+    },
+    "R 5000": {
+     "fits": 25377,
+     "measured": 7321,
+     "missed": 1104,
+     "missed1": 328,
+     "near": 13126,
+     "needless": 6909
+    },
+    "R 20000": {
+     "fits": 34696,
+     "measured": 12712,
+     "missed": 228,
+     "missed1": 69,
+     "near": 25341,
+     "needless": 12857
+    },
+    "R 50000": {
+     "fits": 37341,
+     "measured": 14015,
+     "missed": 72,
+     "missed1": 6,
+     "near": 30049,
+     "needless": 16106
+    },
+    "R 100000": {
+     "fits": 38466,
+     "measured": 15898,
+     "missed": 129,
+     "missed1": 96,
+     "near": 32925,
+     "needless": 17156
+    }
+   },
+   "now": {
+    "all": {
+     "fits": 155773,
+     "measured": 47525,
+     "missed": 77,
+     "missed1": 4,
+     "near": 119282,
+     "needless": 71834,
+     "lim>true": 265
+    },
+    "R 2000": {
+     "fits": 17039,
+     "measured": 732,
+     "missed": 18,
+     "missed1": 2,
+     "near": 6727,
+     "needless": 6013
+    },
+    "R 5000": {
+     "fits": 26048,
+     "measured": 3654,
+     "missed": 22,
+     "missed1": 2,
+     "near": 13763,
+     "needless": 10131
+    },
+    "R 20000": {
+     "fits": 35276,
+     "measured": 12412,
+     "missed": 20,
+     "missed1": 0,
+     "near": 27441,
+     "needless": 15049
+    },
+    "R 50000": {
+     "fits": 38337,
+     "measured": 14965,
+     "missed": 10,
+     "missed1": 0,
+     "near": 34277,
+     "needless": 19322
+    },
+    "R 100000": {
+     "fits": 39073,
+     "measured": 15762,
+     "missed": 7,
+     "missed1": 0,
+     "near": 37074,
+     "needless": 21319
+    }
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    11053,
+    240000
+   ],
+   "now": [
+    48,
+    240000
+   ]
+  }
+ },
+ "test_half": {
+  "spectra_pane": {
+   "before": {
+    "all": {
+     "fits": 156130,
+     "measured": 58955,
+     "missed": 3835,
+     "missed1": 1131,
+     "near": 119565,
+     "needless": 64445,
+     "lim>true": 92
+    },
+    "R 2000": {
+     "fits": 17228,
+     "measured": 5554,
+     "missed": 2168,
+     "missed1": 790,
+     "near": 6771,
+     "needless": 3385
+    },
+    "R 5000": {
+     "fits": 25951,
+     "measured": 8032,
+     "missed": 1294,
+     "missed1": 309,
+     "near": 13904,
+     "needless": 7166
+    },
+    "R 20000": {
+     "fits": 35507,
+     "measured": 13059,
+     "missed": 233,
+     "missed1": 32,
+     "near": 27523,
+     "needless": 14697
+    },
+    "R 50000": {
+     "fits": 38026,
+     "measured": 14950,
+     "missed": 61,
+     "missed1": 0,
+     "near": 34156,
+     "needless": 19267
+    },
+    "R 100000": {
+     "fits": 39418,
+     "measured": 17360,
+     "missed": 79,
+     "missed1": 0,
+     "near": 37211,
+     "needless": 19930
+    }
+   },
+   "now": {
+    "all": {
+     "fits": 156130,
+     "measured": 47433,
+     "missed": 75,
+     "missed1": 2,
+     "near": 119566,
+     "needless": 72208,
+     "lim>true": 285
+    },
+    "R 2000": {
+     "fits": 17228,
+     "measured": 922,
+     "missed": 10,
+     "missed1": 0,
+     "near": 6773,
+     "needless": 5861
+    },
+    "R 5000": {
+     "fits": 25951,
+     "measured": 3474,
+     "missed": 23,
+     "missed1": 1,
+     "near": 13909,
+     "needless": 10458
+    },
+    "R 20000": {
+     "fits": 35507,
+     "measured": 12181,
+     "missed": 23,
+     "missed1": 1,
+     "near": 27521,
+     "needless": 15363
+    },
+    "R 50000": {
+     "fits": 38026,
+     "measured": 14744,
+     "missed": 12,
+     "missed1": 0,
+     "near": 34155,
+     "needless": 19423
+    },
+    "R 100000": {
+     "fits": 39418,
+     "measured": 16112,
+     "missed": 7,
+     "missed1": 0,
+     "near": 37208,
+     "needless": 21103
+    }
+   }
+  },
+  "ray_request": {
+   "before": {
+    "all": {
+     "fits": 152156,
+     "measured": 54467,
+     "missed": 3506,
+     "missed1": 1146,
+     "near": 107675,
+     "needless": 56714,
+     "lim>true": 99
+    },
+    "R 2000": {
+     "fits": 16565,
+     "measured": 4932,
+     "missed": 1935,
+     "missed1": 723,
+     "near": 6400,
+     "needless": 3403
+    },
+    "R 5000": {
+     "fits": 25163,
+     "measured": 7301,
+     "missed": 1162,
+     "missed1": 281,
+     "near": 13273,
+     "needless": 7134
+    },
+    "R 20000": {
+     "fits": 34798,
+     "measured": 12375,
+     "missed": 201,
+     "missed1": 28,
+     "near": 25306,
+     "needless": 13132
+    },
+    "R 50000": {
+     "fits": 37385,
+     "measured": 14371,
+     "missed": 43,
+     "missed1": 4,
+     "near": 30457,
+     "needless": 16129
+    },
+    "R 100000": {
+     "fits": 38245,
+     "measured": 15488,
+     "missed": 165,
+     "missed1": 110,
+     "near": 32239,
+     "needless": 16916
+    }
+   },
+   "now": {
+    "all": {
+     "fits": 156152,
+     "measured": 47429,
+     "missed": 74,
+     "missed1": 2,
+     "near": 119550,
+     "needless": 72195,
+     "lim>true": 283
+    },
+    "R 2000": {
+     "fits": 17228,
+     "measured": 922,
+     "missed": 10,
+     "missed1": 0,
+     "near": 6769,
+     "needless": 5857
+    },
+    "R 5000": {
+     "fits": 25951,
+     "measured": 3472,
+     "missed": 23,
+     "missed1": 1,
+     "near": 13909,
+     "needless": 10460
+    },
+    "R 20000": {
+     "fits": 35513,
+     "measured": 12182,
+     "missed": 22,
+     "missed1": 1,
+     "near": 27504,
+     "needless": 15344
+    },
+    "R 50000": {
+     "fits": 38031,
+     "measured": 14743,
+     "missed": 12,
+     "missed1": 0,
+     "near": 34155,
+     "needless": 19424
+    },
+    "R 100000": {
+     "fits": 39429,
+     "measured": 16110,
+     "missed": 7,
+     "missed1": 0,
+     "near": 37213,
+     "needless": 21110
+    }
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    11849,
+    240000
+   ],
+   "now": [
+    50,
+    240000
+   ]
+  }
+ },
+ "damped_logN_19_and_20.3": {
+  "spectra_pane": {
+   "before": {
+    "fits": 30000,
+    "more_than_1_dex_low": 12620,
+    "off_0.1": 13230,
+    "off_0.3_called_measured": 28,
+    "called_measured": 11528
+   },
+   "now": {
+    "fits": 30000,
+    "more_than_1_dex_low": 37,
+    "off_0.1": 723,
+    "off_0.3_called_measured": 0,
+    "called_measured": 25897
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 30000,
+    "more_than_1_dex_low": 6316,
+    "off_0.1": 7660,
+    "off_0.3_called_measured": 96,
+    "called_measured": 20090
+   },
+   "now": {
+    "fits": 30000,
+    "more_than_1_dex_low": 37,
+    "off_0.1": 723,
+    "off_0.3_called_measured": 0,
+    "called_measured": 25897
+   }
+  }
+ },
+ "damped_logN_19_to_21_R>=5000_SN>=10": {
+  "spectra_pane": {
+   "before": {
+    "fits": 9600,
+    "within_0.1": 5113,
+    "flagged": 4846,
+    "off_0.1_not_flagged": 38
+   },
+   "now": {
+    "fits": 9600,
+    "within_0.1": 9598,
+    "flagged": 135,
+    "off_0.1_not_flagged": 0
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 9600,
+    "within_0.1": 8905,
+    "flagged": 1148,
+    "off_0.1_not_flagged": 47
+   },
+   "now": {
+    "fits": 9600,
+    "within_0.1": 9598,
+    "flagged": 135,
+    "off_0.1_not_flagged": 0
+   }
+  }
+ },
+ "damped_logN_19_to_21_all": {
+  "spectra_pane": {
+   "before": {
+    "fits": 15000,
+    "within_0.1": 7946,
+    "flagged": 8100,
+    "off_0.1_not_flagged": 73,
+    "off_0.3_not_flagged": 2
+   },
+   "now": {
+    "fits": 15000,
+    "within_0.1": 14767,
+    "flagged": 1701,
+    "off_0.1_not_flagged": 53,
+    "off_0.3_not_flagged": 0
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 15000,
+    "within_0.1": 12132,
+    "flagged": 3598,
+    "off_0.1_not_flagged": 210,
+    "off_0.3_not_flagged": 26
+   },
+   "now": {
+    "fits": 15000,
+    "within_0.1": 14767,
+    "flagged": 1701,
+    "off_0.1_not_flagged": 53,
+    "off_0.3_not_flagged": 0
+   }
+  }
+ }
+}
