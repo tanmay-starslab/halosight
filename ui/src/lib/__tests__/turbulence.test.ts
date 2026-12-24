@@ -148,4 +148,17 @@ describe('turbulent broadening', () => {
     assert.ok(Math.abs(spectra[0].ewMilliA / ((want / 299792.458) * 2796.35 * 1000) - 1) < 1e-6);
     assert.equal(spectra[0].bTurbKms, 0);
   });
+
+  it('noise of a library spectrum is not cut, so its mean stays on the continuum (row 31)', () => {
+    const n = 3001;
+    const decoded: DecodedTngs = {
+      version: 2, vSys: 0, skipped: [],
+      lines: { MgII: { n, u0: -1500, du: 1, rest: 2796.35, flux: new Float64Array(n).fill(1) } },
+    };
+    const controls = { ...store.get().spectraControls, velWindow: 1500, snr: 2 };
+    const { noisy, fluxErr } = buildHostedIonSpectra({ id: 't', b_kpc: 50 }, decoded, { ions: {}, atomic: {} } as never, controls).spectra[0];
+    assert.ok(Math.max(...noisy) > 1.35 && Math.min(...noisy) < 0.65);
+    const mean = noisy.reduce((a, f) => a + f, 0) / noisy.length;
+    assert.ok(Math.abs(mean - 1) < (4 * fluxErr![0]) / Math.sqrt(noisy.length), `mean ${mean}`);
+  });
 });
