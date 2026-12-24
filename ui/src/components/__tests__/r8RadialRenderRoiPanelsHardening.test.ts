@@ -514,8 +514,8 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
     await withDom(async ({ document }) => {
       let fetchCalls = 0;
       const origFetch = globalThis.fetch;
-      globalThis.fetch = (async () => {
-        fetchCalls += 1;
+      globalThis.fetch = (async (url: unknown) => {
+        if (!String(url).includes('/api/movie/encoder')) fetchCalls += 1;
         return jsonResp({});
       }) as typeof fetch;
 

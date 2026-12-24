@@ -62,12 +62,15 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
       };
       const fetched: string[] = [];
       const origFetch = globalThis.fetch;
+      const origCreate = URL.createObjectURL;
+      URL.createObjectURL = (() => 'blob:test') as typeof URL.createObjectURL;
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input instanceof Request ? input.url : input);
         fetched.push(url.replace(/^https?:\/\/[^/]+/, '').split('?')[0]);
+        if (url.includes('/api/movie/encoder')) return new Response('{"ffmpeg":false}', { status: 200 });
         if (url.includes('/api/movie/finish')) {
           const frames = fetched.filter((u) => u === '/api/movie/frame').length;
-          return new Response(JSON.stringify({ dir: '/tmp/m', frames, ffmpeg: false, mp4: false }), { status: 200 });
+          return new Response(JSON.stringify({ frames, ffmpeg: false, mp4: false }), { status: 200 });
         }
         return new Response('{}', { status: 200 });
       }) as typeof fetch;
@@ -75,6 +78,14 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
       document.body.appendChild(panel.el);
       try {
         const render = panel.el.querySelector<HTMLButtonElement>('[data-rs-movie-render]')!;
+        const note = panel.el.querySelector<HTMLElement>('[data-rs-movie-note]')!;
+        await until(() => !note.hidden, 'the line under the button before any render');
+        assert.match(note.textContent ?? '', /ffmpeg is not installed.*one ZIP/);
+        assert.equal(note.previousElementSibling, render.parentElement);
+        assert.equal(render.textContent, 'Render Frames');
+        const shown: string[] = [];
+        const status = panel.el.querySelector<HTMLElement>('[data-rs-export-section] [data-rs-export-status]')!;
+        status.scrollIntoView = () => void shown.push(status.textContent ?? '');
         render.click();
         await until(() => /Add two or more keys/.test(panel.el.textContent ?? ''), 'one-key guard');
         assert.equal(viewerCalls.includes('cgs:movie-frame'), false, 'no frames are requested without two keys');
@@ -85,14 +96,17 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
         await until(() => panel.el.querySelectorAll('[data-rs-campath-key]').length === 2, 'two key rows');
 
         render.click();
+        assert.deepEqual(shown, ['Add two or more keys in Camera'], 'the reason is scrolled into view');
         await until(() => viewerCalls.includes('cgs:movie-end'), 'movie end');
         assert.ok(viewerCalls.filter((t) => t === 'cgs:movie-frame').length > 1);
         assert.equal(fetched.filter((u) => u === '/api/movie/frame').length, viewerCalls.filter((t) => t === 'cgs:movie-frame').length);
         assert.ok(fetched.includes('/api/movie/finish'));
-        assert.match(panel.el.textContent ?? '', /PNG frames in \/tmp\/m/);
-        assert.equal(render.textContent, 'Render Movie');
+        assert.ok(fetched.includes('/api/movie/frames'), 'the frames are downloaded');
+        assert.match(shown.at(-1) ?? '', /Saved \d+ PNG frames as one ZIP/);
+        assert.equal(render.textContent, 'Render Frames');
       } finally {
         globalThis.fetch = origFetch;
+        URL.createObjectURL = origCreate;
         panel.dispose();
       }
     });
@@ -117,7 +131,7 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
         const path = String(input instanceof Request ? input.url : input).replace(/^https?:\/\/[^/]+/, '').split('?')[0];
         fetched.push(path);
         if (path === '/api/movie/frame') frames++;
-        if (path === '/api/movie/finish') return new Response(JSON.stringify({ dir: '/tmp/m', frames, ffmpeg: true, mp4: true }), { status: 200 });
+        if (path === '/api/movie/finish') return new Response(JSON.stringify({ frames, ffmpeg: true, mp4: true }), { status: 200 });
         if (path === '/api/movie/mp4') return new Response(new Blob(['mp4']), { status: 200 });
         return new Response('{}', { status: 200 });
       }) as typeof fetch;
