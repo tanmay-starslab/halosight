@@ -97,10 +97,14 @@ def _lab_galpy(inp: dict[str, Any]) -> dict[str, Any]:
         parts["halo"], axi["halo"] = halo(c["halo_qy"]), halo(1.0)
     bar = c["include_bar"] and c["bar_mass_1e10"] > 0
     omega_b = c["bar_pattern_speed_kms_kpc"] if c["include_bar"] else 0.0
-    if bar:
-        parts["bar"] = gp.SoftenedNeedleBarPotential(
+
+    def bar_at(angle: float) -> Any:
+        return gp.SoftenedNeedleBarPotential(
             amp=c["bar_mass_1e10"] * msun, a=c["bar_a_kpc"] * u.kpc, b=c["bar_b_kpc"] * u.kpc, c=c["bar_c_kpc"] * u.kpc,
-            pa=c["bar_angle_deg"] * u.deg, omegab=omega_b * u.km / u.s / u.kpc, **phys)
+            pa=angle * u.rad, omegab=omega_b * u.km / u.s / u.kpc, **phys)
+
+    if bar:
+        parts["bar"] = bar_at(math.radians(c["bar_angle_deg"]))
     if not parts:
         raise ValueError("galpy needs at least one potential component with mass")
     pots, axi_pots = list(parts.values()), list(axi.values())
@@ -174,15 +178,19 @@ def _lab_galpy(inp: dict[str, Any]) -> dict[str, Any]:
         end = o(ts[-1])
         prog = Orbit([end.R(use_physical=False), end.vR(use_physical=False), end.vT(use_physical=False),
                       end.z(use_physical=False), end.vz(use_physical=False), end.phi(use_physical=False)], **phys)
+        spray_pots = pots
+        if bar:  # the spray's clock is zero at that end, where the bar has already turned
+            turned = math.radians(c["bar_angle_deg"]) + omega_b * KMS_GYR_TO_KPC * inp["t_total_gyr"]
+            spray_pots = [bar_at(turned) if k == "bar" else pot for k, pot in parts.items()]
         np.random.seed(int(st["seed"]) % 2**32)
         for arm, leading in (("leading", True), ("trailing", False)):
-            df = fardal15spraydf(st["progenitor_mass_msun"] * u.Msun, progenitor=prog, pot=pots, rtpot=axi_pots,
+            df = fardal15spraydf(st["progenitor_mass_msun"] * u.Msun, progenitor=prog, pot=spray_pots, rtpot=axi_pots,
                                  tdisrupt=inp["t_total_gyr"] * u.Gyr, tail="leading" if leading else "trailing", **phys)
             orbs, dt = df.sample(n=half, return_orbit=True, returndt=True)
             sq = [np.array(_floats(f())) for f in (orbs.x, orbs.y, orbs.z)]
             sp = [np.array(_floats(f())) for f in (orbs.vx, orbs.vy, orbs.vz)]
             dt_gyr = np.array(_floats(dt.to_value(u.Gyr) if hasattr(dt, "to_value") else np.asarray(dt) * ro / vo / KMS_GYR_TO_KPC))
-            e = np.array(_floats(orbs.E(pot=pots)))
+            e = np.array(_floats(orbs.E(pot=spray_pots)))
             table = _rows(x_kpc=sq[0], y_kpc=sq[1], z_kpc=sq[2], r_cyl_kpc=np.hypot(sq[0], sq[1]), vx_kms=sp[0], vy_kms=sp[1],
                           vz_kms=sp[2], energy_kms2=e, lz_kpc_kms=sq[0] * sp[1] - sq[1] * sp[0], release_t_gyr=inp["t_total_gyr"] - np.abs(dt_gyr))
             particles += [{**row, "arm": arm} for row in table]
@@ -602,7 +610,7 @@ def _lab_pynbody(inp: dict[str, Any]) -> dict[str, Any]:
                                 sigma_gas_msun_kpc2=prof2["gas"]["density"].in_units("Msol kpc**-2"), v_circ_kms=vc,
                                 **{f"v_{k}_kms": np.sqrt(v) for k, v in v2.items()}, kappa_inv_gyr=kappa * KMS_GYR_TO_KPC)}
     return {"package": "pynbody", "version": _version("pynbody"), "display": display, "conventions": {
-                "alignment.axis_ratio_ca": f"stars within {inp['align_radius_kpc']:g} kpc"},
+                "alignment.axis_ratio_ca": f"stars within {inp['align_radius_kpc']:g} kpc, disc height {0.1 * rd:.2g} kpc"},
             "builtin": {"circularity": "circularity", "tangos_track": "merger tree", "alignment.rotation_matrix": "rotation matrix", **dict.fromkeys(
                 (*(f"radial_profile.{c}" for c in ("toomre_q_eff", "toomre_q_gas", "toomre_q_star", "sigma_sfr_msun_yr_kpc2")), "min_toomre_q", "sfr_total_msun_yr",
                  "depletion_time_gyr"), "Toomre Q and star formation")}}
@@ -768,8 +776,10 @@ def _lab_bagpipes(inp: dict[str, Any]) -> dict[str, Any]:
             filters.append(os.path.join(tmp, f"{p['band']}.txt"))
             np.savetxt(filters[-1], [[lo - 1, 0], [lo, 1], [hi, 1], [hi + 1, 0]])
         with contextlib.redirect_stdout(sys.stderr):
+            hdelta = {"name": "hdelta", "type": "EW", "continuum": [[4041.6, 4079.75], [4128.5, 4161.0]], "feature": [4083.5, 4122.25]}
             make = lambda c: pipes.model_galaxy(c, filt_list=filters, spec_wavs=wavs, spec_units="mujy", phot_units="mujy")  # noqa: E731
             mod = make(comp)
+            index = pipes.model_galaxy(comp, index_list=[hdelta])  # Bagpipes takes no spec_wavs with an index
             bare = make({**comp, "dust": {**dust, "Av": 0.0}})
             stars = make({k: v for k, v in comp.items() if k != "nebular"}) if q["include_nebular"] else mod
     if mod.sfh.unphysical:
@@ -823,7 +833,7 @@ def _lab_bagpipes(inp: dict[str, Any]) -> dict[str, Any]:
             "return_fraction": 1.0 - 10.0 ** (m_star - m_form), "mass_weighted_age_gyr": mw, "formation_redshift": float(np.interp(float(h.tform), bu.age_at_z[::-1], bu.z_array[::-1])),
             "sfr_100myr_msun_yr": sfr100, "log10_ssfr_yr": float(h.ssfr) if h.sfr > 0 else -99.0, "normalized_sfr": nsfr, "quenching_timescale_gyr": max(float(t_q), 0.05), "quenching_state": state,
             "dn4000": mean(4000, 4100, nu) / mean(3850, 3950, nu),
-            "hdelta_a_angstrom": (1 - mean(4083.5, 4122.25) / (0.5 * (mean(4041.6, 4079.75) + mean(4128.5, 4161.0)))) * (4122.25 - 4083.5), **ew,
+            "hdelta_a_angstrom": float(index.indices[0]), **ew,
             "uv_beta_slope": math.log(np.interp(2500, full_rest, full) / np.interp(1500, full_rest, full)) / math.log(2500 / 1500),
             "chi2_spec": chi_s, "chi2_phot": chi_p, "chi2_reduced": (chi_s + chi_p) / max(len(flux) + len(phot) - 7, 1)}}
     return {"package": "bagpipes", "version": _version("bagpipes"), "display": display, "builtin": {"posterior": "posterior"}, "conventions": {}}

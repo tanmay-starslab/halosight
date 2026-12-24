@@ -423,7 +423,7 @@ async fn real_envs_default_run_values_are_pinned() {
         ("rockstar", &[("/host_halo/r_vir_kpc", 309.5019)]),
         ("pynbody-tangos", &[("/alignment/axis_ratio_ca", 0.1125765), ("/r_vmax_kpc", 9.142881)]),
         ("trident-yt", &[("/ion_summaries/0/ew_rest_ma", 2199.03), ("/ion_summaries/0/log_n_cm2", 19.018517)]),
-        ("bagpipes", &[("/summary/log10_mstar_msun", 10.81437), ("/summary/hdelta_a_angstrom", -1.242005)]),
+        ("bagpipes", &[("/summary/log10_mstar_msun", 10.81437), ("/summary/hdelta_a_angstrom", -1.0572)]),
         ("voigtfit", &[("/summary/reduced_chi2", 1.033748)]),
     ] {
         let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;

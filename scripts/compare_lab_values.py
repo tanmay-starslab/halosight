@@ -45,10 +45,15 @@ def galpy_gala(a: dict[str, Any]) -> Iterator[Row]:
     m = 1e10 * u.Msun
     pot = [gp.HernquistPotential(2 * 0.5 * m, a=0.6 * u.kpc, ro=8, vo=220), gp.MiyamotoNagaiPotential(6.8 * m, a=3 * u.kpc, b=0.28 * u.kpc, ro=8, vo=220),
            gp.NFWPotential(44.14 * m, a=16 * u.kpc, ro=8, vo=220)]
+    axi, t_end = list(pot), a["orbit"][-1]["t_gyr"]
+    bar = lambda t: gp.SoftenedNeedleBarPotential(m, a=3.5 * u.kpc, b=1 * u.kpc, c=0.4 * u.kpc, omegab=40 * u.km / u.s / u.kpc, pa=25 * u.deg + (40 * u.km / u.s / u.kpc * t * u.Gyr).to_value("") * u.rad, ro=8, vo=220)  # noqa: E731
+    mid = a["rotation_curve"][30]
+    if mid["v_bar_kms"] > 0:
+        pot.append(bar(0.0))
     r = math.hypot(o0["x_kpc"], o0["y_kpc"])
     vr, vt = ((o0["x_kpc"] * o0["vx_kms"] + o0["y_kpc"] * o0["vy_kms"]) / r, (o0["x_kpc"] * o0["vy_kms"] - o0["y_kpc"] * o0["vx_kms"]) / r)
     orb = Orbit([r / 8, vr / 220, vt / 220, o0["z_kpc"] / 8, o0["vz_kms"] / 220, math.atan2(o0["y_kpc"], o0["x_kpc"])], ro=8, vo=220)
-    jr, _, jz = (float(np.ravel(v)[0]) * 8 * 220 for v in actionAngleStaeckel(pot=pot, delta=0.45, c=False)(orb.R(use_physical=False), orb.vR(use_physical=False), orb.vT(use_physical=False), orb.z(use_physical=False), orb.vz(use_physical=False)))
+    jr, _, jz = (float(np.ravel(v)[0]) * 8 * 220 for v in actionAngleStaeckel(pot=axi, delta=0.45, c=False)(orb.R(use_physical=False), orb.vR(use_physical=False), orb.vT(use_physical=False), orb.z(use_physical=False), orb.vz(use_physical=False)))
     yield "radial action", act["j_r_kpc_kms"], jr, 0.02
     yield "vertical action", act["j_z_kpc_kms"], jz, 0.03
     yield "energy", act["energy_initial_kms2"], float(orb.E(pot=pot)), 1e-6
@@ -57,9 +62,19 @@ def galpy_gala(a: dict[str, Any]) -> Iterator[Row]:
     yield "pericentre", act["r_peri_kpc"], float(orb.rperi()), 2e-3
     yield "apocentre", act["r_apo_kpc"], float(orb.rap()), 2e-3
     yield "final x", a["orbit"][-1]["x_kpc"], float(orb.x(ts[-1])), 0.02
-    mid = a["rotation_curve"][30]
-    yield "v_c", mid["v_total_kms"], float(gp.vcirc(pot, mid["r_kpc"] / 8, use_physical=False)) * 220, 1e-6
-    yield "v_esc(8 kpc)", a["escape_vel_solar_kms"], math.sqrt(-2 * float(gp.evaluatePotentials(pot, 1.0, 0.0, use_physical=False))) * 220, 1e-6
+    yield "v_c", math.sqrt(mid["v_total_kms"] ** 2 - mid["v_bar_kms"] ** 2), float(gp.vcirc(axi, mid["r_kpc"] / 8, use_physical=False)) * 220, 1e-6
+    yield "v_esc(8 kpc)", a["escape_vel_solar_kms"], math.sqrt(-2 * float(gp.evaluatePotentials(axi, 1.0, 0.0, use_physical=False))) * 220, 1e-6
+    if a["stream_particles"]:
+        # Every star, followed back, was released near the orbit on screen.
+        away = []
+        for s in sorted(a["stream_particles"], key=lambda s: s["release_t_gyr"])[:10]:
+            r, ago = math.hypot(s["x_kpc"], s["y_kpc"]), t_end - s["release_t_gyr"]
+            back = Orbit([r / 8, (s["x_kpc"] * s["vx_kms"] + s["y_kpc"] * s["vy_kms"]) / r / 220, (s["x_kpc"] * s["vy_kms"] - s["y_kpc"] * s["vx_kms"]) / r / 220,
+                          s["z_kpc"] / 8, s["vz_kms"] / 220, math.atan2(s["y_kpc"], s["x_kpc"])], ro=8, vo=220)
+            back.integrate(np.linspace(0, -ago, 2001) * u.Gyr, [*axi, bar(t_end)] if mid["v_bar_kms"] > 0 else pot, method="dop853_c")
+            near = min(a["orbit"], key=lambda o, t=s["release_t_gyr"]: abs(o["t_gyr"] - t))
+            away.append(math.dist([float(f(-ago * u.Gyr)) for f in (back.x, back.y, back.z)], [near[c] for c in ("x_kpc", "y_kpc", "z_kpc")]))
+        yield "1 + distance of stream stars from the orbit at release", 1 + float(np.median(away)), 1.0, 0.5
 
 
 def galax(a: dict[str, Any]) -> Iterator[Row]:
@@ -215,6 +230,8 @@ def bagpipes(a: dict[str, Any]) -> Iterator[Row]:
         if q["include_nebular"]:
             comp["nebular"] = {"logU": q["log_u"]}
         m = pipes.model_galaxy(comp, spec_wavs=np.arange(5000.0, 60000.0, 20.0))
+        index = pipes.model_galaxy(comp, index_list=[
+            {"name": "hd", "type": "EW", "continuum": [[4041.6, 4079.75], [4128.5, 4161.0]], "feature": [4083.5, 4122.25]}])
     lam = m.spectrum[:, 0]
     ujy = m.spectrum[:, 1] * lam**2 / 2.99792458e18 * 1e29
     for band in ("J", "Ks", "F356W"):
@@ -224,6 +241,7 @@ def bagpipes(a: dict[str, Any]) -> Iterator[Row]:
         flux = float((ujy[k] / lam[k]).sum() / (1 / lam[k]).sum())
         yield f"{band} (AB mag)", p["ab_mag_model"], 23.9 - 2.5 * math.log10(flux), 0.002
     yield "log M*", a["summary"]["log10_mstar_msun"], float(m.sfh.stellar_mass), 1e-4
+    yield "H-delta index", a["summary"]["hdelta_a_angstrom"], float(index.indices[0]), 1e-3
     yield "mass-weighted age", a["summary"]["mass_weighted_age_gyr"], float(m.sfh.mass_weighted_age), 1e-3
 
 

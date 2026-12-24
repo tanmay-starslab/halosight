@@ -17,11 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tower::ServiceExt;
 
-/// Bodies besides the empty one: another redshift, mass definition, star formation history, potential and merger.
+/// Bodies besides the empty one: another redshift, mass definition, star formation history, potential, merger, and a bar with a stream.
 const MORE: &[(&str, &str)] = &[
     ("halox", r#"{"preset_id":"cluster_survey_z05","hmf_model":"tinker08"}"#),
     ("bagpipes", r#"{"preset_id":"star_forming_z2"}"#),
     ("rockstar", r#"{"include_major_merger":true,"redshift":1.0}"#),
+    ("galpy-gala", r#"{"potential":{"include_bar":true},"stream":{"enabled":true}}"#),
     ("galax", r#"{"potential":{"halo_mvir_1e12":1.3,"halo_rs_kpc":20.0},"stream":{"method":"fardal15"}}"#),
 ];
 

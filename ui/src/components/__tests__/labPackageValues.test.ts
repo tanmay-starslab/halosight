@@ -19,7 +19,7 @@ import { VoigtfitToolkitModal } from '../VoigtfitToolkitModal';
 type Lab = keyof typeof answers;
 type Modal = { el?: HTMLElement; open?: () => void; close?: (o?: { silent?: boolean }) => void };
 
-const ORIGIN = /\((?:built-in|stars within 10 kpc|thermal widths|smooth halo)\)$/;
+const ORIGIN = /\((?:built-in|stars within 10 kpc, disc height 0\.34 kpc|thermal widths|smooth halo)\)$/;
 
 /** Text the package's number is printed in, and every label that says where its number comes from. */
 const CASES: [Lab, () => Modal, RegExp[], string[]][] = [
@@ -47,7 +47,7 @@ const CASES: [Lab, () => Modal, RegExp[], string[]][] = [
       'SFR (M☉ yr−1) (built-in)',
       'Toomre Q Stability & SFR Surface Density (built-in)',
       'Stellar Circularity Distribution P(j_z / j_circ) (built-in)',
-      'Axis Ratios b/a, c/a (stars within 10 kpc)',
+      'Axis Ratios b/a, c/a (stars within 10 kpc, disc height 0.34 kpc)',
       'R[0] (built-in)',
       'R[1] (built-in)',
       'R[2] (built-in)',
