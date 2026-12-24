@@ -794,6 +794,9 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
   return {math: `$${escLatex(spStr)}$`, desc: spStr, unitTex: ""};
 }
 
+/** The catalogue name of the selected sightline; "custom-ray" is the viewer's own word for having none. */
+const namedSightline = snap => (snap.selectedSightline && snap.selectedSightline !== "custom-ray" ? escLatex(snap.selectedSightline) : "");
+
 export function buildLatexCaption(viewer) {
   const v = viewer && typeof viewer === "object" ? viewer : {};
   const m = sceneMeta(v);
@@ -809,7 +812,7 @@ export function buildLatexCaption(viewer) {
   const fovKpc = +safeFovH.toFixed(1);
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)}\\,\\mathrm{pc}` : `${Math.round(fovKpc)}\\,\\mathrm{kpc}`;
   const starsNote = v.stars ? `, composited with $g, r, i$ asinh stellar light${m.snap.layers?.dust !== false ? ` and 3D ${m.dustLawName} dust attenuation` : ""}` : "";
-  const sel = m.snap.selectedSightline ? `, with sightline \\texttt{${escLatex(m.snap.selectedSightline)}} highlighted` : "";
+  const ray = namedSightline(m.snap), sel = ray ? `, with sightline \\texttt{${ray}} highlighted` : "";
   const massTex = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `$\\log_{10}(M_*/\\mathrm{M_\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M_\\odot}) = ${(+m.logM200c).toFixed(2)}$, `
     : "";
@@ -830,7 +833,7 @@ export function buildFigureVisualCaption(viewer) {
   const fovKpc = Number.isFinite(fovH) && fovH > 0 ? fovH : 0;
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)} pc` : `${Math.round(fovKpc)} kpc`;
   const starsNote = v.stars ? `, with $g, r, i$ stellar composite${m.snap.layers?.dust !== false ? ` and 3D dust (${m.dustLawShort})` : ""}` : "";
-  const sel = m.snap.selectedSightline ? `; selected ray ${escLatex(m.snap.selectedSightline)}` : "";
+  const ray = namedSightline(m.snap), sel = ray ? `; selected ray ${ray}` : "";
   const massNote = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `, $\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`
     : "";

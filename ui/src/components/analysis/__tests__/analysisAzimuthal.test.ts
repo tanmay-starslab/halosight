@@ -150,7 +150,6 @@ function makePt(bPhys: number, azimuthDeg: number, logN: number, isActive = fals
     orientation: 'edge-on',
     isActive,
     isStarred: false,
-    isEstimated: false,
     nComp: 1,
   };
 }

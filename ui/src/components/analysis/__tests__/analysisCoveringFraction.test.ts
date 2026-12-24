@@ -175,7 +175,6 @@ describe('analysisCoveringFraction', () => {
         orientation: 'edge-on',
         isActive: true,
         isStarred: false,
-        isEstimated: false,
         nComp: 1,
       },
     ];
@@ -233,7 +232,6 @@ describe('analysisCoveringFraction', () => {
         orientation: 'edge-on',
         isActive: false,
         isStarred: false,
-        isEstimated: false,
         nComp: 1,
       },
     ];

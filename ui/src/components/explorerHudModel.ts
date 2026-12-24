@@ -62,6 +62,12 @@ function clampPct(value: unknown): number | null {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
+/** Whether the viewer already draws `layer`: a new field replaces the old picture only once its data is in. */
+export function layerIsDrawn(layer: ExplorerLayerId, view: Pick<View3dView, 'legend'> | null | undefined): boolean {
+  const drawn = view?.legend?.species;
+  return typeof drawn === 'string' && EXPLORER_LAYER_FIELDS[layer].includes(drawn);
+}
+
 /** Pick the live iframe legend when it matches `layer`, else the iframe's per-layer legend for `layer`. */
 export function resolveLayerLegend(
   layer: ExplorerLayerId,

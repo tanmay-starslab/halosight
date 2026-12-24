@@ -347,7 +347,7 @@ impl SimTargetSpec {
 pub struct MultiSimCompareRequest {
     #[serde(default = "SimTargetSpec::preset_tng50_488530")]
     pub sim_a: SimTargetSpec,
-    #[serde(default = "SimTargetSpec::preset_fire2_m12i")]
+    #[serde(default = "SimTargetSpec::preset_simba100_mw")]
     pub sim_b: SimTargetSpec,
     #[serde(default = "default_field")]
     pub field: String,
@@ -395,7 +395,7 @@ impl Default for MultiSimCompareRequest {
     fn default() -> Self {
         Self {
             sim_a: SimTargetSpec::preset_tng50_488530(),
-            sim_b: SimTargetSpec::preset_fire2_m12i(),
+            sim_b: SimTargetSpec::preset_simba100_mw(),
             field: default_field(),
             scale_mode: CompareScaleMode::Virial,
             view: CompareView::FaceOn,
@@ -919,6 +919,8 @@ fn resolve_spec_params(spec: &SimTargetSpec) -> (String, String, String, f64, f6
 
 /// Deterministically synthesize a suite-calibrated 3D multi-phase `GasSnapshot` for any catalog object.
 ///
+/// Fixture for tests only. The gas is invented, so no server route may answer with it.
+///
 /// Identical `SimTargetSpec` inputs are guaranteed to produce bit-for-bit identical snapshots.
 pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, ResolvedSimMeta) {
     let (name, suite, scale, m200c, mstar, r200c, sfr, z) = resolve_spec_params(spec);
@@ -1350,7 +1352,7 @@ pub fn meta_from_loaded_snapshot(snap: &GasSnapshot, source_label: &str, spec: &
     let mstar = spec
         .mstar_msun
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(m200c * 0.04);
+        .unwrap_or(f64::NAN); // not known: null in the answer, never a guess
     let scale = if r200c > 700.0 {
         "ICM".to_string()
     } else if r200c < 5.0 {
@@ -1370,7 +1372,7 @@ pub fn meta_from_loaded_snapshot(snap: &GasSnapshot, source_label: &str, spec: &
         m200c_msun: m200c,
         mstar_msun: mstar,
         r200c_kpc: r200c,
-        sfr_msun_yr: spec.sfr_msun_yr.unwrap_or(0.0),
+        sfr_msun_yr: spec.sfr_msun_yr.unwrap_or(f64::NAN),
         redshift: z,
         num_cells: snap.len(),
         is_active_snapshot: true,
@@ -1477,7 +1479,8 @@ fn project_snapshot_matched(
     ];
 
     // Parallel chunk reduction to avoid atomic contention while staying fast & deterministic
-    let chunk_size = (n_cells / rayon::current_num_threads().max(1)).clamp(512, 8192);
+    // (about one set of maps per thread: a hosted galaxy has millions of cells)
+    let chunk_size = (n_cells / rayon::current_num_threads().max(1)).max(512);
     let chunk_starts: Vec<usize> = (0..n_cells).step_by(chunk_size).collect();
 
     struct Accum {
@@ -1509,8 +1512,9 @@ fn project_snapshot_matched(
             };
             let need_non_ion = !field.is_ion_column();
             let mut stencil: Vec<(usize, f64)> = Vec::with_capacity(1089);
-            let mut wx_buf = [0.0_f64; 33];
-            let mut dx2_buf = [0.0_f64; 33];
+            // reach <= ceil(30 * 2.1) = 63 pixels
+            let mut wx_buf = [0.0_f64; 127];
+            let mut dx2_buf = [0.0_f64; 127];
 
             for i in start..end {
                 let dx = snap.x_kpc[i] as f64 - center[0];
@@ -1522,7 +1526,7 @@ fn project_snapshot_matched(
 
                 let hsml_kpc = (snap.hsml_kpc[i] as f64).max(0.25);
                 let h_units = (hsml_kpc * inv_coord_div).max(min_h_units);
-                let h_pix = (h_units * inv_pix_extent).clamp(1.15, 7.5);
+                let h_pix = (h_units * inv_pix_extent).clamp(1.15, 30.0);
                 let reach = (h_pix * 2.1).ceil() as isize;
 
                 let fx = (u_coord + half_extent) * grid_scale - 0.5;
@@ -1587,7 +1591,7 @@ fn project_snapshot_matched(
                 let x_len = x_max - x_min + 1;
 
                 // Separable 2D Gaussian footprint weights: exp(-(dx^2+dy^2)*inv_2s2) = wx[dx] * wy[dy]
-                // with at most 33 + 33 1D exp() calls and single-pass stencil capture.
+                // with at most 127 + 127 1D exp() calls and single-pass stencil capture.
                 for k in 0..x_len {
                     let dx_p = ((x_min + k) as f64) - fx;
                     let dx2 = dx_p * dx_p;
@@ -1656,7 +1660,8 @@ fn project_snapshot_matched(
     }
 
     let floor_log = field.floor_log10();
-    let mut field_map = vec![floor_log as f32; n_pix];
+    // NaN (JSON null) where no cell reaches the pixel
+    let mut field_map = vec![f32::NAN; n_pix];
     let mut hi_col = vec![CompareField::HI.floor_log10() as f32; n_pix];
     let mut mgii_col = vec![CompareField::MgII.floor_log10() as f32; n_pix];
     let mut civ_col = vec![CompareField::CIV.floor_log10() as f32; n_pix];
@@ -1679,6 +1684,9 @@ fn project_snapshot_matched(
 
         let has_mass = field_den[i] > 1.0e-12;
         valid_mask[i] = has_mass;
+        if !has_mass {
+            continue;
+        }
 
         field_map[i] = match field {
             CompareField::HI => hi_col[i],
@@ -1686,7 +1694,7 @@ fn project_snapshot_matched(
             CompareField::CIV => civ_col[i],
             CompareField::OVI => ovi_col[i],
             _ => {
-                if has_mass && field_num[i] > 0.0 {
+                if field_num[i] > 0.0 {
                     (field_num[i] / field_den[i]).log10().max(floor_log) as f32
                 } else {
                     floor_log as f32
@@ -1760,7 +1768,7 @@ fn compute_spatial_metrics(
     let mut deltas = Vec::with_capacity(map_a.len());
 
     for i in 0..map_a.len().min(map_b.len()) {
-        if !(valid_a[i] || valid_b[i]) {
+        if !(valid_a[i] && valid_b[i]) {
             continue;
         }
         let a = map_a[i] as f64;
@@ -1774,7 +1782,8 @@ fn compute_spatial_metrics(
 
     let n = va.len();
     if n < 2 {
-        return (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        // no pixel has gas on both sides: there is no score, and least of all a perfect one
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
     let nf = n as f64;
     let mean_a = va.iter().sum::<f64>() / nf;
@@ -2445,7 +2454,8 @@ fn safe_log10(v: f64, floor: f64) -> f64 {
     if v.is_finite() && v > 0.0 {
         v.log10().max(floor)
     } else {
-        floor
+        // a shell without gas has no value
+        f64::NAN
     }
 }
 
@@ -2531,7 +2541,7 @@ pub fn compare_two_snapshots(
         if proj_b.valid_mask[i] {
             valid_b_vals.push(b as f64);
         }
-        if proj_a.valid_mask[i] || proj_b.valid_mask[i] {
+        if proj_a.valid_mask[i] && proj_b.valid_mask[i] {
             abs_deltas.push((d as f64).abs());
         }
     }
@@ -2615,8 +2625,8 @@ pub fn compare_two_snapshots(
         let log_ne_b = safe_log10(bb.ne_cm3, -7.5);
         let log_t_a = safe_log10(ba.t_mw_k, 3.5);
         let log_t_b = safe_log10(bb.t_mw_k, 3.5);
-        let log_k_a = safe_log10(ba.entropy_kev_cm2, -1.0);
-        let log_k_b = safe_log10(bb.entropy_kev_cm2, -1.0);
+        let log_k_a = safe_log10(ba.entropy_kev_cm2, -4.0);
+        let log_k_b = safe_log10(bb.entropy_kev_cm2, -4.0);
         let log_z_a = safe_log10(ba.z_mw_zsun, -3.5);
         let log_z_b = safe_log10(bb.z_mw_zsun, -3.5);
         let log_pth_a = safe_log10(ba.pth_erg_cm3 / 1.380_649e-16, -2.0);
@@ -2643,10 +2653,10 @@ pub fn compare_two_snapshots(
             delta_log_t: log_t_a - log_t_b,
             log_k_a,
             log_k_b,
-            log_k_a_p16: safe_log10(ba.entropy_p16, -1.0),
-            log_k_a_p84: safe_log10(ba.entropy_p84, -1.0),
-            log_k_b_p16: safe_log10(bb.entropy_p16, -1.0),
-            log_k_b_p84: safe_log10(bb.entropy_p84, -1.0),
+            log_k_a_p16: safe_log10(ba.entropy_p16, -4.0),
+            log_k_a_p84: safe_log10(ba.entropy_p84, -4.0),
+            log_k_b_p16: safe_log10(bb.entropy_p16, -4.0),
+            log_k_b_p84: safe_log10(bb.entropy_p84, -4.0),
             delta_log_k: log_k_a - log_k_b,
             log_z_a,
             log_z_b,
@@ -2717,11 +2727,15 @@ pub fn compare_two_snapshots(
     let csv_summary = build_compare_csv(&meta_a, &meta_b, &scorecard, &radial_profiles, &covering_fractions);
     let apj_latex = build_compare_latex(&meta_a, &meta_b, field, req.scale_mode, &scorecard, &covering_fractions);
     let provenance = format!(
-        "Matched {grid_size}x{grid_size} projection ({}, {}, {}); CLOUDY {cloudy} ion columns; Wang+04 SSIM; 2D Sliced Wasserstein-1 EMD; Nelson+19 / Hopkins+18 / Dave+19 / Schaye+15 / Lehle+24 suite calibration.",
+        "Matched {grid_size}x{grid_size} projection ({}, {}, {}); CLOUDY {cloudy} ion columns; Wang+04 SSIM; 2D Sliced Wasserstein-1 EMD; A: {} ({}), B: {} ({}).",
         req.scale_mode.axis_unit(),
         req.view.as_str(),
         field.as_str(),
-            cloudy = crate::ionization::IonizationModel::default().info().cloudy_version
+        meta_a.id,
+        meta_a.physics_summary,
+        meta_b.id,
+        meta_b.physics_summary,
+        cloudy = crate::ionization::IonizationModel::default().info().cloudy_version
     );
 
     MultiSimCompareResult {
@@ -2772,6 +2786,7 @@ fn build_compare_csv(
         "# Multi-Simulation Comparison: {} ({}) vs {} ({})",
         a.name, a.suite, b.name, b.suite
     );
+    let _ = writeln!(out, "# A: {}, {}\n# B: {}, {}", a.id, a.physics_summary, b.id, b.physics_summary);
     let _ = writeln!(
         out,
         "# Pearson_r={:.4}, SSIM={:.4}, RMSE_dex={:.4}, EMD_W1={:.4}, KS_D={:.4}, KS_p={:.4e}, dlogM_CGM={:+.4}",
@@ -2905,7 +2920,8 @@ mod tests {
         assert_eq!(res.grid_size, 64);
         assert_eq!(res.map_a.len(), 64 * 64);
         assert_eq!(res.residual_map.len(), 64 * 64);
-        assert!(res.residual_map.iter().all(|&d| d.abs() < 1.0e-6));
+        // NaN: no gas in that pixel on either side
+        assert!(res.residual_map.iter().all(|&d| d.is_nan() || d.abs() < 1.0e-6));
         assert!((res.scorecard.pearson_r - 1.0).abs() < 1.0e-9);
         assert!((res.scorecard.ssim - 1.0).abs() < 1.0e-9);
         assert!(res.scorecard.rmse_dex < 1.0e-9);
@@ -2915,6 +2931,52 @@ mod tests {
         assert!(res.scorecard.delta_fc_ovi.abs() < 1.0e-9);
         assert!(res.scorecard.delta_log_m_cgm_dex.abs() < 1.0e-9);
         assert!(res.phase_diff.phase_diff.iter().all(|&d| d.abs() < 1.0e-7));
+    }
+
+    /// A pixel no cell reaches has no value: it is null in the answer and counts in no score.
+    #[test]
+    fn pixels_without_gas_are_empty_not_floor_values() {
+        let spec = SimTargetSpec::preset_tng50_488530();
+        let (full, meta) = synthesize_suite_snapshot(&spec);
+        let mut half = full.clone();
+        for x in &mut half.x_kpc {
+            *x = -x.abs() - 40.0;
+        }
+        let req = MultiSimCompareRequest { grid_size: 64, ..Default::default() };
+        let res = compare_two_snapshots(&full, meta.clone(), &half, meta, &req);
+        let empty: Vec<usize> = (0..64 * 64).filter(|&i| res.map_b[i].is_nan()).collect();
+        assert!(!empty.is_empty());
+        assert!(empty.iter().all(|&i| res.residual_map[i].is_nan() && res.frac_residual_map[i].is_nan()));
+        assert!(res.scorecard.rmse_dex.is_finite() && res.shared_min.is_finite() && res.residual_abs_max.is_finite());
+        assert!(serde_json::to_value(&res).unwrap()["map_b"][empty[0]].is_null());
+    }
+
+    /// Two footprints that share no pixel have no similarity: not 1, not 0. A shell without gas has no temperature.
+    #[test]
+    fn no_shared_gas_means_no_score_and_no_profile_value() {
+        let (full, meta) = synthesize_suite_snapshot(&SimTargetSpec::preset_tng50_488530());
+        let side = |sign: f32| {
+            let mut s = full.clone();
+            for x in &mut s.x_kpc {
+                *x = sign * (120.0 + x.abs() * 0.5);
+            }
+            s
+        };
+        let req = MultiSimCompareRequest { grid_size: 64, ..Default::default() };
+        let res = compare_two_snapshots(&side(-1.0), meta.clone(), &side(1.0), meta, &req);
+        let sc = &res.scorecard;
+        for v in [sc.pearson_r, sc.ssim, sc.rmse_dex, sc.mae_dex, sc.median_delta_dex, sc.ks_stat_field, sc.ks_p_field] {
+            assert!(v.is_nan(), "{v}");
+        }
+        let inner = &res.radial_profiles[0];
+        assert!(inner.log_ne_a.is_nan() && inner.log_t_b.is_nan() && inner.delta_log_k.is_nan());
+        assert!(!res.csv_summary.contains("Pearson_r=1"), "{}", res.csv_summary);
+
+        // cold dense gas lies below 0.1 keV cm2: its entropy is reported, not cut there
+        let (mut cold, meta) = synthesize_suite_snapshot(&SimTargetSpec::preset_tng50_488530());
+        cold.temp_k.fill(1.0e4);
+        let res = compare_two_snapshots(&cold, meta.clone(), &full, meta, &req);
+        assert!(res.radial_profiles[0].log_k_a < -1.0, "{}", res.radial_profiles[0].log_k_a);
     }
 
     #[test]

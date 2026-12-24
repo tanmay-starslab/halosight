@@ -1671,6 +1671,7 @@ export class RenderStudioPanel {
   private cameraKeys: CameraKeyframe[] = [];
   private keyListEl!: HTMLElement;
   private keyStatusEl!: HTMLElement;
+  private movieLabel = 'Render Movie';
   private movieBusy = false;
   private movieCancel = false;
   private movieAbort: AbortController | null = null;
@@ -2058,6 +2059,8 @@ export class RenderStudioPanel {
     status.textContent = text;
     status.classList.toggle('is-ok', tone === 'ok');
     status.classList.toggle('is-error', tone === 'error');
+    // the section sits at the foot of a scrolling panel: a result below its edge is a button that did nothing
+    if (tone !== 'neutral') status.scrollIntoView?.({ block: 'nearest' });
   }
 
   private emitRenderStudio(look = false): void {
@@ -3305,21 +3308,42 @@ export class RenderStudioPanel {
     const movieBtn = document.createElement('button');
     movieBtn.type = 'button';
     movieBtn.className = 'cgs-rs-btn-sm cgs-rs-movie-btn';
-    movieBtn.textContent = 'Render Movie';
+    movieBtn.textContent = this.movieLabel;
     movieBtn.setAttribute('data-rs-movie-render', '');
     movieBtn.setAttribute('data-cursor', 'pointer');
     movieBtn.setAttribute(
       'data-tooltip',
-      'Render the Camera Path frame by frame: PNG sequence, and MP4 when ffmpeg is installed',
+      'Render the Camera Path frame by frame and download it',
     );
+    const movieNote = document.createElement('div');
+    movieNote.className = 'cgs-rs-star-empty';
+    movieNote.setAttribute('data-rs-movie-note', '');
+    movieNote.hidden = true;
+    void this.readMovieEncoder(movieBtn, movieNote);
     movieBtn.addEventListener('click', () => {
       const sz = MOVIE_SIZES.find((m) => m.id === sizeSel.value) ?? MOVIE_SIZES[0];
       void this.renderMovie(movieBtn, status, sz.w, sz.h, Number(fpsSel.value));
     });
     movieRow.append(sizeSel, fpsSel, movieBtn);
 
-    sec.append(grid, movieRow, skeleton, status);
+    sec.append(grid, movieRow, movieNote, skeleton, status);
     return sec;
+  }
+
+  /** Without ffmpeg there is no video: the button and the line under it say so before the render, not after. */
+  private async readMovieEncoder(btn: HTMLButtonElement, note: HTMLElement): Promise<void> {
+    try {
+      const { API_BASE } = await import('../api/coreClient');
+      const res = await fetch(`${API_BASE}/api/movie/encoder`);
+      const body = (await res.json()) as { ffmpeg?: unknown };
+      if (this.disposed || !res.ok || body.ffmpeg !== false) return;
+      this.movieLabel = 'Render Frames';
+      if (!this.movieBusy) btn.textContent = this.movieLabel;
+      note.textContent = 'No video here: ffmpeg is not installed. You get the PNG frames as one ZIP.';
+      note.hidden = false;
+    } catch {
+      // no server: the render itself reports that
+    }
   }
 
   /** c5: frame i of the path is rendered at t = i/fps by the 3D view and streamed to cgs-server (movie_api.rs). */
@@ -3360,6 +3384,7 @@ export class RenderStudioPanel {
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const safeJob = encodeURIComponent(job);
     let jobUploaded = false;
+    let renderedUrl = '';
     let apiBase = '';
     const errorOf = async (res: Response) => {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -3413,31 +3438,39 @@ export class RenderStudioPanel {
       });
       if (this.movieCancel || this.disposed) throw new Error('cancelled');
       if (!fin.ok) throw new Error(await errorOf(fin));
-      const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
+      const out = (await fin.json()) as { frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
       if (!out || typeof out !== 'object' || !Number.isFinite(out.frames)) {
         throw new Error('invalid server response');
       }
       if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
       const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
-      if (out.mp4) {
-        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${safeJob}`, { signal: abort.signal });
-        if (this.movieCancel || this.disposed) throw new Error('cancelled');
-        if (!mp4.ok) throw new Error(await errorOf(mp4));
-        triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
-        await cleanupServerJob();
-        if (!this.disposed) this.setExportStatus(status, `Saved MP4, ${out.frames} frames${budget}`, 'ok');
-      } else if (!out.ffmpeg) {
-        if (!this.disposed) this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`, 'ok');
-      } else {
-        if (!this.disposed) this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
+      const fileUrl = `${API_BASE}/api/movie/${out.mp4 ? 'mp4' : 'frames'}?job=${safeJob}`;
+      renderedUrl = fileUrl;
+      const file = await fetch(fileUrl, { signal: abort.signal });
+      if (this.movieCancel || this.disposed) throw new Error('cancelled');
+      if (!file.ok) throw new Error(await errorOf(file));
+      triggerBlobDownload(await file.blob(), `halosight-${job}.${out.mp4 ? 'mp4' : 'zip'}`, 5000);
+      await cleanupServerJob();
+      if (!this.disposed) {
+        const saved = out.mp4 ? `Saved MP4, ${out.frames} frames` : `Saved ${out.frames} PNG frames as one ZIP`;
+        if (out.mp4 || !out.ffmpeg) this.setExportStatus(status, `${saved}${budget}`, 'ok');
+        else this.setExportStatus(status, `${saved}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
       }
     } catch (err) {
-      await cleanupServerJob();
+      // a finished render is kept when only its download failed
+      const keep = renderedUrl !== '' && !this.movieCancel;
+      if (!keep) await cleanupServerJob();
       if (!this.disposed) {
         const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
           ? 'cancelled'
           : (err instanceof Error ? err.message : String(err));
-        this.setExportStatus(status, `Movie stopped: ${msg}`, 'error');
+        this.setExportStatus(status, keep ? `The download failed: ${msg}. ` : `Movie stopped: ${msg}`, 'error');
+        if (keep) {
+          const link = document.createElement('a');
+          link.href = renderedUrl;
+          link.textContent = 'Download again';
+          status.append(link);
+        }
       }
     } finally {
       if (this.movieAbort === abort) {
@@ -3446,7 +3479,7 @@ export class RenderStudioPanel {
       await viewer('cgs:movie-end', {}, 5000).catch(() => {});
       this.movieBusy = false;
       if (!this.disposed) {
-        btn.textContent = 'Render Movie';
+        btn.textContent = this.movieLabel;
         if (btn.dataset) btn.dataset.cursor = 'pointer';
         btn.removeAttribute?.('aria-busy');
         this.setExportSkeletonVisible(false);

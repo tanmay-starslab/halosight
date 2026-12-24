@@ -274,8 +274,6 @@ export interface IonIonPoint {
   logNX: number;
   logNY: number;
   logRatio: number;
-  isEstimatedX: boolean;
-  isEstimatedY: boolean;
 }
 
 export interface IonIonPlotCache {

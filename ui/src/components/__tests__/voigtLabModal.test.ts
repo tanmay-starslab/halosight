@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { store } from '../../state/store';
+import { withDom } from '../../test/domHarness';
+import type { IonSpectrum } from '../../types';
 import { VoigtLabModal } from '../VoigtLabModal';
 
 function makeJsonResponse(body: unknown, ok = true, status = 200): Response {
@@ -200,5 +203,113 @@ describe('VoigtLabModal r24 fitting & continuum fixes', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('Voigt Lab on the line picked in Spectra (UI log rows 11, 26, 28, 29, 30)', () => {
+  const V = [-100, -50, 0, 50, 100];
+  const spec = (n: number, ionId = 'CII_1335', label = 'C II 1335'): IonSpectrum => ({
+    ionId, label, band: 'UV', wavelengthA: 1334.53,
+    velocity: Float32Array.from(V), intrinsic: new Float32Array(5).fill(1), noisy: new Float32Array(5).fill(1), voigtFit: new Float32Array(5).fill(1),
+    logNTotal: 14.5, ewMilliA: 100,
+    components: Array.from({ length: n }, (_, i) => ({ vCenter: i * 10, logN: 13.5, bDoppler: 10 })),
+  });
+  const comp = (err: number) => ({
+    index: 1, v_center_kms: 0, v_err_kms: 1, log10_n_cm2: 16.165, log_n_err_dex: err, b_kms: 18, b_err_kms: 1,
+    fixed_v: false, fixed_log_n: false, fixed_b: false,
+  });
+  const fitReply = (err: number, converged = true) => ({
+    converged, iterations: 9, n_data: 5, n_free_params: 3, dof: 2, chi2: 2, chi2_red: 1, aic: 1, bic: 1,
+    log10_n_total: 16.2, log10_n_total_err: err, resolving_power: 500, components: [comp(err)],
+    transitions: [{ line_id: 'x', label: 'x', vel_kms: V, flux_obs: [1, 1, 1, 1, 1], flux_err: [1, 1, 1, 1, 1], model_flux: [1, 1, 1, 1, 1], residuals_sigma: [0, 0, 0, 0, 0], component_fluxes: [] }],
+    apj_latex: 'TABLE', csv: 'c',
+  });
+
+  async function withLab(picked: IonSpectrum | null, fn: (m: VoigtLabModal, urls: string[], reply: { fit: unknown }) => Promise<void>) {
+    await withDom(async ({ document }) => {
+      const orig = globalThis.fetch;
+      const urls: string[] = [];
+      const reply = { fit: fitReply(0.05) as unknown };
+      globalThis.fetch = (async (u: string) => {
+        urls.push(String(u));
+        if (String(u).endsWith('/api/voigt/fit')) return makeJsonResponse(reply.fit);
+        if (String(u).endsWith('/api/voigt/aod')) {
+          return makeJsonResponse({
+            v_min_kms: -100, v_max_kms: 100, weak: null, delta_na_v: null, saturation_excess_dex: null, saturation_sigma: null, hidden_saturation: false, diagnostic_label: 'x',
+            strong: { line_id: 'x', label: 'x', lambda_rest_a: 1, f_osc: 1, vel_kms: V, tau_a: V, na_v: V, na_v_err: V, n_a_total: 1, n_a_err: 1, log10_n_a: 14.38, log10_n_a_err: 0.03, min_flux: 0, saturated_pixels: 4 },
+          });
+        }
+        return makeJsonResponse({});
+      }) as typeof fetch;
+      const modal = new VoigtLabModal({ getActiveSpectra: () => (picked ? [picked] : []), getSelectedSpectrum: () => picked });
+      document.body.appendChild(modal.el);
+      try {
+        await fn(modal, urls, reply);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = orig;
+      }
+    });
+  }
+  const wait = () => new Promise((r) => setTimeout(r, 60));
+  const text = (m: VoigtLabModal) => m.el.textContent!.replace(/\s+/g, ' ');
+
+  it('without a sightline says what to do and loads no demo', async () => {
+    await withLab(null, async (m, urls) => {
+      m.open();
+      await wait();
+      assert.ok(!urls.some((u) => u.includes('parse-spectrum')), 'the demo quasar was not asked for');
+      assert.match(text(m), /No sightline spectrum\. Open one in Spectra/);
+    });
+  });
+
+  it('keeps all eight components, names the R in use and marks a saturated AOD column as a limit', async () => {
+    store.updateSpectraControls({ rUV: 500 });
+    await withLab(spec(8), async (m) => {
+      m.open();
+      await wait();
+      assert.match(text(m), /Voigt Components \(8\)/);
+      const r = m.el.querySelector<HTMLSelectElement>('[data-slot="vl-resolving-power"]')!;
+      assert.equal(r.value, '500');
+      assert.match(r.selectedOptions[0].textContent!, /R 500\)/);
+      assert.match(text(m), /> 14\.38 \(saturated\)/);
+    });
+    store.updateSpectraControls({ rUV: 18000 });
+  });
+
+  it('a column the data do not constrain is not shown or copied as a result', async () => {
+    await withLab(spec(1), async (m, _urls, reply) => {
+      m.open();
+      await wait();
+      reply.fit = fitReply(64.084);
+      m.el.querySelector<HTMLButtonElement>('[data-vl-fit]')!.click();
+      await wait();
+      assert.match(text(m), /Not constrained by the data: C1/);
+      assert.doesNotMatch(text(m), /64\.084/);
+      m.el.querySelector<HTMLButtonElement>('[data-vl-copy-latex]')!.click();
+      await wait();
+      assert.match(text(m), /LaTeX not copied/);
+      let csv: Blob | null = null;
+      const create = URL.createObjectURL;
+      URL.createObjectURL = ((b: Blob) => ((csv = b), 'blob:x')) as typeof URL.createObjectURL;
+      m.el.querySelector<HTMLButtonElement>('[data-vl-export-csv]')!.click();
+      URL.createObjectURL = create;
+      assert.match(await csv!.text(), /^# Not a result\. Not constrained by the data: C1/);
+    });
+  });
+
+  it('closing and opening again on the same line keeps the fit', async () => {
+    const s = spec(1);
+    await withLab(s, async (m) => {
+      m.openWithIonSpectrum(s);
+      await wait();
+      m.el.querySelector<HTMLButtonElement>('[data-vl-fit]')!.click();
+      await wait();
+      assert.match(text(m), /16\.200 ± 0\.050/);
+      m.close();
+      m.openWithIonSpectrum(s);
+      await wait();
+      assert.match(text(m), /16\.200 ± 0\.050/);
+    });
   });
 });

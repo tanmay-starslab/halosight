@@ -70,7 +70,7 @@ import {
   setElementCursor,
   type CursorToken,
 } from '../lib/cursorState';
-import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
+import { castLineFor, customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import {
   COLORMAP_2D_CATEGORIES,
   clampVminVmax,
@@ -5030,7 +5030,10 @@ export class FitsWorkspace {
   private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
     if (this.destroyed) return null;
     const sid = store.getSelectedSightlineId();
-    if (!sid && store.isCustomRayActive()) return null;
+    if (!sid && store.isCustomRayActive()) {
+      const line = castLineFor(obj.id, store.get().ray);
+      return line && { id: '', ...line };
+    }
     const r = store.get().ray;
     const key =
       sid ??
@@ -5094,7 +5097,8 @@ export class FitsWorkspace {
     let proj: ProjectedRay2D;
     let bText: string;
     let bProjText: string;
-    const customRay = customRayFor(obj.id, store.getSelectedSightlineId());
+    const sid = store.getSelectedSightlineId();
+    const customRay = sid ? customRayFor(obj.id, sid) : castLineFor(obj.id, st.ray);
     if (hasHostedVizPack(obj)) {
       // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube or cells, or nothing.
       const own = this.activeVolumeMeta?.objId === obj.id || this.cellMap?.objId === obj.id;

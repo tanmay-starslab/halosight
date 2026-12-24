@@ -32,14 +32,11 @@ function makeIonIonPoint(
       logN: logNY,
       isActive,
       isStarred: false,
-      isEstimated: false,
       nComp: 1,
     },
     logNX,
     logNY,
     logRatio: logNY - logNX,
-    isEstimatedX: false,
-    isEstimatedY: false,
   };
 }
 

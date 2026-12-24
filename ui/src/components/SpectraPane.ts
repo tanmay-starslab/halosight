@@ -39,15 +39,19 @@ import {
   fetchCellAttribution,
   fetchLineCatalog,
   fetchLineSpectra,
+  castRayEnds,
   lineCastKey,
   type CastSightlineResult,
   type LineCastParams,
   type CellAttributionParams,
   computeVelocityXcorr,
+  defaultRayLengthKpc,
   fetchHostedCatalog,
   formatPhysicalLength,
   getPhysicalRayBounds,
   isProceduralServerSnapshot,
+  isServerReachable,
+  SpectraUnavailableError,
   HOSTED_OPTION_B_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
@@ -61,6 +65,7 @@ import {
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  hostedEntryInclinationDeg,
   hostedSelectionRay,
   type VelocityXcorrResult,
 } from '../api/coreClient';
@@ -169,6 +174,7 @@ import type {
   SpectralBand,
   SpectraViewMode,
   StudioState,
+  RayGeometry,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -210,7 +216,7 @@ import type { AnalysisView, CloudyModelId } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/coreControlIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
+import type { IonZoomModal } from './IonZoomModal';
 import type { ParsedSpectrumTable } from '../lib/fileDropRouter';
 import type {
   TngSightlineEntry,
@@ -238,12 +244,20 @@ import {
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
-import { formatHostedImpactKpc, libraryRayForCast, publishesGasCells } from '../lib/hostedVizCube';
+import type { SpectraFileSource } from './spectra/caliperExportTools';
+import { absorbsOutsideWindow, columnLabels, columnValue } from './spectra/columnLabel';
+import {
+  fillInclinations,
+  formatHostedImpactKpc,
+  libraryRayForCast,
+  moveLibraryRay,
+  publishesGasCells,
+} from '../lib/hostedVizCube';
+import { moveRay, type RayAngles, type Vec3 } from '../lib/movedRay';
 import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
   effectiveUvLsf,
-  OFFLINE_TURB_REASON,
   coldPhaseWarning,
   estimatorLabel,
   rayLabels,
@@ -264,6 +278,7 @@ import {
   type CustomRayCells,
   type CustomRayResult,
   localSurveyOwnsImpact,
+  rememberCastLine,
   rememberCustomRay,
   type CustomRayRequest,
 } from '../lib/customRays';
@@ -571,6 +586,13 @@ const SIGHTLINE_FINDER_ION_LABEL = new Map<SightlineFinderIon, string>(
   SIGHTLINE_FINDER_IONS.map((item) => [item.id, item.label]),
 );
 
+const sameSlider = (a: number, b: number): boolean => Math.abs(a - b) < 1e-4;
+
+/** As the store keeps a ray. */
+function clampRay(r: RayGeometry): RayGeometry {
+  return { impactB: r.impactB, azimuthDeg: wrapDeg360(r.azimuthDeg), inclinationDeg: Math.max(5, Math.min(175, r.inclinationDeg)) };
+}
+
 function wrapDeg360(deg: number): number {
   if (!Number.isFinite(deg)) return 0;
   return ((deg % 360) + 360) % 360;
@@ -659,7 +681,7 @@ export interface SpectraPaneOptions {
   /** Defer initial `/api/ray` / hosted-catalog fetch until the Spectra pane becomes visible. */
   deferInitialCast?: boolean;
   /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
-  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
+  onControlStatus?: (s: { lsfLabel: string; frameReason: string | null; zObs: number }) => void;
   /** Optional verifier ensuring `postMessage` events originate from the active 3D viewport iframe. */
   isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
 }
@@ -973,6 +995,14 @@ function logSliderToR(val: number): number {
   return Math.round(r / 1000) * 1000;
 }
 
+/** The next round R in a direction: the slider's own steps are finer than the values it rounds to. */
+export function stepR(r: number, dir: 1 | -1): number {
+  const at = dir > 0 ? r : r - 1;
+  const step = at < 1000 ? 50 : at < 10000 ? 250 : 1000;
+  const next = dir > 0 ? (Math.floor(r / step) + 1) * step : (Math.ceil(r / step) - 1) * step;
+  return Math.max(300, Math.min(150000, next));
+}
+
 function rToLogSlider(r: number): number {
   if (!Number.isFinite(r) || r <= 0) return 0;
   const minLog = Math.log10(300);
@@ -1153,7 +1183,7 @@ export interface SpectraProvenanceInput {
   salsaProv: { badgeText: string; title: string; segments: string[] } | null;
   hasSpectra: boolean;
   retryBarVisible: boolean;
-  lastSource: 'rust-local' | 'hf-cloud' | 'synthetic';
+  lastSource: 'rust-local' | 'hf-cloud';
   lastProvenance: string;
   provenanceCapsule: SightlineProvenanceCapsule | null;
   serverSource: string | null;
@@ -1168,6 +1198,8 @@ export interface SpectraProvenanceInput {
   spectraCount: number;
   physB: number;
   unit: CosmicObject['unit'];
+  /** How the opened file was thinned, '' or absent when it was not. */
+  loadSampling?: string;
 }
 
 export interface SpectraProvenanceDisplay {
@@ -1185,7 +1217,7 @@ export interface SpectraProvenanceDisplay {
 /**
  * Pure provenance badge + detail chip resolver for the Spectra footer.
  * Distinguishes real loaded simulation snapshots (`Live Rust SALSA + CLOUDY`, emerald)
- * from server procedural/demo snapshots (`Procedural object model`, gold) and offline JS previews.
+ * from server procedural/demo snapshots (`Procedural object model`, gold).
  */
 export function resolveSpectraProvenanceDisplay(
   input: SpectraProvenanceInput,
@@ -1211,13 +1243,11 @@ export function resolveSpectraProvenanceDisplay(
     unit,
   } = input;
 
-  const isSynthetic = !salsaProv && lastSource === 'synthetic';
   const cleanProvenance = sanitizeDots(lastProvenance || '');
   // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
   const awaitingData = !salsaProv && !hasSpectra;
   const isServerProcedural =
     !salsaProv &&
-    !isSynthetic &&
     !isHostedActive &&
     !awaitingData &&
     lastSource === 'rust-local' &&
@@ -1228,7 +1258,6 @@ export function resolveSpectraProvenanceDisplay(
     });
   const isHostedOptionB =
     !salsaProv &&
-    !isSynthetic &&
     !isHostedActive &&
     !awaitingData &&
     lastSource === 'rust-local' &&
@@ -1239,30 +1268,28 @@ export function resolveSpectraProvenanceDisplay(
     ? salsaProv.badgeText
     : awaitingData
       ? ''
-      : isSynthetic
-        ? 'Offline preview'
-        : isHostedActive
-          ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
-          : isServerProcedural
-            ? 'Procedural object model'
-            : isHostedOptionB
-              ? HOSTED_OPTION_B_PROVENANCE
-              : LIVE_RUST_PROVENANCE;
+      : isHostedActive
+        ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+        : isServerProcedural
+          ? 'Procedural object model'
+          : isHostedOptionB
+            ? HOSTED_OPTION_B_PROVENANCE
+            : LIVE_RUST_PROVENANCE;
 
   const badgeColor = salsaProv
     ? 'var(--accent-text)'
-    : isSynthetic || isServerProcedural
+    : isServerProcedural
       ? 'var(--gold)'
       : isHostedActive
         ? 'var(--text-secondary)'
         : 'var(--emerald)';
 
-  const badgeTipTitle = salsaProv || isSynthetic || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
+  const badgeTipTitle = salsaProv || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
     ? badgeText
     : '';
   const badgeTip = salsaProv
     ? salsaProv.title
-    : isSynthetic || (isHostedActive && !awaitingData)
+    : isHostedActive && !awaitingData
       ? cleanProvenance
       : isServerProcedural
         ? (hostedFallbackReason ? `${cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE} — ${hostedFallbackReason}` : (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE))
@@ -1298,19 +1325,6 @@ export function resolveSpectraProvenanceDisplay(
       detailText: null,
       detailTipTitle: 'SALSA Spectrum Provenance',
       detailTip: salsaProv.title,
-      rayId,
-    };
-  }
-  if (isSynthetic) {
-    return {
-      badgeText,
-      badgeColor,
-      badgeTipTitle,
-      badgeTip,
-      detailHtml: `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
-      detailText: null,
-      detailTipTitle: 'Offline Preview',
-      detailTip: 'No server reached: procedural spectra, not simulation data.',
       rayId,
     };
   }
@@ -1382,7 +1396,7 @@ export function resolveSpectraProvenanceDisplay(
       badgeColor,
       badgeTipTitle,
       badgeTip,
-      detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span>${input.loadSampling ? `<span>${escapeHtml(input.loadSampling)}</span><span class="v-sep" aria-hidden="true"></span>` : ''}<span>b = ${escapeHtml(bTxt)}</span>`,
       detailText: null,
       detailTipTitle: 'Local HDF5 Synthesis',
       detailTip: 'Live Rust KD-tree SALSA + CLOUDY synthesis.',
@@ -1529,7 +1543,26 @@ export class SpectraPane {
   } | null = null;
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
-  private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  private lastSource: 'rust-local' | 'hf-cloud' = 'hf-cloud';
+  private serverWatchTimer: number | null = null;
+  private castDone: Promise<void> = Promise.resolve();
+  /** The stored ray the sliders start from: a moved ray is this one displaced, and back at its values it is this one. */
+  private rayBase: {
+    objectId: string;
+    sid: string;
+    ray: RayGeometry;
+    /** Its true angles: the sliders stop at 5 degrees inclination, and many rays are face-on. */
+    angles: RayAngles;
+    p0: Vec3;
+    p1: Vec3;
+    /** End points in simulation-box axes (hosted library) rather than in those of the gas cells. */
+    boxFrame: boolean;
+    /** The same ray in the axes of the gas cells, once the disk frame is read. */
+    cells?: { p0: Vec3; p1: Vec3 };
+    ionModel?: string;
+  } | null = null;
+  /** What the sliders read for the stored ray: they have coarser steps than its values. */
+  private rayRest: Record<keyof RayGeometry, string> | null = null;
   /** "Fitted components": Rust fits by cache key, the fits matching the shown spectra, and request state. */
   private fitCache = new Map<string, IonFit>();
   private fitShown = new Map<string, IonFit>();
@@ -1632,7 +1665,7 @@ export class SpectraPane {
   private salsaClearBtn!: HTMLButtonElement;
   private externalSalsaPayload: TngSpectrumPayload | null = null;
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
-  private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
+  private lastControlStatus: { lsfLabel: string; frameReason: string | null; zObs: number } | null = null;
   private onControlStatus?: SpectraPaneOptions['onControlStatus'];
   private isTrustedViewportMessage?: SpectraPaneOptions['isTrustedViewportMessage'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
@@ -1660,6 +1693,7 @@ export class SpectraPane {
   private controlsPopover!: HTMLElement;
   private controlsOpen = false;
   private copyLatexBtn!: HTMLButtonElement;
+  private castNowBtn!: HTMLButtonElement;
   private copyLatexTimer: number | null = null;
   private abortCtrl: AbortController | null = null;
   private xcorrAbort: AbortController | null = null;
@@ -2095,7 +2129,6 @@ export class SpectraPane {
   /** Ion model of the spectra on screen, for exported figures. */
   getShownIonModel(): string {
     if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload) return 'CLOUDY c17.03 / FG11';
-    if (this.lastSource === 'synthetic') return 'Offline preview';
     if (this.lastSource === 'hf-cloud' && this.activeHosted?.ionModel) return this.activeHosted.ionModel;
     return this.getSelectedCloudyModel() === 'c23-fg20' ? 'CLOUDY c23.01 / FG20' : 'CLOUDY c17.03 / FG11';
   }
@@ -2235,6 +2268,12 @@ export class SpectraPane {
   setAnalysisLosProfile(profile: LosProfileSample[] | null): void {
     this.lastLosProfile = profile;
     this.analysisView?.setLosProfile(profile);
+  }
+
+  /** The panel picked in the grid, or the first one shown. */
+  getSelectedSpectrum(): IonSpectrum | null {
+    const visible = this.getVisibleSpectra();
+    return visible.find((s) => s.ionId === this.selectedIonId) ?? visible[0] ?? null;
   }
 
   getActiveSpectra(): IonSpectrum[] {
@@ -3495,12 +3534,133 @@ export class SpectraPane {
     }
   }
 
+  private slideRay(key: keyof RayGeometry, value: number, shown: string): void {
+    const base = this.rayBase?.objectId === store.get().activeObject.id ? this.rayBase : null;
+    if (!base) {
+      store.updateRay({ [key]: value, custom: true });
+      return;
+    }
+    const from = store.isCustomRayActive() && !store.getSelectedSightlineId() ? store.get().ray : base.ray;
+    const next = { ...from, [key]: shown === this.rayRest?.[key] ? base.ray[key] : value };
+    // The store wraps angles and a link rounds them, which can move their last digits.
+    const home = (Object.keys(base.ray) as Array<keyof RayGeometry>).every((k) => sameSlider(next[k], base.ray[k]));
+    if (home) store.selectSightline(base.sid, base.ray);
+    else store.updateRay({ ...next, custom: true });
+  }
+
+  /** A moved library ray is a new cast, often with another ion table than the stored spectra: say so where its b is. */
+  private newRayText(st: StudioState): string {
+    const base = this.rayBase;
+    if (!base || base.objectId !== st.activeObject.id || !store.isCustomRayActive()) return '';
+    const table = (name: string): string => /FG\d+|HM\d+/.exec(name)?.[0] ?? '';
+    const now = table(this.lastSource === 'rust-local' ? this.getShownIonModel() : '');
+    const then = table(base.ionModel ?? '');
+    return now && then && now !== then ? `New ray, ion table ${now} not ${then}, ` : 'New ray, ';
+  }
+
+  /** Remember the drawn stored ray as the start of slider moves. */
+  private setRayBase(st: StudioState, hosted: HostedSightlineMeta | null, library: boolean): void {
+    const entry = hosted?.entries?.find((e) => e.id === hosted.sid);
+    if (!hosted || !entry?.p0 || !entry.p1) return;
+    this.rayBase = {
+      objectId: st.activeObject.id,
+      sid: hosted.sid,
+      // The store clamps the inclination to its slider.
+      ray: clampRay(hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg)),
+      angles: { bKpc: hosted.bKpc, azimuthDeg: hosted.azimuthDeg, inclinationDeg: hosted.inclinationDeg },
+      p0: entry.p0,
+      p1: entry.p1,
+      boxFrame: library,
+      ionModel: library ? hosted.ionModel : undefined,
+    };
+    this.rayRest = null;
+    store.setRayBaseId(library ? hosted.sid : null);
+    const base = this.rayBase;
+    if (library && publishesGasCells(st.activeObject)) {
+      void libraryRayForCast(st.activeObject, base, new AbortController().signal)
+        .then((cells) => (base.cells = cells))
+        .catch(() => {});
+    }
+  }
+
+  /** A link, reload or session names the stored ray its moved ray started from. */
+  private async restoreRayBase(st: StudioState, signal: AbortSignal): Promise<void> {
+    const sid = store.getRayBaseId();
+    const obj = st.activeObject;
+    if (!sid || (this.rayBase?.objectId === obj.id && this.rayBase.sid === sid) || !publishesGasCells(obj)) return;
+    const catalog = await fetchHostedCatalog(obj, signal);
+    const entry = catalog?.entries.find((e) => e.id === sid);
+    if (!entry?.p0 || !entry.p1) throw new Error('The sightline this ray was moved from is not in this library');
+    await fillInclinations(obj, [entry], signal);
+    if (signal.aborted) return;
+    const inclinationDeg = hostedEntryInclinationDeg(entry);
+    const at: RayAngles = { bKpc: entry.b_kpc, azimuthDeg: entry.azimuth_deg ?? 0, inclinationDeg };
+    const ray = clampRay(hostedSelectionRay(obj, at.bKpc, at.azimuthDeg, at.inclinationDeg));
+    this.rayBase = {
+      objectId: obj.id,
+      sid,
+      ray,
+      angles: at,
+      p0: entry.p0,
+      p1: entry.p1,
+      boxFrame: true,
+    };
+    this.rayRest = this.sliderText(ray, getPhysicalRayBounds(obj).halfBox);
+  }
+
+  private sliderText(ray: RayGeometry, halfBox: number): Record<keyof RayGeometry, string> {
+    // The slider snaps to its own steps, so its text is read back from it.
+    const shown = this.impactInput.value;
+    this.impactInput.value = String(Number((ray.impactB * halfBox).toPrecision(4)));
+    const impactB = this.impactInput.value;
+    this.impactInput.value = shown;
+    return { impactB, azimuthDeg: String(Math.round(ray.azimuthDeg)), inclinationDeg: String(Math.round(ray.inclinationDeg)) };
+  }
+
+  /** End points of the ray the sliders ask for, or null when its angles are all there is (a local file without a survey). */
+  private async movedRayEnds(st: StudioState, signal: AbortSignal): Promise<{ p0: Vec3; p1: Vec3 } | null> {
+    const obj = st.activeObject;
+    await this.restoreRayBase(st, signal);
+    const base = this.rayBase?.objectId === obj.id ? this.rayBase : null;
+    const bounds = getPhysicalRayBounds(obj);
+    const angles = (r: RayGeometry): RayAngles => ({
+      bKpc: r.impactB * bounds.halfBox * bounds.toKpc,
+      azimuthDeg: r.azimuthDeg,
+      inclinationDeg: r.inclinationDeg,
+    });
+    const to = angles(st.ray);
+    if (base) {
+      // A slider that was not touched keeps the ray's own value.
+      if (sameSlider(st.ray.impactB, base.ray.impactB)) to.bKpc = base.angles.bKpc;
+      if (sameSlider(st.ray.azimuthDeg, base.ray.azimuthDeg)) to.azimuthDeg = base.angles.azimuthDeg;
+      if (sameSlider(st.ray.inclinationDeg, base.ray.inclinationDeg)) to.inclinationDeg = base.angles.inclinationDeg;
+    }
+    let cells: { p0: Vec3; p1: Vec3 };
+    let drawn: { p0: Vec3; p1: Vec3 };
+    if (base && !base.boxFrame) {
+      cells = moveRay(base.p0, base.p1, base.angles, to);
+      drawn = cells;
+    } else if (resolveHostedLibraryBaseUrl(obj)) {
+      if (!publishesGasCells(obj)) {
+        throw new SpectraUnavailableError('No gas cells are published for this object, so only its stored rays have spectra', false, false);
+      }
+      const from = base && { p0: base.p0, p1: base.p1, from: base.angles };
+      const moved = await moveLibraryRay(obj, from, to, 0.5 * defaultRayLengthKpc(obj), signal);
+      cells = moved.cells;
+      drawn = moved.box;
+    } else {
+      return null;
+    }
+    if (!signal.aborted) rememberCastLine(obj.id, st.ray, { ...drawn, b_kpc: to.bKpc });
+    return cells;
+  }
+
   stepSightline(delta: -1 | 1): void {
     if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
     if (this.isSightlineFilterActive()) {
       const matches = this.finderMatches;
       if (matches.length === 0) return;
-      const curSid = this.activeHosted.sid;
+      const curSid = store.getSelectedSightlineId() ?? this.activeHosted.sid;
       const pos = matches.findIndex((m) => m.id === curSid);
       let nextPos: number;
       if (pos >= 0) {
@@ -3516,7 +3676,9 @@ export class SpectraPane {
       return;
     }
     const n = this.activeHosted.entryIds.length;
-    const nextIdx = (this.activeHosted.sightlineIndex + delta + n) % n;
+    // Count from the sightline asked for, which may still be loading.
+    const asked = this.activeHosted.entryIds.indexOf(store.getSelectedSightlineId() ?? '');
+    const nextIdx = ((asked >= 0 ? asked : this.activeHosted.sightlineIndex) + delta + n) % n;
     this.selectHostedSightline({ index: nextIdx }, { dispatchEvent: true });
   }
 
@@ -3653,8 +3815,7 @@ export class SpectraPane {
       sourceLabel: spec.line ? lineProvenanceText(spec.line, spec.bTurbKms) : this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
-      onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
-        this.applyLiveVoigtRefit(ionId, updated),
+      requestRefit: this.requestRefit,
     };
     if (this.zoomModal) {
       this.zoomModal.open(payload);
@@ -3670,57 +3831,15 @@ export class SpectraPane {
     }
   }
 
-  private applyLiveVoigtRefit(ionId: string, updated: IonVoigtRefitPayload): void {
-    if (this.destroyed || !updated) return;
-    const idx = this.spectra.findIndex((s) => s.ionId === ionId);
-    if (idx < 0) return;
-    const prev = this.spectra[idx];
-    const safeComps = Array.isArray(updated.components)
-      ? updated.components.filter(
-          (c) => Number.isFinite(c.vCenter) && Number.isFinite(c.logN) && Number.isFinite(c.bDoppler),
-        )
-      : [];
-    this.spectra[idx] = {
-      ...prev,
-      voigtFit: new Float32Array(updated.voigtFit),
-      components: safeComps.map((c) => ({ ...c })),
-      logNTotal: Number.isFinite(updated.logNTotal) ? updated.logNTotal : prev.logNTotal,
-      ewMilliA: Number.isFinite(updated.ewMilliA) ? updated.ewMilliA : prev.ewMilliA,
-    };
-
-    if (this.activeHosted) {
-      const nextCompsByIon: Record<string, HostedComponentDetail[]> = {
-        ...this.activeHosted.componentsByIonId,
-        [ionId]: safeComps.map((c) => ({
-          v: c.vCenter,
-          dv: null,
-          logN: c.logN,
-          dlogN: null,
-          b: c.bDoppler,
-          db: null,
-          region: 0,
-          flag: 0,
-          ew: null,
-          isLowerLimit: false,
-          logNLo: null,
-        })),
-      };
-      let totalComponents = 0;
-      for (const list of Object.values(nextCompsByIon)) totalComponents += list.length;
-      this.activeHosted = {
-        ...this.activeHosted,
-        componentsByIonId: nextCompsByIon,
-        totalComponents,
-      };
-    }
-
-    this.syncProvenance(store.get());
-    this.syncInspector();
-    this.syncDetectabilityIonRail();
-    this.syncAnalysisView(store.get());
-    this.syncSelectedHighlight();
-    this.draw();
-  }
+  /** The expanded view's refit: the "Fitted components" fit, so both views state the same limits. */
+  private requestRefit = async (spec: IonSpectrum, noisy?: Float32Array): Promise<IonFit> => {
+    const inp = this.fitInputFor(spec, store.get());
+    if (noisy) inp.spec = { ...spec, noisy };
+    const key = fitCacheKey(inp);
+    const fit = this.fitCache.get(key) ?? (await requestIonFit(inp));
+    this.fitCache.set(key, fit);
+    return fit;
+  };
 
   private buildCastKey(st: StudioState): string {
     const c = st.spectraControls;
@@ -4319,8 +4438,8 @@ export class SpectraPane {
                   <div class="field-group-label">Sightline Ray</div>
                   <div class="obs-popover-row">
                     <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Grid codes: the path through the box of each cell. Moving-mesh codes: the nearest cell at every point.">
-                      <option value="">Kernel for particles, cells otherwise</option>
-                      <option value="nearest_cell">Nearest cell</option>
+                      <option value="">Estimator: kernel, or cells</option>
+                      <option value="nearest_cell">Estimator: nearest cell</option>
                     </select>
                   </div>
                   <div class="spectra-sliders-grid">
@@ -5010,6 +5129,7 @@ export class SpectraPane {
     this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
     this.bTurbInput = this.el.querySelector('[data-slider="bTurb"]')!;
     this.velInput = this.el.querySelector('[data-slider="velWindow"]')!;
+    this.castNowBtn = this.el.querySelector('[data-action="cast-now"]')!;
     this.impactInput = this.el.querySelector('[data-slider="impactB"]')!;
     this.azInput = this.el.querySelector('[data-slider="azimuth"]')!;
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
@@ -6300,7 +6420,7 @@ export class SpectraPane {
         <span class="mono inspector-metrics">
           <span>${formatMathHtml('λ')} <strong>${waveStr} Å</strong></span>
           ${obsWaveHtml}
-          <span>${formatMathHtml('log10 N')} <strong>${safeFixed(spec.logNTotal, 2)}</strong> ${formatMathHtml('cm^-2')}</span>
+          <span data-slot="column">${spec.gasLogN ? 'True gas ' : ''}${formatMathHtml('log10 N')} <strong>${escapeHtml(columnValue(spec, 2))}</strong> ${formatMathHtml('cm^-2')}</span>
           <span>EW <strong>${ewStr}</strong> mÅ</span>
           <span>${formatMathHtml('b_eff')} <strong>${safeFixed(m.bEff, 1)}</strong> ${formatMathHtml('km s^-1')}</span>
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
@@ -6444,17 +6564,26 @@ export class SpectraPane {
       e.stopPropagation();
       this.resetZoomView();
     });
+    for (const [input, key] of [[this.rUvInput, 'rUV'], [this.rEuvInput, 'rEUV'], [this.rXrayInput, 'rXray']] as const) {
+      input.addEventListener('keydown', (e) => {
+        const dir = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key] as 1 | -1 | undefined;
+        if (!dir) return;
+        e.preventDefault();
+        store.updateSpectraControls({ [key]: stepR(store.get().spectraControls[key], dir) });
+        this.syncHistoryButtons();
+      });
+    }
     this.impactInput.addEventListener('input', () => {
       const bounds = getPhysicalRayBounds(store.get().activeObject);
       const physB = Number(this.impactInput.value);
       const frac = Math.max(0, Math.min(0.92, physB / bounds.halfBox));
-      store.updateRay({ impactB: frac, custom: true });
+      this.slideRay('impactB', frac, this.impactInput.value);
     });
     this.azInput.addEventListener('input', () => {
-      store.updateRay({ azimuthDeg: Number(this.azInput.value), custom: true });
+      this.slideRay('azimuthDeg', Number(this.azInput.value), this.azInput.value);
     });
     this.incInput.addEventListener('input', () => {
-      store.updateRay({ inclinationDeg: Number(this.incInput.value), custom: true });
+      this.slideRay('inclinationDeg', Number(this.incInput.value), this.incInput.value);
     });
 
     this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', (e) => {
@@ -6642,7 +6771,9 @@ export class SpectraPane {
     });
     this.snapHostedBtn.addEventListener('click', () => {
       uisfx.play('select');
-      store.setCustomRayMode(false);
+      const base = this.rayBase;
+      if (base?.objectId === store.get().activeObject.id) store.selectSightline(base.sid, base.ray);
+      else store.setCustomRayMode(false);
     });
     this.comparePinBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -6821,7 +6952,7 @@ export class SpectraPane {
       store.updateSpectraControls({ showFitComponents: next });
       this.syncInspector();
     });
-    this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
+    this.castNowBtn.addEventListener('click', () => {
       uisfx.play('ray');
       void this.castRay();
     });
@@ -7400,7 +7531,7 @@ export class SpectraPane {
               ),
             );
             const flux = spec.voigtFit[pix] ?? spec.intrinsic[pix] ?? 1;
-            let extraTxt = `logN ${spec.logNTotal.toFixed(2)}`;
+            let extraTxt = `logN ${columnValue(spec, 2)}`;
             if (this.caliperRange) {
               const kin = computeWindowedKinematicsForIon(
                 spec,
@@ -7422,7 +7553,7 @@ export class SpectraPane {
             setElementCursor(this.canvas, resolveSpectraCursor({ hoveringMarker: true }));
             this.hoverVel = null;
             const m = computeIonMetrics(spec, store.get());
-            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
+            this.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  logN ${columnValue(spec, 2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
@@ -7868,6 +7999,7 @@ export class SpectraPane {
       provenanceCapsule: this.lastProvenanceCapsule,
       serverSource: this.lastServerSource,
       serverSynthetic: this.lastServerSynthetic,
+      loadSampling: state.activeObject.loadSampling,
       hostedFallbackReason: this.lastHostedFallbackReason,
       isLocal,
       isCustomRay: store.isCustomRayActive(),
@@ -7906,7 +8038,7 @@ export class SpectraPane {
         // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
         // and a new ray can come from different models. The name stops before its self-shielding terms.
         const ionModel =
-          salsaProv || this.lastSource === 'synthetic'
+          salsaProv
             ? ''
             : this.getShownIonModel().split(' + ')[0] + turbulenceText(this.spectra.find((s) => !s.line)?.bTurbKms);
         const estimator = ionModel ? estimatorLabel(this.spectra[0]?.estimator) : '';
@@ -8015,13 +8147,14 @@ export class SpectraPane {
         this.sightlineNavEl.classList.remove('is-filtered');
         if (this.sightlineBSoloEl) {
           this.sightlineBSoloEl.hidden = false;
-          this.sightlineBSoloEl.textContent = `b = ${activeBText}`;
+          this.sightlineBSoloEl.textContent = `${this.newRayText(state)}b = ${activeBText}`;
         }
       }
     }
 
     if (this.snapHostedBtn) {
-      this.snapHostedBtn.hidden = isLocal || !store.isCustomRayActive();
+      const fromStored = this.rayBase?.objectId === state.activeObject.id;
+      this.snapHostedBtn.hidden = !store.isCustomRayActive() || (isLocal && !fromStored);
     }
 
     if (this.allBandBtn) {
@@ -8074,7 +8207,8 @@ export class SpectraPane {
     gateControl(this.rEuvInput, rules.rEUV);
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
-    gateControl(this.bTurbInput, this.lastSource === 'synthetic' ? OFFLINE_TURB_REASON : rules.bTurb);
+    gateControl(this.bTurbInput, rules.bTurb);
+    gateControl(this.castNowBtn, this.lastSource === 'hf-cloud' && this.activeHosted ? 'Stored ray. Move a ray slider to cast a new one' : null);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8105,6 +8239,15 @@ export class SpectraPane {
 
     this.azInput.value = String(Math.round(r.azimuthDeg));
     this.incInput.value = String(Math.round(r.inclinationDeg));
+    const base = this.rayBase;
+    if (
+      base &&
+      base.objectId === state.activeObject.id &&
+      base.sid === store.getSelectedSightlineId() &&
+      base.ray.impactB === r.impactB
+    ) {
+      this.rayRest = { impactB: this.impactInput.value, azimuthDeg: this.azInput.value, inclinationDeg: this.incInput.value };
+    }
 
     if (this.impactLabelEl) {
       this.impactLabelEl.textContent = `${labels.impact} (${bounds.unit})`;
@@ -8139,8 +8282,8 @@ export class SpectraPane {
     if (this.telemetryPillEl) {
       this.telemetryPillEl.innerHTML = `<span>${escapeHtml(lsfLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
     }
-    const status = { lsfLabel, frameReason: rules.frame };
-    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason) {
+    const status = { lsfLabel, frameReason: rules.frame, zObs: getObservatoryState().zObs };
+    if (status.lsfLabel !== this.lastControlStatus?.lsfLabel || status.frameReason !== this.lastControlStatus?.frameReason || status.zObs !== this.lastControlStatus?.zObs) {
       this.lastControlStatus = status;
       this.onControlStatus?.(status);
     }
@@ -8535,7 +8678,7 @@ export class SpectraPane {
       );
     }
     for (const a of anomalies) {
-      tipLines.push(`[${a.kind}] ${a.summary}`);
+      tipLines.push(a.summary);
     }
     this.anomalyChipEl.setAttribute(
       'data-tip-title',
@@ -8657,7 +8800,7 @@ export class SpectraPane {
         sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line, refreshed.bTurbKms) : this.lastProvenance,
         provenanceCapsule: this.lastProvenanceCapsule,
         anomalies: this.lastAnomalies,
-        onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+        requestRefit: this.requestRefit,
       },
       { preserveView: true },
     );
@@ -8761,7 +8904,17 @@ export class SpectraPane {
     this.draw();
   }
 
-  async castRay(): Promise<void> {
+  /** Settles when the spectra of the current ray are drawn, or failed; starts the first cast if none ran yet. */
+  whenDrawn(): Promise<void> {
+    return this.pendingInitialCast ? this.castRay() : this.castDone;
+  }
+
+  castRay(): Promise<void> {
+    this.castDone = this.runCast();
+    return this.castDone;
+  }
+
+  private async runCast(): Promise<void> {
     this.pendingInitialCast = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -8789,6 +8942,13 @@ export class SpectraPane {
     if (this.retryBarEl) {
       this.retryBarEl.hidden = true;
     }
+    // On a slow link another object's spectra must not wait under the new name; a quick answer needs no flash.
+    const otherObject = this.lastCastParams && this.lastCastParams.object.id !== st.activeObject.id;
+    const clearTimer = otherObject
+      ? window.setTimeout(() => {
+          if (!this.destroyed && this.abortCtrl === ctrl) this.clearSpectra();
+        }, 250)
+      : undefined;
     try {
       const selectedSid = store.getSelectedSightlineId();
       const hasLocalSurvey =
@@ -8806,7 +8966,10 @@ export class SpectraPane {
         matchedLocalEntry.p0.length === 3 &&
         matchedLocalEntry.p1.length === 3
           ? { p0: matchedLocalEntry.p0, p1: matchedLocalEntry.p1 }
-          : null;
+          : !selectedSid && store.isCustomRayActive()
+            ? await this.movedRayEnds(st, ctrl.signal)
+            : null;
+      if (this.destroyed || ctrl.signal.aborted) return;
 
       const castArgs = {
         engineMode: st.engineMode,
@@ -8828,6 +8991,8 @@ export class SpectraPane {
       if (this.destroyed || ctrl.signal.aborted) return;
       await this.generateLinesForCast(res, castArgs);
       if (this.destroyed || ctrl.signal.aborted) return;
+      if (res.hosted) await this.readInclinations(st.activeObject, res.hosted, ctrl.signal);
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
       this.lastServerSource = res.serverSource ?? null;
@@ -8836,13 +9001,6 @@ export class SpectraPane {
       this.lastHostedFallbackReason = res.fallbackReason ?? null;
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
-      if (res.error && this.retryBarEl && this.retryMsgEl) {
-        this.retryMsgEl.textContent = sanitizeErrorMessage(
-          `Server unavailable: ${res.error}`,
-          'Server unavailable.',
-        ).slice(0, 120);
-        this.retryBarEl.hidden = false;
-      }
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
       this.lastRayIsCompound = false;
       this.lastMultiMessenger = res.multiMessenger ?? null;
@@ -8865,7 +9023,8 @@ export class SpectraPane {
         this.activeHosted = res.hosted;
         this.adoptHostedAsSelection(res.hosted, st.activeObject.id);
       } else if (hasLocalSurvey) {
-        const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
+        // A ray moved off a survey ray is none of them.
+        const activeIdx = matchedLocalIdx >= 0 || rayEndpoints ? matchedLocalIdx : 0;
         const activeEntry = this.localSurveyEntries[activeIdx];
         this.activeHosted = activeEntry
           ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx, customRayOutcome(res).cells ?? null)
@@ -8873,6 +9032,7 @@ export class SpectraPane {
       } else {
         this.activeHosted = null;
       }
+      if (res.hosted || matchedLocalEntry) this.setRayBase(st, this.activeHosted, Boolean(res.hosted));
       if (res.hosted?.entries && res.hosted.entries.length > 0) {
         const objId = store.get().activeObject.id;
         if (this.finderCatalogObjectId !== objId || this.finderCatalogEntries.length !== res.hosted.entries.length) {
@@ -8908,36 +9068,127 @@ export class SpectraPane {
       this.setStaleLoadingUi(false);
       this.draw();
       this.settleCustomRay(st.activeObject.id, selectedSid, res);
-      this.emitSpectraCast(st.activeObject.id, res.error ?? null);
+      this.emitSpectraCast(st.activeObject.id, null);
       this.syncCellView();
       this.syncGeneratedLines(false);
     } catch (err) {
       if (this.destroyed || ctrl.signal.aborted) return;
+      const unavailable = err instanceof SpectraUnavailableError ? err : null;
       this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
         source: null,
         error: err instanceof Error ? err.message : String(err),
+        retry: unavailable?.retry,
       });
+      this.setStaleLoadingUi(false);
+      this.showNoSpectra(
+        unavailable?.unreachable
+          ? 'Server not reachable. The spectrum loads when it answers again'
+          : sanitizeErrorMessage(err, 'Spectrum failed'),
+      );
       dispatchSpectraCast({
         objectId: st.activeObject.id,
         source: null,
         spectra: [],
         losProfile: null,
         hostedImpactKpc: null,
-        error: err instanceof Error ? err.message : 'Sightline synthesis failed',
+        error: err instanceof Error ? err.message : 'Spectrum failed',
       });
-      this.setStaleLoadingUi(false);
-      if (this.retryBarEl && this.retryMsgEl) {
-        const msg = sanitizeErrorMessage(err, 'Sightline synthesis failed');
-        this.retryMsgEl.textContent = msg.slice(0, 120);
-        this.retryBarEl.hidden = false;
-      }
-      if (this.loadingEl) this.loadingEl.hidden = true;
-      if (this.spectra.length === 0 && this.provenanceDetailEl) this.provenanceDetailEl.textContent = 'No spectra';
+      if (unavailable?.unreachable) this.watchForServer();
     } finally {
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer);
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
       }
     }
+  }
+
+  /** Libraries that state no inclination have it in their end points. Without the disk frame the orientation's stands. */
+  private async readInclinations(obj: CosmicObject, hosted: HostedSightlineMeta, signal: AbortSignal): Promise<void> {
+    if (!hosted.entries) return;
+    try {
+      await fillInclinations(obj, hosted.entries, signal);
+    } catch {
+      return;
+    }
+    const entry = hosted.entries.find((e) => e.id === hosted.sid);
+    if (entry) hosted.inclinationDeg = hostedEntryInclinationDeg(entry);
+  }
+
+  /** A cast failed: the spectra of the previous ray must not stand under the new one's name, on screen or in a file. */
+  private showNoSpectra(message: string): void {
+    this.retryMsgEl.textContent = message.slice(0, 160);
+    this.retryBarEl.hidden = false;
+    this.clearSpectra();
+  }
+
+  private clearSpectra(): void {
+    this.spectra = [];
+    this.activeHosted = null;
+    this.lastCastParams = null;
+    this.lastLosProfile = null;
+    this.lastMultiMessenger = null;
+    this.lastProvenanceCapsule = null;
+    this.lastProvenance = '';
+    this.lastAbsorbers = [];
+    this.lastAnomalies = [];
+    this.lastServerSource = null;
+    this.lastServerSynthetic = false;
+    this.analysisView?.setLosProfile(null);
+    if (this.zoomModal?.isOpen()) this.zoomModal.close();
+    const st = store.get();
+    this.syncControls(st);
+    this.syncInspector();
+    this.syncDetectabilityIonRail();
+    this.syncAnalysisView(st);
+    this.syncSelectedHighlight();
+    this.syncCellView();
+    this.draw();
+  }
+
+  /** After a cast found no server: turn the status dot, ask until the server answers, then cast again. */
+  private watchForServer(): void {
+    store.updateTelemetry({ connected: false });
+    if (this.serverWatchTimer !== null) return;
+    this.serverWatchTimer = window.setTimeout(async () => {
+      const up = await isServerReachable();
+      this.serverWatchTimer = null;
+      if (this.destroyed) return;
+      if (!up) return this.watchForServer();
+      store.updateTelemetry({ connected: true });
+      if (this.spectra.length === 0 && !this.abortCtrl) void this.castRay();
+    }, 4000);
+  }
+
+  /** Impact parameter of the stored ray that is drawn; null for a ray from the sliders, whose b is the store's. */
+  getDrawnImpactKpc(): number | null {
+    return this.activeHosted?.bKpc ?? null;
+  }
+
+  /** End points [kpc, gas cell axes] of the drawn ray, for scripts that cast it again. */
+  getCastEnds(): { p0: Vec3; p1: Vec3 } | null {
+    if (this.spectra.length === 0 || !this.lastCastParams) return null;
+    if (this.lastSource === 'hf-cloud') return this.rayBase?.sid === this.activeHosted?.sid ? (this.rayBase?.cells ?? null) : null;
+    return castRayEnds(this.lastCastParams);
+  }
+
+  /** Which ray the drawn spectra belong to, for files. */
+  private exportSource(): SpectraFileSource {
+    const line = this.lastCastParams?.rayEndpoints ?? this.activeHosted?.entries?.find((e) => e.id === this.activeHosted?.sid);
+    return {
+      sightline: this.activeHosted?.sid ?? null,
+      bKpc: this.activeHosted?.bKpc ?? null,
+      ends: line?.p0 && line.p1 ? { p0: line.p0, p1: line.p1 } : null,
+      provenance: this.lastProvenance,
+      ionModel: this.getShownIonModel(),
+      zObs: getObservatoryState().zObs,
+    };
+  }
+
+  /** The state the drawn spectra were cast with; the store may already be on the next ray. */
+  private drawnState(): StudioState {
+    const st = store.get();
+    const cast = this.lastCastParams;
+    return cast ? { ...st, activeObject: cast.object, ray: cast.ray } : st;
   }
 
   private async copyLatexWithUserActivation(
@@ -8987,8 +9238,9 @@ export class SpectraPane {
   }
 
   async copyLatexTable(): Promise<string> {
-    const st = store.get();
+    const st = this.drawnState();
     const list = this.spectra;
+    if (list.length === 0) return '';
     uisfx.play('click');
     const { latex, copied } = await this.copyLatexWithUserActivation((mod) =>
       mod.buildSpectraLatexTable(st, list, this.activeHosted, pixelSnrFor),
@@ -9011,7 +9263,7 @@ export class SpectraPane {
 
   async copyCaliperLatexTable(): Promise<string> {
     if (!this.caliperRange) return '';
-    const st = store.get();
+    const st = this.drawnState();
     const ordered = this.getOrderedStackSpectra();
     if (ordered.length === 0) return '';
     const range = this.caliperRange;
@@ -9050,15 +9302,15 @@ export class SpectraPane {
   exportCsv(): void {
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) return;
-    const st = store.get();
+    const st = this.drawnState();
     if (this.caliperExportMod) {
-      this.caliperExportMod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+      this.caliperExportMod.exportSpectraCsvDownload(st, visible, computeIonMetrics, this.exportSource());
       return;
     }
     void this.ensureCaliperExportTools()
       .then((mod) => {
         if (!this.destroyed) {
-          mod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+          mod.exportSpectraCsvDownload(st, visible, computeIonMetrics, this.exportSource());
         }
       })
       .catch(() => {});
@@ -9113,7 +9365,7 @@ export class SpectraPane {
     cast: Pick<CastSightlineResult, 'source' | 'serverSource' | 'hosted'>,
     args: typeof this.lastCastParams,
   ): LineCastParams | string {
-    if (!args || cast.source === 'synthetic' || this.lastRayIsCompound) {
+    if (!args || this.lastRayIsCompound) {
       return 'No ray through gas cells to generate a line on';
     }
     const st = store.get();
@@ -9457,6 +9709,7 @@ export class SpectraPane {
     if (this.destroyed || !this.canvasWrap || !this.canvas || !this.ctx) return;
     // The retry bar carries the message when a cast failed, so the loading text steps aside.
     if (this.loadingEl) this.loadingEl.hidden = this.spectra.length > 0 || this.retryBarEl?.hidden === false;
+    this.retryBarEl?.classList.toggle('is-empty', this.spectra.length === 0);
     if (this.viewMode === 'analysis') return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
@@ -10053,6 +10306,15 @@ export class SpectraPane {
         ctx.fillText(oobText, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
         ctx.restore();
       }
+      if (!outOfBand && absorbsOutsideWindow(spec)) {
+        const text = `absorbs outside ±${Math.round(c.velWindow)} km/s`;
+        ctx.save();
+        ctx.font = `500 11px ${UI_FONT}`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(text, plotX + plotW / 2, plotY + plotH - 7, plotW - 8);
+        ctx.restore();
+      }
       let isSaturated = false;
       const checkFlux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
       for (let fi = 0; fi < checkFlux.length; fi++) {
@@ -10094,12 +10356,12 @@ export class SpectraPane {
 
       const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
-      const fullLogN = `log₁₀ N ${spec.logNTotal.toFixed(1)}`;
-      const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
-      const useFullLogN = pw >= 148;
-      const rightLabel = useFullLogN ? fullLogN : shortLogN;
-      const rightW = measureMathText(ctx, rightLabel).width;
       const rightEdge = x0 + pw - 7;
+      // The ion name must fit beside the column: cut, "Ne VIII" reads as another ion.
+      const nameW = ctx.measureText(spaceIonLabel(spec.label).replace(/\s+\d+(?:\.\d+)?$/, '')).width * 1.2;
+      const forms = columnLabels(spec, 1);
+      const rightLabel = forms.find((t) => measureMathText(ctx, t).width + nameW + 30 <= pw) ?? forms[forms.length - 1];
+      const rightW = measureMathText(ctx, rightLabel).width;
 
       ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
       drawMathText(ctx, rightLabel, rightEdge, y0 + 17, { align: 'right', baseline: 'alphabetic' });
@@ -10287,6 +10549,7 @@ export class SpectraPane {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (this.serverWatchTimer !== null) window.clearTimeout(this.serverWatchTimer);
     this.pointerMoveScheduler?.cancel();
     this.pendingPointerEv = null;
     this.unsubStore?.();

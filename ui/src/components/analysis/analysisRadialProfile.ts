@@ -547,12 +547,6 @@ export function renderRadialProfile(params: RadialProfileRenderParams): RadialPr
         ctx.strokeStyle = isHov ? pal.gold : pal.cardBg;
         ctx.lineWidth = isHov ? 1.6 : 1.0;
         ctx.stroke();
-      } else if (st.colorblindSafe && pt.isEstimated) {
-        ctx.fillStyle = pal.cardBg;
-        ctx.fill();
-        ctx.strokeStyle = isHov ? pal.gold : pal.medianStroke;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
       } else {
         ctx.fillStyle = isHov ? pal.dotHover : pal.dotFill;
         ctx.fill();

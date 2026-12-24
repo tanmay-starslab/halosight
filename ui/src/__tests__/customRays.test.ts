@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, test } from 'node:test';
-import { castSightlineRay } from '../api/coreClient';
+import { castSightlineRay, SpectraUnavailableError } from '../api/coreClient';
 import {
   CUSTOM_RAY_L_MAX_KPC,
   CUSTOM_RAY_L_MIN_KPC,
@@ -187,6 +187,7 @@ describe('two-point custom rays', () => {
     let url = '';
     let body: Record<string, any> = {};
     globalThis.fetch = (async (u: string, init: RequestInit) => {
+      if (String(u).endsWith('/api/telemetry')) return new Response('{}');
       url = String(u);
       body = JSON.parse(String(init.body));
       return new Response(JSON.stringify({ error: 'stop here' }), { status: 500 });
@@ -194,7 +195,7 @@ describe('two-point custom rays', () => {
     try {
       const p0: Vec3 = [-26.1, -9.3, 14.1];
       const p1: Vec3 = [39.4, -0.9, -20.5];
-      const res = await castSightlineRay({
+      const failed = castSightlineRay({
         engineMode: 'rust-local',
         object: local,
         ray: store.get().ray,
@@ -202,14 +203,13 @@ describe('two-point custom rays', () => {
         sightlineId: ID,
         rayEndpoints: { p0, p1 },
       });
+      await assert.rejects(failed, /stop here/);
       assert.match(url, /\/api\/ray\/cast$/);
       assert.equal(body.object_id, undefined, 'local casts must not ask for an object snapshot');
       const L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
       assert.deepEqual(body.ray.origin_kpc, p0);
       assert.ok(Math.abs(body.ray.length_kpc - L) < 1e-12);
       body.ray.direction.forEach((d: number, i: number) => assert.ok(Math.abs(d - (p1[i] - p0[i]) / L) < 1e-12));
-      // a failed server cast must never count as a real-cell custom ray
-      assert.equal(customRayOutcome(res).ok, false);
     } finally {
       globalThis.fetch = prev;
     }
@@ -259,7 +259,11 @@ describe('two-point custom rays', () => {
       false,
     );
     assert.equal(customRayOutcome(null as unknown as Parameters<typeof customRayOutcome>[0]).ok, false);
-    assert.equal(customRayOutcome({ source: 'synthetic', provenanceCapsule: capsule('ArepoTng') }).ok, false);
+    assert.deepEqual(customRayOutcome({ source: null, error: 'Server not reachable', retry: true }), {
+      ok: false,
+      message: 'the server did not cast the ray (Server not reachable)',
+      retry: true,
+    });
     assert.equal(customRayOutcome({ source: 'hosted-real' }).ok, false);
     assert.equal(customRayProvenanceLabel(1), 'Custom two-point ray on local cells');
   });
@@ -268,7 +272,7 @@ describe('two-point custom rays', () => {
     const hosted = { ...local, id: 'cgm-488530', hdf5Path: undefined, suite: 'TNG50-1' } as CosmicObject;
     const hostedSup = customRaySupport(hosted);
     assert.equal(hostedSup.ok, true);
-    assert.match(hostedSup.text, /simulation cells if hosted, else a procedural stand-in/);
+    assert.match(hostedSup.text, /Needs hosted simulation cells/);
     assert.ok(hostedSup.text.length <= 90, 'the note stays short');
     // before any cast the status line must not claim the rays use gas cells
     assert.doesNotMatch(hostedSup.text, /Rays cast via/);
@@ -357,9 +361,9 @@ describe('two-point custom rays', () => {
     const json = (body: unknown, status = 200) => () =>
       new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-    test('no Option B bundle: procedural stand-in, and every label says so', async () => {
+    test('no Option B bundle: the cast is refused and nothing procedural is requested', async () => {
       const obj = hostedObj('cgm-test-procedural-1');
-      const { res, calls } = await run(obj, {
+      await assert.rejects(run(obj, {
         '/api/hosted/raycast': json(
           { available: false, source: 'hosted_option_b_unavailable', fallback_reason: 'No Option B CGS1 gas bundle published', error: '404' },
           404,
@@ -372,36 +376,12 @@ describe('two-point custom rays', () => {
           provenance: { snapshot_format: 'Synthetic' },
           spectra,
         }),
+      }), (err: unknown) => {
+        assert.ok(err instanceof SpectraUnavailableError);
+        assert.match(err.message, /No Option B CGS1 gas bundle published/);
+        assert.equal(err.retry, false, 'asking again cannot help');
+        return true;
       });
-      assert.deepEqual(calls, ['/api/hosted/raycast', '/api/spectrum']);
-      assert.equal(res.dataProvenance, 'procedural_stand_in');
-      assert.equal(res.serverSynthetic, true);
-      const out = customRayOutcome(res);
-      assert.equal(out.ok, false);
-      assert.equal(out.cells, 'procedural');
-      assert.match(out.message, /No Hosted Option B \(HF\) gas cells \(No Option B CGS1 gas bundle published\)/);
-      const status = customRaySupport(obj, out.cells);
-      assert.equal(status.ok, true, 'picker stays usable after a procedural cast');
-      assert.match(status.text, /procedural stand-in, not simulation cells/);
-      assert.doesNotMatch(status.text, /cast on Hosted Option B/);
-      const meta = hostedCustomRayMeta(out.cells, 1);
-      assert.match(meta.provenanceLabel, /Procedural stand-in/);
-      assert.equal(meta.cacheStatus, 'PROCEDURAL-STAND-IN');
-    });
-
-    test('explicit data_provenance wins even if synthetic is missing or false', async () => {
-      const obj = hostedObj('cgm-test-procedural-2');
-      const { res } = await run(obj, {
-        '/api/spectrum': json({
-          source: 'rust-object-local',
-          synthetic: false,
-          data_provenance: 'procedural_stand_in',
-          provenance: { snapshot_format: 'ArepoTng' },
-          spectra,
-        }),
-      });
-      assert.equal(res.serverSynthetic, true);
-      assert.equal(customRayOutcome(res).cells, 'procedural');
     });
 
     test('Option B bundle published: real gas cells, and every label says so', async () => {
@@ -463,12 +443,13 @@ describe('two-point custom rays', () => {
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }) as typeof fetch;
-            const res = await castSightlineRay({
+            const casting = castSightlineRay({
               engineMode: 'hf-cloud', object: obj, ray: store.get().ray, controls: store.get().spectraControls,
               sightlineId: ID, customRay: true, rayEndpoints: { p0, p1 },
             });
+            if (real) assert.equal(customRayOutcome(await casting).cells, 'simulation', suite);
+            else await assert.rejects(casting, /no bundle/, suite);
             assert.equal(sentBase, c.baseUrl, `${suite}: catalog baseUrl must reach the server`);
-            assert.equal(customRayOutcome(res).cells, real ? 'simulation' : 'procedural', suite);
           }
         }
       } finally {
@@ -478,7 +459,7 @@ describe('two-point custom rays', () => {
 
     test('a hosted response flagged procedural is not accepted as real cells', async () => {
       const obj = hostedObj('cgm-test-mixed-1');
-      const { calls } = await run(obj, {
+      const flagged = run(obj, {
         '/api/hosted/raycast': json({
           source: 'hosted_option_b',
           synthetic: false,
@@ -486,9 +467,8 @@ describe('two-point custom rays', () => {
           provenance: { snapshot_format: 'ArepoTng' },
           spectra,
         }),
-        '/api/spectrum': json({ source: 'rust-object-local', synthetic: true, data_provenance: 'procedural_stand_in', provenance: { snapshot_format: 'Synthetic' }, spectra }),
       });
-      assert.deepEqual(calls, ['/api/hosted/raycast', '/api/spectrum']);
+      await assert.rejects(flagged, /no gas cells/);
     });
   });
 });

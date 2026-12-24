@@ -50,8 +50,15 @@ export interface ExportContext {
   rUV?: number;
   snr?: number;
   bTurbKms?: number;
+  velWindow?: number;
   azimuthDeg?: number;
   inclinationDeg?: number;
+  /** End points [kpc, gas cell axes] of the drawn ray. */
+  rayEnds?: { p0: readonly number[]; p1: readonly number[] };
+  /** Set for a hosted object ('' when it has no base URL); absent for a local file. */
+  hostedBaseUrl?: string;
+  /** Settles when the spectra of the current ray are drawn, or failed. */
+  spectraReady?: () => Promise<void>;
   capture3dDataUrl: () => Promise<string | null>;
   captureRightCanvases: (theme?: ExportTheme) => HTMLCanvasElement[];
   serializeSession: () => Record<string, unknown>;
@@ -154,11 +161,17 @@ function formatRedshift(z: number): string {
   return z === 0 ? '0.0' : z.toFixed(2);
 }
 
+/** R and S/N of the spectra panel. */
+function instrumentText(ctx: ExportContext): string {
+  if (ctx.activeTab === 'analysis' || !ctx.rUV || !ctx.snr) return '';
+  return `\u2003R (UV) = ${Math.round(ctx.rUV).toLocaleString('en-US')}\u2003S/N = ${ctx.snr}`;
+}
+
 function formatActiveTabTitle(activeTab: string): string {
   const norm = (typeof activeTab === 'string' ? activeTab : '').trim().toLowerCase();
   if (norm === 'analysis') return 'Thermodynamic Phase & Radial Profile';
   if (norm === 'detectability') return 'Instrument Detectability Matrix';
-  return '16-Ion Synthetic Absorption Spectra';
+  return 'Synthetic Absorption Spectra';
 }
 
 function loadImageFromDataUrl(dataUrl: string | null): Promise<HTMLImageElement | null> {
@@ -240,7 +253,10 @@ export function buildReproducibleScriptsForContext(
     | 'rUV'
     | 'snr'
     | 'bTurbKms'
+    | 'velWindow'
     | 'activeTab'
+    | 'rayEnds'
+    | 'hostedBaseUrl'
   >,
   baseUrlOverride?: string,
 ): { python: string; cli: string } {
@@ -256,16 +272,8 @@ export function buildReproducibleScriptsForContext(
   const objectId = typeof ctx.objectId === 'string' && ctx.objectId.trim()
     ? ctx.objectId
     : sanitizeFilenameSlug(galaxyLabel);
-  const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
-  const rVirKpc = Number.isFinite(ctx.rVirKpc) && ctx.rVirKpc > 0 ? ctx.rVirKpc : 200;
-  const halfLenRaw = Math.round(rVirKpc * 1.25);
-  const halfLen = Number.isFinite(halfLenRaw) ? Math.max(100, Math.min(1e9, halfLenRaw)) : 250;
-  const totalLen = halfLen * 2;
-  const azDeg = Number.isFinite(ctx.azimuthDeg) ? ctx.azimuthDeg! : 0;
-  const azRad = (azDeg * Math.PI) / 180;
-  const ox = Number((-halfLen).toFixed(2));
-  const oy = Number((bKpc * Math.cos(azRad)).toFixed(2));
-  const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
+  const bNote = Number.isFinite(ctx.bKpc) ? `  # impact parameter b = ${Number(ctx.bKpc.toFixed(2))} kpc` : '';
+  const vec = (p: readonly number[]): string => `[${p.map((x) => Number(x.toFixed(4))).join(', ')}]`;
   const rPower = Number.isFinite(ctx.rUV) && ctx.rUV! > 0 ? Math.round(ctx.rUV!) : 20000;
   const snr = Number.isFinite(ctx.snr) && ctx.snr! > 0 ? Math.round(ctx.snr!) : 30;
   const bTurb = Number.isFinite(ctx.bTurbKms) ? ctx.bTurbKms! : DEFAULT_B_TURB_KMS;
@@ -278,55 +286,100 @@ export function buildReproducibleScriptsForContext(
   const pyScale = escapePythonString(scale);
   const pySuite = escapePythonString(suite);
 
+  const hosted = ctx.hostedBaseUrl !== undefined;
+  const ends = ctx.rayEnds;
+  if (!ends) {
+    // Without the drawn ray there is nothing to reproduce, and any other line would be another result.
+    const missing = 'Open this sightline in Spectra first, then copy the script again';
+    return { python: `# ${missing}\n`, cli: `# ${missing}` };
+  }
+  const along = ends.p1.map((x, i) => x - ends.p0[i]);
+  const length = Math.hypot(...along);
+  const direction = along.map((x) => Number((x / length).toFixed(8)));
+  // Every field the server requires, with the values Spectra sends.
+  const vWin = Number.isFinite(ctx.velWindow) && ctx.velWindow! > 0 ? ctx.velWindow! : 600;
+  const synthesis = {
+    v_min_kms: -vWin,
+    v_max_kms: vWin,
+    num_pixels: 241,
+    redshift: zVal,
+    resolving_power: rPower,
+    snr,
+    b_turb_kms: bTurb,
+    noise_seed: 42,
+    run_voigt_fit: false,
+  };
+  const pySynthesis = JSON.stringify(synthesis).replace('false', 'False').replace(/([:,])/g, '$1 ');
+
+  const cast = hosted
+    ? [
+        '    # 1. Cast the sightline shown in the app through the hosted gas cells',
+        '    ray = cgs.hosted_raycast(',
+        `        object_id=${pyObjectId},`,
+        ...(ctx.hostedBaseUrl ? [`        base_url=${escapePythonString(ctx.hostedBaseUrl)},`] : []),
+        `        scale=${pyScale},`,
+        `        suite=${pySuite},`,
+        `        p0=${vec(ends.p0)},${bNote}`,
+        `        p1=${vec(ends.p1)},`,
+        `        synthesis=${pySynthesis},`,
+      ]
+    : [
+        '    # 1. Cast the sightline shown in the app through the file open on the server',
+        '    ray = cgs.cast_ray(',
+        `        origin_kpc=${vec(ends.p0)},${bNote}`,
+        `        direction=[${direction.join(', ')}],`,
+        `        length_kpc=${Number(length.toFixed(4))},`,
+        `        redshift=${zVal},`,
+        `        resolving_power=${rPower}.0,`,
+        `        snr=${snr}.0,`,
+        `        b_turb_kms=${bTurb},`,
+        `        v_min_kms=${-vWin},`,
+        `        v_max_kms=${vWin},`,
+        '        num_pixels=241,',
+        '        noise_seed=42,',
+      ];
   const python = [
     '#!/usr/bin/env python3',
     `"""Reproducible HaloSight script — ${docSummary}."""`,
     'from cgs_client import CgsClient',
     '',
     `with CgsClient(${pyBaseUrl}) as cgs:`,
-    '    # 1. Synthesize 16-ion exact Voigt sightline matching active workstation view',
-    '    ray = cgs.cast_ray(',
-    `        object_id=${pyObjectId},`,
-    `        scale=${pyScale},`,
-    `        suite=${pySuite},`,
-    `        origin_kpc=[${ox}, ${oy}, ${oz}],  # impact parameter b = ${bKpc} kpc`,
-    '        direction=[1.0, 0.0, 0.0],',
-    `        length_kpc=${totalLen}.0,`,
-    `        redshift=${zVal},`,
-    `        resolving_power=${rPower}.0,`,
-    `        snr=${snr}.0,`,
-    `        b_turb_kms=${bTurb},`,
+    ...cast,
     ...(ctx.model ? [`        model=${escapePythonString(ctx.model)},`] : []),
     `        estimator=${escapePythonString(ctx.estimator ?? 'auto')},`,
     '    )',
     '    for spec in ray["spectra"]:',
     '        if spec["log10_n_cm2"] >= 12.5:',
     '            print(f"{spec[\'label\']:12s}  logN={spec[\'log10_n_cm2\']:.2f}  EW={spec[\'ew_angstrom\']:.3f} A")',
-    '',
-    `    # 2. Active analysis view (${tabTitle}) radial profiles`,
-    `    profiles = cgs.radial_profiles(scale=${pyScale}, n_bins=24)`,
-    '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
+    // The server's radial profiles read the file it has open, never a hosted object.
+    ...(hosted
+      ? []
+      : [
+          '',
+          `    # 2. Active analysis view (${tabTitle}) radial profiles`,
+          // `scale` would ask for the server's demo halo.
+          '    profiles = cgs.radial_profiles(n_bins=24)',
+          '    print(f"Radial profile bins: {len(profiles[\'bins\'])}")',
+        ]),
   ].join('\n');
 
   const payloadJson = JSON.stringify({
-    object_id: objectId,
-    scale,
-    suite,
-    ray: {
-      origin_kpc: [ox, oy, oz],
-      direction: [1.0, 0.0, 0.0],
-      length_kpc: totalLen,
-      redshift: zVal,
-    },
+    ...(hosted
+      ? {
+          object_id: objectId,
+          ...(ctx.hostedBaseUrl ? { base_url: ctx.hostedBaseUrl } : {}),
+          scale,
+          suite,
+          p0: ends.p0,
+          p1: ends.p1,
+        }
+      : {}),
+    ray: { origin_kpc: ends.p0, direction, length_kpc: length },
     ...(ctx.model ? { model: ctx.model } : {}),
     estimator: ctx.estimator ?? 'auto',
-    synthesis: {
-      resolving_power: rPower,
-      snr,
-      b_turb_kms: bTurb,
-    },
+    synthesis,
   });
-  const escapedEndpoint = escapeShellSingleQuoted(`${baseUrl}/api/ray/cast`);
+  const escapedEndpoint = escapeShellSingleQuoted(`${baseUrl}${hosted ? '/api/hosted/raycast' : '/api/ray/cast'}`);
   const escapedPayload = escapeShellSingleQuoted(payloadJson);
   const cli = `curl -sS -X POST '${escapedEndpoint}' -H "Content-Type: application/json" -d '${escapedPayload}' | python3 -m json.tool | head -n 40`;
   return { python, cli };
@@ -2334,8 +2387,7 @@ export class ExportModal {
   }
 
   private updateHeaderSubtitle(ctx: ExportContext): void {
-    const bStr = formatKpc(ctx.bKpc);
-    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}\u2003b = ${bStr} kpc`;
+    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}`;
   }
 
   private updateFigureMetaLine(): void {
@@ -2792,7 +2844,7 @@ export class ExportModal {
   async refreshPreview(): Promise<void> {
     if (this.destroyed) return;
     const reqId = ++this.previewReqId;
-    const ctx = this.opts.getContext();
+    let ctx = this.opts.getContext();
     this.updateHeaderSubtitle(ctx);
     this.previewOverlayEl.classList.add('visible');
     this.previewOverlayEl.setAttribute('aria-busy', 'true');
@@ -2804,7 +2856,12 @@ export class ExportModal {
     } catch {
       dataUrl = null;
     }
+    // Spectra that were never opened are cast now; the ray and its b are known only then.
+    await ctx.spectraReady?.().catch(() => {});
     if (this.destroyed || reqId !== this.previewReqId) return;
+    ctx = this.opts.getContext();
+    this.updateHeaderSubtitle(ctx);
+    this.renderScriptPanel(ctx);
 
     const img3d = await loadImageFromDataUrl(dataUrl);
     if (this.destroyed || reqId !== this.previewReqId) return;
@@ -2844,7 +2901,6 @@ export class ExportModal {
     if (this.destroyed) return;
     const exportGen = ++this.pngExportGen;
     const isStale = () => this.destroyed || exportGen !== this.pngExportGen;
-    const ctx = this.opts.getContext();
     this.setButtonBusy(this.downloadPngBtn, true);
     this.setExportActivity('png', 'Rendering PNG…');
     this.setFigureStatus('Rendering PNG…');
@@ -2855,6 +2911,7 @@ export class ExportModal {
         if (isStale()) return;
       }
 
+      const ctx = this.opts.getContext();
       const outCanvas = document.createElement('canvas');
       this.compositeFigure(
         outCanvas,
@@ -2924,7 +2981,6 @@ export class ExportModal {
 
   private async downloadPaperPackage(): Promise<void> {
     if (this.destroyed) return;
-    const ctx = this.opts.getContext();
     this.setButtonBusy(this.paperPackageBtn, true);
     this.setExportActivity('paper-package', 'Building Paper Package…');
     this.setFigureStatus('Building Paper Package (.zip)...');
@@ -2944,7 +3000,7 @@ export class ExportModal {
           outCanvas,
           this.resolution,
           this.figureTheme,
-          ctx,
+          this.opts.getContext(),
           this.cached3dImg,
           this.cachedRightCanvases,
         );
@@ -2956,6 +3012,7 @@ export class ExportModal {
         figurePngB64 = null;
       }
 
+      const ctx = this.opts.getContext();
       const payload = buildPaperPackageRequestPayload(ctx, {
         figurePngB64,
         figureTheme: this.figureTheme,
@@ -3087,7 +3144,7 @@ export class ExportModal {
 
     g.fillStyle = pal.inkMuted;
     g.font = `500 11.5px ${MONO_FONT}`;
-    const subline = `${ctx.suite}\u2003z = ${zStr}\u2003b = ${bStr} kpc (${bFrac} R200c)\u2003R200c = ${rVirStr} kpc`;
+    const subline = `${ctx.suite}\u2003z = ${zStr}\u2003b = ${bStr} kpc (${bFrac} R200c)\u2003R200c = ${rVirStr} kpc${instrumentText(ctx)}`;
     g.fillText(subline, padX, 50);
 
     // Header right publication tag
@@ -3158,7 +3215,7 @@ export class ExportModal {
       g.font = `500 12px ${MONO_FONT}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText('3D WebGL2 render unavailable — click Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
+      g.fillText('The 3D view has not loaded. Press Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
     }
     g.strokeStyle = pal.border;
     g.lineWidth = 1;
@@ -3190,7 +3247,7 @@ export class ExportModal {
       g.font = `500 12px ${MONO_FONT}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText('No active spectral or analysis canvas to composite', plotX + plotW / 2, plotY + plotH / 2);
+      g.fillText('No spectrum to show. Open Spectra and check the sightline', plotX + plotW / 2, plotY + plotH / 2);
     } else if (validRight.length === 1) {
       this.drawRightCanvasFitted(
         g,

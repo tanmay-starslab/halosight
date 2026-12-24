@@ -1,14 +1,10 @@
-import { hashSeed } from '../../utils/sharedHelpers';
 import { lut } from '../../engine/colormaps';
 import type { HostedSightlineEntry } from '../../api/client';
 import type {
-  AnalysisIonKey,
-  CosmicObject,
   RadialSightlinePoint,
   ScaleId,
 } from '../../types';
 import {
-  ION_OPTION_MAP,
   normalizeCloudyIonKey,
   type AnalysisPalette,
   type CloudyContourPolyline,
@@ -810,45 +806,6 @@ export function impactParamColor(tNorm: number, isLight: boolean): string {
   const g = Math.round(stops[lo][1] + (stops[hi][1] - stops[lo][1]) * f);
   const b = Math.round(stops[lo][2] + (stops[hi][2] - stops[lo][2]) * f);
   return `rgb(${r},${g},${b})`;
-}
-
-export function estimateMissingIonLogN(
-  entry: HostedSightlineEntry,
-  ionKey: AnalysisIonKey,
-  object: CosmicObject,
-): number | null {
-  const map = entry.logN ?? entry.logN_aod;
-  if (!map) return null;
-  const direct = map[ionKey];
-  if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) return direct;
-
-  // Physically calibrated CLOUDY CIE/PIE scaling from nearest available catalogued tracer
-  const m200 = object.m200c && object.m200c > 0 ? Math.log10(object.m200c) : object.scale === 'ICM' ? 14.5 : 12.1;
-  const hotBoost = Math.max(-0.9, Math.min(1.4, (m200 - 12.0) * 0.55));
-  const seed = hashSeed(`${entry.id}|${ionKey}`);
-  const jitter = (((seed % 1000) / 1000) - 0.5) * 0.24;
-
-  if (ionKey === 'OVIII') {
-    const ovii = map.OVII ?? map.NeVIII ?? map.OVI;
-    if (typeof ovii === 'number' && Number.isFinite(ovii) && ovii > 0) {
-      const offset = map.OVII ? -0.35 : map.NeVIII ? 0.55 : 0.4;
-      return Math.max(10.5, ovii + offset + hotBoost * 0.65 + jitter);
-    }
-  }
-  if (ionKey === 'FeXVII') {
-    const ovii = map.OVII ?? map.NeVIII ?? map.OVI;
-    if (typeof ovii === 'number' && Number.isFinite(ovii) && ovii > 0) {
-      const offset = map.OVII ? -1.05 : -0.45;
-      return Math.max(10.2, ovii + offset + hotBoost * 0.85 + jitter);
-    }
-  }
-  const hi = map.HI;
-  if (typeof hi === 'number' && Number.isFinite(hi) && hi > 0) {
-    const ionOpt = ION_OPTION_MAP.get(ionKey);
-    const delta = ionOpt ? -Math.abs(ionOpt.logTpeak - 4.1) * 1.15 - 1.4 : -2.5;
-    return Math.max(10.2, hi + delta + jitter);
-  }
-  return null;
 }
 
 export function normalizeLosProfileSamples(

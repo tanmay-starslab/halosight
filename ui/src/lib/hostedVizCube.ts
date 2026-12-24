@@ -9,7 +9,14 @@
  * - d = R (x_box_kpc - center_kpc) with R = `frame.rows`. Catalog `p0`/`p1` are halo-centred box-frame kpc
  *   (a face-on ray runs along `galaxy.Lhat`), so they are rotated by R before projection.
  */
-import { formatPhysicalLength, getPhysicalRayBounds, toServerAssetUrl, unitToKpcFactor } from '../api/coreClient';
+import {
+  formatPhysicalLength,
+  getPhysicalRayBounds,
+  toServerAssetUrl,
+  unitToKpcFactor,
+  type HostedSightlineEntry,
+} from '../api/coreClient';
+import { moveRay, rayAngles, rayFromAngles, type RayAngles } from './movedRay';
 import type { CosmicObject, VolumeCube } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
 
@@ -651,11 +658,54 @@ export async function libraryRayForCast(
   ends: { p0: Vec3; p1: Vec3 },
   signal: AbortSignal,
 ): Promise<{ p0: Vec3; p1: Vec3 }> {
+  const rows = await diskRows(obj, signal);
+  return { p0: rotate(rows, ends.p1), p1: rotate(rows, ends.p0) };
+}
+
+async function diskRows(obj: CosmicObject, signal: AbortSignal): Promise<Rows> {
   if (!obj.vizManifestUrl) throw new Error('this object states no frame for its gas cells');
   const m = await loadManifest(obj.vizManifestUrl, signal);
   validateHostedManifestGalaxy(m, obj);
-  const rows = readRows(m);
-  return { p0: rotate(rows, ends.p1), p1: rotate(rows, ends.p0) };
+  return readRows(m);
+}
+
+/**
+ * A library ray after its sliders moved from `from` to `to`; without a library ray at hand, the ray `to`
+ * names in the library's convention. `cells` is for the cast (as `libraryRayForCast`), `box` for drawing
+ * beside the library's own rays.
+ */
+export async function moveLibraryRay(
+  obj: CosmicObject,
+  base: { p0: Vec3; p1: Vec3; from: RayAngles } | null,
+  to: RayAngles,
+  halfKpc: number,
+  signal: AbortSignal,
+): Promise<{ cells: { p0: Vec3; p1: Vec3 }; box: { p0: Vec3; p1: Vec3 } }> {
+  const rows = await diskRows(obj, signal);
+  // The angles are read along the stored direction, so the swap for the cast comes last.
+  const disk = base
+    ? moveRay(rotate(rows, base.p0), rotate(rows, base.p1), base.from, to)
+    : rayFromAngles(to, halfKpc);
+  const back = (p: Vec3): Vec3 => [
+    rows[0][0] * p[0] + rows[1][0] * p[1] + rows[2][0] * p[2],
+    rows[0][1] * p[0] + rows[1][1] * p[1] + rows[2][1] * p[2],
+    rows[0][2] * p[0] + rows[1][2] * p[1] + rows[2][2] * p[2],
+  ];
+  return { cells: { p0: disk.p1, p1: disk.p0 }, box: { p0: back(disk.p0), p1: back(disk.p1) } };
+}
+
+/** Writes the true inclination on catalogue entries that state none, from their end points. */
+export async function fillInclinations(
+  obj: CosmicObject,
+  entries: HostedSightlineEntry[],
+  signal: AbortSignal,
+): Promise<void> {
+  if (!entries.some((e) => typeof e.inclination_deg !== 'number' && e.p0 && e.p1)) return;
+  const rows = await diskRows(obj, signal);
+  for (const e of entries) {
+    if (typeof e.inclination_deg === 'number' || !e.p0 || !e.p1) continue;
+    e.inclination_deg = rayAngles(rotate(rows, e.p0), rotate(rows, e.p1)).inclinationDeg;
+  }
 }
 
 /**

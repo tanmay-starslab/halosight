@@ -631,6 +631,7 @@ export class StudioStore {
   private listeners = new Set<Listener>();
   private selectedSightlineId: string | null = null;
   private customRayActive = false;
+  private rayBaseId: string | null = null;
   private matchNearestSightline = false;
   private suppressHashSync = false;
   private pendingCatalogObject: PendingCatalogObject | null = null;
@@ -661,6 +662,7 @@ export class StudioStore {
 
     this.customRayActive = isLocal || Boolean(initial.view?.customRay);
     this.selectedSightlineId = isLocal ? null : initial.view?.sightlineId ?? null;
+    this.rayBaseId = isLocal ? null : initial.view?.movedFrom ?? null;
     this.state = {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       uiMode: initial.uiMode,
@@ -767,6 +769,7 @@ export class StudioStore {
     return {
       sightlineId: local ? null : this.selectedSightlineId,
       customRay: local || this.customRayActive,
+      ...(!local && this.customRayActive && this.rayBaseId ? { movedFrom: this.rayBaseId } : {}),
       ray: { ...ray },
       instrument: { controls: { ...spectraControls }, observatoryId: presetId, zObs },
     };
@@ -1054,6 +1057,7 @@ export class StudioStore {
 
   /** Open what an address names; without view fields (an old link) the instrument stays as it is. */
   private openLinked(obj: CosmicObject, view: LinkedView | null): void {
+    if (view?.customRay) this.rayBaseId = view.movedFrom ?? null;
     if (obj.id !== this.state.activeObject.id) this.selectObject(obj, view);
     else if (view?.customRay && view.ray) this.updateRay({ ...view.ray, custom: true });
     else if (view?.sightlineId) this.selectSightline(view.sightlineId, view.ray);
@@ -1294,6 +1298,7 @@ export class StudioStore {
     const keepSaved = isFavoritesFilter(this.state.suiteFilter);
     const isLocal = isLocalObject(obj);
     this.selectedSightlineId = isLocal ? null : view?.sightlineId ?? null;
+    if (obj.id !== this.state.activeObject.id) this.rayBaseId = isLocal ? null : view?.movedFrom ?? null;
     this.customRayActive = isLocal || Boolean(view?.customRay);
     this.matchNearestSightline = false;
     const scaleCfg = SCALE_PHYSICS[obj.scale];
@@ -1410,6 +1415,15 @@ export class StudioStore {
 
   isCustomRayActive(): boolean {
     return this.customRayActive;
+  }
+
+  /** Catalogue sightline a ray from the sliders is moved from. */
+  getRayBaseId(): string | null {
+    return this.rayBaseId;
+  }
+
+  setRayBaseId(sid: string | null): void {
+    this.rayBaseId = sid;
   }
 
   shouldMatchNearestSightline(): boolean {

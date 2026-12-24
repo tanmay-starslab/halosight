@@ -3,6 +3,7 @@ import {
   API_BASE,
   fetchHostedCatalog,
   isPreferLocalOfflinePacksEnabled,
+  resolveHostedLibraryBaseUrl,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
@@ -26,7 +27,7 @@ import {
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
-import { customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
+import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -76,6 +77,8 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 }
 
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
+
+type Viewport3DEmptyReason = 'no-webgl' | 'no-data' | 'dependency-error' | 'no-server';
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 const RENDER_STUDIO_TOGGLE_STYLE_ID = 'cgs-render-studio-toggle-styles';
 const LOD_HUD_STYLE_ID = 'cgs-viewport-lod-hud-styles';
@@ -917,6 +920,8 @@ export class Viewport3D {
   private mountedKey = '';
   private activeLoadId = 0;
   private iframeReady = false;
+  /** Last `cgs:lod-stage` of this load; `instant_prior` is a stand-in shape, not the object's gas. */
+  private lodStage: string | null = null;
   private readonly readyWaiters = new Set<(ok: boolean) => void>();
   private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
@@ -978,6 +983,8 @@ export class Viewport3D {
   private brightnessPopoverOpen = false;
   private onBrightnessDocPointerDown: ((ev: PointerEvent) => void) | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
+  /** The object the frame shows or is loading. */
+  private pictureObjectId = '';
   private hudStatusLaneEl: HTMLElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
   private loadingHairlineEl: HTMLElement | null = null;
@@ -1006,7 +1013,7 @@ export class Viewport3D {
   private telemetryConsumerKeys = new Set<string>();
   private paneVisible = true;
   private pendingDeferredReload = false;
-  private emptyStateReason: 'no-webgl' | 'no-data' | 'dependency-error' | null = null;
+  private emptyStateReason: Viewport3DEmptyReason | null = null;
   private emptyStateEl: HTMLElement | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private readonly onOpenLocalSnapshot?: () => void;
@@ -1039,6 +1046,7 @@ export class Viewport3D {
   private onSubsetMaskEventBound: (ev: Event) => void;
   private onAdaptiveLodEventBound: (ev: Event) => void;
   private onLocalResEventBound: (ev: Event) => void;
+  private onOnlineBound: () => void;
   private onSplatRenderModeEventBound: (ev: Event) => void;
   private onViewportKeyDownBound: (ev: KeyboardEvent) => void;
   private onViewportPointerDownBound: (ev: PointerEvent) => void;
@@ -1150,6 +1158,7 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
+    window.addEventListener(CAST_LINE_EVENT, this.onCastLine);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -1244,6 +1253,11 @@ export class Viewport3D {
       }
     };
     window.addEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+
+    this.onOnlineBound = () => {
+      if (this.emptyStateReason === 'no-server') this.scheduleReload();
+    };
+    window.addEventListener('online', this.onOnlineBound);
 
     this.onSplatRenderModeEventBound = (ev: Event) => {
       const d = (ev as CustomEvent<Partial<SplatRenderModeConfig> | null>).detail;
@@ -1548,6 +1562,7 @@ export class Viewport3D {
     this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
+    this.lodStage = null;
     const iframe = document.createElement('iframe');
     iframe.className = 'local3d-iframe';
     setElementCursor(iframe, resolve3DCursor({}));
@@ -1560,7 +1575,9 @@ export class Viewport3D {
     iframe.referrerPolicy = 'same-origin';
     iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
+    iframe.addEventListener('load', () => this.onFrameLoad());
     this.iframe = iframe;
+    this.pictureObjectId = state.activeObject.id;
     const renderStudioEl = this.renderStudioPanel?.el ?? this.renderStudioPlaceholderEl;
     if (
       renderStudioEl &&
@@ -1996,11 +2013,11 @@ export class Viewport3D {
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
-  getEmptyState(): 'no-webgl' | 'no-data' | 'dependency-error' | null {
+  getEmptyState(): Viewport3DEmptyReason | null {
     return this.emptyStateReason;
   }
 
-  setEmptyState(reason: 'no-webgl' | 'no-data' | 'dependency-error' | null, detail?: string): void {
+  setEmptyState(reason: Viewport3DEmptyReason | null, detail?: string): void {
     if (this.disposed || this.destroyed) return;
     this.emptyStateReason = reason;
     if (!reason) {
@@ -2057,6 +2074,8 @@ export class Viewport3D {
           workspaceRouter.setActive('fits');
         } else if (action === 'empty-open-snapshot') {
           this.onOpenLocalSnapshot?.();
+        } else if (action === 'empty-retry') {
+          this.scheduleReload();
         }
       });
       this.el.appendChild(wrap);
@@ -2074,6 +2093,9 @@ export class Viewport3D {
     } else if (reason === 'dependency-error') {
       if (titleEl) titleEl.textContent = '3D View failed to load';
       if (bodyEl) bodyEl.textContent = detail || 'Could not load 3D dependencies. Spectra and 2D Maps still work.';
+    } else if (reason === 'no-server') {
+      if (titleEl) titleEl.textContent = '3D View did not load';
+      if (bodyEl) bodyEl.textContent = 'The HaloSight server did not answer.';
     } else {
       if (titleEl) titleEl.textContent = 'No 3D volume data';
       if (bodyEl) bodyEl.textContent = detail || '3D volume data is unavailable for this object. Spectra and 2D Maps still work.';
@@ -2091,6 +2113,11 @@ export class Viewport3D {
       };
       if (reason === 'no-data' && this.onOpenLocalSnapshot) {
         addBtn('empty-open-snapshot', 'Open Snapshot…');
+      }
+      if (reason === 'no-server') {
+        addBtn('empty-retry', 'Try Again');
+        this.emptyStateEl.hidden = false;
+        return;
       }
       addBtn('empty-open-spectra', 'Open Spectra');
       addBtn('empty-open-2d-maps', 'Open 2D Maps');
@@ -2262,6 +2289,18 @@ export class Viewport3D {
       });
   }
 
+  /** The browser's own error page (no server, no network) also ends in `load`; nothing in it will ever report ready. */
+  private onFrameLoad(): void {
+    if (this.disposed || this.destroyed || this.iframeReady || !this.iframe || this.reloadTimer !== null) return;
+    if (this.resolveIframeTargetOrigin() !== window.location.origin || this.iframe.contentDocument) return;
+    this.resolveReadyWaiters(false);
+    this.clearStaleLoadingState();
+    // the browser's page stays hidden, also while trying again
+    this.iframe.style.opacity = '0';
+    this.pictureObjectId = '';
+    this.setEmptyState('no-server');
+  }
+
   private scheduleReload(): void {
     if (this.disposed || this.destroyed || !this.iframe) return;
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
@@ -2296,14 +2335,17 @@ export class Viewport3D {
     this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
     this.stopHandsFree();
     this.iframeReady = false;
+    this.lodStage = null;
     this.setEmptyState(null);
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
-    const targetObjName = store.get().activeObject.name;
-    // Zero-flash continuity: grab outgoing frame synchronously if same-origin canvas is accessible
+    const target = store.get().activeObject;
+    // Zero-flash continuity, for a reload of the same object only: another object's picture must not stand under this name.
+    const sameObject = target.id === this.pictureObjectId;
+    this.pictureObjectId = target.id;
     let outgoingDataUrl: string | null = null;
-    if (wasReady && this.iframe) {
+    if (wasReady && sameObject && this.iframe) {
       try {
         const doc = this.iframe.contentDocument;
         const canvas = doc?.querySelector<HTMLCanvasElement>('canvas');
@@ -2314,7 +2356,8 @@ export class Viewport3D {
         // cross-origin or preserveDrawingBuffer fallback: dim iframe directly
       }
     }
-    this.showStaleLoadingState(`Loading ${targetObjName}…`, outgoingDataUrl);
+    this.showStaleLoadingState(`Loading ${target.name}…`, outgoingDataUrl);
+    if (!sameObject) this.iframe.style.opacity = '0';
 
     // Tell the outgoing stage to immediately cancel fetches and free its WebGL2 context
     this.postRaw({ type: 'cgs-cancel-load', loadId: targetLoadId });
@@ -2332,8 +2375,19 @@ export class Viewport3D {
       url.searchParams.set('_v', String(Date.now()));
       // drop the old object's "Refining N%" pill; the new stage reports its own
       if (this.lodHudEl) this.lodHudEl.hidden = true;
-      this.iframe.src = url.toString();
+      this.navigateFrame(url.toString());
     }, RAPID_SWITCH_DEBOUNCE_MS);
+  }
+
+  /** Navigating a mounted frame adds an entry to the browser history, so Back would change the picture alone; a frame put in anew does not. */
+  private navigateFrame(url: string): void {
+    const frame = this.iframe;
+    const parent = frame?.parentNode;
+    if (!frame || !parent) return;
+    const next = frame.nextSibling;
+    frame.remove();
+    frame.src = url;
+    parent.insertBefore(frame, next);
   }
 
   private resolveIframeTargetOrigin(): string {
@@ -2593,11 +2647,18 @@ export class Viewport3D {
     this.postSyncRayPayload(state, store.getSelectedSightlineId());
   }
 
+  private onCastLine = (): void => {
+    this.postSyncRayPayload(store.get(), store.getSelectedSightlineId());
+  };
+
   private postSyncRayPayload(state: StudioState, activeSid: string | null): void {
     const surveyMatch =
       activeSid && this.pendingLocalSurvey
         ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
         : null;
+    const line = activeSid ? null : castLineFor(state.activeObject.id, state.ray);
+    // A moved library ray is drawn once its cast knows the line; the angles alone would name another.
+    if (!line && !activeSid && store.isCustomRayActive() && resolveHostedLibraryBaseUrl(state.activeObject)) return;
     this.post({
       type: 'cgs-sync-ray',
       sid: activeSid ?? undefined,
@@ -2606,7 +2667,9 @@ export class Viewport3D {
       inclinationDeg: state.ray.inclinationDeg,
       ...(surveyMatch?.p0 && surveyMatch?.p1
         ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
-        : {}),
+        : line
+          ? { p0: line.p0, p1: line.p1, bKpc: line.b_kpc }
+          : {}),
     });
   }
 
@@ -3549,6 +3612,7 @@ export class Viewport3D {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     } else if (msg.type === 'cgs:lod-stage') {
       const stage = typeof msg.stage === 'string' ? msg.stage : 'instant_prior';
+      this.lodStage = stage;
       const label = typeof msg.label === 'string' ? msg.label : 'Preview';
       const tooltip =
         typeof msg.tooltip === 'string'
@@ -4174,6 +4238,11 @@ export class Viewport3D {
       return Promise.resolve(null);
     }
     const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(50, Math.min(120_000, Math.round(timeoutMs))) : 5000;
+    // Only the object's own gas may be saved under its name: wait for it, or give no picture.
+    if (this.lodStage ? this.lodStage === 'instant_prior' : !this.iframeReady) {
+      if (safeTimeoutMs <= 100) return Promise.resolve(null);
+      return new Promise((r) => window.setTimeout(r, 100)).then(() => this.captureFrameDataUrl(safeTimeoutMs - 100));
+    }
     const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
     return new Promise<string | null>((resolve) => {
       const timer = window.setTimeout(() => {
@@ -4184,8 +4253,8 @@ export class Viewport3D {
         }
       }, safeTimeoutMs);
       this.pendingCaptures.set(requestId, { resolve, timer });
-      // Always send immediately so live WebGL2 frames can be captured as soon as L0 renders
-      // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
+      // Sent as soon as the first real level renders, even before full S1/L2 streaming completes and
+      // emits cgs-unified3d-ready.
       // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
       this.postRaw({ type: 'cgs:capture-frame', requestId });
     });
@@ -4413,6 +4482,7 @@ export class Viewport3D {
     this.iframeReady = false;
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
+    window.removeEventListener(CAST_LINE_EVENT, this.onCastLine);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
     window.removeEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
     window.removeEventListener('cgs:set-projection', this.onProjectionEventBound);
@@ -4427,6 +4497,7 @@ export class Viewport3D {
     window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
     window.removeEventListener('cgs:set-adaptive-lod', this.onAdaptiveLodEventBound);
     window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+    window.removeEventListener('online', this.onOnlineBound);
     window.removeEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
     this.el.removeEventListener('keydown', this.onViewportKeyDownBound);
     this.el.removeEventListener('pointerdown', this.onViewportPointerDownBound);

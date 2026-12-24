@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import {
   MultiSimCompareModal,
+  hasComparableCells,
   type CompareFieldId,
 } from '../components/MultiSimCompareModal';
 import {
@@ -555,12 +556,189 @@ describe('SpectrumExplainerModal hardening & offline behavior', () => {
   });
 });
 
+/** A server where every asked object is already downloaded; `compare` answers the comparison itself. */
+function withCachedCells(compare: (url: string, init?: RequestInit) => Promise<Response>): typeof fetch {
+  return ((url: string, init?: RequestInit) => {
+    const id = new URL(String(url), 'http://x').searchParams.get('object_id');
+    return id
+      ? Promise.resolve(makeJsonResponse({ available: true, object_id: id, bytes: 8e6, cached: true, n_cells: 9, route: 'cells' }))
+      : compare(url, init);
+  }) as typeof fetch;
+}
+
 describe('MultiSimCompareModal hardening & offline behavior', () => {
+  it('shows no picture and no numbers for an object without real cells, and asks before a big download', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasPrototypes(window);
+      const origFetch = globalThis.fetch;
+      const compared: string[] = [];
+      let hosted: (id: string) => Response = (id) => makeJsonResponse({ code: 'bundle_not_found', detail: { object_id: id } }, false, 404);
+      globalThis.fetch = ((url: string) => {
+        const id = new URL(String(url), 'http://x').searchParams.get('object_id');
+        if (id) return Promise.resolve(hosted(id));
+        compared.push(String(url));
+        return Promise.resolve(makeJsonResponse(makeComparePayload()));
+      }) as typeof fetch;
+      const modal = new MultiSimCompareModal();
+      document.body.appendChild(modal.el);
+      const slot = (name: string) => modal.el.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+      const button = modal.el.querySelector<HTMLButtonElement>('[data-action="load-cells"]')!;
+      try {
+        modal.open();
+        await flushAsync(20);
+        assert.match(slot('ms-empty-text').textContent ?? '', /TNG100-1 Subhalo 433936: No real cells hosted/);
+        assert.equal(slot('ms-empty').hidden, false);
+        assert.equal(slot('ms-scorecard').style.visibility, 'hidden');
+        assert.doesNotMatch(slot('ms-scorecard').textContent ?? '', /\d dex/);
+        assert.deepEqual(compared, []);
+
+        // a second try asks like the first one
+        hosted = () => makeJsonResponse({ error: 'busy' }, false, 503);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
+        await flushAsync(20);
+        assert.equal(button.textContent, 'Try Again');
+        hosted = (id) => makeJsonResponse({ available: true, object_id: id, bytes: 60e6, cached: false, n_cells: 9, route: 'cells' });
+        button.click();
+        await flushAsync(20);
+        assert.equal(button.textContent, 'Download');
+        assert.deepEqual(compared, []);
+
+        hosted = (id) => makeJsonResponse({ available: true, object_id: id, bytes: 60e6, cached: false, n_cells: 9, route: 'cells' });
+        modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
+        await flushAsync(20);
+        assert.match(slot('ms-empty-text').textContent ?? '', /Download 120 MB of real cells, once/);
+        assert.deepEqual(compared, [], 'a big download waits for one click');
+        button.click();
+        await flushAsync(20);
+        assert.equal(compared.length, 1);
+        assert.equal(slot('ms-empty').hidden, true);
+        assert.equal(slot('ms-scorecard').style.visibility, '');
+        assert.match(slot('ms-scorecard').textContent ?? '', /\d dex/);
+
+        // the server goes away: the old numbers must not stay under the new names
+        globalThis.fetch = (() => Promise.reject(new TypeError('Failed to fetch'))) as typeof fetch;
+        modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
+        await flushAsync(20);
+        assert.equal(slot('ms-scorecard').style.visibility, 'hidden');
+        assert.doesNotMatch(slot('ms-scorecard').textContent ?? '', /\d dex/);
+        assert.match(slot('ms-empty-text').textContent ?? '', /did not answer/);
+        assert.equal(button.textContent, 'Try Again');
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('compares the file that is open now, not the one picked on the last visit', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasPrototypes(window);
+      const origFetch = globalThis.fetch;
+      const before = store.get().activeObject;
+      const sent: Array<{ sim_a: { id: string; name: string } }> = [];
+      globalThis.fetch = withCachedCells(async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return makeJsonResponse(makeComparePayload());
+      });
+      const open = (name: string, hdf5Path?: string) => store.patch({ activeObject: { ...before, id: `native-${name}`, name, hdf5Path } });
+      open('X', '/data/x.hdf5');
+      const modal = new MultiSimCompareModal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open();
+        const pick = modal.el.querySelector<HTMLSelectElement>('[data-slot="ms-sim-a"]')!;
+        pick.value = 'active';
+        pick.dispatchEvent(new window.Event('change') as unknown as Event);
+        await flushAsync(20);
+        assert.equal(sent.at(-1)!.sim_a.name, 'X');
+        modal.close();
+        open('Y', '/data/y.hdf5');
+        modal.open();
+        await flushAsync(20);
+        assert.equal(sent.at(-1)!.sim_a.name, 'Y');
+        modal.close();
+        open('Z');
+        modal.open();
+        await flushAsync(20);
+        assert.notEqual(sent.at(-1)!.sim_a.id, 'active', 'no file is open any more');
+      } finally {
+        modal.destroy();
+        store.patch({ activeObject: before });
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('never shows the last answer under a field chosen after it, and names the picture after what it shows', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasPrototypes(window);
+      const origFetch = globalThis.fetch;
+      const asked: string[] = [];
+      globalThis.fetch = withCachedCells((_url, init) => {
+        const { field, sim_a, sim_b } = JSON.parse(String(init?.body)) as Record<string, string>;
+        asked.push(field);
+        return asked.length === 1 ? Promise.resolve(makeJsonResponse(makeComparePayload({ field, sim_a, sim_b }))) : new Promise(() => {});
+      });
+      const saved: string[] = [];
+      const createElement = document.createElement.bind(document);
+      document.createElement = ((tag: string) => {
+        const el = createElement(tag);
+        if (tag === 'a') el.click = () => void saved.push((el as HTMLAnchorElement).download);
+        return el;
+      }) as typeof document.createElement;
+      const modal = new MultiSimCompareModal();
+      document.body.appendChild(modal.el);
+      const scorecard = modal.el.querySelector<HTMLElement>('[data-slot="ms-scorecard"]')!;
+      try {
+        modal.open();
+        await flushAsync(20);
+        assert.match(scorecard.textContent ?? '', /\d dex/);
+        const pick = modal.el.querySelector<HTMLSelectElement>('[data-slot="ms-field"]')!;
+        pick.value = 'T';
+        pick.dispatchEvent(new window.Event('change') as unknown as Event);
+        await flushAsync(5);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')!.click();
+        assert.match(saved.at(-1) ?? '', /_nH_2x\.png$/, 'the picture is still density while temperature loads');
+        modal.close();
+        modal.open();
+        await flushAsync(20);
+        assert.deepEqual(asked, ['nH', 'T', 'T'], 'the unanswered choice is asked again');
+        assert.equal(scorecard.style.visibility, 'hidden');
+        assert.doesNotMatch(scorecard.textContent ?? '', /\d dex/);
+      } finally {
+        modal.destroy();
+        document.createElement = createElement;
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('offers only galaxies whose hosted cells can be compared, and the opened file only when one is open', () => {
+    const cgm = (id: string, suite: string, r200c?: number) => hasComparableCells({ id, suite, r200c, scale: 'CGM' });
+    assert.ok(cgm('cgm-488530', 'TNG50-1', 246.4) && cgm('cgm-m11b', 'FIRE-2', 68.2));
+    // 0.85 GB in bricks, nothing hosted, cut off inside the halo, no virial radius
+    assert.ok(!cgm('cgm-m12i', 'FIRE-2', 189.8) && !cgm('cgm-dreams_cdm_sb5_box_0000', 'DREAMS-CDM_SB5', 200));
+    assert.ok(!cgm('cgm-tng300_sub1338052', 'TNG300-1', 341) && !cgm('cgm-x', 'TNG50-1'));
+    assert.ok(!hasComparableCells({ id: 'icm-tngc_h252455', suite: 'TNG-Cluster', scale: 'ICM', r200c: 300 }));
+
+    return withDom(async () => {
+      const modal = new MultiSimCompareModal();
+      const ids = [...modal.el.querySelectorAll<HTMLOptionElement>('[data-slot="ms-sim-a"] option')].map((o) => o.value);
+      assert.ok(ids.includes('cgm-488530'));
+      assert.ok(!ids.includes('active') && !ids.includes('cgm-m12i') && !ids.some((id) => !id.startsWith('cgm-')), ids.join(' '));
+      modal.destroy();
+    });
+  });
+
+
   it('supports Escape close via ModalFocusTrap, drag-safe backdrop close, and synced ARIA toggle states', async () => {
     await withDom(async ({ window, document }) => {
       const restoreCanvas = patchCanvasPrototypes(window);
       const origFetch = globalThis.fetch;
-      globalThis.fetch = (async () => makeJsonResponse(makeComparePayload())) as typeof fetch;
+      globalThis.fetch = withCachedCells(async () => makeJsonResponse(makeComparePayload()));
 
       const opener = document.createElement('button');
       document.body.appendChild(opener);
@@ -640,12 +818,12 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
       const signals: AbortSignal[] = [];
       const pending: Array<Deferred<Response>> = [];
 
-      globalThis.fetch = ((_url: string, init?: RequestInit) => {
+      globalThis.fetch = withCachedCells((_url, init) => {
         if (init?.signal) signals.push(init.signal);
         const d = deferred<Response>();
         pending.push(d);
         return d.promise;
-      }) as typeof fetch;
+      });
 
       const modal = new MultiSimCompareModal({
         onNotify: (msg, sub) => notices.push({ msg, sub }),
@@ -653,6 +831,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
       document.body.appendChild(modal.el);
       try {
         modal.open();
+        await flushAsync(5);
         assert.equal(pending.length, 1);
 
         // Switching preset aborts previous request
@@ -664,6 +843,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         fieldSel.value = 'OVI';
         fieldSel.dispatchEvent(new window.Event('change') as unknown as Event);
         assert.equal(signals[0].aborted, true);
+        await flushAsync(5);
         assert.equal(pending.length, 2);
 
         // Malformed payload rejected cleanly without crashing
@@ -677,6 +857,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         // HTTP error containing constructed script tag stays plain text
         const scriptPayload = makeScriptPayload();
         modal.el.querySelector<HTMLButtonElement>('[data-view-mode="edge_on"]')?.click();
+        await flushAsync(5);
         assert.equal(pending.length, 3);
         pending[2].resolve(makeJsonResponse(`boom ${scriptPayload}`, false, 500));
         await flushAsync(20);
@@ -685,6 +866,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
 
         // XSS payload inside sim metadata is escaped in scorecard and readout, with no pipe separators
         modal.el.querySelector<HTMLButtonElement>('[data-view-mode="iso"]')?.click();
+        await flushAsync(5);
         assert.equal(pending.length, 4);
         const xssPayload = makeComparePayload({
           sim_a: {
@@ -788,6 +970,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         // Swap sims and verify picker updates without throwing
         modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')?.click();
         assert.equal(signals[3]?.aborted, true, 'swap-sims starts a fresh fetch superseding prior controller');
+        await flushAsync(5);
         assert.equal(pending.length, 5);
         pending[4].reject(new Error('network down'));
         await flushAsync(10);
@@ -820,7 +1003,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         return el;
       }) as typeof document.createElement;
 
-      globalThis.fetch = (async () =>
+      globalThis.fetch = withCachedCells(async () =>
         makeJsonResponse(
           makeComparePayload({
             sim_a: {
@@ -830,7 +1013,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
             csv_summary: '',
             apj_latex: 'table-body',
           }),
-        )) as typeof fetch;
+        ));
 
       const modal = new MultiSimCompareModal({
         onNotify: (msg) => notices.push(msg),
@@ -923,7 +1106,7 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
       const restoreCanvas = patchCanvasPrototypes(window, { throwToDataUrl: true });
       const origFetch = globalThis.fetch;
       const notices: string[] = [];
-      globalThis.fetch = (async () => makeJsonResponse(makeComparePayload())) as typeof fetch;
+      globalThis.fetch = withCachedCells(async () => makeJsonResponse(makeComparePayload()));
 
       const modal = new MultiSimCompareModal({ onNotify: (m) => notices.push(m) });
       document.body.appendChild(modal.el);

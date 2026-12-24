@@ -6,6 +6,7 @@ import { MapPanel, type MapPanelUpdate } from '../MapPanel';
 const BASE_UPDATE: MapPanelUpdate = {
   objectId: 'obj-1',
   scale: 'CGM',
+  gas: 'demo',
   lastSource: 'demo',
   theme: 'dark',
   model: 'c23-fg20',
@@ -340,7 +341,9 @@ describe('MapPanel hardening', () => {
         const p = panel as unknown as {
           downloadFits: () => Promise<void>;
           revokeTimers: Map<number, string>;
+          data: unknown;
         };
+        p.data = {};
         await p.downloadFits();
         assert.equal(p.revokeTimers.size, 0, 'no revoke timer should be scheduled after synchronous destroy');
         assert.equal(revokedCount, 1, 'blob URL should be revoked immediately');

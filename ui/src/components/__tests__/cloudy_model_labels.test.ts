@@ -89,8 +89,6 @@ it('SpectraPane footer names the ion model of a library ray and of a new ray', a
       assert.equal(shown(), 'CLOUDY c23.01 / FG20');
       p.setSelectedCloudyModel('c17-fg11');
       assert.equal(shown(), 'CLOUDY c17.03 / FG11');
-      p.lastSource = 'synthetic';
-      assert.equal(shown(), undefined, 'an offline preview has no ion table');
     } finally {
       p.setSelectedCloudyModel('c23-fg20');
       pane.destroy();
