@@ -130,7 +130,7 @@ def test_wave3d_worker_isolates_stdout_and_sanitizes_nan(tmp_path: Path) -> None
             __version__ = "1.3.0-stub"
             class LineDatabase:
                 def __init__(self, *_a, **_kw): pass
-                def add_line(self, *_a, **_kw): pass
+                def add_line(self, *_a, **kw): print("ADDED", kw["identifier"])
                 def select_lines(self, *_a, **_kw): return []
             def make_simple_ray(*_a, **_kw):
                 print("CHATTY_TRIDENT_RAY")
@@ -172,6 +172,19 @@ def test_wave3d_worker_isolates_stdout_and_sanitizes_nan(tmp_path: Path) -> None
     assert run_data["engine_mode"] == "upstream"
     assert run_data["result"]["mean_temperature_k"] is not None
     assert run_data["result"]["spectrum"]["max_tau"] == pytest.approx(0.7)
+
+    # Mg II 2796 is added when the line list lacks it, and not a second time when the list has it.
+    for found, added in (("[]", True), ("[object()]", False)):
+        stubs["trident.py"] = stubs["trident.py"].replace("return []", f"return {found}")
+        proc = _run_with_pythonpath_stubs(
+            "upstream_wave3d_worker.py",
+            ["--mode", "run", "--toolkit", "trident-yt"],
+            {"params": {"ions": ["Mg II"]}},
+            stubs,
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert ("ADDED Mg II 2796" in proc.stderr) is added, proc.stderr
 
 
 def test_radex_worker_isolates_stdout_and_sanitizes_nan(tmp_path: Path) -> None:

@@ -1016,12 +1016,13 @@ pub fn generate_yt_trident_script(req: &TridentYtRequest) -> String {
         .map(|entry| format!("(\"gas\", \"{}\")", entry.yt_field))
         .collect::<Vec<_>>()
         .join(", ");
+    // A line list that already has the line must not count it twice.
     let custom_line_stmts: Vec<String> = resolved_ions
         .iter()
         .filter(|entry| !entry.in_trident_default_lines)
         .map(|entry| {
             format!(
-                "ldb.add_line(\"{}\", \"{}\", {:.4}, {:.4e}, {:.4}, field=\"{}\", identifier=\"{}\")",
+                "if not ldb.select_lines(identifier=\"{6}\"):\n    ldb.add_line(\"{0}\", \"{1}\", {2:.4}, {3:.4e}, {4:.4}, field=\"{5}\", identifier=\"{6}\")",
                 entry.element,
                 entry.ion_state,
                 entry.rest_wave_a,
@@ -2488,7 +2489,9 @@ mod tests {
             .run_yt_trident_py
             .contains("RAY_END = ds.domain_left_edge + RAY_END_FRAC * ds.domain_width"));
         // Custom LineDatabase registers Mg II 2796 missing from default lines.txt
-        assert!(res_z02.run_yt_trident_py.contains("ldb.add_line(\"Mg\", \"II\", 2796.3543"));
+        assert!(res_z02.run_yt_trident_py.contains(
+            "\nif not ldb.select_lines(identifier=\"Mg II 2796\"):\n    ldb.add_line(\"Mg\", \"II\", 2796.3543"
+        ));
 
         // 3. Gaussian LSF width is sigma (FWHM / 2.35482), not FWHM
         let hires_py = generate_yt_trident_script(&TridentYtRequest {
