@@ -857,7 +857,7 @@ function bootstrap(): () => void {
     const example = pickExample(store.get().activeObject.id);
     if (example) store.selectObject(example);
   };
-  if (showWelcome) {
+  if (showWelcome && store.get().uiMode !== 'explorer') {
     const welcome = new WelcomeCard({
       onOpenGalaxy: () => rail.openBrowse(),
       onLoadFile: () => void hdf5Modal.open(),
@@ -978,14 +978,9 @@ function bootstrap(): () => void {
 
   const copyShareableLink = async () => {
     const url = store.getShareableUrl();
-    const hash = store.getShareableHash();
     const ok = await copyTextReliable(url);
     uisfx.play(ok ? 'select' : 'click');
-    if (ok) {
-      showToast('Copied workspace link', hash);
-    } else {
-      showToast('Deep-link ready in address bar', hash);
-    }
+    showToast(ok ? 'Copied workspace link' : 'Deep-link ready in address bar');
   };
 
   const handleResize = () => {

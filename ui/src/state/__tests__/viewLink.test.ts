@@ -2,9 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_GALAXY, takeRetiredPresetNote } from '../../data/catalog';
 import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from '../../lib/observatories';
+import {
+  buildExportContext,
+  createProjectBundleHandlers,
+  handleImportSessionAction,
+} from '../../lib/sessionBundleDispatcher';
+import { validateWorkspaceSessionObject } from '../../lib/workspaceSession';
 import { withDom } from '../../test/domHarness';
 import type { CosmicObject } from '../../types';
-import { parseWorkspaceHash, StudioStore, WORKSPACE_STORAGE_KEY } from '../store';
+import { SettingsStore } from '../settingsStore';
+import { parseWorkspaceHash, store, StudioStore, WORKSPACE_STORAGE_KEY } from '../store';
 
 const GALAXY = NATIVE_BENCHMARK_GALAXY;
 const OTHER = CATALOG_OBJECTS.find((o) => o.scale === GALAXY.scale && o.id !== GALAXY.id)!;
@@ -149,6 +156,21 @@ describe('links, reloads and sessions keep the sightline and the instrument', ()
     }, at('')));
 });
 
+describe('the default instrument in Settings', () => {
+  it('is applied at start, but not over the R and S/N a link or reload brought', () =>
+    withDom(() => {
+      const start = (restored: boolean) => {
+        Object.assign(store, { restoredInstrument: restored });
+        store.updateSpectraControls({ rUV: 4750, snr: 66 });
+        new SettingsStore().dispose();
+        const { rUV, snr } = store.get().spectraControls;
+        return [rUV, snr];
+      };
+      assert.deepEqual(start(true), [4750, 66]);
+      assert.notDeepEqual(start(false), [4750, 66]);
+    }, at('')));
+});
+
 describe('a local file is loaded before its name is shown', () => {
   const setup = () => {
     const s = new StudioStore();
@@ -224,5 +246,81 @@ describe('a local file is loaded before its name is shown', () => {
       await s.objectReady();
       assert.equal(s.get().activeObject.id, OTHER.id);
       assert.equal(s.get().nativeSnapshots[0].id, a.id, 'the server now holds the other file');
+    }, at('')));
+});
+
+describe('saved sessions keep what is on screen', () => {
+  const makeHost = () => {
+    let view = 'grid';
+    return {
+      spectra: {
+        el: {},
+        getShownIonModel: () => 'c23',
+        getSpectraViewMode: () => view,
+        setSpectraViewMode: (next: string) => {
+          view = next;
+        },
+        getActiveSpectra: () => [],
+      },
+      viewport: { getCameraPose: () => null, applyCameraPose: () => {} },
+      split: { getRatio: () => 0.5, setRatio: () => {} },
+      getActiveRightTab: () => 'spectra',
+      setActiveRightTab: () => {},
+      readAnalysisSessionState: () => ({}),
+      applyAnalysisSessionState: () => {},
+      showToast: () => {},
+    };
+  };
+
+  it('the session file brings back the observed redshift, the Stack view, the sightline and R', () =>
+    withDom(async () => {
+      const host = makeHost();
+      store.selectObject(GALAXY);
+      store.selectSightline('ray_9', RAY);
+      store.updateSpectraControls({ rUV: 4750, snr: 66 });
+      setObservedRedshift(0.75);
+      host.spectra.setSpectraViewMode('stack');
+      const saved = JSON.parse(JSON.stringify(buildExportContext(host as never).serializeSession())) as Record<
+        string,
+        unknown
+      >;
+
+      resetObservatory();
+      host.spectra.setSpectraViewMode('grid');
+      store.selectObject(OTHER);
+      store.updateSpectraControls({ rUV: 18000, snr: 25 });
+      await handleImportSessionAction(host as never, saved);
+      assert.equal(store.get().activeObject.id, GALAXY.id);
+      assert.equal(getObservatoryState().zObs, 0.75);
+      assert.equal(host.spectra.getSpectraViewMode(), 'stack');
+      assert.equal(store.getSelectedSightlineId(), 'ray_9');
+      assert.equal(store.get().spectraControls.rUV, 4750);
+      resetObservatory();
+    }, at('')));
+
+  it('the portable workspace file does too, and one without the field still opens', () =>
+    withDom(async () => {
+      const handlers = createProjectBundleHandlers({
+        ...makeHost(),
+        isAdaptiveLodOpen: () => false,
+        setUiMode: () => {},
+        applyLayerFromParam: () => {},
+        applyPaletteFromParam: () => {},
+        openLabByDeepLinkId: () => false,
+        activateWorkspace: () => {},
+      } as never);
+      store.selectObject(GALAXY);
+      store.selectSightline('ray_9', RAY);
+      store.updateSpectraControls({ rUV: 4750, snr: 66 });
+      const session = handlers.captureWorkspaceSession();
+      store.selectObject(OTHER);
+      store.updateSpectraControls({ rUV: 18000, snr: 25 });
+      await handlers.applyWorkspaceSession(session);
+      assert.equal(store.getSelectedSightlineId(), 'ray_9');
+      assert.equal(store.get().spectraControls.rUV, 4750);
+
+      const { view: _view, ...old } = session;
+      assert.equal(validateWorkspaceSessionObject(old).ok, true);
+      assert.equal(validateWorkspaceSessionObject({ ...old, view: 'nonsense' }).ok, false);
     }, at('')));
 });

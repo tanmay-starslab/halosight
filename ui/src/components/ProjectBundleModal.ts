@@ -957,6 +957,9 @@ export class ProjectBundleModal {
 
   private renderLiveSummary(): void {
     const b = this.draftBundle;
+    // A picture can only be taken while the 3D View is on screen behind this window, as it always is in Explorer.
+    this.el.querySelector<HTMLElement>('[data-action="save-picture"]')!.style.display =
+      this.opts.onSavePicture && b.ui_mode === 'explorer' ? '' : 'none';
     const ions = Array.isArray(b.sightline?.ions) ? b.sightline.ions : [];
     const impactVal = Number.isFinite(b.sightline?.impact_kpc) ? b.sightline.impact_kpc : 0;
     const ionsText =

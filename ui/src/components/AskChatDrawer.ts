@@ -3604,7 +3604,7 @@ export class AskChatDrawer {
       this.modePillEl.classList.remove('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'local');
       this.modePillEl.dataset.tooltip =
-        'Built-in text only: this server has no AI key. Agent Workspace takes your own key.';
+        'Built-in text only: this server has no AI key.';
       this.modeLabelEl.textContent = 'Local Physics';
       this.quotaBadgeEl.hidden = true;
     }
@@ -4615,7 +4615,7 @@ export class AskChatDrawer {
           reply = {
             ...localReply,
             notice:
-              'No AI key on this server, so answers are built-in text. Whoever runs the server can add one; Agent Workspace takes your own key.',
+              'No AI key on this server, so answers are built-in text. Whoever runs the server can add one.',
           };
         } else {
           reply = localReply;

@@ -59,7 +59,8 @@ export class WelcomeCard {
     this.offStore = store.subscribe(() => {
       if (this.destroyed) return;
       const currentId = store.get().activeObject?.id ?? '';
-      if (currentId !== this.startId) this.dismiss();
+      // Explorer has its own guide where this card would sit.
+      if (currentId !== this.startId || store.get().uiMode === 'explorer') this.dismiss();
     });
   }
 
