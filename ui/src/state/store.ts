@@ -1235,7 +1235,8 @@ export class StudioStore {
     this.reopenQueue = this.reopenQueue.then(async () => {
       try {
         if (turn !== this.objectTurn) return;
-        const opened = await open(obj);
+        // Clicked twice while it loaded: the first click has already brought it in.
+        const opened = this.state.nativeSnapshots[0]?.id === obj.id ? obj : await open(obj);
         const rest = this.state.nativeSnapshots.filter((o) => o.id !== opened.id);
         this.patch({ nativeSnapshots: [opened, ...rest] });
         // Something else was picked meanwhile: a hosted object stays, a local one has just lost its data.

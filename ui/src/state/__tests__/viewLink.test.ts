@@ -233,6 +233,23 @@ describe('a local file is loaded before its name is shown', () => {
       assert.equal(s.get().nativeSnapshots[0].id, b.id);
     }, at('')));
 
+  it('clicking twice while the file loads does not load it twice', () =>
+    withDom(async () => {
+      const { s, a } = setup();
+      let loads = 0;
+      s.setSnapshotOpener(async (obj) => {
+        loads += 1;
+        await new Promise((r) => setTimeout(r, 5));
+        return obj;
+      });
+      s.selectObject(a);
+      await Promise.resolve();
+      s.selectObject(a);
+      await s.objectReady();
+      assert.equal(loads, 1);
+      assert.equal(s.get().activeObject.id, a.id);
+    }, at('')));
+
   it('a hosted galaxy picked while a file loads stays on screen', () =>
     withDom(async () => {
       const { s, a } = setup();
