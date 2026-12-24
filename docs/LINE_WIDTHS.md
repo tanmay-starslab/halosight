@@ -211,7 +211,7 @@ for the app's fitter, which marked saturated components but judged no total. A f
   | 5,000, 30 | 322 | 200, 192 | 85, 83 | 93 of 122 |
 
   **At R = 5,000 two fits more than 1 dex low pass as measurements**: Si III, which has no weaker line, by 1.0 dex, and
-  Fe II in a STARFORGE cloud by 3.3 dex, where narrow lines keep the ratios of one broad line. The χ² condition on damped
+  Fe II in a STARFORGE cloud by 3.3 dex, where each weaker line alone agrees with the fit within 3σ. The χ² condition on damped
   lines was added after this run showed three fits at S/N 10 that were 0.9 to 1.9 dex too high and passed. Of 1,662
   lower limits three lie above the gas, by up to 0.06 dex.
 - **Independence.** The thresholds are conventional values, but the rules were adjusted after runs on set 1 and again
