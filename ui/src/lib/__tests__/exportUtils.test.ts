@@ -150,7 +150,7 @@ describe('exportUtils — Python & shell script escaping', () => {
     assert.ok(cli.includes('"model":"c17-fg11"'));
 
     // Shell command must single-quote both URL and payload with '\'' escaping
-    assert.ok(cli.includes("-X POST 'http://127.0.0.1:8790/path?q='\\''$(id)\"/api/ray/cast'"));
+    assert.ok(cli.includes("-X POST 'http://127.0.0.1:8790/path?q='\\''$(id)\"/api/hosted/raycast'"));
     assert.ok(cli.includes("-d '"));
     // No unescaped single quote breakout inside payload
     const dIdx = cli.indexOf("-d '");
