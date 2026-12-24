@@ -15,7 +15,7 @@ const json = (body: unknown, status = 200) =>
 const settle = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 
 const inspection = (path: string, gas: number, extra: Json = {}) => ({
-  name: path.split('/').pop(), path, resolved_path: path, format: 'hdf5', sim_code: 'gizmo-fire',
+  name: path.split('/').pop(), path, resolved_path: path, format: 'Hdf5', sim_code: 'gizmo-fire',
   part_counts: { PartType0: gas }, box_size_kpc: 40000, ...extra,
 });
 const opened = (extra: Json = {}, stats: Json = {}) => ({

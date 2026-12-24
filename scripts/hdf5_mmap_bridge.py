@@ -2982,6 +2982,7 @@ def _estimate_dense_center(
     k_top = int(min(1_000_000, max(16, int(0.005 * total_active))))
     chunk_rows = 1 << 21
     rho_min = np.inf
+    rows_seen = 0
     cand_rho = np.empty(0, dtype=np.float64)
     cand_c = np.empty((0, 3), dtype=np.float64)
     cand_m = np.empty(0, dtype=np.float64)
@@ -3007,27 +3008,25 @@ def _estimate_dense_center(
             )
             for s0 in range(0, n_sh, chunk_rows):
                 s1 = min(n_sh, s0 + chunk_rows)
-                rho = (
-                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * local_rho_to_cgs
-                    if rho_key is not None
-                    else np.ones(s1 - s0, dtype=np.float64)
-                )
-                finite = np.isfinite(rho)
-                if np.any(finite):
-                    rho_min = min(rho_min, float(np.min(rho[finite])))
-                keep = finite & (rho >= thresh)
-                if not np.any(keep):
+                _report_progress(rows_seen, 10 * total_active)  # the first tenth of the bar
+                rows_seen += s1 - s0
+                # Select first, convert to float64 after: a large file is 0.5% candidates.
+                rho = np.asarray(pt0[rho_key][s0:s1]) if rho_key is not None else np.ones(s1 - s0)
+                keep = np.flatnonzero(rho >= thresh / local_rho_to_cgs)
+                rho_min = min(rho_min, float(np.nanmin(rho)) * local_rho_to_cgs)
+                keep = keep[np.isfinite(rho[keep])]
+                if keep.size == 0:
                     continue
-                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * local_coord_scale
+                c = np.asarray(pt0["Coordinates"][s0:s1])[keep].astype(np.float64) * local_coord_scale
                 m = (
-                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * local_mass_scale
+                    np.asarray(pt0[mass_key][s0:s1])[keep].astype(np.float64) * local_mass_scale
                     if mass_key is not None
-                    else np.full(int(np.count_nonzero(keep)), m0_default * local_mass_scale)
+                    else np.full(keep.size, m0_default * local_mass_scale)
                 )
-                cand_rho = np.concatenate([cand_rho, rho[keep]])
+                cand_rho = np.concatenate([cand_rho, rho[keep].astype(np.float64) * local_rho_to_cgs])
                 cand_c = np.concatenate([cand_c, c])
                 cand_m = np.concatenate([cand_m, m])
-                if cand_rho.size > k_top:
+                if cand_rho.size > (2 * k_top if s1 < n_sh or idx != active_shard_indices[-1] else k_top):
                     top = np.argpartition(cand_rho, -k_top)[-k_top:]
                     cand_rho, cand_c, cand_m = cand_rho[top], cand_c[top], cand_m[top]
                     thresh = float(np.min(cand_rho))
@@ -3164,10 +3163,13 @@ def _inner_gas(shards, active, center, r_max, coord_scale, vel_scale, mass_scale
             m_key = _first_present(pt, ("Masses", "Mass"))
             c_scale = _local_scale(pt["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
             for s0 in range(0, int(pt["Coordinates"].shape[0]), SLAB_ROWS):
-                d = _periodic_diff(
-                    np.asarray(pt["Coordinates"][s0:s0 + SLAB_ROWS], dtype=np.float64) * c_scale, center, periodic_box
-                )
-                hit = np.flatnonzero(np.sum(d * d, axis=1) < r_max * r_max)
+                raw = np.asarray(pt["Coordinates"][s0:s0 + SLAB_ROWS])
+                # One axis rules out almost every cell of a large file.
+                near = np.abs(_periodic_diff(raw[:, 0] * c_scale, center[0], periodic_box)) < 1.01 * r_max
+                hit = np.flatnonzero(near)
+                d = _periodic_diff(raw[hit].astype(np.float64) * c_scale, center, periodic_box)
+                inside = np.sum(d * d, axis=1) < r_max * r_max
+                hit, d = hit[inside], d[inside]
                 if hit.size == 0:
                     continue
                 lo, hi = s0 + int(hit[0]), s0 + int(hit[-1]) + 1
@@ -3178,7 +3180,7 @@ def _inner_gas(shards, active, center, r_max, coord_scale, vel_scale, mass_scale
                         return default
                     return np.asarray(pt[key][lo:hi], dtype=np.float64)[rel] * _local_scale(pt[key], a, h, unit_cgs, scale)
 
-                out[0].append(d[hit])
+                out[0].append(d)
                 out[1].append(col(v_key, UNIT_VEL_CMS, vel_scale, np.zeros((hit.size, 3))))
                 out[2].append(col(m_key, MSUN_G, mass_scale_msun, np.full(hit.size, m0_default * mass_scale_msun)))
                 out[3].append(col(r_key, 1.0, rho_to_cgs, np.zeros(hit.size)) * XH_DEFAULT / PROTON_MASS_G)
@@ -4348,7 +4350,7 @@ def load_parttype0_multifile(
                 if c_raw.shape[0] == 0:
                     continue
                 raw_cells_scanned += int(c_raw.shape[0])
-                _report_progress(rows_before - n_sh + s1, n_total)
+                _report_progress(n_total + 9 * (rows_before - n_sh + s1), 10 * n_total)
                 c_raw = c_raw * local_coord_scale
 
                 mask = None

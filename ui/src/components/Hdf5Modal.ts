@@ -331,7 +331,7 @@ export function explainReadError(raw: string): { text: string; needsReader: bool
     const [have, want] = [formatFileSize(Number(cut[1])), formatFileSize(Number(cut[2]))];
     return { text: `This file is incomplete: ${have} of ${want}. Copy it again or pick another file.`, needsReader: false };
   }
-  if (/file signature not found/.test(detail)) {
+  if (/file signature not found|missing superblock signature/.test(detail)) {
     return { text: 'This is not an HDF5 file. Pick another file.', needsReader: false };
   }
   if (/yt \S+ does not recognise/.test(detail)) {
@@ -1574,7 +1574,7 @@ export class Hdf5Modal {
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
-        <div class="mono hdf5-feedback" data-slot="feedback" role="status" aria-live="polite"></div>
+        <div class="mono hdf5-feedback is-pinned" data-slot="feedback" role="status" aria-live="polite"></div>
         </div>
 
         <div data-slot="tng-tab-host"></div>
@@ -2660,7 +2660,7 @@ export class Hdf5Modal {
       this.regionDetailsEl.open = true;
       this.regionRamHintEl.hidden = false;
       const sizeNote = info.totalSizeBytes > 0 ? `, ${formatFileSize(info.totalSizeBytes)}` : '';
-      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}) — pick 250 kpc Halo or a Cell Budget to stream safely within laptop RAM.`;
+      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}). Auto loads one million of them, spread over the file. Pick a region to load every cell in it.`;
     } else {
       this.regionRamHintEl.hidden = true;
       this.regionRamHintEl.textContent = '';
@@ -2701,7 +2701,7 @@ export class Hdf5Modal {
     if (typed.every((v) => !v)) return null;
     if (typed.some((v) => !v)) return 'Type all three centre values, or none.';
     const info = this.inspectionOf(path);
-    const box = info && info.format.startsWith('hdf5') && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
+    const box = info && /^hdf5/i.test(info.format) && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
     return box && typed.some((v) => Number(v) < 0 || Number(v) > box)
       ? `This centre is outside the file's box (0 to ${Math.round(box)} kpc).`
       : null;
@@ -2946,7 +2946,8 @@ export class Hdf5Modal {
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
       const { text, needsReader } = explainReadError(err instanceof Error ? err.message : String(err));
-      if (this.inspectCardEl.dataset.inspectState === 'error') this.inspectCardEl.hidden = true;
+      // The line below says it; a card without counts would contradict it.
+      if (!this.inspectionOf(cleanPath)?.gasCount) this.inspectCardEl.hidden = true;
       this.feedbackEl.classList.add('is-error');
       this.feedbackEl.textContent = text;
       if (needsReader) this.offerReaderInstall(() => this.openPath(path, objectOverride));
@@ -2966,6 +2967,7 @@ export class Hdf5Modal {
     this.stopLoadPoll();
     const name = basenameOf(path);
     const status = document.createElement('span');
+    status.setAttribute('aria-hidden', 'true'); // it changes every second
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'mini-pill-btn';
