@@ -256,7 +256,7 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(reconnectsScheduled, 0, 'failed desktop backend must not schedule WS reconnects');
   });
 
-  it('suppresses sync_ui_state echo while applying server-pushed field updates', () => {
+  it('suppresses sync_ui_state echo while applying server-pushed field updates', async () => {
     const sentPayloads: Array<Record<string, unknown>> = [];
     const windowEvents: string[] = [];
     const prevState = store.get();
@@ -430,6 +430,27 @@ describe('live_token and OAuth code URL scrubbing', () => {
         assert.equal(sentPayloads.length, 0, 'a stand-in must not move the other windows');
       } finally {
         store.isStandInShown = standIn;
+      }
+
+      // The server holds one local file: another client's file, or a restart, takes ours away.
+      const lost: unknown[] = [];
+      const { localFileLost } = store;
+      const realFetch = globalThis.fetch;
+      store.localFileLost = (by) => void lost.push(by ?? 'restart');
+      store.patch({ nativeSnapshots: [{ ...prevObject, id: 'native-ours' }] });
+      try {
+        push({ change: 'field', origin: 'other', state: { ...own, sequence: 8, object_id: 'native-theirs' } });
+        assert.deepEqual(lost, ['native-theirs']);
+        for (const active_snapshot of [{ name: 'fire' }, null, { name: 'demo-cgm (halo)' }]) {
+          globalThis.fetch = (async () => Response.json({ active_snapshot })) as typeof fetch;
+          sock.emit('open');
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.deepEqual(lost, ['native-theirs', 'restart', 'restart'], 'a short break alone changes nothing');
+      } finally {
+        store.localFileLost = localFileLost;
+        globalThis.fetch = realFetch;
+        store.patch({ nativeSnapshots: [] });
       }
     } finally {
       stop();

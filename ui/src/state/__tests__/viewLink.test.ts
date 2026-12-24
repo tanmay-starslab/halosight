@@ -240,6 +240,46 @@ describe('a local file is loaded before its name is shown', () => {
       assert.equal(s.get().nativeSnapshots[0].id, b.id);
     }, at('')));
 
+  it('loads the file again after the server restarted, also when it is picked later', () =>
+    withDom(async () => {
+      const { s, b } = setup();
+      const opened: string[] = [];
+      s.setSnapshotOpener(async (obj) => {
+        opened.push(obj.id);
+        return { ...obj };
+      });
+      s.localFileLost();
+      assert.equal(s.heldFile(), null, 'other tabs must not be told that it is still there');
+      await s.objectReady();
+      assert.deepEqual(opened, [b.id]);
+      assert.equal(s.heldFile()?.id, b.id);
+      s.selectObject(OTHER);
+      s.localFileLost();
+      assert.equal(s.get().activeObject.id, OTHER.id, 'a hosted galaxy on screen stays');
+      s.selectObject(b);
+      await s.objectReady();
+      assert.deepEqual(opened, [b.id, b.id]);
+      assert.equal(s.get().activeObject.id, b.id);
+    }, at('')));
+
+  it('takes the name off the screen when the file is gone for good or replaced by another window', () =>
+    withDom(async () => {
+      const { s, b } = setup();
+      takeRetiredPresetNote();
+      s.setSnapshotOpener(() => Promise.reject(new Error('file moved')));
+      s.localFileLost();
+      await s.objectReady();
+      assert.equal(s.get().activeObject.hdf5Path, undefined);
+      assert.match(takeRetiredPresetNote() ?? '', /fire.*file moved.*Showing/);
+
+      const t = setup().s;
+      t.localFileLost(b.id);
+      assert.equal(t.get().activeObject.id, b.id, 'the same file opened elsewhere changes nothing');
+      t.localFileLost('native-other');
+      assert.equal(t.get().activeObject.hdf5Path, undefined);
+      assert.match(takeRetiredPresetNote() ?? '', /Another window.*fire was closed/);
+    }, at('')));
+
   it('clicking twice while the file loads does not load it twice', () =>
     withDom(async () => {
       const { s, a } = setup();

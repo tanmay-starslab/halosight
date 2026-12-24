@@ -1214,6 +1214,8 @@ export class StudioStore {
   private snapshotOpener: ((obj: CosmicObject) => Promise<CosmicObject>) | null = null;
   private objectTurn = 0;
   private reopening = 0;
+  /** The first of `nativeSnapshots`, once the server is known to hold it no more. */
+  private lostFile: CosmicObject | null = null;
   private reopenQueue: Promise<void> = Promise.resolve();
 
   /** How to load a local file again; it rejects with the reason. */
@@ -1226,13 +1228,38 @@ export class StudioStore {
     return this.reopenQueue;
   }
 
+  /** The local file the server holds now, whatever is on screen. */
+  heldFile(): CosmicObject | null {
+    const held = this.state.nativeSnapshots[0];
+    return held && held !== this.lostFile ? held : null;
+  }
+
+  /**
+   * The server restarted, or another window opened its own file there (`replacedBy`). A file on screen is loaded
+   * again after a restart; it gives way to the other window's, or the two would take turns for ever.
+   */
+  localFileLost(replacedBy?: string): void {
+    const held = this.state.nativeSnapshots[0];
+    if (!held || held.id === replacedBy) return;
+    this.lostFile = held;
+    const shown = this.state.activeObject;
+    if (!isLocalObject(shown)) return;
+    if (replacedBy) this.closeLocalFile(`Another window opened a different local file, so ${shown.name} was closed here`);
+    else this.selectObject(shown, this.getLinkedView());
+  }
+
+  private closeLocalFile(why: string): void {
+    this.showObject(getDefaultObjectForScale(this.state.activeObject.scale));
+    queueOpenNote(`${why}. Showing ${this.state.activeObject.name}`);
+  }
+
   /**
    * Show an object. The server holds one local file at a time, the first of `nativeSnapshots`; any other one is
    * loaded again first, so a name never stands over another file's gas.
    */
   selectObject(obj: CosmicObject, view?: LinkedView | null): void {
     const turn = ++this.objectTurn;
-    const loaded = this.reopening === 0 && this.state.nativeSnapshots[0]?.id === obj.id;
+    const loaded = this.reopening === 0 && this.heldFile()?.id === obj.id;
     if (!this.snapshotOpener || !obj.hdf5Path || loaded) {
       this.showObject(obj, view);
       return;
@@ -1243,13 +1270,17 @@ export class StudioStore {
       try {
         if (turn !== this.objectTurn) return;
         // Clicked twice while it loaded: the first click has already brought it in.
-        const opened = this.state.nativeSnapshots[0]?.id === obj.id ? obj : await open(obj);
+        const opened = this.heldFile()?.id === obj.id ? obj : await open(obj);
+        this.lostFile = null;
         const rest = this.state.nativeSnapshots.filter((o) => o.id !== opened.id);
         this.patch({ nativeSnapshots: [opened, ...rest] });
         // Something else was picked meanwhile: a hosted object stays, a local one has just lost its data.
         if (turn === this.objectTurn || isLocalObject(this.state.activeObject)) this.showObject(opened, view);
       } catch (err) {
-        queueOpenNote(`Could not open ${obj.name}. ${err instanceof Error ? err.message : String(err)}`);
+        const why = `Could not open ${obj.name}. ${err instanceof Error ? err.message : String(err)}`;
+        const shown = this.state.activeObject;
+        if (isLocalObject(shown) && this.heldFile()?.id !== shown.id) this.closeLocalFile(why);
+        else queueOpenNote(why);
       } finally {
         this.reopening -= 1;
       }

@@ -5765,8 +5765,8 @@ function bootstrap(): () => void {
     ) {
       payload.objectId = state.activeObject.id;
       payload.scale = state.activeScale;
-      // The first one is the file the server holds, whatever is on screen.
-      if (state.nativeSnapshots[0]) payload.nativeSnapshot = { ...state.nativeSnapshots[0] };
+      const held = store.heldFile();
+      if (held) payload.nativeSnapshot = { ...held };
       shouldSend = true;
     }
     if (changed.has('theme')) {
@@ -5860,9 +5860,10 @@ function bootstrap(): () => void {
 
   workspaceRouter.setStateProvider(() => {
     const st = store.get();
+    const held = store.heldFile();
     return {
       objectId: st.activeObject.id,
-      ...(st.nativeSnapshots[0] ? { nativeSnapshot: { ...st.nativeSnapshots[0] } } : {}),
+      ...(held ? { nativeSnapshot: { ...held } } : {}),
       scale: st.activeScale,
       theme: st.theme,
       colorblindSafe: st.colorblindSafe,

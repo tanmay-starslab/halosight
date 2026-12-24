@@ -218,6 +218,7 @@ export class LiveRpcClient {
   private applyingRemoteStateDepth = 0;
   private awaitedEchoes = 0;
   private lastPushAt = 0;
+  private wasConnected = false;
   private listeners = new Set<StateUpdateListener>();
   private pending = new Map<
     number,
@@ -433,6 +434,8 @@ export class LiveRpcClient {
       opened = true;
       this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
+      if (this.wasConnected) void this.checkLocalFile();
+      this.wasConnected = true;
       const cur = store.get();
       // Announcing a stand-in would move every other window to it and drop their sightline.
       if (store.isStandInShown()) return;
@@ -603,6 +606,19 @@ export class LiveRpcClient {
     }
   }
 
+  /** Back after a break: a server that restarted holds no file, or its own demo gas. */
+  private async checkLocalFile(): Promise<void> {
+    if (!store.get().nativeSnapshots.length) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/telemetry`);
+      if (!res.ok) return;
+      const held = ((await res.json()) as { active_snapshot?: { name?: string } | null }).active_snapshot;
+      if (!held || held.name?.startsWith('demo-cgm')) store.localFileLost();
+    } catch {
+      // Gone again: the next connection asks once more.
+    }
+  }
+
   /** `objectFromPeer`: a tab of this browser sent it, and its object already came over the tab channel. */
   private applyStateToStudio(
     change: string,
@@ -690,6 +706,8 @@ export class LiveRpcClient {
         const matched = allObjects.find((obj) => obj.id === targetObjectId);
         if (matched) {
           store.selectObject(matched);
+        } else if (targetObjectId.startsWith('native-')) {
+          store.localFileLost(targetObjectId);
         }
       }
       if (typeof state.field === 'string' && state.field && store.get().activeField !== state.field) {
