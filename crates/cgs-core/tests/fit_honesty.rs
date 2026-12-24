@@ -92,6 +92,35 @@ fn resolved_lines_and_damped_lines_stay_measurements() {
     assert!(!hi.gas.unwrap().disagrees);
 }
 
+/// A blend can pass for a damped trough. The wing settles the column only where the fit matches the spectrum
+/// to the noise; else the weaker line is asked, and here it is not there.
+#[test]
+fn a_damped_fit_that_misses_the_noise_is_tested_with_the_weaker_line() {
+    let vel: Vec<f64> = (0..601).map(|i| -600.0 + 2.0 * i as f64).collect();
+    let (comp, r, err) = ([(0.0, 19.0, 20.0)], Some(20_000.0), 0.06);
+    let line = |lambda: f64, f: f64, gamma: f64, flux: Vec<f64>| TransitionSpectrumInput {
+        line_id: None,
+        label: None,
+        lambda_rest_a: Some(lambda),
+        f_osc: Some(f),
+        gamma_s: Some(gamma),
+        flux_err: vec![err; flux.len()],
+        vel_kms: vel.clone(),
+        flux,
+        resolving_power: r,
+        lsf: None,
+        redshift: None,
+    };
+    let status = |misfit: f64| {
+        let mut flux = evaluate_voigt_transition_flux_with_lsf_at_z(1215.6701, 0.4164, 6.265e8, &vel, &comp, r, None, 0.0);
+        flux.iter_mut().enumerate().for_each(|(i, f)| *f += misfit * err * if i % 2 == 0 { 1.0 } else { -1.0 });
+        let no_lyman_beta = line(1025.7223, 0.0791, 1.897e8, vec![1.0; 601]);
+        check_column(&line(1215.6701, 0.4164, 6.265e8, flux), &comp, [no_lyman_beta]).status
+    };
+    assert_eq!(status(1.0), ColumnStatus::Measured); // reduced chi^2 of 1
+    assert_eq!(status(1.12), ColumnStatus::LowerLimit); // 1.25: 4 sigma above the noise
+}
+
 /// Si III has no weaker line in the list, so a deep line cannot be tested for hidden saturation.
 #[test]
 fn a_deep_line_without_a_weaker_one_is_a_lower_limit() {

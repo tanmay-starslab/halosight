@@ -138,7 +138,7 @@ Every weaker line of the line list is tested, from 0.002 to 0.8 of the strength 
 detected at 5σ decides the rest: where it is itself thin (it keeps 70% of its thin-line equivalent width) and no line
 disagrees, the column counts as measured even if the fitted line is
 saturated or narrow. A line with damping wings clear of the instrument profile (five times its FWHM) is also a
-measurement. In all other cases the fit is reported as a **lower limit**: the apparent column (Savage & Sembach 1991) of
+measurement, if χ² of the fit is within 3σ of the noise: a blend can look like a damped trough. In all other cases the fit is reported as a **lower limit**: the apparent column (Savage & Sembach 1991) of
 the line or of a weaker line, whichever is larger, minus 2σ. A fit that does not beat "no absorption" by the
 BIC rule of the deblender is **not detected**.
 

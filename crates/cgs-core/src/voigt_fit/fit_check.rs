@@ -226,7 +226,8 @@ pub fn check_column(
     }
 
     let chi2: f64 = px.iter().map(|&i| ((model[i] - line.flux[i]) / line.flux_err[i]).powi(2)).sum();
-    if chi2 > POOR_CHI2 * px.len().saturating_sub(3 * components.len()).max(1) as f64 {
+    let dof = px.len().saturating_sub(3 * components.len()).max(1) as f64;
+    if chi2 > POOR_CHI2 * dof {
         out.reasons.push("The fit does not describe the spectrum.".into());
     }
 
@@ -234,10 +235,11 @@ pub fn check_column(
     let strength = |c: &(f64, f64, f64)| 1.4975e-15 * 10f64.powf(c.1) * f_osc * lambda;
     // Half-width where the damping wing of the whole column has tau = 1, whatever its components. The
     // wing fixes N when it stands well clear of the instrument profile, and weaker lines then add nothing:
-    // their cores depend on the b of components hidden in the trough.
+    // their cores depend on the b of components hidden in the trough. A blend of saturated lines can look
+    // like a damped trough, and then only the shape tells: chi^2 has to be within 3 sigma of the noise.
     let total = strength(&(0.0, out.log10_n_fit, 0.0));
     let wing_kms = (line.gamma_s.unwrap_or(0.0) * lambda * 1e-13 / (4.0 * PI) * total / PI.sqrt()).sqrt();
-    let damped = wing_kms > 5.0 * fwhm;
+    let damped = wing_kms > 5.0 * fwhm && chi2 < dof + 3.0 * (2.0 * dof).sqrt();
 
     let mut reasons = std::mem::take(&mut out.reasons);
     let k = ((fwhm / pixel_kms(line)).round() as usize).clamp(1, px.len());
