@@ -171,7 +171,7 @@ describe('analysisLosFormat', () => {
       localSurveyMeta: null,
       localSurveyObjectId: null,
     });
-    assert.equal(estMeta.countPillText, '40 sightlines (CLOUDY est.)');
+    assert.equal(estMeta.countPillText, '40 sightlines');
 
     const multiMeta = formatLosToolbarMeta({
       update: null,
@@ -184,7 +184,7 @@ describe('analysisLosFormat', () => {
       localSurveyObjectId: null,
     });
     assert.equal(multiMeta.rayMetaText, '');
-    assert.equal(multiMeta.countPillText, '10 multi-ray samples');
+    assert.equal(multiMeta.countPillText, 'This ray only');
   });
 
   it('buildLosVelocityHighlight and buildPhaseVelocityHighlight build normalized event payloads', () => {

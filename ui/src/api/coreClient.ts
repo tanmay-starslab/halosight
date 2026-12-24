@@ -2001,8 +2001,8 @@ export async function fetchLocalPackfileVolumeCube(params: {
 }
 
 /**
- * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (`/api/volume/voxelize`),
- * local `.cgs-pack` archives (`/api/packfile/entry`), or analytical preview fallback.
+ * Fetch a 3D binary float32 volume cube from cgs-server (`/api/volume/voxelize`) or local `.cgs-pack`
+ * archives (`/api/packfile/entry`). Rejects when neither has one.
  */
 export async function fetchVolumeCube(params: {
   engineMode: EngineMode;
@@ -2159,116 +2159,7 @@ async function fetchVolumeCubeInternal(params: {
     }
   }
 
-  // Physics-inspired procedural multi-scale 3D gas volume fallback (runs in ~8-14ms)
-  const fallbackField: FieldId = isEmission
-    ? lineSpec.band === 'X-ray'
-      ? 'OVII'
-      : lineSpec.band === 'Optical' || lineSpec.band === 'NUV'
-        ? 'HI'
-        : 'OVI'
-    : field;
-  const data = synthesizePhysicalVolume(object, fallbackField, center, halfExtent, dim);
-  const latencyMs = Math.max(4.5, performance.now() - t0);
-  const meta = FIELD_MAP[field];
-  return {
-    dim,
-    data,
-    field: isEmission ? rustField : field,
-    center,
-    halfExtent,
-    unit: object.unit,
-    lodLevel,
-    minVal: isEmission ? lineSpec.sb_min : (meta?.logMin ?? -6),
-    maxVal: isEmission ? lineSpec.sb_max : (meta?.logMax ?? 0),
-    latencyMs,
-    source: 'synthetic',
-    isPhysicalEmission: false,
-    sbMin: isEmission ? lineSpec.sb_min : undefined,
-    sbMax: isEmission ? lineSpec.sb_max : undefined,
-  };
-}
-
-function synthesizePhysicalVolume(
-  object: CosmicObject,
-  field: FieldId,
-  center: [number, number, number],
-  halfExtent: number,
-  dim: number,
-): Float32Array<ArrayBuffer> {
-  const out = new Float32Array(dim * dim * dim);
-  const seed = hashSeed(`${object.id}:${field}`);
-  const p1 = (seed & 0xff) * 0.04;
-  const p2 = ((seed >>> 8) & 0xff) * 0.04;
-  const p3 = ((seed >>> 16) & 0xff) * 0.04;
-
-  const scaleNorm = object.boxSize * 0.5 || 1;
-  const isIonShell = field === 'OVI' || field === 'NeVIII' || field === 'CIV';
-  const isColdClump = field === 'HI' || field === 'MgII';
-  const isHotCore = field === 'T' || field === 'OVII' || field === 'OVIII' || field === 'EM' || field === 'Pth';
-  const isFilamentary = object.scale === 'IGM' || object.scale === 'ISM' || field === 'Mach';
-
-  let idx = 0;
-  const denom = Math.max(1, dim - 1);
-  for (let z = 0; z < dim; z++) {
-    const fz = dim === 1 ? 0 : (z / denom) * 2 - 1;
-    const wz = (center[2] + fz * halfExtent) / scaleNorm;
-    for (let y = 0; y < dim; y++) {
-      const fy = dim === 1 ? 0 : (y / denom) * 2 - 1;
-      const wy = (center[1] + fy * halfExtent) / scaleNorm;
-      for (let x = 0; x < dim; x++) {
-        const fx = dim === 1 ? 0 : (x / denom) * 2 - 1;
-        const wx = (center[0] + fx * halfExtent) / scaleNorm;
-
-        const r2 = wx * wx + wy * wy + wz * wz;
-        const r = Math.sqrt(r2);
-
-        // Multi-frequency anisotropic filament & turbulent cascade
-        const n1 =
-          Math.sin(wx * 4.3 + p1 + Math.cos(wy * 3.1 + p2)) *
-          Math.cos(wy * 4.7 + p2 + Math.sin(wz * 3.7 + p3)) *
-          Math.sin(wz * 4.1 + p3 + Math.cos(wx * 2.9));
-        const n2 =
-          Math.sin(wx * 10.5 - wy * 6.2 + p2) *
-          Math.cos(wy * 9.3 + wz * 7.8 + p3) *
-          Math.sin(wz * 11.1 + wx * 5.4 + p1);
-        const ridge = 1.0 - Math.abs(n1);
-        const filament = Math.pow(Math.max(0, ridge), isFilamentary ? 3.2 : 2.1);
-
-        // Radial halo / disk / core profiles
-        let val = 0;
-        if (isFilamentary) {
-          const web = filament * 0.72 + Math.max(0, n2) * 0.28;
-          const envelope = Math.exp(-r2 * 0.55);
-          val = web * (0.45 + 0.55 * envelope);
-        } else if (isColdClump) {
-          const disk = Math.exp(-Math.abs(wy) * 6.5) * Math.exp(-(wx * wx + wz * wz) * 3.5);
-          const clouds = Math.pow(Math.max(0, 0.55 * n1 + 0.45 * n2), 2.2) * Math.exp(-r2 * 1.4);
-          val = Math.min(1, disk * 0.92 + clouds * 1.35 + filament * 0.25 * Math.exp(-r2 * 1.8));
-        } else if (isIonShell) {
-          const shell = Math.exp(-Math.pow((r - 0.42) / 0.24, 2));
-          const core = Math.exp(-r2 * 3.2) * 0.35;
-          val = (shell * 0.78 + core) * (0.52 + 0.48 * filament + 0.22 * n2);
-        } else if (isHotCore) {
-          const betaProfile = 1.0 / Math.pow(1.0 + r2 * 6.2, 1.15);
-          const shocks = Math.pow(Math.max(0, n2), 2.0) * 0.32 * Math.exp(-r2 * 1.1);
-          val = betaProfile * (0.76 + 0.24 * filament) + shocks;
-        } else if (field === 'K' || field === 'tcool') {
-          const invCore = 1.0 - Math.exp(-r2 * 2.5);
-          const outer = Math.exp(-r2 * 0.7);
-          val = invCore * outer * (0.6 + 0.4 * filament) + 0.18 * Math.max(0, n2);
-        } else {
-          // nH, Z
-          const nfw = 1.0 / (0.18 + Math.pow(r, 1.35) * 2.4);
-          val = Math.min(1, nfw * 0.28 * (0.65 + 0.45 * filament + 0.25 * Math.max(0, n2)));
-        }
-
-        // Soft spherical boundary fade so box edges don't clip harshly
-        const edgeFade = Math.max(0, Math.min(1, (1.02 - Math.max(Math.abs(fx), Math.abs(fy), Math.abs(fz))) * 4.5));
-        out[idx++] = Math.max(0, Math.min(1, val * edgeFade));
-      }
-    }
-  }
-  return out;
+  throw new Error('No gas cube for this object');
 }
 
 // =================================================================================================

@@ -1009,10 +1009,11 @@ export class RadialProfilesPanel {
         this.lastFetchKey = null;
         this.loadingEl.classList.remove('active');
         this.coldSkeletonEl.hidden = true;
-        if (!this.data) {
-          this.ccPillEl.textContent = 'Profile unavailable';
-          this.scorecardMetricsEl.innerHTML = '';
-        }
+        // The profile on screen may be the last object's.
+        this.data = null;
+        this.ccPillEl.textContent = 'Profile unavailable';
+        this.scorecardMetricsEl.innerHTML = '';
+        this.resize();
       });
   }
 
