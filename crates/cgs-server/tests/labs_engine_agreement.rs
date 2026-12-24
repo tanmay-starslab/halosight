@@ -216,7 +216,7 @@ async fn stub_env_radex_run_follows_the_status_prediction_in_every_mode() {
 async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     // Process-wide; this binary's other tests use instant stubs, so two seconds are safe.
     std::env::set_var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS", "2");
-    let Some((app, _tmp, mode_file)) = stub_app("stub-slow", "slow") else { return };
+    let Some((app, tmp, mode_file)) = stub_app("stub-slow", "slow") else { return };
 
     let (st, v) = call(&app, Method::POST, "/api/toolkits/radex/run", Some(json!({}))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -224,6 +224,14 @@ async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     let reason = v["fallback_reason"].as_str().unwrap_or("");
     assert!(reason.starts_with(STILL_STARTING), "reason: {reason}");
     assert_eq!(v["retryable"], json!(true), "marker missing: {v}");
+
+    // An interpreter too slow even for the package look-up: phoebe answered "not installed" here.
+    let py = tmp.join("envs_root/envs/dyn/1111111111111111-1111111111111111/venv/bin/python");
+    write_shim(&tmp.join("envs_root"), "dyn", "{}", &mode_file, &mode_file);
+    std::fs::write(&py, "#!/bin/sh\nsleep 30\n").unwrap();
+    let (_, v) = call(&app, Method::POST, "/api/toolkits/phoebe/run", Some(json!({}))).await;
+    assert!(v["fallback_reason"].as_str().unwrap_or("").starts_with(STILL_STARTING), "{}", v["fallback_reason"]);
+    assert_eq!(v["retryable"], json!(true));
 
     // Insisting on upstream gets an error, not a quiet preview.
     let (st, _) = call(&app, Method::POST, "/api/toolkits/radex/run", Some(json!({"engine_mode": "upstream"}))).await;
@@ -392,7 +400,7 @@ async fn real_envs_agree() {
     assert!(findings.is_empty(), "{} disagreements:\n{}", findings.len(), findings.join("\n"));
 }
 
-/// The numbers of an empty-body Run in the labs that switched to upstream on 2026-12-23 (managed envs of
+/// The numbers of an empty-body Run in the labs whose default answer changed on 2026-12-23 (managed envs of
 /// that date). A change here changes what users get by default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
@@ -406,6 +414,17 @@ async fn real_envs_default_run_values_are_pinned() {
         ("emcee-dynesty", &[("/parameters/0/mcmc_median", 54.8107), ("/parameters/0/mcmc_err_plus", 2.50662)]),
         ("pyneb", &[("/te_primary_k", 8444.49), ("/ne_primary_cm3", 2949.585)]),
         ("rbcodes", &[("/measurements/ew_rest_ma", 201.2158), ("/measurements/log_n_aodm", 14.344667)]),
+        ("linetools", &[("/analyses/0/ew_rest_ma", 627.1), ("/analyses/0/log_n_a", 14.506)]),
+        ("camb-class", &[("/derived/ell_peak1", 220.0), ("/derived/sigma_8_z0", 0.811062), ("/derived/r_d_mpc", 147.1027)]),
+        ("galfit", &[("/upstream_result/gini", 0.465502), ("/upstream_result/m20", -1.71477), ("/upstream_result/concentration", 2.579112), ("/upstream_result/rpetro_circ", 15.1211)]),
+        ("galpy-gala", &[("/actions/j_r_kpc_kms", 6.98051), ("/actions/staeckel_delta_kpc", 5.72252)]),
+        ("galax", &[("/summary/energy_initial_kms2", -108773.95)]),
+        ("halox", &[("/summary/n_gt_1e14_h3_mpc3", 5.513778e-6), ("/summary/growth_rate_f", 0.761191)]),
+        ("rockstar", &[("/host_halo/r_vir_kpc", 309.5019)]),
+        ("pynbody-tangos", &[("/alignment/axis_ratio_ca", 0.1125765), ("/r_vmax_kpc", 9.142881)]),
+        ("trident-yt", &[("/ion_summaries/0/ew_rest_ma", 2199.943), ("/ion_summaries/0/log_n_cm2", 19.018517)]),
+        ("bagpipes", &[("/summary/log10_mstar_msun", 10.81437), ("/summary/hdelta_a_angstrom", -1.242005)]),
+        ("voigtfit", &[("/summary/reduced_chi2", 1.033748)]),
     ] {
         let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;
         if st != StatusCode::OK || ran(&v) != "upstream" {
@@ -436,7 +455,7 @@ async fn real_envs_cold_timeout_is_labelled_and_retryable() {
         let reason = v["fallback_reason"].as_str().unwrap_or("").to_string();
         report.push(format!("{slug}\tran={}\tretryable={}\treason={reason}", ran(&v), v["retryable"]));
         if ran(&v) == "builtin_rust" {
-            assert!(reason.starts_with(STILL_STARTING), "{slug}: fell back without saying why: {reason}");
+            assert!(reason.starts_with(STILL_STARTING), "{slug}: fell back without saying why: {reason:?} {}", v["engine_provenance"]);
             assert_eq!(v["retryable"], json!(true), "{slug}: not marked retryable");
             timed_out += 1;
         } else {
