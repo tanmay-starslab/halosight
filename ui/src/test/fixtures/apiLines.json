@@ -25,6 +25,10 @@
    "lambda_a": 1025.7222,
    "mass_amu": 1.00794,
    "multiplet": true,
+   "notes": [
+    "density_follows_hi_source",
+    "multiplet_mean"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:22",
    "stage": 1
@@ -52,6 +56,10 @@
    "lambda_a": 1215.67,
    "mass_amu": 1.00794,
    "multiplet": true,
+   "notes": [
+    "density_follows_hi_source",
+    "multiplet_mean"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:18",
    "stage": 1
@@ -79,6 +87,7 @@
    "lambda_a": 1334.5323,
    "mass_amu": 12.0107,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:979",
    "stage": 2
@@ -106,6 +115,7 @@
    "lambda_a": 1335.6627,
    "mass_amu": 12.0107,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:978",
    "stage": 2
@@ -133,6 +143,7 @@
    "lambda_a": 1083.9937,
    "mass_amu": 14.0067,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:1078",
    "stage": 2
@@ -160,6 +171,7 @@
    "lambda_a": 989.799,
    "mass_amu": 14.0067,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:1100",
    "stage": 3
@@ -187,6 +199,7 @@
    "lambda_a": 1031.9261,
    "mass_amu": 15.9994,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:1474",
    "stage": 6
@@ -214,6 +227,7 @@
    "lambda_a": 1037.6167,
    "mass_amu": 15.9994,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:1473",
    "stage": 6
@@ -241,6 +255,9 @@
    "lambda_a": 18.9671,
    "mass_amu": 15.9994,
    "multiplet": false,
+   "notes": [
+    "gamma_lower_limit"
+   ],
    "source": "Verner1996",
    "source_ref": "atom1.dat:1610",
    "stage": 8
@@ -268,6 +285,10 @@
    "lambda_a": 18.9689,
    "mass_amu": 15.9994,
    "multiplet": true,
+   "notes": [
+    "gamma_lower_limit",
+    "multiplet_mean"
+   ],
    "source": "Verner1996",
    "source_ref": "atom1.dat:1608",
    "stage": 8
@@ -295,6 +316,9 @@
    "lambda_a": 18.9725,
    "mass_amu": 15.9994,
    "multiplet": false,
+   "notes": [
+    "gamma_lower_limit"
+   ],
    "source": "Verner1996",
    "source_ref": "atom1.dat:1609",
    "stage": 8
@@ -322,6 +346,10 @@
    "lambda_a": 609.793,
    "mass_amu": 24.305,
    "multiplet": false,
+   "notes": [
+    "gamma_lower_limit",
+    "no_dust_depletion"
+   ],
    "source": "Verner1996",
    "source_ref": "atom1.dat:3644",
    "stage": 10
@@ -330,11 +358,11 @@
    "availability": {
     "c17-fg11": {
      "available": false,
-     "reason": "AlII_1670: no solar abundance on file for Al"
+     "reason": "AlII_1670 needs the ionization fraction of Al stage 2, which only the c23-fg20 model has; c17-fg11 holds 16 ions. Request model=c23-fg20"
     },
     "c23-fg20": {
-     "available": false,
-     "reason": "AlII_1670: no solar abundance on file for Al"
+     "available": true,
+     "via": "stage_table"
     }
    },
    "band": "UV",
@@ -349,6 +377,10 @@
    "lambda_a": 1670.7886,
    "mass_amu": 26.981538,
    "multiplet": false,
+   "notes": [
+    "no_dust_depletion",
+    "strongly_depleted"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:1923",
    "stage": 2
@@ -376,6 +408,9 @@
    "lambda_a": 1260.4221,
    "mass_amu": 28.0855,
    "multiplet": false,
+   "notes": [
+    "no_dust_depletion"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:2280",
    "stage": 2
@@ -403,6 +438,10 @@
    "lambda_a": 1393.7602,
    "mass_amu": 28.0855,
    "multiplet": false,
+   "notes": [
+    "gamma_lower_limit",
+    "no_dust_depletion"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:2309",
    "stage": 4
@@ -430,6 +469,9 @@
    "lambda_a": 1402.7729,
    "mass_amu": 28.0855,
    "multiplet": false,
+   "notes": [
+    "no_dust_depletion"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:2308",
    "stage": 4
@@ -457,6 +499,7 @@
    "lambda_a": 1259.518,
    "mass_amu": 32.065,
    "multiplet": false,
+   "notes": [],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:2743",
    "stage": 2
@@ -484,6 +527,10 @@
    "lambda_a": 2382.7652,
    "mass_amu": 55.845,
    "multiplet": false,
+   "notes": [
+    "no_dust_depletion",
+    "strongly_depleted"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:5372",
    "stage": 2
@@ -511,6 +558,10 @@
    "lambda_a": 2600.1729,
    "mass_amu": 55.845,
    "multiplet": false,
+   "notes": [
+    "no_dust_depletion",
+    "strongly_depleted"
+   ],
    "source": "Morton2003",
    "source_ref": "morton03_table2.dat:5356",
    "stage": 2

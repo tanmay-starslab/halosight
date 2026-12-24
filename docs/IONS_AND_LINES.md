@@ -148,11 +148,67 @@ stage fractions depend on it weakly.
 | C, N, O, Ne, Mg, Si, Fe | the cell's own mass fraction (TNG `GFM_Metals`, FIRE-2 and EAGLE element fractions): `n_X / n_H = (X_el / X_H) (m_H / m_X)` | `tracked` |
 | S | GASS10 solar ratio (log S/H = -4.88) times the cell's Z / Zsun | `solar_scaled` |
 | He | in the table, no line in the list, never scaled with Z | refused |
-| Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni, Zn | in the table, no solar abundance on file | refused with the reason |
+| Na, Al, P, Ar, Ca, Ti, Cr, Mn, Zn | GASS10 solar ratio times the cell's Z / Zsun, no dust depletion | `solar_scaled`, note `no_dust_depletion`; also `strongly_depleted` for Al, Ca, Ti, Cr, Mn (and Fe) |
+| Ni | ratio on file, Ni II not used (below) | refused with the reason |
 
 Solar ratios are Grevesse et al. (2010, GASS10), the set CLOUDY's `abundances GASS10` uses, so
 the table and the scaling share one solar mixture. A snapshot without element fractions falls
 back to solar scaling for every metal and says so.
+
+**The solar table.** `crates/cgs-core/data/solar_abundances_gass10.tsv` has one cited row per
+metal, copied by `scripts/build_solar_abundances.py` from `solar_GASS10.abn` of CLOUDY c23.01, the
+file the grid's deck reads, and checked against the photospheric column of Asplund et al. (2009),
+Table 1. The values are the present-day photosphere, not meteorites: log X/H = -5.76 (Na), -5.55
+(Al), -6.59 (P), -5.60 (Ar), -5.66 (Ca), -7.05 (Ti), -6.36 (Cr), -6.57 (Mn), -5.78 (Ni), -7.44
+(Zn). Meteoritic values differ by 0.00 dex (Cr) to 0.07 dex (Zn). Argon has no photospheric
+line; its value is indirect (0.13 dex uncertain). The Grevesse et al. (2010) table itself was not
+available to compare with.
+
+**What solar scaling assumes.** Every element without its own abundance in the snapshot follows
+total metallicity in the solar proportion. Titanium to zinc are iron-peak or alpha-like elements
+with their own enrichment histories, so gas with a non-solar mix (alpha-enhanced, or enriched by one
+kind of supernova) has other columns than these. No atom is put in dust: in cool gas most Al, Ca,
+Ti, Cr, Mn, Fe and Ni is in grains (Jenkins 2009 for Ti, Cr, Mn, Fe and Ni), so real columns can be
+much lower.
+
+**Why Ni II is refused.** Where hydrogen is partly neutral the Ni II balance is set by one estimated
+rate, charge exchange Ni III + H to Ni II + H+ (Kingdon & Ferland 1996, as CLOUDY c23.01 stores it).
+Landau-Zener rates of this size are good to about a factor of 3 (Sterling & Stancil 2011).
+`scripts/trace_ni2_ion_balance.py` runs CLOUDY on the cells of the three validation rays with the
+charge-exchange rates of all ten elements moved by that factor. The rule, set before the result: refuse
+an ion whose column moves by more than 0.3 dex. Ni II moves by up to 0.56 dex (150 kpc; 0.16 dex at
+100 kpc, 0.00 dex at 20 kpc), and by 1.19 dex at 100 kpc with charge exchange off. The other 20 ions
+move by at most 0.15 dex (Cr III).
+
+The reverse rate is a second unknown: CLOUDY has none for this pair. An upper limit follows from
+detailed balance between ground terms (4.57 eV; the stored Cr, Mn and Fe pairs obey that relation).
+With it Ni II falls by 0.95 dex at 150 kpc, 0.30 dex at 100 kpc and 0.02 dex at 20 kpc; the other 20
+ions move by at most 0.13 dex (Cr III). It is an upper limit because CLOUDY lists 3.00 eV, not 4.57 eV,
+for this reaction, which points to capture into an excited Ni II term (NIST has one at 1.68 eV) that
+is hardly populated at these densities. The true column lies between the two.
+
+**Why Ni II is 2 dex above Trident in dense warm gas.** At log nH = 1, log T = 4.5, solar, z = 0:
+
+| Ni II, log f | Value |
+| :-- | --: |
+| Shipped table | -0.33 |
+| Same deck, upper limit of the reverse charge-exchange rate added | -2.50 |
+| Same deck, no charge exchange | -0.98 |
+| CHIANTI 10.1 collisional equilibrium (no charge exchange) | -0.97 |
+| Mazzotta et al. (1998) collisional equilibrium | -1.85 |
+| Same deck, slab 100 pc deep | -2.50 |
+| Trident `hm2012_ss_hr` | -2.48 |
+
+For a thin cell, charge exchange is the difference between CLOUDY and CHIANTI: without it they
+agree. The two published equilibria differ by 0.9 dex themselves. How much of the high value a reverse
+rate would remove is not known: at its upper limit, all of the offset. The Trident value has another cause. Its shielded table is a slab one Jeans
+length deep, at most 100 pc (Li et al. 2021), and the same deck run as such a slab, still without the
+reverse rate, reproduces it. Deep in the slab the Ni II ionization rate is 1.11e-8 s^-1 against
+1.82e-10 s^-1 in the thin cell, and H I drops as well (log f = -4.46 in Trident's table, -2.54 here).
+The background only weakens with depth, so the added ionizing radiation is that of the slab's own
+warm gas. Other singly ionized species share part
+of that offset. Against CHIANTI at this node Ti II, Cr II and Zn II are 0.85, 2.21 and 0.74 dex lower
+here; only part of the Cr II difference is charge exchange, and the rest was not traced.
 
 - Tracked elements rescale table lines exactly as they rescale the 16 ions:
   `line_synthesis.rs::tracked_elements_rescale_stage_table_lines_exactly_as_they_rescale_the_16_ions`,
@@ -192,9 +248,9 @@ list covers both (`::covers_trident_and_temet`), the NIST rows match the saved q
 (`::nist_rows_match_the_saved_queries`), and the 16 engine lines are in it
 (`::engine_lines_are_in_the_list`).
 
-**What can be synthesized.** 219 lines under `c23-fg20`, 114 under `c17-fg11`. Of the rest,
-40 absorb from an excited level (level populations are not modeled) and 61 belong to ten
-elements that have ion fractions but no solar abundance on file. A line of one of the 16 engine ions reuses that ion's
+**What can be synthesized.** 272 lines under `c23-fg20`, 114 under `c17-fg11`. Of the rest,
+40 absorb from an excited level (level populations are not modeled) and 8 are Ni II lines, refused
+because their ion fraction is not reliable (section 5). A line of one of the 16 engine ions reuses that ion's
 density, so a doublet partner has exactly the column of the engine line
 (`line_synthesis.rs::a_line_of_an_engine_ion_has_the_column_of_that_ion_under_either_model`,
 `::doublet_partners_share_the_column_and_obey_the_curve_of_growth`).
@@ -208,6 +264,17 @@ probability of the line or its multiplet, a lower limit to the damping constant
 1996), Trident's list has 0.056. NIST ASD gives f = 0.383 with accuracy grade A (queried
 2026-12-22). The saved query is
 `benchmarks/results/nist_asd_Ne_VII_465.tsv`. The two f values differ by a factor of 6.9.
+
+**Ca II H and K have one value.** The list takes f = 0.650 (K, 3934.777) and 0.322 (H, 3969.591)
+from Verner et al. (1996); temet 0.9.3 has the same. The SALSA table, the fit catalogue, the
+linetools catalogue and the line overlays had 0.6267 and 0.3116 labeled Morton (2003). That label
+could not be confirmed (the machine-readable Morton table has no calcium section), and 0.6267
+corresponds to the older 6.924 ns lifetime of the upper level, which Meir et al. (2020) find 6 sigma
+too long. Trapped-ion matrix elements give f = 0.654 (K, Meir et al. 2020) and 0.320 (H, Hettrich et
+al. 2015), within 1% of Verner's values, so every table now uses those
+(`crates/cgs-core/tests/thor_salsa_validation.rs::ca_ii_h_and_k_have_one_cited_oscillator_strength`).
+NIST ASD lists 0.682 and 0.33 with accuracy grade C (25%), saved as
+`benchmarks/results/nist_asd_Ca_II_3930_3975.tsv`, so it does not decide between them.
 
 ## 7. Validation against yt and Trident on real sightlines
 
@@ -275,6 +342,25 @@ window, so its equivalent width is the window's in any code and tests nothing.
 line and ray pairs; for the 18 that use the all-stage table the densities are recomputed
 independently (section 5) and the largest difference is 0.0000 dex.
 
+**The solar-scaled lines.** The same script with `--solar-scaled` runs 11 lines of the nine elements
+without a tracked abundance (sulfur is above) on the same rays: Na I 5891, Al II 1670, Al III 1854,
+P V 1117, Ar I 1048, Ca II 3934 and 3969, Ti II 3384, Cr II 2056, Mn II 2576 and Zn II 2026. The
+list has no P II line, so P V stands for phosphorus. Trident's list has no line of Na I, Ca II, Ti II,
+Cr II, Mn II or Zn II; for those the HM2012 equivalent width uses its densities with HaloSight's
+atomic data.
+
+- HaloSight against Trident's own model, 17 comparisons with log N above 11: median |difference|
+  0.15 dex, largest 0.82 dex, 12 within 0.3 dex. At 20, 100 and 150 kpc: Al II -0.03, +0.20, +0.40,
+  Al III +0.10, +0.06, +0.26, Ca II -0.32, -0.15, -0.05, Zn II +0.06, +0.31, +0.55.
+- The largest, Na I at 20 kpc is -0.82 dex, of which -0.09 dex is abundance (Trident
+  Na/H = 2.14e-6, GASS10 1.74e-6); the rest is ionization in shielded gas.
+- Synthesis alone: 19 of the 33 line and ray pairs are above 1 mA (11, 5 and 3 on the three rays), median
+  0.10%, largest 1.81% (Na I at 20 kpc, close to the 2% limit). The other pairs are too weak to test it.
+- Closure: largest difference 0.0000 dex over all 33 pairs.
+
+Results: `benchmarks/results/ions_lines_solar_scaled.{json,md,tsv,png,pdf}`; the Ni II trace of
+section 5 is `benchmarks/results/ni2_ion_balance.json`.
+
 Reproduce (the `trident` conda environment; Trident's table is not redistributed here):
 
 ```bash
@@ -282,6 +368,7 @@ cgs serve --port 8842 --snapshot cutout_slim_R400_sub488530.hdf5 &
 python scripts/validate_ions_lines.py --cloudy-midpoints          # needs CLOUDY c23.01; 24 models
 python scripts/validate_ions_lines.py --url http://127.0.0.1:8842 \
     --snapshot cutout_slim_R400_sub488530.hdf5 --trident-table ~/.trident/hm2012_ss_hr.h5
+# the same command with --solar-scaled for the lines scaled from the solar ratio
 python scripts/validate_ions_lines.py --replot                     # tables and figure from the saved JSON
 ```
 
@@ -295,13 +382,15 @@ interpolation error along one axis (section 4) is of all 30 elements.
 
 | Limit | Consequence | Where it is stated to the user |
 | :-- | :-- | :-- |
-| No dust depletion: every atom is in the gas phase | Columns of refractory elements (Mg, Si, Fe; Jenkins 2009) in cool gas are upper limits | note `no_dust_depletion` on Mg, Si and Fe lines |
+| No dust depletion: every atom is in the gas phase | Columns of refractory elements in cool gas are upper limits; real ones can be much lower for Al, Ca, Ti, Cr, Mn and Fe (Jenkins 2009) | notes `no_dust_depletion` and `strongly_depleted` |
+| Solar ratios for ten elements | Gas with a non-solar mix has other columns of S, Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn (section 5) | label `solar_scaled` |
 | No local sources: a uniform metagalactic background only | Gas near young stars or an AGN is more ionized than modeled | `USEOFDATA.md`, "Ionization Equilibrium" |
 | Equilibrium: steady-state collisional and photoionization | Rapidly cooling or shocked gas is not followed | same |
 | Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
 | Molecules | At log nH >= 1.0 and log T <= 4.0 the stages of C, N, O, F, Si, S and Cl sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node; fluorine and chlorine below 0.001): the rest is in molecules the table does not list | `stage_table.rs` module comment |
-| No solar abundance for ten elements | 61 ground-state lines of Na, Al, P, Ar, Ca, Ti, Cr, Mn, Ni and Zn are refused | 400 response with the reason |
+| Ti II, Cr II, Zn II in warm gas | Fractions 0.7 to 2.2 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced (section 5). On the validation rays gas above 2e4 K carries none of these columns at 20 kpc, at most 7% at 100 kpc and all of them at 150 kpc | this page |
+| Ni II rests on one estimated rate, without a reverse rate | 8 ground-state lines are refused (section 5) | 400 response with the reason |
 | Excited levels not modeled | 40 lines refused | 400 response with the reason |
 | One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
 | Self-shielding fit made for hydrogen, with FG09 coefficients | Section 3 | this page |
@@ -315,9 +404,11 @@ cells by design.
 
 ## References
 
-Chatzikos et al. 2023, RMxAA 59, 327. Faucher-Giguère 2020, MNRAS 493, 1614. Ferland et al.
+Asplund et al. 2009, ARA&A 47, 481. Chatzikos et al. 2023, RMxAA 59, 327. Faucher-Giguère 2020, MNRAS 493, 1614. Ferland et al.
 2017, RMxAA 53, 385. Grevesse et al. 2010, Ap&SS 328, 179. Haardt & Madau 2012, ApJ 746, 125.
-Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident). Jenkins 2009, ApJ 700, 1299. Kollmeier et al. 2014, ApJ 789, L32. Kramida et al., NIST ASD
-5.12. Morton 2003, ApJS 149, 205. Rahmati et al. 2013, MNRAS 430, 2427. Shull et al. 2015, ApJ
-811, 3. Verner, Ferland, Korista & Yakovlev 1996, ApJ 465, 487 (cross-sections). Verner, Verner
+Hettrich et al. 2015, PRL 115, 143003 (arXiv 1505.02574). Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident). Jenkins 2009, ApJ 700, 1299. Kollmeier et al. 2014, ApJ 789, L32. Kingdon & Ferland 1996, ApJS 106, 205. Kramida et al., NIST ASD
+5.12. Li et al. 2021 (arXiv 2010.13606). Mazzotta et al. 1998, A&AS 133, 403. Meir et al. 2020
+(arXiv 1909.10516). Morton 2003, ApJS 149, 205. Rahmati et al. 2013, MNRAS 430, 2427. Shull et al. 2015, ApJ
+811, 3. Sterling & Stancil 2011
+(arXiv 1108.3838). Verner, Ferland, Korista & Yakovlev 1996, ApJ 465, 487 (cross-sections). Verner, Verner
 & Ferland 1996, ADNDT 64, 1 (lines).
