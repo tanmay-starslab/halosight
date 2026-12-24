@@ -272,7 +272,7 @@ describe('Voigt Lab on the line picked in Spectra (UI log rows 11, 26, 28, 29, 3
       const r = m.el.querySelector<HTMLSelectElement>('[data-slot="vl-resolving-power"]')!;
       assert.equal(r.value, '500');
       assert.match(r.selectedOptions[0].textContent!, /R 500\)/);
-      assert.match(text(m), /> 14\.38 saturated/);
+      assert.match(text(m), /> 14\.38 \(saturated\)/);
     });
     store.updateSpectraControls({ rUV: 18000 });
   });

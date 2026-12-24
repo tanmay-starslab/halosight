@@ -55,7 +55,8 @@ describe('turbulent broadening', () => {
   });
 
   it('the exported script casts with it', () => {
-    const base = { scale: 'CGM', galaxyLabel: 'g', suite: 's', bKpc: 50, rVirKpc: 200, redshift: 0, activeTab: 'spectra' };
+    const rayEnds = { p0: [0, 50, -200], p1: [0, 50, 200] };
+    const base = { scale: 'CGM', galaxyLabel: 'g', suite: 's', bKpc: 50, rVirKpc: 200, redshift: 0, activeTab: 'spectra', rayEnds };
     assert.match(buildReproducibleScriptsForContext({ ...base, bTurbKms: 5 }, 'http://x').python, /b_turb_kms=5,/);
     assert.match(buildReproducibleScriptsForContext(base, 'http://x').cli, /"estimator":"auto".*"b_turb_kms":0/);
   });

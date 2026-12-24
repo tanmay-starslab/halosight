@@ -245,7 +245,7 @@ import {
   sameLineIds,
 } from '../lib/lineSelection';
 import type { SpectraFileSource } from './spectra/caliperExportTools';
-import { absorbsOutsideWindow, columnLabel, columnValue } from './spectra/columnLabel';
+import { absorbsOutsideWindow, columnLabels, columnValue } from './spectra/columnLabel';
 import {
   fillInclinations,
   formatHostedImpactKpc,
@@ -10287,10 +10287,12 @@ export class SpectraPane {
 
       const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
-      const column = columnLabel(spec, 1);
-      const rightLabel = pw >= 148 ? column.full : column.short;
-      const rightW = measureMathText(ctx, rightLabel).width;
       const rightEdge = x0 + pw - 7;
+      // The ion name must fit beside the column: cut, "Ne VIII" reads as another ion.
+      const nameW = ctx.measureText(spaceIonLabel(spec.label).replace(/\s+\d+(?:\.\d+)?$/, '')).width * 1.2;
+      const forms = columnLabels(spec, 1);
+      const rightLabel = forms.find((t) => measureMathText(ctx, t).width + nameW + 30 <= pw) ?? forms[forms.length - 1];
+      const rightW = measureMathText(ctx, rightLabel).width;
 
       ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
       drawMathText(ctx, rightLabel, rightEdge, y0 + 17, { align: 'right', baseline: 'alphabetic' });

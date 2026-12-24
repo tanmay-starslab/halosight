@@ -459,6 +459,13 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+/** An apparent optical depth column: a lower limit once a pixel is black or the weaker line disagrees. */
+function aodText(p: AodLineProfile, hidden: boolean): string {
+  if (!Number.isFinite(p.log10_n_a)) return '--';
+  if (p.saturated_pixels > 0 || hidden) return `> ${p.log10_n_a.toFixed(2)} (saturated)`;
+  return `= ${p.log10_n_a.toFixed(2)} ± ${Number.isFinite(p.log10_n_a_err) ? p.log10_n_a_err.toFixed(2) : '--'}`;
+}
+
 /** A fitted component whose column error says the data do not measure it. */
 function isLoose(c: { fixed: boolean; log_n_err_dex: number | null }): boolean {
   return !c.fixed && c.log_n_err_dex !== null && !(c.log_n_err_dex > 0 && c.log_n_err_dex <= LOOSE_DEX);
@@ -2200,14 +2207,7 @@ export class VoigtLabModal {
       this.fitResult && Number.isFinite(this.fitResult.aic) && Number.isFinite(this.fitResult.bic)
         ? `${this.fitResult.aic.toFixed(1)} / ${this.fitResult.bic.toFixed(1)}`
         : '--';
-    const aodStr =
-      this.aodResult &&
-      Number.isFinite(this.aodResult.strong?.log10_n_a) &&
-      Number.isFinite(this.aodResult.strong?.log10_n_a_err)
-        ? this.aodResult.strong.saturated_pixels > 0 || this.aodResult.hidden_saturation
-          ? `&gt; ${this.aodResult.strong.log10_n_a.toFixed(2)} saturated`
-          : `${this.aodResult.strong.log10_n_a.toFixed(2)} ± ${this.aodResult.strong.log10_n_a_err.toFixed(2)}`
-        : '--';
+    const aodStr = this.aodResult?.strong ? escapeHtml(aodText(this.aodResult.strong, this.aodResult.hidden_saturation)) : '--';
 
     this.summaryGridEl.innerHTML = `
       <div class="vl-kpi-box">
@@ -2224,7 +2224,7 @@ export class VoigtLabModal {
       </div>
       <div class="vl-kpi-box">
         <span class="vl-kpi-label">${formatMathHtml('AOD $\\log N_a$ (Strong)')}</span>
-        <span class="vl-kpi-val">${aodStr}</span>
+        <span class="vl-kpi-val">${aodStr.replace(/^= /, '')}</span>
       </div>
       <div data-slot="fit-warnings" role="status" style="grid-column:1/-1;min-height:30px;font-size:11px;line-height:15px;color:var(--text-secondary);">${(this.fitResult?.warnings ?? []).map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>
     `;
@@ -2971,11 +2971,9 @@ export class VoigtLabModal {
       }
 
       // Legend inside AOD panel
-      const sLogN = Number.isFinite(s.log10_n_a) ? s.log10_n_a.toFixed(2) : '--';
-      const sLogNErr = Number.isFinite(s.log10_n_a_err) ? s.log10_n_a_err.toFixed(2) : '--';
       drawMathText(
         ctx,
-        `${s.label}: log N_a = ${sLogN} ± ${sLogNErr}`,
+        `${s.label}: log N_a ${aodText(s, this.aodResult.hidden_saturation)}`,
         plotX + 8,
         aodY + 12,
         {
@@ -2988,11 +2986,9 @@ export class VoigtLabModal {
         },
       );
       if (wk) {
-        const wLogN = Number.isFinite(wk.log10_n_a) ? wk.log10_n_a.toFixed(2) : '--';
-        const wLogNErr = Number.isFinite(wk.log10_n_a_err) ? wk.log10_n_a_err.toFixed(2) : '--';
         drawMathText(
           ctx,
-          `${wk.label}: log N_a = ${wLogN} ± ${wLogNErr}`,
+          `${wk.label}: log N_a ${aodText(wk, false)}`,
           plotX + 8,
           aodY + 25,
           {

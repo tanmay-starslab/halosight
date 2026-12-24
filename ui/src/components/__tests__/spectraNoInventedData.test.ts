@@ -6,7 +6,7 @@ import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
 import { SpectraPane, stepR } from '../SpectraPane';
-import { absorbsOutsideWindow, columnLabel } from '../spectra/columnLabel';
+import { absorbsOutsideWindow, columnLabels } from '../spectra/columnLabel';
 import { StatusBar } from '../StatusBar';
 
 const CGM = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
@@ -166,8 +166,8 @@ describe('small Spectra rows', () => {
 
   it('a column no line could show is a bound, and the gas column is named (rows 20, 106)', () => {
     const s = spectrum('HI_1216');
-    assert.equal(columnLabel({ ...s, gasLogN: 14, logNTotal: 14 }, 1).full, 'gas log₁₀ N 14.0');
-    assert.equal(columnLabel({ ...s, logNTotal: 3.1 }, 1).full, 'log₁₀ N < 10');
+    assert.equal(columnLabels({ ...s, gasLogN: 14, logNTotal: 14 }, 1)[0], 'gas log₁₀ N 14.0');
+    assert.equal(columnLabels({ ...s, logNTotal: 3.1 }, 1)[0], 'log₁₀ N < 10');
   });
 
   it('a flat panel over a strong column says the absorption is outside the window (row 34)', () => {

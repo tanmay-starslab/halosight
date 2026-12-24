@@ -8,10 +8,11 @@ export function columnValue(spec: IonSpectrum, digits: number): string {
   return spec.logNTotal >= NO_GAS_LOGN ? spec.logNTotal.toFixed(digits) : `< ${NO_GAS_LOGN}`;
 }
 
-/** Column on a panel. "gas" marks the simulated gas's own column, not one measured from the spectrum. */
-export function columnLabel(spec: IonSpectrum, digits: number): { full: string; short: string } {
+/** Column on a panel, longest form first. "gas" marks the simulated gas's own column, not one measured from the spectrum. */
+export function columnLabels(spec: IonSpectrum, digits: number): string[] {
   const n = columnValue(spec, digits);
-  return { full: `${spec.gasLogN ? 'gas ' : ''}log₁₀ N ${n}`, short: `N ${n}` };
+  const gas = spec.gasLogN ? 'gas ' : '';
+  return [`${gas}log₁₀ N ${n}`, `${gas}N ${n}`, `N ${n}`];
 }
 
 /** The gas would absorb at least 10 percent spread over 200 km/s, and the drawn window shows none of it. */

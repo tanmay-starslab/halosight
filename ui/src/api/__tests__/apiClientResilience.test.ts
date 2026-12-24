@@ -926,7 +926,7 @@ describe('Non-JSON / empty / truncated error body parsing & zero secret leakage'
       threshold: 13,
     });
     assert.equal(az.total_rays, 3);
-    const rp = await fetchRadialProfiles({ n_bins: 10 });
-    assert.equal(rp.bins.length, 10);
+    // Radial profiles have no local version: a bad reply is an error.
+    await assert.rejects(fetchRadialProfiles({ n_bins: 10 }), /Malformed radial profile/);
   });
 });
