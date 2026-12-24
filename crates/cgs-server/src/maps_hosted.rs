@@ -775,7 +775,7 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         header.num_cells,
         header.num_stars,
         bytes,
-        hosted_raycast::hosted_gas_kernel(url).is_some_and(|g| g.is_usable()),
+        hosted_raycast::hosted_gas_kernel(url).is_some_and(|g| g.has_tree()),
     );
     if resident > hosted_raycast::hosted_limits(state.cache.max_bytes()).max_resident_bytes as u64 {
         return Err(HostedErr::too_large(object_id, bytes));

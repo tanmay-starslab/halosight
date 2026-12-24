@@ -410,6 +410,7 @@ mod tests {
             radius: crate::kernel_ray::KernelRadius::FromVolume,
             neighbour_number: Some(120.0),
             sampling_factor: 1.0,
+            lattice: None,
             source: "test".into(),
         });
         footprint_equals_full(&snap, 64, "kernel");

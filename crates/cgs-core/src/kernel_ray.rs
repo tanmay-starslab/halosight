@@ -3,7 +3,9 @@
 //! parameter `b_i` (`docs/SIGHTLINE_ESTIMATORS.md`).
 //!
 //! The estimator applies only to data whose loader or registry record names the kernel
-//! ([`GasKernel`]). Everything else keeps the cell tracing of [`crate::raycast`].
+//! ([`GasKernel`]). The same record can say that the elements are cubic grid cells
+//! ([`SmoothingKernel::Cube`]): each cell the ray crosses then contributes the chord through its own
+//! box. Everything else keeps the cell tracing of [`crate::raycast`].
 
 use crate::perf_accel::{MortonBvhIndex, DEFAULT_BVH_LEAF_SIZE};
 use crate::snapshot::GasSnapshot;
@@ -26,9 +28,13 @@ pub enum SmoothingKernel {
     WendlandC2,
     WendlandC4,
     WendlandC6,
+    /// Not a smoothing kernel: a cubic grid cell, uniform inside its faces.
+    Cube,
 }
 
 const TABLE_BINS: usize = 4096;
+/// Half the space diagonal of the unit cube, `sqrt(3) / 2`.
+const HALF_DIAGONAL: f64 = 0.866_025_403_784_438_6;
 
 impl SmoothingKernel {
     /// Kernel shape before normalisation.
@@ -44,6 +50,8 @@ impl SmoothingKernel {
             Self::WendlandC2 => p(1.0, 4) * (1.0 + 4.0 * q),
             Self::WendlandC4 => p(1.0, 6) * (1.0 + 6.0 * q + 35.0 / 3.0 * q * q),
             Self::WendlandC6 => p(1.0, 8) * (1.0 + 8.0 * q + 25.0 * q * q + 32.0 * q * q * q),
+            // Never integrated: rays cross the cell's box, and `is_usable` keeps maps away.
+            Self::Cube => 1.0,
         }
     }
 
@@ -53,13 +61,13 @@ impl SmoothingKernel {
             Self::CubicSpline => &[0.5, 1.0],
             Self::QuarticSpline => &[0.2, 0.6, 1.0],
             Self::QuinticSpline => &[1.0 / 3.0, 2.0 / 3.0, 1.0],
-            Self::WendlandC2 | Self::WendlandC4 | Self::WendlandC6 => &[1.0],
+            Self::WendlandC2 | Self::WendlandC4 | Self::WendlandC6 | Self::Cube => &[1.0],
         }
     }
 
     /// `(normalisation, F at TABLE_BINS + 1 impact parameters from 0 to 1)`, built on first use.
     fn table(self) -> &'static (f64, Vec<f64>) {
-        static TABLES: [OnceLock<(f64, Vec<f64>)>; 6] = [const { OnceLock::new() }; 6];
+        static TABLES: [OnceLock<(f64, Vec<f64>)>; 7] = [const { OnceLock::new() }; 7];
         TABLES[self as usize].get_or_init(|| {
             let mut lo = 0.0;
             let mut mass = 0.0;
@@ -133,11 +141,28 @@ pub enum KernelRadius {
     /// Twice the radius of the sphere of the particle's volume `V = m / rho`. `H` follows from the
     /// code's own neighbour definition, `(4 pi / 3) H^3 = N_ngb V`.
     FromVolume,
+    /// Side of the cubic grid cell.
+    CellSide,
+    /// Diameter of the sphere with the volume of the cubic grid cell, `(6 / pi)^(1/3)` sides.
+    CellSphere,
     /// Not recoverable from this file: sightlines fall back to the nearest cell and say why.
     Unknown,
 }
 
-/// Record that the gas elements are particles with a smoothing kernel. Written by the snapshot
+/// Where the faces of recorded grid cells lie, in the frame of the stored positions. Those are
+/// f32: the lattice gives back faces that neighbours share exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellLattice {
+    /// The cells fill the cube of side `box_size_kpc` centred on the origin.
+    CentredBox,
+    /// Every face is a whole number of its own cell's sides from `origin_kpc`, and `unit_kpc` is a
+    /// whole number of sides for every cell size.
+    At { origin_kpc: [f64; 3], unit_kpc: f64 },
+}
+
+/// Record that the gas elements are particles with a smoothing kernel, or cubic grid cells
+/// ([`SmoothingKernel::Cube`]). Written by the snapshot
 /// readers and, for hosted bundles, taken from `data/dataset_registry.json`; never inferred from
 /// the cell values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,6 +180,9 @@ pub struct GasKernel {
     /// cube root so the kernel still holds the code's number of (loaded) neighbours.
     #[serde(default = "one")]
     pub sampling_factor: f64,
+    /// Face positions of grid cells; without them a box is the stored centre and side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<CellLattice>,
     /// Where this record comes from, with the reference.
     pub source: String,
 }
@@ -169,19 +197,34 @@ impl GasKernel {
         let n_ok = |n: f64| n.is_finite() && n > 0.0;
         self.sampling_factor.is_finite()
             && self.sampling_factor >= 1.0
+            && self.kernel != SmoothingKernel::Cube
             && match self.radius {
                 KernelRadius::Stored => self.neighbour_number.is_none_or(n_ok),
                 KernelRadius::FromVolume => self.neighbour_number.is_some_and(n_ok),
-                KernelRadius::Unknown => false,
+                KernelRadius::CellSide | KernelRadius::CellSphere | KernelRadius::Unknown => false,
             }
     }
 
-    /// Factor `H / hsml_kpc`, the same for every particle.
+    /// True for cubic grid cells of known size, all of them loaded.
+    pub fn is_grid(&self) -> bool {
+        self.kernel == SmoothingKernel::Cube
+            && matches!(self.radius, KernelRadius::CellSide | KernelRadius::CellSphere)
+            && self.sampling_factor == 1.0
+    }
+
+    /// True when sightlines use a tree over the elements ([`KernelIndex`]).
+    pub fn has_tree(&self) -> bool {
+        self.is_usable() || self.is_grid()
+    }
+
+    /// Factor `H / hsml_kpc`, the same for every particle. `H` of a grid cell is half its diagonal.
     pub fn radius_per_hsml(&self) -> f64 {
         self.sampling_factor.cbrt()
             * match self.radius {
                 KernelRadius::Stored => 1.0,
                 KernelRadius::FromVolume => 0.5 * self.neighbour_number.unwrap_or(f64::NAN).cbrt(),
+                KernelRadius::CellSide => HALF_DIAGONAL,
+                KernelRadius::CellSphere => HALF_DIAGONAL * (PI / 6.0).cbrt(),
                 KernelRadius::Unknown => f64::NAN,
             }
     }
@@ -207,7 +250,8 @@ impl GasKernel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayEstimator {
-    /// Kernel integral where the data records its kernel, nearest cell everywhere else.
+    /// Kernel integral where the data records its kernel, box intersection where it records cubic
+    /// grid cells, nearest cell everywhere else.
     #[default]
     Auto,
     /// Kernel integral; an error for data without a usable kernel record.
@@ -236,6 +280,8 @@ impl RayEstimator {
 
 /// `EstimatorRecord::id` of the kernel line integral.
 pub const ESTIMATOR_KERNEL: &str = "kernel_integral";
+/// `EstimatorRecord::id` of the exact intersection with each cubic grid cell.
+pub const ESTIMATOR_GRID_CELLS: &str = "grid_cell_intersection";
 /// `EstimatorRecord::id` of the Voronoi tracing.
 pub const ESTIMATOR_NEAREST_CELL: &str = "nearest_cell";
 /// `EstimatorRecord::id` of nearest-cell sampling at a fixed step (`RaySpec::step_kpc`).
@@ -244,11 +290,11 @@ pub const ESTIMATOR_FIXED_STEP: &str = "nearest_cell_fixed_step";
 /// The estimator a sightline was computed with, reported in every response, export and table.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EstimatorRecord {
-    /// [`ESTIMATOR_KERNEL`], [`ESTIMATOR_NEAREST_CELL`] or [`ESTIMATOR_FIXED_STEP`].
+    /// [`ESTIMATOR_KERNEL`], [`ESTIMATOR_GRID_CELLS`], [`ESTIMATOR_NEAREST_CELL`] or [`ESTIMATOR_FIXED_STEP`].
     pub id: String,
     /// Why this estimator was used.
     pub reason: String,
-    /// Kernel, support radius and source, when the gas elements are recorded as particles.
+    /// Kernel, support radius and source, when the gas elements are recorded as particles or cubic grid cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_kernel: Option<GasKernel>,
 }
@@ -258,12 +304,22 @@ impl EstimatorRecord {
         self.id == ESTIMATOR_KERNEL
     }
 
+    /// True when the path elements come from [`KernelIndex`].
+    pub(crate) fn uses_tree(&self) -> bool {
+        self.is_kernel() || self.id == ESTIMATOR_GRID_CELLS
+    }
+
     /// The estimator `requested` selects for data with this kernel record. Asking for the kernel
     /// integral where none is possible is an error that says what is missing.
     pub fn select(requested: RayEstimator, gas: Option<&GasKernel>, fixed_step: bool) -> Result<Self, String> {
         let usable = gas.is_some_and(GasKernel::is_usable);
         let missing = || match gas {
             None => "no smoothing kernel is recorded for this data, so its gas elements are cells".to_string(),
+            Some(g) if g.is_grid() => "the gas elements are recorded as grid cells, not particles".to_string(),
+            Some(g) if g.kernel == SmoothingKernel::Cube && g.sampling_factor != 1.0 => {
+                format!("one grid cell in {:.3} was loaded, so the boxes leave gaps", g.sampling_factor)
+            }
+            Some(g) if g.kernel == SmoothingKernel::Cube => format!("the grid cells of this data are not known cubes: {}", g.source),
             Some(g) => format!("the kernel support radius of this data is not known: {}", g.source),
         };
         let (id, reason) = match requested {
@@ -275,6 +331,9 @@ impl EstimatorRecord {
             RayEstimator::NearestCell => (ESTIMATOR_NEAREST_CELL, "requested".to_string()),
             RayEstimator::Kernel => (ESTIMATOR_KERNEL, "requested".to_string()),
             RayEstimator::Auto if usable => (ESTIMATOR_KERNEL, "the gas elements are recorded as particles".to_string()),
+            RayEstimator::Auto if gas.is_some_and(GasKernel::is_grid) => {
+                (ESTIMATOR_GRID_CELLS, "the gas elements are recorded as cubic grid cells".to_string())
+            }
             RayEstimator::Auto => (ESTIMATOR_NEAREST_CELL, missing()),
         };
         Ok(Self { id: id.to_string(), reason, gas_kernel: gas.cloned() })
@@ -284,18 +343,60 @@ impl EstimatorRecord {
 /// `(cell or particle, s, dl)` along a ray: position and length of each path element [kpc].
 pub(crate) type PathElements = Vec<(usize, f64, f64)>;
 
-/// Bounding-volume tree over the particles' support spheres. A nearest-seed tree cannot answer
+/// Path elements of the grid cells `(cell, side, s0, s1)` a ray crosses, in path order, and their
+/// summed length. Leaf cells tile the ray. Where recorded cells overlap (a cut-out that kept a
+/// parent, f32 rounding without a lattice) the smaller cell owns the path, so no length counts
+/// twice; where none lies there is a gap, and it stays empty.
+fn tile(mut cells: Vec<(usize, f64, f64, f64)>) -> (PathElements, f64) {
+    cells.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then(a.1.total_cmp(&b.1)).then(a.0.cmp(&b.0)));
+    let mut runs: PathElements = Vec::with_capacity(cells.len());
+    let mut open: Vec<(usize, f64, f64, f64)> = Vec::new();
+    let (mut next, mut s) = (0, 0.0);
+    loop {
+        open.retain(|c| c.3 > s);
+        if open.is_empty() {
+            match cells.get(next) {
+                Some(c) => s = c.2,
+                None => break,
+            }
+        }
+        while cells.get(next).is_some_and(|c| c.2 <= s) {
+            open.push(cells[next]);
+            next += 1;
+        }
+        let Some(own) = open.iter().min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))) else {
+            break;
+        };
+        let end = cells.get(next).map_or(own.3, |c| own.3.min(c.2));
+        match runs.last_mut() {
+            Some(last) if last.0 == own.0 && last.2 == s => last.2 = end,
+            _ => runs.push((own.0, s, end)),
+        }
+        s = end;
+    }
+    let mut covered = 0.0;
+    for r in &mut runs {
+        let (s0, s1) = (r.1, r.2);
+        (r.1, r.2) = (0.5 * (s0 + s1), s1 - s0);
+        covered += r.2;
+    }
+    (runs, covered)
+}
+
+/// Bounding-volume tree over the particles' support spheres, or the spheres around grid cells. A nearest-seed tree cannot answer
 /// "which kernels does this ray cross" when the radius differs from particle to particle.
 pub struct KernelIndex {
     pub gas: GasKernel,
     bvh: MortonBvhIndex,
     h_max: f64,
+    /// Origin and unit of the cell lattice, for grid cells that record one.
+    lattice: Option<([f64; 3], f64)>,
 }
 
 impl KernelIndex {
-    /// `None` unless the snapshot records a usable kernel.
+    /// `None` unless the snapshot records a usable kernel or cubic grid cells.
     pub(crate) fn build(snap: &GasSnapshot) -> Option<Self> {
-        let gas = snap.meta.gas_kernel.clone().filter(GasKernel::is_usable)?;
+        let gas = snap.meta.gas_kernel.clone().filter(GasKernel::has_tree)?;
         let to_h = gas.radius_per_hsml();
         // The tree is only a filter in f32: widen every sphere by more than the f32 rounding of
         // positions and of the ray, then test in f64.
@@ -308,14 +409,64 @@ impl KernelIndex {
         let bvh = MortonBvhIndex::build_with_radius(snap, DEFAULT_BVH_LEAF_SIZE, |i| {
             (snap.hsml_kpc[i] as f64 * to_h * (1.0 + 1e-6) + slack) as f32
         });
-        Some(Self { gas, bvh, h_max })
+        let lattice = gas.lattice.map(|l| match l {
+            CellLattice::CentredBox => ([-0.5 * snap.meta.box_size_kpc; 3], snap.meta.box_size_kpc),
+            CellLattice::At { origin_kpc, unit_kpc } => (origin_kpc, unit_kpc),
+        });
+        Some(Self { gas, bvh, h_max, lattice })
+    }
+
+    /// Side and lower and upper corner [kpc] of grid cell `i`.
+    fn cell_box(&self, snap: &GasSnapshot, i: usize) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let side = snap.hsml_kpc[i] as f64 * self.gas.radius_per_hsml() / HALF_DIAGONAL;
+        if !(side.is_finite() && side > 0.0) {
+            return None;
+        }
+        let c = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]].map(f64::from);
+        let ulp = c.map(|v| 2.0 * f32::EPSILON as f64 * v.abs());
+        if let Some((origin, unit)) = self.lattice {
+            let n = (unit / side).round();
+            let exact = unit / n;
+            let k: [f64; 3] = std::array::from_fn(|a| ((c[a] - origin[a]) / exact - 0.5).round());
+            // Above 2^22 sides per unit an f32 size no longer tells n from n + 1.
+            if (1.0..4_194_304.0).contains(&n)
+                && (exact / side - 1.0).abs() < 1e-5
+                && (0..3).all(|a| (origin[a] + (k[a] + 0.5) * exact - c[a]).abs() <= ulp[a] + 1e-3 * exact)
+            {
+                let face = |up: f64| std::array::from_fn(|a| origin[a] + (k[a] + up) * exact);
+                return Some((exact, face(0.0), face(1.0)));
+            }
+        }
+        // Wider by the f32 rounding: neighbours then overlap by it instead of leaving a slit that a
+        // ray along their common face could pass through.
+        let half = ulp.map(|u| 0.5 * side * (1.0 + 1e-6) + u);
+        Some((side, std::array::from_fn(|a| c[a] - half[a]), std::array::from_fn(|a| c[a] + half[a])))
+    }
+
+    /// `(cell, side, s0, s1)` of the part of the ray inside grid cell `i`. A cell owns its lower
+    /// faces and not its upper ones, so a ray along a face or an edge has one owner.
+    fn cell_chord(&self, snap: &GasSnapshot, i: usize, o: [f64; 3], dir: [f64; 3], length_kpc: f64) -> Option<(usize, f64, f64, f64)> {
+        let (side, lo, hi) = self.cell_box(snap, i)?;
+        let (mut s0, mut s1) = (0.0_f64, length_kpc);
+        for a in 0..3 {
+            if dir[a] == 0.0 {
+                if o[a] < lo[a] || o[a] >= hi[a] {
+                    return None;
+                }
+                continue;
+            }
+            let (t0, t1) = ((lo[a] - o[a]) / dir[a], (hi[a] - o[a]) / dir[a]);
+            s0 = s0.max(t0.min(t1));
+            s1 = s1.min(t0.max(t1));
+        }
+        (s1 > s0).then_some((i, side, s0, s1))
     }
 
     /// Kernel contributions along `origin + s dir`, `0 <= s <= length_kpc` (`dir` unit length), as
     /// `(particle, s of closest approach, V F / H^2)` in path order, and the path length inside at
     /// least one kernel. The third number is the length that turns the particle's own density into
     /// its column. With `period = (box origin, L)` the periodic images contribute too; the ray
-    /// itself must then lie inside the box.
+    /// itself must then lie inside the box. Grid cells give their chords instead, tiled by [`tile`].
     pub(crate) fn trace(
         &self,
         snap: &GasSnapshot,
@@ -326,6 +477,8 @@ impl KernelIndex {
     ) -> (PathElements, f64) {
         let mut hits: Vec<(usize, f64, f64)> = Vec::new();
         let mut spans: Vec<(f64, f64)> = Vec::new();
+        let grid = self.gas.is_grid();
+        let mut cells: Vec<(usize, f64, f64, f64)> = Vec::new();
         let (l, n) = period.map_or((0.0, 0), |l| (l, (self.h_max / l).ceil() as i64));
         let kernel = self.gas.kernel;
         for image in 0..(2 * n + 1).pow(3) {
@@ -348,6 +501,10 @@ impl KernelIndex {
             // Start at the data, so f32 ray coordinates stay as precise as the particles'.
             let start: [f32; 3] = std::array::from_fn(|a| (o[a] + dir[a] * t0) as f32);
             for i in self.bvh.accelerated_ray_query(start, dir.map(|v| v as f32), (t1 - t0) as f32) {
+                if grid {
+                    cells.extend(self.cell_chord(snap, i, o, dir, length_kpc));
+                    continue;
+                }
                 let Some((h, v)) = self.gas.radius_and_volume(snap, i) else {
                     continue;
                 };
@@ -378,6 +535,9 @@ impl KernelIndex {
                     spans.push((s0, s1));
                 }
             }
+        }
+        if grid {
+            return tile(cells);
         }
         hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)).then(a.2.total_cmp(&b.2)));
         spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
