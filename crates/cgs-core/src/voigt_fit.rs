@@ -26,10 +26,12 @@
 use crate::cos_lsf::CosLsf;
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
+use crate::transmission::transmission_into;
 use crate::voigt::{
-    apply_photon_noise, bin_subpixels, build_padded_vel_grid, subpixel_grid, subsample_factor,
-    voigt_profile_slice, wing_half_width, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
+    apply_photon_noise, bin_subpixels, build_padded_vel_grid, normal_equations_into, subpixel_grid,
+    subsample_factor, voigt_profile_slice, wing_half_width, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
@@ -1278,9 +1280,130 @@ impl ResolvedTransition {
         lo..self.vel_model.partition_point(|&x| x <= v + half).max(lo)
     }
 
-    /// Pixel means of a quantity on `vel_model`, then the LSF. `fine` is overwritten.
-    fn observe(&self, fine: &mut [f64], out: &mut [f64]) {
-        self.lsf_plan.convolve_padded_into(bin_subpixels(fine, self.sub), out);
+    /// Pixel means of a quantity on `vel_model`, then the LSF. `fine` holds the quantity on the points `win`
+    /// and it is `rest` elsewhere; `pix` is scratch.
+    fn observe(&self, fine: &[f64], win: std::ops::Range<usize>, rest: f64, pix: &mut [f64], out: &mut [f64]) {
+        let pix = &mut pix[..self.vel_model.len() / self.sub];
+        pix.fill(rest);
+        let mut i = win.start;
+        while i < win.end {
+            let p = i / self.sub;
+            let (first, last) = (p * self.sub, (p + 1) * self.sub);
+            let at = |i: usize| if win.contains(&i) { fine[i - win.start] } else { rest };
+            pix[p] = if self.sub == 1 { at(i) } else { (first..last).map(at).sum::<f64>() / self.sub as f64 };
+            i = last;
+        }
+        self.lsf_plan.convolve_padded_into(pix, out);
+    }
+
+    /// The line of component `c` in this transition.
+    fn line(&self, c: CompState) -> ComponentLine {
+        let lambda_cm = self.lambda_rest_a * 1e-8;
+        let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
+        let inv_b = 1.0 / b_kms;
+        let inv_b_cms = inv_b * 1e-5;
+        let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
+        let a_damp = (self.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
+        let tau_0 = SQRT_PI_E2_OVER_MEC * self.f_osc * lambda_cm * n_col * inv_b_cms;
+        ComponentLine { v: c.v, inv_b, a_damp, tau_0, win: self.window(c.v, b_kms, a_damp, tau_0) }
+    }
+}
+
+/// One component's line in one transition: tau = tau_0 H((v - v_c) / b, a) on the points `win`.
+struct ComponentLine {
+    v: f64,
+    inv_b: f64,
+    a_damp: f64,
+    tau_0: f64,
+    win: std::ops::Range<usize>,
+}
+
+impl ComponentLine {
+    /// H on the points `win` of `vel_model`.
+    fn profile<'a>(&self, vel_model: &[f64], u_buf: &mut [f64], h_buf: &'a mut [f64]) -> &'a [f64] {
+        let n_w = self.win.len();
+        for (u, &v) in u_buf.iter_mut().zip(&vel_model[self.win.clone()]) {
+            *u = (v - self.v) * self.inv_b;
+        }
+        voigt_profile_slice(&u_buf[..n_w], self.a_damp, &mut h_buf[..n_w]);
+        &h_buf[..n_w]
+    }
+}
+
+/// Points of one evaluation (model points times components, or derivatives) from which idle threads share it: about
+/// 0.1 ms of work. Each thread writes its own arrays and sums keep their order, so the result has the same bits.
+const MIN_PARALLEL_POINTS: usize = 8192;
+
+/// Work arrays of one thread, each as long as the largest model grid it has seen.
+#[derive(Default)]
+struct Scratch {
+    u: Vec<f64>,
+    h: Vec<f64>,
+    tau_plus: Vec<f64>,
+    tau_minus: Vec<f64>,
+    fine: Vec<f64>,
+    pix: Vec<f64>,
+    m_diff: Vec<f64>,
+}
+
+fn with_scratch<T>(len: usize, f: impl FnOnce(&mut Scratch) -> T) -> T {
+    thread_local!(static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default());
+    SCRATCH.with_borrow_mut(|s| {
+        if s.u.len() < len {
+            for v in [&mut s.u, &mut s.h, &mut s.tau_plus, &mut s.tau_minus, &mut s.fine, &mut s.pix, &mut s.m_diff] {
+                v.resize(len, 0.0);
+            }
+        }
+        f(s)
+    })
+}
+
+/// Optical depths of one transition for one set of components. The Jacobian at an accepted step starts from the arrays
+/// that step was judged with.
+#[derive(Default)]
+struct TauState {
+    /// tau of each component on its window; stale elsewhere.
+    comp: Vec<Vec<f64>>,
+    win: Vec<std::ops::Range<usize>>,
+    total: Vec<f64>,
+    /// exp(-total)
+    flux: Vec<f64>,
+}
+
+impl TauState {
+    fn new(n_comp: usize, n_model: usize) -> Self {
+        Self {
+            comp: vec![vec![0.0; n_model]; n_comp],
+            win: vec![0..0; n_comp],
+            total: vec![0.0; n_model],
+            flux: vec![0.0; n_model],
+        }
+    }
+
+    fn evaluate(&mut self, tr: &ResolvedTransition, comps: &[CompState]) {
+        let one = |((&c, tau), win): ((&CompState, &mut Vec<f64>), &mut std::ops::Range<usize>), s: &mut Scratch| {
+            let line = tr.line(c);
+            let h = line.profile(&tr.vel_model, &mut s.u, &mut s.h);
+            *win = line.win.clone();
+            for (t, &h) in tau[win.clone()].iter_mut().zip(h) {
+                *t = line.tau_0 * h;
+            }
+        };
+        let len = self.total.len();
+        if len * comps.len() >= MIN_PARALLEL_POINTS {
+            let lines = comps.par_iter().zip(&mut self.comp).zip(&mut self.win);
+            lines.for_each(|line| with_scratch(len, |s| one(line, s)));
+        } else {
+            let lines = comps.iter().zip(&mut self.comp).zip(&mut self.win);
+            with_scratch(len, |s| lines.for_each(|line| one(line, s)));
+        }
+        self.total.fill(0.0);
+        for (tau, win) in self.comp.iter().zip(&self.win) {
+            for (total, &t) in self.total[win.clone()].iter_mut().zip(&tau[win.clone()]) {
+                *total += t;
+            }
+        }
+        transmission_into(&self.total, &mut self.flux);
     }
 }
 
@@ -1580,88 +1703,6 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         flux.reverse();
     }
     flux
-}
-
-fn eval_single_component_tau_into(
-    tr: &ResolvedTransition,
-    c: CompState,
-    lambda_cm: f64,
-    coeff_tau: f64,
-    u_buf: &mut [f64],
-    h_buf: &mut [f64],
-    tau_out: &mut [f64],
-) {
-    let n_m = tr.vel_model.len();
-    let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-    let inv_b = 1.0 / b_kms;
-    let inv_b_cms = inv_b * 1e-5;
-    let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
-    let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
-    let tau_0 = coeff_tau * n_col * inv_b_cms;
-    let win = tr.window(c.v, b_kms, a_damp, tau_0);
-    let n_w = win.len();
-    for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
-        *u = (v - c.v) * inv_b;
-    }
-    voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
-    tau_out[..win.start].fill(0.0);
-    tau_out[win.end..n_m].fill(0.0);
-    for (t, &h) in tau_out[win].iter_mut().zip(h_buf.iter()) {
-        *t = tau_0 * h;
-    }
-}
-
-/// Add one component's tau to `tau_acc`; returns the points of `vel_model` it touched.
-fn add_single_component_tau_into(
-    tr: &ResolvedTransition,
-    c: CompState,
-    lambda_cm: f64,
-    coeff_tau: f64,
-    u_buf: &mut [f64],
-    h_buf: &mut [f64],
-    tau_acc: &mut [f64],
-) -> std::ops::Range<usize> {
-    let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-    let inv_b = 1.0 / b_kms;
-    let inv_b_cms = inv_b * 1e-5;
-    let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
-    let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
-    let tau_0 = coeff_tau * n_col * inv_b_cms;
-    let win = tr.window(c.v, b_kms, a_damp, tau_0);
-    let n_w = win.len();
-    for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
-        *u = (v - c.v) * inv_b;
-    }
-    voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
-    for (t, &h) in tau_acc[win.clone()].iter_mut().zip(h_buf.iter()) {
-        *t += tau_0 * h;
-    }
-    win
-}
-
-fn eval_transition_model_into(
-    tr: &ResolvedTransition,
-    comps: &[CompState],
-    u_buf: &mut [f64],
-    h_buf: &mut [f64],
-    tau_buf: &mut [f64],
-    flux_buf: &mut [f64],
-    out_buf: &mut [f64],
-) {
-    let n = tr.vel_kms.len();
-    let n_m = tr.vel_model.len();
-    tau_buf[..n_m].fill(0.0);
-    let lambda_cm = tr.lambda_rest_a * 1e-8;
-    let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
-
-    for &c in comps {
-        add_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u_buf, h_buf, tau_buf);
-    }
-
-    for i in 0..n_m {
-        flux_buf[i] = (-tau_buf[i].min(500.0)).exp();
-    }
-    tr.observe(&mut flux_buf[..n_m], &mut out_buf[..n]);
 }
 
 /// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
@@ -2165,13 +2206,6 @@ fn fit_voigt_lm_on_grid(
         .map(|t| t.vel_model.len())
         .max()
         .unwrap_or(16);
-    let mut u_buf = vec![0.0_f64; max_pix];
-    let mut h_buf = vec![0.0_f64; max_pix];
-    let mut tau_buf = vec![0.0_f64; max_pix];
-    let mut flux_buf = vec![0.0_f64; max_pix];
-    let mut m_plus_buf = vec![0.0_f64; max_pix];
-    let mut m_minus_buf = vec![0.0_f64; max_pix];
-
     // Precompute active masked (pixel_idx, inv_flux_err) pairs per transition once outside LM loop
     let masked_pixels_per_tr: Vec<Vec<(usize, f64)>> = transitions
         .iter()
@@ -2189,11 +2223,11 @@ fn fit_voigt_lm_on_grid(
 
     // Pre-allocated scratch buffers hoisted outside the LM loop (zero per-iter/substep allocs)
     let mut jac_flat = vec![0.0_f64; n_params * n_data];
-    let mut comp_taus_flat = vec![0.0_f64; n_comp * max_pix];
-    let mut tau_total_buf = vec![0.0_f64; max_pix];
-    let mut flux_total_buf = vec![0.0_f64; max_pix];
-    let mut c_plus = comps.clone();
-    let mut c_minus = comps.clone();
+    let new_state =
+        || -> Vec<TauState> { transitions.iter().map(|t| TauState::new(n_comp, t.vel_model.len())).collect() };
+    let mut state = new_state();
+    let mut trial_state = new_state();
+    let mut jac_cols = vec![0.0_f64; n_params * n_data];
     let mut cand_comps = comps.clone();
     let mut h_flat = vec![0.0_f64; n_params * n_params];
     let mut damped_flat = vec![0.0_f64; n_params * n_params];
@@ -2212,21 +2246,20 @@ fn fit_voigt_lm_on_grid(
         .collect();
 
     let eval_residuals_and_chi2_into = |c_state: &[CompState],
-                                        u: &mut [f64],
-                                        h: &mut [f64],
-                                        tau: &mut [f64],
-                                        flux: &mut [f64],
+                                        states: &mut [TauState],
                                         res_out: &mut [f64],
                                         models_out: &mut [Vec<f64>]|
      -> f64 {
         let mut chi2 = 0.0_f64;
         let mut r_idx = 0usize;
-        for ((tr, masked_px), m) in transitions
+        for (((tr, masked_px), m), st) in transitions
             .iter()
             .zip(masked_pixels_per_tr.iter())
             .zip(models_out.iter_mut())
+            .zip(states)
         {
-            eval_transition_model_into(tr, c_state, u, h, tau, flux, m);
+            st.evaluate(tr, c_state);
+            with_scratch(max_pix, |s| tr.observe(&st.flux, 0..st.flux.len(), 1.0, &mut s.pix, m));
             for &(i, inv_err) in masked_px {
                 let ri = (tr.flux[i] - m[i]) * inv_err;
                 chi2 += ri * ri;
@@ -2237,161 +2270,121 @@ fn fit_voigt_lm_on_grid(
         chi2
     };
 
-    #[allow(clippy::too_many_arguments)]
-    let compute_jacobian_into = |c_state: &[CompState],
-                                 u: &mut [f64],
-                                 h: &mut [f64],
-                                 tau_plus: &mut [f64],
-                                 tau_minus: &mut [f64],
-                                 flux_diff: &mut [f64],
-                                 m_diff: &mut [f64],
-                                 comp_taus: &mut [f64],
-                                 tau_total: &mut [f64],
-                                 flux_total: &mut [f64],
-                                 c_p: &mut [CompState],
-                                 c_m: &mut [CompState],
-                                 jac: &mut [f64]| {
-        // J[p * n_data + data_idx] = (d M_i / d theta_p) / sigma_i
-        // Cache per-component tau profiles + tau_total + exp(-tau_total) once per transition:
-        // - LogN uses exact analytic derivative: dF/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
-        // - V/B subtract only changed component(s) from tau_total (O(K*N_pix) total work)
-        jac.fill(0.0);
+    // One column of J per free parameter: col[data_idx] = (d M_i / d theta_p) / sigma_i
+    // - LogN uses exact analytic derivative: dF/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
+    // - V/B replace only the changed component(s) in tau_total, where they absorb
+    let jacobian_column = |c_state: &[CompState], states: &[TauState], slot: ParamSlot, col: &mut [f64], s: &mut Scratch| {
+        col.fill(0.0);
         let mut d_offset = 0usize;
-
-        for (tr, masked_px) in transitions.iter().zip(masked_pixels_per_tr.iter()) {
-            let n_tr = tr.vel_kms.len();
-            let n_m = tr.vel_model.len();
-            let n_tr_masked = masked_px.len();
-            let lambda_cm = tr.lambda_rest_a * 1e-8;
-            let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
-
-            tau_total[..n_m].fill(0.0);
-            for (ci, &c) in c_state.iter().enumerate() {
-                let ct = &mut comp_taus[ci * max_pix..ci * max_pix + n_m];
-                eval_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u, h, ct);
-                for i in 0..n_m {
-                    tau_total[i] += ct[i];
+        for ((tr, masked_px), st) in transitions.iter().zip(masked_pixels_per_tr.iter()).zip(states) {
+            let col_tr = &mut col[d_offset..d_offset + masked_px.len()];
+            d_offset += masked_px.len();
+            let (win, scale) = match slot {
+                ParamSlot::LogN(idx) => {
+                    // Exact analytic derivative: d(exp(-tau_tot))/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
+                    let win = st.win[idx].clone();
+                    let terms = st.comp[idx][win.clone()].iter().zip(&st.total[win.clone()]).zip(&st.flux[win.clone()]);
+                    for (d, ((&tau_k, &total), &flux)) in s.fine.iter_mut().zip(terms) {
+                        *d = if total < 500.0 { -std::f64::consts::LN_10 * tau_k * flux } else { 0.0 };
+                    }
+                    (win, 1.0)
                 }
-            }
-            for i in 0..n_m {
-                flux_total[i] = (-tau_total[i].min(500.0)).exp();
-            }
-
-            for (p, &slot) in slots.iter().enumerate() {
-                match slot {
-                    ParamSlot::LogN(idx) => {
-                        // Exact analytic derivative: d(exp(-tau_tot))/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
-                        let ct_idx = &comp_taus[idx * max_pix..idx * max_pix + n_m];
-                        for i in 0..n_m {
-                            flux_diff[i] = if tau_total[i] < 500.0 {
-                                -std::f64::consts::LN_10 * ct_idx[i] * flux_total[i]
-                            } else {
-                                0.0
-                            };
+                ParamSlot::V(idx) | ParamSlot::B(idx) => {
+                    let (mut c_p, mut c_m) = (c_state.to_vec(), c_state.to_vec());
+                    let step = match slot {
+                        ParamSlot::V(_) => {
+                            let h_step = 0.05;
+                            c_p[idx].v = (c_state[idx].v + h_step).min(v_hi);
+                            c_m[idx].v = (c_state[idx].v - h_step).max(v_lo);
+                            apply_ties(&mut c_p, &guesses);
+                            apply_ties(&mut c_m, &guesses);
+                            c_p[idx].v - c_m[idx].v
                         }
-                        tr.observe(&mut flux_diff[..n_m], &mut m_diff[..n_tr]);
+                        ParamSlot::B(_) => {
+                            let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
+                            c_p[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
+                            c_m[idx].b = (c_state[idx].b - h_step).max(b_lo);
+                            apply_ties(&mut c_p, &guesses);
+                            apply_ties(&mut c_m, &guesses);
+                            c_p[idx].b - c_m[idx].b
+                        }
+                        ParamSlot::LogN(_) => unreachable!(),
+                    };
+                    if step.abs() < 1e-12 {
+                        continue;
+                    }
 
-                        let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
-                        for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
-                            jac_row[d_offset + k] = m_diff[i] * inv_err;
+                    let differs = |a: &CompState, b: &CompState| a.v != b.v || a.b != b.b;
+                    let changed: Vec<(usize, [ComponentLine; 2])> = (0..n_comp)
+                        .filter(|&ci| differs(&c_p[ci], &c_state[ci]) || differs(&c_m[ci], &c_state[ci]))
+                        .map(|ci| (ci, [tr.line(c_p[ci]), tr.line(c_m[ci])]))
+                        .collect();
+                    // The two models differ only where a changed component absorbs.
+                    let lines = || changed.iter().flat_map(|(_, pair)| pair);
+                    let lo = lines().map(|l| l.win.start).min().unwrap_or(0);
+                    let hi = lines().map(|l| l.win.end).max().unwrap_or(0).max(lo);
+
+                    let tau_plus = &mut s.tau_plus[..hi - lo];
+                    let tau_minus = &mut s.tau_minus[..hi - lo];
+                    tau_plus.copy_from_slice(&st.total[lo..hi]);
+                    for &(ci, _) in &changed {
+                        let (from, to) = (st.win[ci].start.max(lo), st.win[ci].end.min(hi));
+                        if from < to {
+                            for (t, &own) in tau_plus[from - lo..to - lo].iter_mut().zip(&st.comp[ci][from..to]) {
+                                *t = (*t - own).max(0.0);
+                            }
                         }
                     }
-                    ParamSlot::V(idx) | ParamSlot::B(idx) => {
-                        c_p.copy_from_slice(c_state);
-                        c_m.copy_from_slice(c_state);
-                        let step = match slot {
-                            ParamSlot::V(_) => {
-                                let h_step = 0.05;
-                                c_p[idx].v = (c_state[idx].v + h_step).min(v_hi);
-                                c_m[idx].v = (c_state[idx].v - h_step).max(v_lo);
-                                apply_ties(c_p, &guesses);
-                                apply_ties(c_m, &guesses);
-                                c_p[idx].v - c_m[idx].v
+                    tau_minus.copy_from_slice(tau_plus);
+                    for (_, pair) in &changed {
+                        for (line, tau) in pair.iter().zip([&mut *tau_plus, &mut *tau_minus]) {
+                            let prof = line.profile(&tr.vel_model, &mut s.u, &mut s.h);
+                            for (t, &h) in tau[line.win.start - lo..line.win.end - lo].iter_mut().zip(prof) {
+                                *t += line.tau_0 * h;
                             }
-                            ParamSlot::B(_) => {
-                                let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
-                                c_p[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
-                                c_m[idx].b = (c_state[idx].b - h_step).max(b_lo);
-                                apply_ties(c_p, &guesses);
-                                apply_ties(c_m, &guesses);
-                                c_p[idx].b - c_m[idx].b
-                            }
-                            ParamSlot::LogN(_) => unreachable!(),
-                        };
-                        if step.abs() < 1e-12 {
-                            continue;
-                        }
-                        let inv_step = 1.0 / step;
-
-                        tau_plus[..n_m].copy_from_slice(&tau_total[..n_m]);
-                        for ci in 0..c_state.len() {
-                            let changed = c_p[ci].v != c_state[ci].v
-                                || c_p[ci].b != c_state[ci].b
-                                || c_m[ci].v != c_state[ci].v
-                                || c_m[ci].b != c_state[ci].b;
-                            if changed {
-                                let ct = &comp_taus[ci * max_pix..ci * max_pix + n_m];
-                                for i in 0..n_m {
-                                    tau_plus[i] = (tau_plus[i] - ct[i]).max(0.0);
-                                }
-                            }
-                        }
-                        tau_minus[..n_m].copy_from_slice(&tau_plus[..n_m]);
-                        // The two models differ only where a changed component absorbs.
-                        let (mut lo, mut hi) = (n_m, 0usize);
-                        for ci in 0..c_state.len() {
-                            let changed = c_p[ci].v != c_state[ci].v
-                                || c_p[ci].b != c_state[ci].b
-                                || c_m[ci].v != c_state[ci].v
-                                || c_m[ci].b != c_state[ci].b;
-                            if changed {
-                                let plus = add_single_component_tau_into(
-                                    tr,
-                                    c_p[ci],
-                                    lambda_cm,
-                                    coeff_tau,
-                                    u,
-                                    h,
-                                    &mut tau_plus[..n_m],
-                                );
-                                let minus = add_single_component_tau_into(
-                                    tr,
-                                    c_m[ci],
-                                    lambda_cm,
-                                    coeff_tau,
-                                    u,
-                                    h,
-                                    &mut tau_minus[..n_m],
-                                );
-                                lo = lo.min(plus.start).min(minus.start);
-                                hi = hi.max(plus.end).max(minus.end);
-                            }
-                        }
-
-                        flux_diff[..n_m].fill(0.0);
-                        for i in lo..hi {
-                            flux_diff[i] =
-                                (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
-                        }
-                        tr.observe(&mut flux_diff[..n_m], &mut m_diff[..n_tr]);
-
-                        let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
-                        for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
-                            jac_row[d_offset + k] = m_diff[i] * inv_step * inv_err;
                         }
                     }
+
+                    let (fine, minus) = (&mut s.fine[..hi - lo], &mut s.h[..hi - lo]);
+                    transmission_into(tau_plus, fine);
+                    transmission_into(tau_minus, minus);
+                    for (d, &m) in fine.iter_mut().zip(minus.iter()) {
+                        *d -= m;
+                    }
+                    (lo..hi, 1.0 / step)
                 }
+            };
+            let m_diff = &mut s.m_diff[..tr.vel_kms.len()];
+            tr.observe(&s.fine, win, 0.0, &mut s.pix, m_diff);
+            for (d, &(i, inv_err)) in col_tr.iter_mut().zip(masked_px) {
+                *d = m_diff[i] * scale * inv_err;
             }
-            d_offset += n_tr_masked;
+        }
+    };
+    let model_points: usize = transitions.iter().map(|t| t.vel_model.len()).sum();
+    // The same derivatives with one row per data point, the order the normal matrix is summed in.
+    let compute_jacobian_into = |c_state: &[CompState], states: &[TauState], cols: &mut [f64], jac: &mut [f64]| {
+        if model_points * n_params >= MIN_PARALLEL_POINTS {
+            slots.par_iter().zip(cols.par_chunks_mut(n_data)).for_each(|(&slot, col)| {
+                with_scratch(max_pix, |s| jacobian_column(c_state, states, slot, col, s));
+            });
+        } else {
+            with_scratch(max_pix, |s| {
+                for (&slot, col) in slots.iter().zip(cols.chunks_mut(n_data)) {
+                    jacobian_column(c_state, states, slot, col, s);
+                }
+            });
+        }
+        for (p, col) in cols.chunks(n_data).enumerate() {
+            for (row, &d) in jac.chunks_exact_mut(n_params).zip(col) {
+                row[p] = d;
+            }
         }
     };
 
     let mut chi2 = eval_residuals_and_chi2_into(
         &comps,
-        &mut u_buf,
-        &mut h_buf,
-        &mut tau_buf,
-        &mut flux_buf,
+        &mut state,
         &mut residuals,
         &mut models,
     );
@@ -2405,41 +2398,12 @@ fn fit_voigt_lm_on_grid(
     if n_params > 0 {
         for iter in 0..max_iter {
             iterations = iter + 1;
-            compute_jacobian_into(
-                &comps,
-                &mut u_buf,
-                &mut h_buf,
-                &mut tau_buf,
-                &mut flux_buf,
-                &mut m_plus_buf,
-                &mut m_minus_buf,
-                &mut comp_taus_flat,
-                &mut tau_total_buf,
-                &mut flux_total_buf,
-                &mut c_plus,
-                &mut c_minus,
-                &mut jac_flat,
-            );
-
-            // Build normal matrix H = J^T J and gradient g = J^T r
-            for p in 0..n_params {
-                let jp = &jac_flat[p * n_data..(p + 1) * n_data];
-                let mut gp = 0.0_f64;
-                for k in 0..n_data {
-                    gp += jp[k] * residuals[k];
-                }
-                grad[p] = gp;
-                for q in p..n_params {
-                    let jq = &jac_flat[q * n_data..(q + 1) * n_data];
-                    let mut sum = 0.0_f64;
-                    for k in 0..n_data {
-                        sum += jp[k] * jq[k];
-                    }
-                    h_flat[p * n_params + q] = sum;
-                    h_flat[q * n_params + p] = sum;
-                }
+            // A rejected iteration leaves the components, so also the Jacobian, as they were.
+            if !h_valid {
+                compute_jacobian_into(&comps, &state, &mut jac_cols, &mut jac_flat);
+                normal_equations_into(&jac_flat, &residuals, &mut h_flat, &mut grad);
+                h_valid = true;
             }
-            h_valid = true;
 
             let mut accepted = false;
             for _sub in 0..12 {
@@ -2486,10 +2450,7 @@ fn fit_voigt_lm_on_grid(
 
                 let cand_chi2 = eval_residuals_and_chi2_into(
                     &cand_comps,
-                    &mut u_buf,
-                    &mut h_buf,
-                    &mut tau_buf,
-                    &mut flux_buf,
+                    &mut trial_state,
                     &mut trial_res,
                     &mut trial_models,
                 );
@@ -2498,6 +2459,7 @@ fn fit_voigt_lm_on_grid(
                     comps.copy_from_slice(&cand_comps);
                     std::mem::swap(&mut residuals, &mut trial_res);
                     std::mem::swap(&mut models, &mut trial_models);
+                    std::mem::swap(&mut state, &mut trial_state);
                     chi2 = cand_chi2;
                     lambda = (lambda / 3.0).max(1e-9);
                     accepted = true;
@@ -2533,33 +2495,8 @@ fn fit_voigt_lm_on_grid(
     let mut rank_deficient_params = 0usize;
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
         if !h_valid {
-            compute_jacobian_into(
-                &comps,
-                &mut u_buf,
-                &mut h_buf,
-                &mut tau_buf,
-                &mut flux_buf,
-                &mut m_plus_buf,
-                &mut m_minus_buf,
-                &mut comp_taus_flat,
-                &mut tau_total_buf,
-                &mut flux_total_buf,
-                &mut c_plus,
-                &mut c_minus,
-                &mut jac_flat,
-            );
-            for p in 0..n_params {
-                let jp = &jac_flat[p * n_data..(p + 1) * n_data];
-                for q in p..n_params {
-                    let jq = &jac_flat[q * n_data..(q + 1) * n_data];
-                    let mut s = 0.0_f64;
-                    for k in 0..n_data {
-                        s += jp[k] * jq[k];
-                    }
-                    h_flat[p * n_params + q] = s;
-                    h_flat[q * n_params + p] = s;
-                }
-            }
+            compute_jacobian_into(&comps, &state, &mut jac_cols, &mut jac_flat);
+            normal_equations_into(&jac_flat, &residuals, &mut h_flat, &mut grad);
         }
         let (mut inv, n_def) = invert_fisher_psd(n_params, &h_flat);
         rank_deficient_params = n_def;
@@ -2678,19 +2615,13 @@ fn fit_voigt_lm_on_grid(
         let mut residuals_sigma: Vec<f64> = (0..tr.vel_kms.len())
             .map(|i| (tr.flux[i] - model_flux[i]) / tr.flux_err[i])
             .collect();
-        let mut component_fluxes: Vec<Vec<f64>> = comps
-            .iter()
-            .map(|c| {
+        let mut component_fluxes: Vec<Vec<f64>> = (state[ti].comp.iter().zip(&state[ti].win))
+            .map(|(tau, win)| {
                 let mut cf = vec![0.0_f64; tr.vel_kms.len()];
-                eval_transition_model_into(
-                    tr,
-                    &[*c],
-                    &mut u_buf,
-                    &mut h_buf,
-                    &mut tau_buf,
-                    &mut flux_buf,
-                    &mut cf,
-                );
+                with_scratch(max_pix, |s| {
+                    transmission_into(&tau[win.clone()], &mut s.fine);
+                    tr.observe(&s.fine, win.clone(), 1.0, &mut s.pix, &mut cf);
+                });
                 cf
             })
             .collect();
@@ -5704,6 +5635,88 @@ mod tests {
                 "{line_id}: COS |db|={db:.2} must strongly beat Gaussian ({db_gauss:.2}) and no-LSF ({db_none:.2})"
             );
         }
+    }
+
+    // The model evaluated the plain way, without reuse: the reference for the tests below.
+    fn eval_single_component_tau_into(
+        tr: &ResolvedTransition,
+        c: CompState,
+        lambda_cm: f64,
+        coeff_tau: f64,
+        u_buf: &mut [f64],
+        h_buf: &mut [f64],
+        tau_out: &mut [f64],
+    ) {
+        let n_m = tr.vel_model.len();
+        let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
+        let inv_b = 1.0 / b_kms;
+        let inv_b_cms = inv_b * 1e-5;
+        let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
+        let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
+        let tau_0 = coeff_tau * n_col * inv_b_cms;
+        let win = tr.window(c.v, b_kms, a_damp, tau_0);
+        let n_w = win.len();
+        for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
+            *u = (v - c.v) * inv_b;
+        }
+        voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
+        tau_out[..win.start].fill(0.0);
+        tau_out[win.end..n_m].fill(0.0);
+        for (t, &h) in tau_out[win].iter_mut().zip(h_buf.iter()) {
+            *t = tau_0 * h;
+        }
+    }
+
+    fn add_single_component_tau_into(
+        tr: &ResolvedTransition,
+        c: CompState,
+        lambda_cm: f64,
+        coeff_tau: f64,
+        u_buf: &mut [f64],
+        h_buf: &mut [f64],
+        tau_acc: &mut [f64],
+    ) -> std::ops::Range<usize> {
+        let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
+        let inv_b = 1.0 / b_kms;
+        let inv_b_cms = inv_b * 1e-5;
+        let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
+        let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
+        let tau_0 = coeff_tau * n_col * inv_b_cms;
+        let win = tr.window(c.v, b_kms, a_damp, tau_0);
+        let n_w = win.len();
+        for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
+            *u = (v - c.v) * inv_b;
+        }
+        voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
+        for (t, &h) in tau_acc[win.clone()].iter_mut().zip(h_buf.iter()) {
+            *t += tau_0 * h;
+        }
+        win
+    }
+
+    fn eval_transition_model_into(
+        tr: &ResolvedTransition,
+        comps: &[CompState],
+        u_buf: &mut [f64],
+        h_buf: &mut [f64],
+        tau_buf: &mut [f64],
+        flux_buf: &mut [f64],
+        out_buf: &mut [f64],
+    ) {
+        let n = tr.vel_kms.len();
+        let n_m = tr.vel_model.len();
+        tau_buf[..n_m].fill(0.0);
+        let lambda_cm = tr.lambda_rest_a * 1e-8;
+        let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
+
+        for &c in comps {
+            add_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u_buf, h_buf, tau_buf);
+        }
+
+        for i in 0..n_m {
+            flux_buf[i] = (-tau_buf[i].min(500.0)).exp();
+        }
+        tr.lsf_plan.convolve_padded_into(bin_subpixels(&mut flux_buf[..n_m], tr.sub), &mut out_buf[..n]);
     }
 
     #[test]

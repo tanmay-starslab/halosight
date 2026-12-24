@@ -318,21 +318,27 @@ pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
         return voigt_gh8_batch4([u0, u1, u2, u3], a);
     }
 
+    weideman_lanes([u0, u1, u2, u3], a)
+}
+
+/// The 40-term Weideman branch of [`voigt_profile_batch4`] for `N` points `u >= 0`, `a > 0`. Each point sees the same
+/// operations for every `N`. The recurrence is one long dependency chain, so a wide `N` costs little more than 4.
+#[inline(always)]
+fn weideman_lanes<const N: usize>(u: [f64; N], a: f64) -> [f64; N] {
     let tbl = weideman_table();
     let l = tbl.l_param;
     let dr = l + a;
     let dr2 = dr * dr;
     let nr = l - a;
-    let u = [u0, u1, u2, u3];
 
-    let mut inv_d_re = [0.0_f64; 4];
-    let mut inv_d_im = [0.0_f64; 4];
-    let mut zr = [0.0_f64; 4];
-    let mut zi = [0.0_f64; 4];
-    let mut p2 = [0.0_f64; 4];
-    let mut neg_z2 = [0.0_f64; 4];
+    let mut inv_d_re = [0.0_f64; N];
+    let mut inv_d_im = [0.0_f64; N];
+    let mut zr = [0.0_f64; N];
+    let mut zi = [0.0_f64; N];
+    let mut p2 = [0.0_f64; N];
+    let mut neg_z2 = [0.0_f64; N];
 
-    for k in 0..4 {
+    for k in 0..N {
         let uk = u[k];
         let inv_denom = 1.0 / (dr2 + uk * uk);
         let idr = dr * inv_denom;
@@ -348,17 +354,12 @@ pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
         neg_z2[k] = -(zrk * zrk + zik * zik);
     }
 
-    // 2x-unrolled real-coefficient Goertzel / Clenshaw recurrence across 4 FP64 lanes
+    // 2x-unrolled real-coefficient Goertzel / Clenshaw recurrence across the lanes
     // (pure `*` and `+` avoids slow libc `fma()` calls on baseline x86_64 and autovectorizes cleanly).
     let c0 = tbl.coeffs_desc[0];
     let c1 = tbl.coeffs_desc[1];
-    let mut b0 = [c0; 4];
-    let mut b1 = [
-        c1 + p2[0] * c0,
-        c1 + p2[1] * c0,
-        c1 + p2[2] * c0,
-        c1 + p2[3] * c0,
-    ];
+    let mut b0 = [c0; N];
+    let mut b1: [f64; N] = std::array::from_fn(|k| c1 + p2[k] * c0);
 
     // Remaining 38 coefficients processed in 19 even/odd pairs with zero state swaps:
     // After each pair: b0 = b_{j}, b1 = b_{j+1}, so at exit b1 = b_{N-1}, b0 = b_{N-2}.
@@ -367,17 +368,17 @@ pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
     while j < 38 {
         let ce = coeffs[j];
         let co = coeffs[j + 1];
-        for k in 0..4 {
+        for k in 0..N {
             b0[k] = p2[k] * b1[k] + neg_z2[k] * b0[k] + ce;
         }
-        for k in 0..4 {
+        for k in 0..N {
             b1[k] = p2[k] * b0[k] + neg_z2[k] * b1[k] + co;
         }
         j += 2;
     }
 
-    let mut out = [0.0_f64; 4];
-    for k in 0..4 {
+    let mut out = [0.0_f64; N];
+    for k in 0..N {
         let pr = b1[k] - zr[k] * b0[k];
         let pi = zi[k] * b0[k];
         let idr = inv_d_re[k];
@@ -391,9 +392,38 @@ pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
     out
 }
 
-/// Evaluate the FP64 Voigt profile $H(x_i, a)$ across a contiguous slice `xs` into `out`.
-/// Uses dual 4-wide (8-lane) SoA batches for maximum SIMD/FMA throughput and exact `< 1e-12` accuracy.
-pub fn voigt_profile_slice(xs: &[f64], a: f64, out: &mut [f64]) {
+/// Defines `$name`, which runs `$body` compiled for AVX2 where the CPU has it. Rust never fuses `*` and `+`, so both
+/// builds give the same bits.
+macro_rules! with_avx2 {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident = $body:ident($($arg:ident: $ty:ty),*)) => {
+        $(#[$doc])*
+        $vis fn $name($($arg: $ty),*) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn avx2($($arg: $ty),*) {
+                    $body($($arg),*)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the CPU has AVX2, checked on the line above.
+                    return unsafe { avx2($($arg),*) };
+                }
+            }
+            $body($($arg),*)
+        }
+    };
+}
+
+pub(crate) use with_avx2;
+
+with_avx2! {
+    /// Evaluate the FP64 Voigt profile $H(x_i, a)$ across a contiguous slice `xs` into `out`: the values of
+    /// [`voigt_profile_batch4`] on each run of four points (the last run padded with zeros), to the bit.
+    pub fn voigt_profile_slice = voigt_slice_body(xs: &[f64], a: f64, out: &mut [f64])
+}
+
+#[inline(always)]
+fn voigt_slice_body(xs: &[f64], a: f64, out: &mut [f64]) {
     let n = xs.len().min(out.len());
     if n == 0 {
         return;
@@ -411,25 +441,78 @@ pub fn voigt_profile_slice(xs: &[f64], a: f64, out: &mut [f64]) {
         return;
     }
 
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let r0 = voigt_profile_batch4([xs[i], xs[i + 1], xs[i + 2], xs[i + 3]], a);
-        let r1 = voigt_profile_batch4([xs[i + 4], xs[i + 5], xs[i + 6], xs[i + 7]], a);
-        out[i..i + 4].copy_from_slice(&r0);
-        out[i + 4..i + 8].copy_from_slice(&r1);
-        i += 8;
+    let a2 = a * a;
+    let full = n - n % 4;
+    // Runs of four near the core wait here until there are six of them.
+    let (mut core, mut start, mut waiting) = ([0.0_f64; 24], [0usize; 6], 0usize);
+    for i in (0..full).step_by(4) {
+        let u: [f64; 4] = std::array::from_fn(|k| xs[i + k].abs());
+        if u.iter().all(|&u| u * u + a2 >= 100.0) {
+            out[i..i + 4].copy_from_slice(&voigt_gh8_batch4(u, a));
+        } else {
+            core[4 * waiting..4 * waiting + 4].copy_from_slice(&u);
+            start[waiting] = i;
+            waiting += 1;
+        }
+        if waiting == 6 {
+            let h = weideman_lanes(core, a);
+            for (h, &i) in h.as_chunks::<4>().0.iter().zip(&start) {
+                out[i..i + 4].copy_from_slice(h);
+            }
+            waiting = 0;
+        }
     }
-    while i + 4 <= n {
-        let r = voigt_profile_batch4([xs[i], xs[i + 1], xs[i + 2], xs[i + 3]], a);
-        out[i..i + 4].copy_from_slice(&r);
-        i += 4;
+    for (u, &i) in core.as_chunks::<4>().0.iter().zip(&start[..waiting]) {
+        out[i..i + 4].copy_from_slice(&weideman_lanes(*u, a));
     }
-    if i < n {
-        let rem = n - i;
-        let mut tail = [0.0_f64; 4];
-        tail[..rem].copy_from_slice(&xs[i..n]);
-        let r = voigt_profile_batch4(tail, a);
-        out[i..n].copy_from_slice(&r[..rem]);
+    if full < n {
+        let tail = std::array::from_fn(|k| xs.get(full + k).copied().unwrap_or(0.0));
+        out[full..n].copy_from_slice(&voigt_profile_batch4(tail, a)[..n - full]);
+    }
+}
+
+with_avx2! {
+    /// `out[i] = sum_j src[i + j] * kernel[j]`, each sum in the order of `j`.
+    fn dot_each_into = dot_each_body(src: &[f64], kernel: &[f64], out: &mut [f64])
+}
+
+#[inline(always)]
+fn dot_each_body(src: &[f64], kernel: &[f64], out: &mut [f64]) {
+    const N: usize = 16;
+    let n = out.len();
+    let mut i = 0;
+    while i + N <= n {
+        let mut acc = [0.0_f64; N];
+        for (f, &w) in src[i..].windows(N).zip(kernel) {
+            for k in 0..N {
+                acc[k] += f[k] * w;
+            }
+        }
+        out[i..i + N].copy_from_slice(&acc);
+        i += N;
+    }
+    for i in i..n {
+        out[i] = src[i..].iter().zip(kernel).fold(0.0, |acc, (&f, &w)| acc + f * w);
+    }
+}
+
+with_avx2! {
+    /// Normal matrix `h = J^T J` and gradient `g = J^T r`; `jac` holds one row of `g.len()` derivatives per pixel.
+    pub(crate) fn normal_equations_into = normal_equations_body(jac: &[f64], res: &[f64], h: &mut [f64], g: &mut [f64])
+}
+
+#[inline(always)]
+fn normal_equations_body(jac: &[f64], res: &[f64], h: &mut [f64], g: &mut [f64]) {
+    h.fill(0.0);
+    g.fill(0.0);
+    let n = g.len();
+    for (row, &r) in jac.chunks_exact(n).zip(res) {
+        for (p, &jp) in row.iter().enumerate() {
+            g[p] += jp * r;
+            for (h, &jq) in h[p * n..(p + 1) * n].iter_mut().zip(row) {
+                *h += jp * jq;
+            }
+        }
     }
 }
 
@@ -2087,14 +2170,8 @@ fn convolve_lsf_with_kernel_into(flux: &[f64], kernel: &[f64], radius: usize, ou
         *slot = acc;
     }
 
-    // Interior: branchless contiguous dot product (autovectorizes cleanly)
-    for i in left_end..right_start {
-        let src = &flux[(i - radius)..=(i + radius)];
-        let mut acc = 0.0;
-        for (&f, &w) in src.iter().zip(kernel.iter()) {
-            acc += f * w;
-        }
-        out[i] = acc;
+    if right_start > left_end {
+        dot_each_into(&flux[left_end - radius..], kernel, &mut out[left_end..right_start]);
     }
 
     // Right boundary (clamped)
@@ -2310,15 +2387,7 @@ impl LsfPlan {
         }
         match self {
             Self::Direct { kernel, .. } => {
-                let klen = kernel.len();
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let src = &padded_flux[i..i + klen];
-                    let mut acc = 0.0;
-                    for (&f, &w) in src.iter().zip(kernel.iter()) {
-                        acc += f * w;
-                    }
-                    *slot = acc;
-                }
+                dot_each_into(padded_flux, kernel, out);
             }
             Self::CosFft { lsf, dv, lambda_a } => {
                 COS_PADDED_LSF_SCRATCH.with(|cell| {
@@ -3666,6 +3735,35 @@ mod tests {
         let width_pix = depth.iter().filter(|&&d| d >= 0.5 * peak).count() as f64;
         let fwhm_pix = C_KMS / r / dv;
         assert!((width_pix - fwhm_pix).abs() <= 1.0, "half-max width {width_pix} px vs c/R {fwhm_pix} px");
+    }
+
+    #[test]
+    fn wide_kernels_give_the_bits_of_the_plain_loops() {
+        // Runs of four around |x| = 10, where the two Voigt branches meet, and every length of the last run.
+        let xs: Vec<f64> = (0..403).map(|i| ((i * 37) % 403) as f64 * 0.06 - 12.0).collect();
+        for n in [1, 4, 7, 24, 97, 402, 403] {
+            for a in [0.0, 1e-4, 0.3, 11.0] {
+                let mut out = vec![0.0; n];
+                voigt_profile_slice(&xs[..n], a, &mut out);
+                for (xs, out) in xs[..n].chunks(4).zip(out.chunks(4)) {
+                    let one = voigt_profile_batch4(std::array::from_fn(|k| xs.get(k).copied().unwrap_or(0.0)), a);
+                    assert_eq!(out, &one[..out.len()], "n = {n}, a = {a}");
+                }
+            }
+        }
+        let mut out = vec![0.0; 403 - 26];
+        dot_each_into(&xs, &xs[100..127], &mut out);
+        for (i, &o) in out.iter().enumerate() {
+            assert_eq!(o, (0..27).fold(0.0, |sum, j| sum + xs[i + j] * xs[100 + j]));
+        }
+        let (mut h, mut g) = ([0.0; 9], [0.0; 3]);
+        normal_equations_into(&xs[..300], &xs[300..400], &mut h, &mut g);
+        for p in 0..3 {
+            assert_eq!(g[p], (0..100).fold(0.0, |sum, k| sum + xs[3 * k + p] * xs[300 + k]));
+            for q in 0..3 {
+                assert_eq!(h[3 * p + q], (0..100).fold(0.0, |sum, k| sum + xs[3 * k + p] * xs[3 * k + q]));
+            }
+        }
     }
 
     #[test]
