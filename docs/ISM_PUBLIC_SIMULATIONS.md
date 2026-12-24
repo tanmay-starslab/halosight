@@ -28,18 +28,6 @@ HaloSight's MIT license covers first-party code only. Before uploading derived `
 
 ---
 
-## 2. SOL Local Data Audit (2026-12-19)
-
-No unrelated directories were modified:
-
-- `/scratch/tsingh65/cgm_work/data/public_sims/` holds cosmological/CGM suites (`agora`, `auriga`, `camels`, `cutouts`) — no STARFORGE, TIGRESS, CATS, or SILCC snapshots.
-- `/scratch/tsingh65/cgm_work/data/cells_pilot_ism/RTML_50pc/` holds a pre-existing pilot (`gas.cgs1`, 805,306,520 B; six `map_*.f32`, 16,777,216 B each; `pack/`), untouched.
-- `/scratch/tsingh65/ism-absorber-explorer/` is a sibling repository checkout (no raw public ISM snapshots).
-- `/data/sborthak/` (`cgm_absorber_requirements/fire2`, `emission-experiments/`, `m61/`) contains FIRE-2/TNG50 CGM and M61 products — no public ISM suites.
-- New sample inspection directory created: `/scratch/tsingh65/cgm_work/data/ism_public/` (contains 1 downloaded CATS Athena++ sample + its `athinput`, see Section 4).
-
----
-
 ## 3. Detailed Public 3D ISM Simulation Catalog
 
 ### 3.1 The Well (Polymathic AI) — Real 3D Astrophysical HDF5 Time Series
