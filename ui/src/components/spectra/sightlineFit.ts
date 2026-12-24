@@ -40,6 +40,18 @@ export interface FitComponent {
   logNLo: number | null;
 }
 
+/** Server verdict on the summed column, from the spectra alone (cgs-core `fit_check`). */
+export interface ColumnCheck {
+  status: 'measured' | 'lower_limit' | 'not_detected';
+  log10_n_fit: number;
+  log10_n_limit?: number;
+  weaker_line?: string;
+  reasons?: string[];
+}
+
+/** Fit and gas column further apart than this are flagged (cgs-core `GAS_DISAGREEMENT_DEX`). */
+export const GAS_DISAGREEMENT_DEX = 0.3;
+
 export interface IonFit {
   ionId: string;
   label: string;
@@ -54,6 +66,11 @@ export interface IonFit {
   /** Total LSF-convolved model and one profile per component, on `spec.velocity`. */
   model: Float32Array;
   profiles: Float32Array[];
+  column: ColumnCheck | null;
+  /** What the fit could not establish, in the engine's words. */
+  warnings: string[];
+  /** Column the simulated gas holds; null when the spectrum has no known truth. */
+  gasLogN: number | null;
 }
 
 export type FitQuality = 'sat' | 'bound' | 'unconstrained' | 'ok';
@@ -78,6 +95,8 @@ export interface FitInput {
   snr: number;
   /** Observed redshift z_obs used for observed-frame COS grating gating and pixel scale. */
   redshift?: number;
+  /** Weaker lines of the same ion on the same sightline, weakest first: they test the column. */
+  weaker?: IonSpectrum[];
 }
 
 /** Per-pixel 1 sigma: the error array the noise was drawn with, else the constant continuum sigma. */
@@ -89,28 +108,52 @@ export function fitSigma(inp: FitInput): Float64Array {
   return new Float64Array(n).fill(1 / snrPerPixel(Math.max(2, inp.snr), dv, inp.resolvingPower));
 }
 
+function atomOf(spec: IonSpectrum): { lam0_A: number; f: number; gamma_s: number } {
+  if (spec.atom) return spec.atom;
+  const a = getIonAtomicLine(spec.ionId, spec.wavelengthA);
+  return { lam0_A: a.lambda0A, f: a.fOsc, gamma_s: a.gammaS };
+}
+
+/**
+ * The other lines of the same ion in `all` with 0.002 to 0.8 of the strength of `spec`, weakest first. On a
+ * library ray, library and generated lines come from different ion models, so they do not test each other.
+ */
+export function weakerLinesOf(spec: IonSpectrum, all: IonSpectrum[], libraryRay = false): IonSpectrum[] {
+  const ion = (s: IonSpectrum): string => s.ionId.split('_')[0];
+  const strength = (s: IonSpectrum): number => {
+    const a = atomOf(s);
+    return a.f * a.lam0_A;
+  };
+  const ratio = (s: IonSpectrum): number => strength(s) / strength(spec);
+  return all
+    .filter((s) => s !== spec && ion(s) === ion(spec) && s.noisy.length === s.velocity.length)
+    .filter((s) => !libraryRay || Boolean(s.line) === Boolean(spec.line))
+    .filter((s) => ratio(s) >= 0.002 && ratio(s) < 0.8)
+    .sort((a, b) => ratio(a) - ratio(b))
+    .slice(0, 16);
+}
+
 export function buildFitRequest(inp: FitInput): Record<string, unknown> {
   const { spec } = inp;
-  const atom = spec.atom ?? (() => {
-    const a = getIonAtomicLine(spec.ionId, spec.wavelengthA);
-    return { lam0_A: a.lambda0A, f: a.fOsc, gamma_s: a.gammaS };
-  })();
+  const transition = (s: IonSpectrum): Record<string, unknown> => {
+    const atom = atomOf(s);
+    return {
+      label: s.label,
+      lambda_rest_a: atom.lam0_A,
+      f_osc: atom.f,
+      gamma_s: atom.gamma_s,
+      vel_kms: Array.from(s.velocity),
+      flux: Array.from(s.noisy),
+      flux_err: Array.from(fitSigma({ ...inp, spec: s })),
+      resolving_power: inp.resolvingPower > 10 ? inp.resolvingPower : null,
+    };
+  };
   const n = spec.velocity.length;
   const vWin = n > 1 ? Math.max(Math.abs(spec.velocity[0]), Math.abs(spec.velocity[n - 1])) : 600;
   return {
     line_ids: [],
-    transitions: [
-      {
-        label: spec.label,
-        lambda_rest_a: atom.lam0_A,
-        f_osc: atom.f,
-        gamma_s: atom.gamma_s,
-        vel_kms: Array.from(spec.velocity),
-        flux: Array.from(spec.noisy),
-        flux_err: Array.from(fitSigma(inp)),
-        resolving_power: inp.resolvingPower > 10 ? inp.resolvingPower : null,
-      },
-    ],
+    transitions: [transition(spec)],
+    ...(inp.weaker?.length ? { weaker_lines: inp.weaker.map(transition) } : {}),
     ...(inp.lsf ? { lsf: inp.lsf } : {}),
     ...(inp.redshift && Number.isFinite(inp.redshift) && inp.redshift > 0 ? { redshift: inp.redshift } : {}),
     v_window_kms: vWin,
@@ -136,6 +179,8 @@ interface RawFit {
   bic: number;
   bic_null?: number;
   components: RawComp[];
+  warnings?: string[];
+  column?: ColumnCheck;
   transitions: { vel_kms: number[]; model_flux: number[]; component_fluxes: number[][] }[];
 }
 
@@ -147,10 +192,7 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
   const tr = raw.transitions[0];
   const model = Float32Array.from(tr?.model_flux ?? []);
   const vel = tr?.vel_kms ?? Array.from(spec.velocity);
-  const atom = spec.atom ?? (() => {
-    const a = getIonAtomicLine(spec.ionId, spec.wavelengthA);
-    return { lam0_A: a.lambda0A, f: a.fOsc, gamma_s: a.gammaS };
-  })();
+  const atom = atomOf(spec);
   const vLo = vel[0] ?? -Infinity;
   const vHi = vel[vel.length - 1] ?? Infinity;
   // auto_deblend sorts components by velocity but keeps component_fluxes in fit order: match by centre.
@@ -202,11 +244,15 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
       b: c.b_kms,
       db: satNoErr ? null : finiteOrNull(c.b_err_kms),
       flags,
-      limit: Boolean(flags & FIT_FLAGS.NOERR) || (Boolean(flags & FIT_FLAGS.SAT) && !(flags & FIT_FLAGS.DAMPED)),
+      limit:
+        raw.column?.status === 'lower_limit' ||
+        Boolean(flags & FIT_FLAGS.NOERR) ||
+        (Boolean(flags & FIT_FLAGS.SAT) && !(flags & FIT_FLAGS.DAMPED)),
       logNLo: null as number | null,
     };
   });
-  annotateLimits(components, aodLogN(inp, vel, model, atom));
+  // the components share the server's limit of the total, so they never add up to more than it
+  annotateLimits(components, raw.column?.log10_n_limit ?? aodLogN(inp, vel, model, atom));
   return {
     ionId: spec.ionId,
     label: spec.label,
@@ -220,6 +266,33 @@ export function parseFitResult(raw: RawFit, inp: FitInput): IonFit {
     components,
     model,
     profiles,
+    column: raw.column ?? null,
+    warnings: raw.warnings ?? [],
+    gasLogN: spec.gasLogN ?? null,
+  };
+}
+
+/** Fit minus gas column [dex]; null when either is unknown. */
+export function gasOffsetDex(fit: IonFit): number | null {
+  return fit.column && fit.gasLogN !== null ? fit.column.log10_n_fit - fit.gasLogN : null;
+}
+
+/** The readout's column row: fitted total or its lower limit, the gas column, and what is wrong. */
+export function formatFitColumn(fit: IonFit): { total: string; gas: string; apart: string; notes: string } {
+  const c = fit.column;
+  const d = gasOffsetDex(fit);
+  let total = '';
+  if (c?.status === 'measured') total = `Total log N ${c.log10_n_fit.toFixed(2)}`;
+  else if (c?.status === 'not_detected') total = 'Not detected';
+  else if (c) total = c.log10_n_limit === undefined ? 'Total log N not constrained' : `Total log N > ${c.log10_n_limit.toFixed(2)}`;
+  return {
+    total,
+    gas: fit.gasLogN !== null ? `Gas ${fit.gasLogN.toFixed(2)}` : '',
+    apart:
+      d !== null && Math.abs(d) > GAS_DISAGREEMENT_DEX
+        ? `Fit ${Math.abs(d).toFixed(2)} dex ${d < 0 ? 'below' : 'above'} the gas`
+        : '',
+    notes: fit.warnings.join(' '),
   };
 }
 
@@ -282,6 +355,7 @@ export function fitCacheKey(inp: FitInput): string {
   mix(inp.spec.velocity);
   mix(inp.spec.noisy);
   mix(fitSigma(inp));
+  for (const w of inp.weaker ?? []) mix(w.noisy);
   return `${inp.spec.ionId}|${inp.resolvingPower}|${inp.lsf ?? ''}|${inp.redshift ?? 0}|${(h >>> 0).toString(16)}`;
 }
 
@@ -322,9 +396,12 @@ export function fitsToCsv(fits: IonFit[], meta: string[]): string {
     ...meta.map((m) => `# ${m.replace(/[\r\n]+/g, ' ')}`),
     '# fitter: cgs-core auto_deblend_voigt (LM + LSF, BIC k=0..6); flags: 1 SAT (log N lower limit), 2 BOUND, 8 POORFIT, 32 NOERR, 64 DAMPED, 256 CAP',
     '# logN_lower: lower limit for saturated or degenerate components (logN and errors left empty); AOD share as the website',
-    'ion,component,v_kms,v_err_kms,logN_cm2,logN_err_dex,logN_lower,b_kms,b_err_kms,quality,flags,n_comp,chi2_nu,n_pix,R,lsf',
+    '# column_status: the summed column judged from the spectra alone; logN_total_lower: its lower limit when it is not a measurement',
+    `# logN_gas: column of the simulated gas; fit_disagrees: 1 when it is more than ${GAS_DISAGREEMENT_DEX} dex from the fit`,
+    'ion,component,v_kms,v_err_kms,logN_cm2,logN_err_dex,logN_lower,b_kms,b_err_kms,quality,flags,n_comp,chi2_nu,n_pix,R,lsf,column_status,logN_total,logN_total_lower,logN_gas,fit_minus_gas_dex,fit_disagrees,warnings',
   ];
   for (const f of fits) {
+    const d = gasOffsetDex(f);
     f.components.forEach((c, i) => {
       rows.push(
         [
@@ -344,6 +421,13 @@ export function fitsToCsv(fits: IonFit[], meta: string[]): string {
           f.nPix,
           f.resolvingPower > 10 ? Math.round(f.resolvingPower) : '',
           f.lsf ?? '',
+          f.column?.status ?? '',
+          csvCell(f.column?.log10_n_fit ?? null, 3),
+          csvCell(f.column?.log10_n_limit ?? null, 3),
+          csvCell(f.gasLogN, 3),
+          csvCell(d, 3),
+          d === null ? '' : Number(Math.abs(d) > GAS_DISAGREEMENT_DEX),
+          escapeCsvCell(f.warnings.join(' ')),
         ].join(','),
       );
     });

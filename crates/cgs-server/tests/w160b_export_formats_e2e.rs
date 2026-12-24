@@ -316,6 +316,8 @@ fn blind_finder_csv_and_latex_escape_special_chars_and_guard_non_finite() {
                 is_saturated: false,
             }],
             transitions: vec![],
+            warnings: vec![],
+            column: None,
             elapsed_ms: 1.2,
         }),
     };

@@ -14,7 +14,7 @@ export const MAPS2D_WIDTH_MAX = 20;
 export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'maxip_temet' | 'minip_temet' | 'histo' | 'histo_maxip' | 'histo_minip' | 'voronoi_slice';
 export type MapCellSet = 'all' | 'fof' | 'subhalo';
 const CELL_SETS: readonly MapCellSet[] = ['all', 'fof', 'subhalo'];
-/** Smoothing presets: the factor on each cell's stored size (temet's gas default is 2.5 cell radii, HaloSight's 2). */
+/** Smoothing presets: temet's gas default is 2.5 cell radii. HaloSight uses the recorded kernel of particle data, else 2 cell radii. */
 export const HSML_PRESETS: readonly { id: 'halosight' | 'temet'; fac: number }[] = [
   { id: 'halosight', fac: 1 },
   { id: 'temet', fac: 1.25 },
@@ -563,6 +563,8 @@ export function applyMapOptions(
   ) {
     const hsml = Math.min(100, Math.max(0.01, p.hsmlFac));
     if (hsml !== 1) out.hsml_fac = hsml;
+    // the factor alone would multiply the recorded kernel of particle data; temet's rule is in cell radii
+    if (hasCap(lim, 'smoothing_preset') && hsmlPresetOf(hsml) === 'temet') out.smoothing_preset = 'temet';
   }
   if (
     hasCap(lim, 'smooth_fwhm') &&

@@ -9,8 +9,10 @@ import {
   fitQuality,
   fitSigma,
   fitsToCsv,
+  formatFitColumn,
   formatFitComponent,
   parseFitResult,
+  weakerLinesOf,
   type FitInput,
 } from '../spectra/sightlineFit';
 import type { IonSpectrum } from '../../types';
@@ -184,12 +186,62 @@ describe('sightline fit flags and readout', () => {
     );
     const csv = fitsToCsv([ok, sat], ['object: test', 'ray: s1']).trim().split('\n');
     assert.equal(csv[0], '# object: test');
-    assert.match(csv[4], /^ion,component,v_kms/);
-    assert.equal(csv[5], 'OVI 1032,1,10.00,1.00,13.600,0.050,,15.00,2.00,ok,0,1,1.020,301,18000,');
-    const row = csv[6].split(',');
+    const head = csv.findIndex((l) => l.startsWith('ion,component,v_kms'));
+    assert.ok(csv.slice(0, head).every((l) => l.startsWith('#')));
+    assert.equal(csv[head + 1], 'OVI 1032,1,10.00,1.00,13.600,0.050,,15.00,2.00,ok,0,1,1.020,301,18000,,,,,,,,');
+    const row = csv[head + 2].split(',');
     // lower limit: no fitted log N, no errors, logN_lower filled and below the fitted 15.8
     assert.deepEqual([row[0], row[3], row[4], row[5], row[9]], ['CIV 1548', '', '', '', 'sat']);
     assert.ok(Number(row[6]) > 12 && Number(row[6]) < 15.8, row[6]);
+  });
+
+  it('shows a lower limit, the gas column, their distance and the warning text, and exports them', () => {
+    const raw = {
+      ...reply([[0, 0.5, 13.9, 0.02, 17.9, 1]]),
+      warnings: ['Mg II 2803 is stronger than this fit predicts: hidden saturation.'],
+      column: { status: 'lower_limit', log10_n_fit: 13.9, log10_n_limit: 14.02, weaker_line: 'MgII_2803', reasons: [] },
+    } as any;
+    const fit = parseFitResult(raw, input(spectrum({ ionId: 'MgII_2796', label: 'MgII 2796', gasLogN: 16.6 })));
+    assert.deepEqual(formatFitColumn(fit), {
+      total: 'Total log N > 14.02',
+      gas: 'Gas 16.60',
+      apart: 'Fit 2.70 dex below the gas',
+      notes: raw.warnings[0],
+    });
+    // no component is quoted as a value when the total is only a limit
+    assert.match(formatFitComponent(fit.components[0]), /log N > 13\.90/);
+    const lines = fitsToCsv([fit], []).trim().split('\n');
+    assert.ok(lines[lines.length - 1].endsWith(`,lower_limit,13.900,14.020,16.600,-2.700,1,${raw.warnings[0]}`), lines[lines.length - 1]);
+    // agreement within 0.3 dex is not flagged, and an observed spectrum has no gas column to compare with
+    const good = { ...raw, warnings: [], column: { status: 'measured', log10_n_fit: 13.9 } };
+    const near = formatFitColumn(parseFitResult(good, input(spectrum({ gasLogN: 14.1 }))));
+    assert.deepEqual([near.total, near.gas, near.apart], ['Total log N 13.90', 'Gas 14.10', '']);
+    const observed = formatFitColumn(parseFitResult(good, input(spectrum())));
+    assert.deepEqual([observed.gas, observed.apart], ['', '']);
+  });
+
+  it('component limits add up to the limit of the total', () => {
+    const two = reply([[-40, 0.5, 15.2, 0.6, 6, 1], [40, 0.5, 15.8, 0.6, 6, 1]], 0.99);
+    const column = { status: 'lower_limit', log10_n_fit: 15.9, log10_n_limit: 14.3, reasons: [] };
+    const fit = parseFitResult({ ...two, column } as any, input());
+    const sum = Math.log10(fit.components.reduce((n, c) => n + 10 ** (c.logNLo ?? NaN), 0));
+    assert.ok(Math.abs(sum - 14.3) < 1e-6, `${sum}`);
+  });
+
+  it('sends the weaker lines of the same ion that are shown, weakest first', () => {
+    const line = (ionId: string, f: number, lam0_A: number) => spectrum({ ionId, atom: { lam0_A, f, gamma_s: 1e8 } });
+    const strong = line('FeII_2600', 0.2394, 2600.17);
+    const all = [strong, line('FeII_2586', 0.0691, 2586.65), line('FeII_2374', 0.0313, 2374.46), line('FeII_2382', 0.32, 2382.76), line('MgII_2803', 0.3058, 2803.53)];
+    const weaker = weakerLinesOf(strong, all);
+    assert.deepEqual(weaker.map((s) => s.ionId), ['FeII_2374', 'FeII_2586']);
+    const req = buildFitRequest(input(strong, { weaker })) as Record<string, any>;
+    assert.deepEqual(req.weaker_lines.map((t: any) => t.f_osc), [0.0313, 0.0691]);
+    assert.equal('weaker_lines' in buildFitRequest(input(strong)), false);
+    assert.notEqual(fitCacheKey(input(strong, { weaker })), fitCacheKey(input(strong)));
+    // a library ray holds the strong line of one ion model and generated lines of another
+    const generated = { ...all[1], line: { ionModel: 'c23-fg20', atomicSource: '', abundanceSource: '', notes: [] } };
+    assert.deepEqual(weakerLinesOf(strong, [strong, generated], true), []);
+    assert.deepEqual(weakerLinesOf(strong, [strong, generated]), [generated]);
   });
 
   it('buildFitRequest forwards observed redshift for COS LSF table gating', () => {

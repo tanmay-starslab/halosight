@@ -182,8 +182,10 @@ import {
   fitCacheKey,
   fitQuality,
   fitsToCsv,
+  formatFitColumn,
   formatFitComponent,
   requestIonFit,
+  weakerLinesOf,
   type FitInput,
   type IonFit,
 } from './spectra/sightlineFit';
@@ -1414,6 +1416,20 @@ export function resolveSpectraProvenanceDisplay(
     detailTip: 'Live Rust SALSA + CLOUDY synthesis.',
     rayId,
   };
+}
+
+/** One line of fixed height, there while the fit still runs: the fitted column beside the gas column. */
+function fitColumnRow(fit: IonFit | undefined): string {
+  const t = fit && fit.nComp > 0 ? formatFitColumn(fit) : { total: '', gas: '', apart: '', notes: '' };
+  const part = (slot: string, text: string, style: string): string =>
+    text ? `<span data-slot="${slot}" style="flex-shrink:0;${style}">${escapeHtml(text)}</span>` : '';
+  return `
+        <div class="mono" data-slot="fit-column" style="display:flex;align-items:center;gap:12px;width:100%;height:16px;overflow:hidden;white-space:nowrap;font-size:9.5px;color:var(--text-secondary);">
+          ${part('fit-total', t.total, 'color:var(--text-primary);font-weight:600;')}
+          ${part('fit-gas', t.gas, '')}
+          ${part('fit-apart', t.apart, 'color:var(--accent-warn, #e8a33d);font-weight:600;')}
+          ${t.notes ? `<span data-slot="fit-notes" style="min-width:0;overflow:hidden;text-overflow:ellipsis;" data-tooltip="${escapeHtml(t.notes)}">${escapeHtml(t.notes)}</span>` : ''}
+        </div>`;
 }
 
 export class SpectraPane {
@@ -6267,6 +6283,7 @@ export class SpectraPane {
           ${body}
           ${this.fitShown.size > 0 ? '<button type="button" class="icon-btn-flat" data-action="fit-csv" data-tip-title="Export fits" data-tip="CSV of every fitted component on this sightline (v, log N, b with 1σ errors and flags)." style="height:24px;padding:0 8px;font-size:10px;">CSV</button>' : ''}
         </div>
+        ${fitColumnRow(fit)}
       `;
     }
 
@@ -8176,6 +8193,7 @@ export class SpectraPane {
       lsf: cos,
       snr: c.snr,
       redshift: zObs,
+      weaker: weakerLinesOf(spec, this.spectra, this.lastSource === 'hf-cloud'),
     };
   }
 

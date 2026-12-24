@@ -1646,7 +1646,15 @@ async fn icm_cells_bricked_packs_preflight_and_render_maps() {
     let mock = Mock::start().await;
     let snap = pack_world(20_000, 920099);
     let bundle = snap.to_cgs1_bytes().unwrap();
-    let want = direct_map_depth(&bundle, "nH", "column", "face", 25.0, 64, [0.0; 3], 0.0, Some(50.0));
+    let direct = |b: &[u8]| direct_map_depth(b, "nH", "column", "face", 25.0, 64, [0.0; 3], 0.0, Some(50.0));
+    let cells = direct(&bundle);
+    // SIMBA is particle data: its registry record, not the file, gives the kernel, and the packed
+    // brick bound was written without it.
+    let mut particles = snap.clone();
+    particles.meta.gas_kernel = crate::hosted_raycast::hosted_gas_kernel("x/simba100_c10_h12/gas.cgsb");
+    assert!(particles.meta.gas_kernel.is_some());
+    let kernel = direct(&particles.to_cgs1_bytes().unwrap());
+    assert!(!close_maps(&cells, &kernel), "the kernel must matter here");
 
     for raw in ["tngc_h0", "simba100_c10_h12"] {
         mock.put_pack_shard("icm-cells-0", raw, &snap, 256);
@@ -1667,7 +1675,7 @@ async fn icm_cells_bricked_packs_preflight_and_render_maps() {
 
     let state = mock.state("maps-icm-cells-bricked");
     let app = crate::build_router(state.clone());
-    for object_id in ["icm-tngc_h0", "icm-simba100_c10_h12"] {
+    for (object_id, preset, want) in [("icm-tngc_h0", "halosight", &cells), ("icm-simba100_c10_h12", "kernel", &kernel)] {
         let (s, pf) = call_json(&app, "GET", &format!("/api/maps/hosted/preflight?object_id={object_id}"), Value::Null).await;
         assert_eq!(s, StatusCode::OK, "{object_id}: {pf}");
         assert_eq!(
@@ -1692,11 +1700,12 @@ async fn icm_cells_bricked_packs_preflight_and_render_maps() {
         )
         .await
         .unwrap_or_else(|e| panic!("{object_id}: {e:?}"));
+        assert_eq!(got.settings["smoothing_preset"], preset, "{object_id}");
         let p = got.provenance.unwrap();
         assert_eq!(p["route"], "bricked", "{object_id}: {p}");
         assert!(p["bricked"]["bricks_used"].as_u64().unwrap() > 0, "{object_id}: {p}");
         assert!(got.map.values.iter().any(|v| v.is_finite()), "{object_id}");
-        assert!(close_maps(&got.map.values, &want), "{object_id}: differs from bundle map");
+        assert!(close_maps(&got.map.values, want), "{object_id}: differs from bundle map");
     }
 }
 

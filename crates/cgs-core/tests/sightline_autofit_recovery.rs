@@ -132,6 +132,7 @@ fn fit(
 ) -> AutoDeblendResult {
     let (vel_kms, flux, flux_err) = data;
     auto_deblend_voigt(&AutoDeblendRequest {
+        weaker_lines: Vec::new(),
         wave_a: Vec::new(),
         flux_norm: Vec::new(),
         flux_norm_err: Vec::new(),

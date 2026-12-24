@@ -19,6 +19,7 @@ use crate::io::fits_writer::ImageFitsMeta;
 use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
+use crate::maps_support::{GasSupport, SupportRule};
 use crate::snapshot::GasSnapshot;
 use crate::maps_sky::{Projection, SkyGrid};
 use crate::sph_deposit::{pixel_fractions_rect, Deposition};
@@ -287,6 +288,8 @@ pub struct MapOpts {
     pub max_pix: usize,
     /// Multiplier on every cell's smoothing support (temet `hsmlFac`); 1 = unchanged.
     pub hsml_fac: f64,
+    /// Which support radius `hsml_fac` multiplies.
+    pub support: SupportRule,
     /// Gaussian post-smoothing FWHM [kpc] (temet `smoothFWHM`); 0 = off. Sum-type maps only.
     pub smooth_fwhm_kpc: f64,
     /// Upper bound on live per-task accumulators, to cap peak memory; `None` = rayon default.
@@ -312,6 +315,7 @@ impl Default for MapOpts {
         Self {
             max_pix: MAX_MAP_PIX,
             hsml_fac: 1.0,
+            support: SupportRule::Auto,
             smooth_fwhm_kpc: 0.0,
             max_accumulators: None,
             n_pix_y: None,
@@ -562,10 +566,23 @@ fn column_field(field: MapField, method: MapMethod) -> MapField {
     }
 }
 
+/// Linear value of a volume field in cell `i`. The density field assumes the default hydrogen
+/// fraction in every cell; a stored one replaces it here.
+#[inline]
+fn cell_field(
+    field: VolumeField,
+    snap: &GasSnapshot,
+    i: usize,
+    z: f64,
+    lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+) -> f64 {
+    let v = crate::volume::evaluate_cell_linear_snapshot_with_lut(field, snap, i, z, lut);
+    if field == VolumeField::Rho { v * (crate::ionization::X_H_DEFAULT / snap.cell_x_h(i)) } else { v }
+}
+
 /// Cell mass over cell volume [Msun kpc^-3, or g cm^-3], so `value x volume` is the cell mass exactly.
 #[inline]
-fn gas_mass_density(snap: &GasSnapshot, i: usize, cgs: bool) -> f64 {
-    let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+fn gas_mass_density(snap: &GasSnapshot, i: usize, vol: f64, cgs: bool) -> f64 {
     let rho = snap.mass_msun[i] as f64 / vol;
     if cgs { rho * crate::xray::MSUN_G / crate::xray::KPC3_TO_CM3 } else { rho }
 }
@@ -808,6 +825,8 @@ fn render_field_map_opts_impl(
         ));
     }
     let hsml_fac = opts.hsml_fac;
+    let gas_support = GasSupport::new(snap, opts.support);
+    let kernel_weight = gas_support.projected_weight();
     let nearest = matches!(req.method, MapMethod::Histo | MapMethod::HistoMaxIp | MapMethod::HistoMinIp);
     let field = column_field(req.field, req.method);
     let column = match req.method {
@@ -947,7 +966,7 @@ fn render_field_map_opts_impl(
         match field {
             // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
             _ if ksz => snap.electron_density(i) * v_los,
-            MapField::Cell(f) => crate::volume::evaluate_cell_linear_snapshot_with_lut(
+            MapField::Cell(f) => cell_field(
                 f,
                 snap,
                 i,
@@ -963,10 +982,10 @@ fn render_field_map_opts_impl(
                 }
             }
             MapField::VelLos | MapField::VelSigmaLos => v_los,
-            MapField::GasMass { cgs } => gas_mass_density(snap, i, cgs),
+            MapField::GasMass { cgs } => gas_mass_density(snap, i, gas_support.volume_and_h_kpc(i).0, cgs),
             MapField::Particle(q) => {
                 use crate::particle_maps::PartQty;
-                let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let (vol, _) = gas_support.volume_and_h_kpc(i);
                 match q {
                     PartQty::Mass => snap.mass_msun[i] as f64 / vol,
                     PartQty::Luminosity => snap.sfr_msun_yr[i] as f64 / vol,
@@ -1021,11 +1040,7 @@ fn render_field_map_opts_impl(
                     ],
                     center,
                 ));
-                let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
-                    snap.mass_msun[i],
-                    snap.nh_cm3[i],
-                    snap.hsml_kpc[i],
-                );
+                let (_, h_kpc) = gas_support.volume_and_h_kpc(i);
                 let h_kpc = h_kpc * hsml_fac;
                 let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                 if d_los.abs() - h_kpc > half_depth {
@@ -1105,11 +1120,7 @@ fn render_field_map_opts_impl(
                 center,
             );
             let [dx, dy, dz] = shifted(d0);
-            let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
-                snap.mass_msun[i],
-                snap.nh_cm3[i],
-                snap.hsml_kpc[i],
-            );
+            let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
             let h_kpc = h_kpc * hsml_fac;
             let r3 = (dx * dx + dy * dy + dz * dz).sqrt();
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
@@ -1122,8 +1133,7 @@ fn render_field_map_opts_impl(
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
-            // Support convention reconciled with `volume::cell_volume_and_h_kpc` (full support
-            // radius H = max(2 r_cell, hsml)). Exact deposition uses H directly with no pixel floor
+            // Full support radius H ([`crate::maps_support::GasSupport`]). Exact deposition uses H directly with no pixel floor
             // or cap.
             // Sum, MaxIp and MinIp maps never cut a cell: wide ones go to a coarse level. Only
             // velocity-dispersion (sigma) maps keep the `MAX_KERNEL_RADIUS_PIX` cap.
@@ -1160,7 +1170,7 @@ fn render_field_map_opts_impl(
                     MapWeight::Volume => vol,
                     MapWeight::None => 1.0,
                     MapWeight::Field(f) => {
-                        crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                        cell_field(
                             f,
                             snap,
                             i,
@@ -1361,7 +1371,7 @@ fn render_field_map_opts_impl(
                     let ddx = ix as f64 - px;
                     let q2 = ddy2 + (ddx * ddx) * inv_r2;
                     if q2 < 1.0 {
-                        let k = m4_kernel_weight(q2.sqrt());
+                        let k = kernel_weight(q2.sqrt());
                         if k > 0.0 {
                             w_sum += k;
                             if y_in_bounds && ix >= 0 && ix <= lastx {
@@ -1923,6 +1933,8 @@ pub fn render_stellar_composite(
         let gas_min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let last = n as i32 - 1;
         let dust_scale = KPC_TO_CM * inv_area;
+        let gas_support = GasSupport::new(snap, SupportRule::Auto);
+        let kernel_weight = gas_support.projected_weight();
         let (nz_col, _) = (0..snap.len())
             .into_par_iter()
             .with_min_len(gas_min_len)
@@ -1942,11 +1954,7 @@ pub fn render_stellar_composite(
                         ],
                         center,
                     );
-                    let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
-                        snap.mass_msun[i],
-                        snap.nh_cm3[i],
-                        snap.hsml_kpc[i],
-                    );
+                    let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                     if d_los.abs() - h_kpc > half_depth {
                         return (col, stencil);
@@ -1988,7 +1996,7 @@ pub fn render_stellar_composite(
                             let ddx = ix as f64 - px;
                             let q2 = ddy2 + (ddx * ddx) * inv_r2;
                             if q2 < 1.0 {
-                                let k = m4_kernel_weight(q2.sqrt());
+                                let k = kernel_weight(q2.sqrt());
                                 if k > 0.0 {
                                     w_sum += k;
                                     if in_y && ix >= 0 && ix <= last {
@@ -2200,13 +2208,14 @@ fn eval_map_field_cell(
     vel_bulk: [f64; 3],
     v_los_bulk: f64,
     v_los_raw: f64,
+    vol: f64,
     cloudy_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
 ) -> f64 {
     match field {
         // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
         MapField::Cell(VolumeField::Ksz) => snap.electron_density(i) * v_los_bulk,
         MapField::Cell(f) => {
-            crate::volume::evaluate_cell_linear_snapshot_with_lut(f, snap, i, z, cloudy_lut)
+            cell_field(f, snap, i, z, cloudy_lut)
         }
         MapField::Vrad => {
             let r = (dx * dx + dy * dy + dz * dz).sqrt();
@@ -2220,7 +2229,7 @@ fn eval_map_field_cell(
         MapField::VelSigmaLos => v_los_raw,
         // particle maps are single-field renders; panel grids are gas only
         MapField::Particle(_) => f64::NAN,
-        MapField::GasMass { cgs } => gas_mass_density(snap, i, cgs),
+        MapField::GasMass { cgs } => gas_mass_density(snap, i, vol, cgs),
         MapField::XraySoftSb => {
             let t_raw = snap.temp_k[i] as f64;
             let nh_raw = snap.nh_cm3[i] as f64;
@@ -2455,6 +2464,7 @@ impl DepositGrid {
 fn build_m4_stencil(
     grid: &DepositGrid,
     r_max: f64,
+    kernel_weight: impl Fn(f64) -> f64,
     stencil: &mut Vec<(usize, f64)>,
 ) -> f64 {
     stencil.clear();
@@ -2481,7 +2491,7 @@ fn build_m4_stencil(
             let ddx = ix as f64 - grid.px;
             let q2 = ddy2 + (ddx * ddx) * inv_r2;
             if q2 < 1.0 {
-                let k = m4_kernel_weight(q2.sqrt());
+                let k = kernel_weight(q2.sqrt());
                 if k > 0.0 {
                     w_sum += k;
                     if in_y && ix >= 0 && ix <= last {
@@ -2588,6 +2598,8 @@ pub fn render_panel_grid(
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let has_stars = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
+    let gas_support = GasSupport::new(snap, SupportRule::Auto);
+    let kernel_weight = gas_support.projected_weight();
 
     struct FieldPanelPlan {
         field: MapField,
@@ -2837,11 +2849,7 @@ pub fn render_panel_grid(
                         ],
                         center,
                     );
-                    let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
-                        snap.mass_msun[i],
-                        snap.nh_cm3[i],
-                        snap.hsml_kpc[i],
-                    );
+                    let (_, h_kpc) = gas_support.volume_and_h_kpc(i);
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                     if d_los.abs() - h_kpc > max_half_depth {
                         return 0;
@@ -2878,11 +2886,7 @@ pub fn render_panel_grid(
                     ],
                     center,
                 );
-                let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
-                    snap.mass_msun[i],
-                    snap.nh_cm3[i],
-                    snap.hsml_kpc[i],
-                );
+                let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
                 let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                 let d_los_edge = d_los.abs() - h_kpc;
                 if d_los_edge > max_half_depth {
@@ -2935,6 +2939,7 @@ pub fn render_panel_grid(
                         vel_bulk,
                         v_los_bulk,
                         v_los_raw,
+                        vol,
                         cloudy_lut.as_ref(),
                     );
                     let weighted = fp.acc == Acc::Sum && fp.column.is_none();
@@ -2944,7 +2949,7 @@ pub fn render_panel_grid(
                             MapWeight::Volume => vol,
                             MapWeight::None => 1.0,
                             MapWeight::Field(f) => {
-                                crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                                cell_field(
                                     f,
                                     snap,
                                     i,
@@ -3141,7 +3146,7 @@ pub fn render_panel_grid(
                 if need_full_pass && level_k == 0 && !sigma_capped {
                     let grid = DepositGrid::new(n, 0, u, v, half, pix, inv_pix);
                     if any_sum_active || n_sigma_active > 0 {
-                        let w_sum = build_m4_stencil(&grid, r_floor, &mut g.stencil);
+                        let w_sum = build_m4_stencil(&grid, r_floor, kernel_weight, &mut g.stencil);
                         if w_sum <= 1e-18 {
                             return g;
                         }
@@ -3212,7 +3217,7 @@ pub fn render_panel_grid(
                         }
                     } else {
                         let grid0 = DepositGrid::new(n, 0, u, v, half, pix, inv_pix);
-                        let w_sum = build_m4_stencil(&grid0, r_sig, &mut g.stencil);
+                        let w_sum = build_m4_stencil(&grid0, r_sig, kernel_weight, &mut g.stencil);
                         if w_sum > 1e-18 {
                             record_used(&mut g, true, false, false, r_floor > capped_kpc);
                             if !g.stencil.is_empty() {
@@ -3236,7 +3241,7 @@ pub fn render_panel_grid(
                 if need_full_pass {
                     let grid = DepositGrid::new(n, level_k, u, v, half, pix, inv_pix);
                     if any_sum_active {
-                        let w_sum = build_m4_stencil(&grid, r_floor, &mut g.stencil);
+                        let w_sum = build_m4_stencil(&grid, r_floor, kernel_weight, &mut g.stencil);
                         if w_sum > 1e-18 {
                             record_used(&mut g, false, true, level_k > 0, false);
                             if !g.stencil.is_empty() {

@@ -238,6 +238,8 @@ export interface IonSpectrum {
   noisy: Float32Array;
   voigtFit: Float32Array;
   logNTotal: number;
+  /** Column of the simulated gas; absent when `logNTotal` is measured from the spectrum. */
+  gasLogN?: number;
   ewMilliA: number;
   components: VoigtComponent[];
   /** 1 sigma per pixel that `noisy` was drawn with (the automatic Voigt fit uses it). */

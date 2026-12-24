@@ -101,7 +101,8 @@ def compare(args):
     cen = [0.0, 0.0, 0.0]  # bundle positions are relative to the halo centre
     pos, mass, T, H = B.pos, B.m, B.T, B.h
     extra = dict(source="hosted_cells", object_id=args.object) if args.object else {}
-    nhk = VOLC * KPC_TO_CM  # Msun kpc^-2 -> cm^-2 of hydrogen (N_H = 0.76 M / m_p / A)
+    nhk = VOLC * KPC_TO_CM  # Msun kpc^-2 -> cm^-2 of hydrogen at a mass fraction of 0.76
+    mass_h = B.nh * B.vol / VOLC  # the cells' own hydrogen, in units of 0.76 of their mass
     cgs = 1.988409870698051e33 / 3.085677581491367e21**2  # Msun kpc^-2 -> g cm^-2
     res = dict(server=args.server, bundle=os.path.basename(args.bundle), cells=int(B.n), fov_kpc=W, depth_kpc=D,
                n_pix=N, object_id=args.object, cases=[])  # fmt: skip
@@ -131,10 +132,12 @@ def compare(args):
             json.dump(res, f, indent=1)
             f.write("\n")
 
-    col = lambda fac, k=nhk, d=D: lambda: temet_sph(pos, H * fac, mass, None, cen, W, d, N)[0] * k  # noqa: E731
+    col = lambda fac, k=None, d=D: lambda: (  # noqa: E731
+        temet_sph(pos, H * fac, mass if k else mass_h, None, cen, W, d, N)[0] * (k or nhk)
+    )
     wq = lambda q, fac, **kw: lambda: temet_sph(pos, H * fac, mass, q, cen, W, D, N, **kw)[1]  # noqa: E731
     hist = lambda q, d, stat="mean", i=1: lambda: temet_histo(pos, mass, q, cen, W, d, N, stat)[i]  # noqa: E731
-    hcol = lambda d, k=nhk: lambda: temet_histo(pos, mass, None, cen, W, d, N)[0] * k  # noqa: E731
+    hcol = lambda d: lambda: temet_histo(pos, mass_h, None, cen, W, d, N)[0] * nhk  # noqa: E731
     all_los = 1.0e4
 
     run("column N_H, same support", "nH", "column", col(1.0), note="headline: both tools on the stored support")
@@ -216,8 +219,7 @@ def cellsets(args):
             pos = (d - box * np.round(d / box)) * a / hh @ R.T
             m = rows("Masses", r0, n).astype("f8") * UNIT_MASS_MSUN / hh
             rho = rows("Density", r0, n).astype("f8") * UNIT_MASS_MSUN / hh / (a / hh) ** 3
-            # the server's cell volume: from mass and n_H at a hydrogen fraction of 0.76
-            H = 2.0 * np.cbrt(3.0 / (4.0 * np.pi) * m / rho * 0.76 / rows("GFM_Metals", r0, n)[:, 0])
+            H = 2.0 * np.cbrt(3.0 / (4.0 * np.pi) * m / rho)
             view = dict(right=[1, 0, 0], up=[0, 1, 0], los=[0, 0, 1], n_pix=N, field="sigma_gas", cell_set=name)
             whole = srv.map(dict(view, method="histo", half_extent_kpc=1.5 * args.radius))
             assert whole["status"] == 200, whole

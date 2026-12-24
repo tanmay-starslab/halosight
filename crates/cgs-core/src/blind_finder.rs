@@ -1961,6 +1961,10 @@ pub struct AutoDeblendRequest {
     /// Defaults to `true` so blind/automated invocations do not force a Voigt component onto noise.
     #[serde(default = "default_null_test")]
     pub null_test: bool,
+    /// Weaker lines of the same ion, weakest first, that test the fitted column for hidden
+    /// saturation ([`crate::voigt_fit::fit_check`]). They are not fitted.
+    #[serde(default)]
+    pub weaker_lines: Vec<TransitionSpectrumInput>,
 }
 
 fn default_v_window() -> f64 {
@@ -2033,6 +2037,12 @@ pub struct AutoDeblendResult {
     pub bic_null: Option<f64>,
     pub components: Vec<DeblendedComponent>,
     pub transitions: Vec<TransitionFitOutput>,
+    /// What the fit could not establish; includes the reasons of `column`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Whether the summed column is a measurement or a lower limit; absent without components.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<crate::voigt_fit::fit_check::ColumnCheck>,
     pub elapsed_ms: f64,
 }
 
@@ -2153,6 +2163,30 @@ fn sort_spectrum_ascending(
     let ys = order.iter().map(|&i| y[i]).collect();
     let es = order.iter().map(|&i| err[i]).collect();
     (xs, ys, es)
+}
+
+/// [`crate::voigt_fit::fit_check`] on the weakest fitted transition: a joint fit has already met the others.
+fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendRequest) -> Option<crate::voigt_fit::fit_check::ColumnCheck> {
+    let t = best.transitions.iter().min_by(|a, b| (a.f_osc * a.lambda_rest_a).total_cmp(&(b.f_osc * b.lambda_rest_a)))?;
+    // resolving power and LSF of this line as the caller sent them
+    let sent = req.transitions.iter().find(|i| {
+        i.line_id.as_deref() == Some(t.line_id.as_str()) || i.lambda_rest_a.is_some_and(|l| (l - t.lambda_rest_a).abs() < 1e-6)
+    });
+    let line = TransitionSpectrumInput {
+        line_id: Some(t.line_id.clone()),
+        label: Some(t.label.clone()),
+        lambda_rest_a: Some(t.lambda_rest_a),
+        f_osc: Some(t.f_osc),
+        gamma_s: Some(t.gamma_s),
+        vel_kms: t.vel_kms.clone(),
+        flux: t.flux_obs.clone(),
+        flux_err: t.flux_err.clone(),
+        resolving_power: sent.and_then(|i| i.resolving_power).or(best.resolving_power),
+        lsf: sent.and_then(|i| i.lsf).or(best.lsf),
+        redshift: Some(req.redshift),
+    };
+    let components: Vec<_> = best.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+    Some(crate::voigt_fit::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
 }
 
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
@@ -2514,6 +2548,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             bic_null,
             components: Vec::new(),
             transitions,
+            warnings: Vec::new(),
+            column: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
@@ -2651,6 +2687,10 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         });
     }
 
+    let column = check_deblend(best, req);
+    let reasons = column.iter().flat_map(|c| &c.reasons);
+    let warnings = reasons.chain(&best.warnings).cloned().collect();
+
     Ok(AutoDeblendResult {
         object_name: obj_default,
         ion: primary_ion,
@@ -2671,6 +2711,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         bic_null,
         components: deblended_comps,
         transitions: best.transitions.clone(),
+        warnings,
+        column,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -3230,6 +3272,7 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
     let top_deblend = if req.auto_deblend_top {
         if let Some(top_sys) = systems.first() {
             auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a: wave_a.clone(),
                 flux_norm: continuum.flux_norm.clone(),
                 flux_norm_err: continuum.flux_norm_err.clone(),
@@ -4410,6 +4453,7 @@ mod tests {
             let (wave_a, flux_raw, flux_err) =
                 synthesize_flat_noise_spectrum(1900.0, 1980.0, 1200, 25.0, seed);
             let deb = auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a,
                 flux_norm: flux_raw,
                 flux_norm_err: flux_err,
@@ -4542,6 +4586,7 @@ mod tests {
         let flux_err = vec![0.02; n];
 
         let deb_full = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: wave_a.clone(),
             flux_norm: flux_norm.clone(),
             flux_norm_err: flux_err.clone(),
@@ -4573,6 +4618,7 @@ mod tests {
         }
         assert_eq!(masked, 20);
         let deb_gapped = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a,
             flux_norm: flux_gapped,
             flux_norm_err: flux_err,
@@ -4618,6 +4664,7 @@ mod tests {
             *f += rng.next_gaussian() * sig_pix;
         }
         let deb_sat = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: wave_mg,
             flux_norm: flux_mg,
             flux_norm_err: err_mg,
@@ -5192,6 +5239,7 @@ mod tests {
 
         // 8. auto_deblend_voigt rejects empty/single-pixel/invalid redshift and handles all-continuum
         assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: Vec::new(),
             flux_norm: Vec::new(),
             flux_norm_err: Vec::new(),
@@ -5209,6 +5257,7 @@ mod tests {
         })
         .is_err());
         assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: vec![1857.8],
             flux_norm: vec![1.0],
             flux_norm_err: vec![0.02],
@@ -5227,6 +5276,7 @@ mod tests {
         .is_err());
         for bad_z in [f64::NAN, f64::INFINITY, -1.0, -2.0] {
             assert!(auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a: w_sat.clone(),
                 flux_norm: vec![1.0; n_sat],
                 flux_norm_err: vec![0.02; n_sat],
@@ -5247,6 +5297,7 @@ mod tests {
         // All-continuum spectrum with zero errors returns null model (k = 0) with finite fields
         let w_civ: Vec<f64> = (0..200).map(|i| 1850.0 + 0.08 * i as f64).collect();
         let deb_cont = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: w_civ.clone(),
             flux_norm: vec![1.0; 200],
             flux_norm_err: vec![0.0; 200],

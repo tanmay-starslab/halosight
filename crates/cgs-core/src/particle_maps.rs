@@ -151,7 +151,8 @@ pub fn star_cells(snap: &GasSnapshot) -> Result<GasSnapshot, String> {
     }
     let zeros = vec![0.0f32; n];
     let mut view = GasSnapshot {
-        meta: snap.meta.clone(),
+        // the kernel record describes the gas, not the stars
+        meta: crate::snapshot::SnapshotMeta { gas_kernel: None, ..snap.meta.clone() },
         x_kpc: s.x_kpc.clone(),
         y_kpc: s.y_kpc.clone(),
         z_kpc: s.z_kpc.clone(),

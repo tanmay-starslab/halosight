@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
 
+pub mod fit_check;
 mod influence;
 pub use influence::*;
 
@@ -4976,8 +4977,9 @@ pub fn format_voigt_apj_latex(result: &VoigtLmResult, object_name: &str) -> Stri
     let _ = writeln!(out, "\\enddata");
     let _ = writeln!(
         out,
-        "\\tablecomments{{Damped Levenberg--Marquardt fit ({}; $N_{{\\rm pix}}={}$, dof $={}$, $\\chi^2_\\nu={:.3}$, $\\mathrm{{AIC}}={:.1}$, $\\mathrm{{BIC}}={:.1}$). Uncertainties are $1\\sigma$ from $(J^T W J)^{{-1}} \\max(1, \\chi^2_\\nu)$.}}",
-        r_label, result.n_data, result.dof, result.chi2_red, result.aic, result.bic
+        "\\tablecomments{{Damped Levenberg--Marquardt fit ({}; $N_{{\\rm pix}}={}$, dof $={}$, $\\chi^2_\\nu={:.3}$, $\\mathrm{{AIC}}={:.1}$, $\\mathrm{{BIC}}={:.1}$). Uncertainties are $1\\sigma$ from $(J^T W J)^{{-1}} \\max(1, \\chi^2_\\nu)$.{}}}",
+        r_label, result.n_data, result.dof, result.chi2_red, result.aic, result.bic,
+        result.warnings.iter().map(|w| format!(" {}", crate::vo_interop::escape_latex(w))).collect::<String>()
     );
     let _ = writeln!(out, "\\end{{deluxetable}}");
     out
@@ -4996,6 +4998,9 @@ pub fn format_voigt_csv(result: &VoigtLmResult) -> String {
         result.log10_n_total,
         result.log10_n_total_err
     );
+    for w in &result.warnings {
+        let _ = writeln!(out, "# warning: {}", w.replace(['\r', '\n'], " "));
+    }
     let _ = writeln!(
         out,
         "component,v_center_kms,v_err_kms,log10_n_cm2,log_n_err_dex,b_kms,b_err_kms,fixed_v,fixed_log_n,fixed_b"

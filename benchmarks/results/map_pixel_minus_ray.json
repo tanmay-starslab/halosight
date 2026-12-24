@@ -1,0 +1,1370 @@
+{
+ "cgm-m11i": {
+  "particles": 1453307,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 32.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+  },
+  "map_default_minus_ray": {
+   "median_dex": 1.150225774182445e-06,
+   "max_abs_dex": 3.061821382743801e-05
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.0011661240704725628,
+   "max_abs_dex": 0.013820099814225273
+  },
+  "rays": [
+   {
+    "y_kpc": 208.31438052465907,
+    "z_kpc": 5.325944316545872,
+    "map_default_minus_ray": 2.583708457848388e-06,
+    "map_two_cell_radii_minus_ray": -0.0003884162915426259
+   },
+   {
+    "y_kpc": 223.91839608011904,
+    "z_kpc": -197.08087287870217,
+    "map_default_minus_ray": -1.123711427908347e-06,
+    "map_two_cell_radii_minus_ray": -0.012438123711429938
+   },
+   {
+    "y_kpc": 50.47614366777108,
+    "z_kpc": -58.07305291210034,
+    "map_default_minus_ray": -1.972885430134852e-05,
+    "map_two_cell_radii_minus_ray": 0.0058412711456981015
+   },
+   {
+    "y_kpc": 141.946724403334,
+    "z_kpc": -153.0292337815223,
+    "map_default_minus_ray": 7.897083335706157e-06,
+    "map_two_cell_radii_minus_ray": -0.0012871029166632297
+   },
+   {
+    "y_kpc": 174.7340143828994,
+    "z_kpc": 20.660195321332225,
+    "map_default_minus_ray": -1.4049612524047461e-05,
+    "map_two_cell_radii_minus_ray": -0.00362604961252444
+   },
+   {
+    "y_kpc": 189.11190730679797,
+    "z_kpc": -10.741866478645733,
+    "map_default_minus_ray": 2.900185773313524e-06,
+    "map_two_cell_radii_minus_ray": -0.013820099814225273
+   },
+   {
+    "y_kpc": -32.67898730399136,
+    "z_kpc": 135.85583340990448,
+    "map_default_minus_ray": 1.5569809107773835e-05,
+    "map_two_cell_radii_minus_ray": 0.002512569809105969
+   },
+   {
+    "y_kpc": 227.63715699056834,
+    "z_kpc": -61.25181542615633,
+    "map_default_minus_ray": 1.5341357936904387e-05,
+    "map_two_cell_radii_minus_ray": -0.0021996586420627295
+   },
+   {
+    "y_kpc": 220.4810157238804,
+    "z_kpc": 201.71794287910492,
+    "map_default_minus_ray": 2.1145082698126316e-06,
+    "map_two_cell_radii_minus_ray": -0.010483885491730405
+   },
+   {
+    "y_kpc": -151.5412348256894,
+    "z_kpc": 51.17942591669296,
+    "map_default_minus_ray": 1.150225774182445e-06,
+    "map_two_cell_radii_minus_ray": -0.00019884977422535144
+   },
+   {
+    "y_kpc": 96.32250188388528,
+    "z_kpc": 208.19569565048178,
+    "map_default_minus_ray": -5.593880818111074e-06,
+    "map_two_cell_radii_minus_ray": 0.0005774061191807789
+   },
+   {
+    "y_kpc": 77.88815402951147,
+    "z_kpc": -172.3685446161113,
+    "map_default_minus_ray": 6.006773897837547e-06,
+    "map_two_cell_radii_minus_ray": -0.003600993226100968
+   },
+   {
+    "y_kpc": -1.0026040324642338,
+    "z_kpc": -2.9998014255088776,
+    "map_default_minus_ray": 1.8778633108951226e-05,
+    "map_two_cell_radii_minus_ray": 0.007392778633107611
+   },
+   {
+    "y_kpc": 0.10634882009898661,
+    "z_kpc": 215.61441914228695,
+    "map_default_minus_ray": -1.370052377325237e-06,
+    "map_two_cell_radii_minus_ray": -0.0006673700523762705
+   },
+   {
+    "y_kpc": -70.55584428875596,
+    "z_kpc": -129.8761978860352,
+    "map_default_minus_ray": 3.061821382743801e-05,
+    "map_two_cell_radii_minus_ray": -0.008472381786170047
+   },
+   {
+    "y_kpc": 10.384779998417088,
+    "z_kpc": 66.3751908708663,
+    "map_default_minus_ray": 8.805909672560119e-07,
+    "map_two_cell_radii_minus_ray": -0.007598119409031767
+   },
+   {
+    "y_kpc": 206.4576306873395,
+    "z_kpc": 38.56186719953158,
+    "map_default_minus_ray": 8.529368969334428e-06,
+    "map_two_cell_radii_minus_ray": -8.847063103090136e-05
+   },
+   {
+    "y_kpc": -109.15918519492891,
+    "z_kpc": 202.06977918206516,
+    "map_default_minus_ray": 3.29592188208494e-06,
+    "map_two_cell_radii_minus_ray": -0.004821704078118216
+   },
+   {
+    "y_kpc": -3.890573198947294,
+    "z_kpc": 82.65736057742916,
+    "map_default_minus_ray": -5.6997625890176096e-06,
+    "map_two_cell_radii_minus_ray": -0.008786699762588057
+   },
+   {
+    "y_kpc": -11.265931014683332,
+    "z_kpc": -133.06922019693863,
+    "map_default_minus_ray": -1.124070472258154e-06,
+    "map_two_cell_radii_minus_ray": -0.0011661240704725628
+   },
+   {
+    "y_kpc": 90.5333645291233,
+    "z_kpc": 127.24397819439932,
+    "map_default_minus_ray": 1.27935468512419e-05,
+    "map_two_cell_radii_minus_ray": 0.0033137935468516844
+   },
+   {
+    "y_kpc": -145.38384680413918,
+    "z_kpc": -18.846531778342722,
+    "map_default_minus_ray": -7.545817709342373e-06,
+    "map_two_cell_radii_minus_ray": 0.010557454182290371
+   },
+   {
+    "y_kpc": -64.97125269763174,
+    "z_kpc": -154.8149609600365,
+    "map_default_minus_ray": -1.388599308427274e-06,
+    "map_two_cell_radii_minus_ray": -0.0030683885993099125
+   },
+   {
+    "y_kpc": -131.01378274965455,
+    "z_kpc": 217.45991910900582,
+    "map_default_minus_ray": -5.096934525994357e-06,
+    "map_two_cell_radii_minus_ray": 0.002296903065474254
+   },
+   {
+    "y_kpc": 180.65248616892208,
+    "z_kpc": -55.34356710251541,
+    "map_default_minus_ray": -6.3752024495045134e-06,
+    "map_two_cell_radii_minus_ray": 0.0008356247975491726
+   }
+  ]
+ },
+ "cgm-m11e": {
+  "particles": 2076330,
+  "record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 32.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+  },
+  "map_default_minus_ray": {
+   "median_dex": 1.1150272491988744e-06,
+   "max_abs_dex": 2.9090358598438115e-05
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": 0.0024690596207861404,
+   "max_abs_dex": 0.022851327773398822
+  },
+  "rays": [
+   {
+    "y_kpc": 162.51235219108747,
+    "z_kpc": 4.154930333377365,
+    "map_default_minus_ray": -5.511733231600147e-06,
+    "map_two_cell_radii_minus_ray": 0.008408488266766767
+   },
+   {
+    "y_kpc": 174.68551692967804,
+    "z_kpc": -153.74875293162629,
+    "map_default_minus_ray": 1.5356402656152568e-06,
+    "map_two_cell_radii_minus_ray": -0.0013244643597367656
+   },
+   {
+    "y_kpc": 39.37796716829982,
+    "z_kpc": -45.304545965062346,
+    "map_default_minus_ray": 6.542869577685906e-06,
+    "map_two_cell_radii_minus_ray": -0.003026457130424376
+   },
+   {
+    "y_kpc": 110.73693525385386,
+    "z_kpc": -119.38273619516701,
+    "map_default_minus_ray": 4.507768913697419e-06,
+    "map_two_cell_radii_minus_ray": 0.008480507768915402
+   },
+   {
+    "y_kpc": 136.315292365497,
+    "z_kpc": 16.117643582458072,
+    "map_default_minus_ray": 1.1280488966036728e-05,
+    "map_two_cell_radii_minus_ray": 0.009029280488967117
+   },
+   {
+    "y_kpc": 147.5319217346718,
+    "z_kpc": -8.380055106952483,
+    "map_default_minus_ray": 9.81051901050023e-07,
+    "map_two_cell_radii_minus_ray": 0.014382981051902277
+   },
+   {
+    "y_kpc": -25.493866917006557,
+    "z_kpc": 105.9852468692655,
+    "map_default_minus_ray": -5.415597083668899e-06,
+    "map_two_cell_radii_minus_ray": -8.941559708475211e-05
+   },
+   {
+    "y_kpc": 177.5866348518843,
+    "z_kpc": -47.784394796981786,
+    "map_default_minus_ray": 8.845219365838375e-06,
+    "map_two_cell_radii_minus_ray": 0.007273845219366137
+   },
+   {
+    "y_kpc": 172.0039124928607,
+    "z_kpc": 157.36627156448407,
+    "map_default_minus_ray": -1.3003839928416028e-05,
+    "map_two_cell_radii_minus_ray": 0.012228996160072114
+   },
+   {
+    "y_kpc": -118.22190318036868,
+    "z_kpc": 39.92661893318845,
+    "map_default_minus_ray": -1.4844698309701698e-05,
+    "map_two_cell_radii_minus_ray": 0.0065591553016872695
+   },
+   {
+    "y_kpc": 75.14409860066127,
+    "z_kpc": 162.4197625291377,
+    "map_default_minus_ray": 1.1150272491988744e-06,
+    "map_two_cell_radii_minus_ray": -0.0009188849727514992
+   },
+   {
+    "y_kpc": 60.7629059850685,
+    "z_kpc": -134.46991781732876,
+    "map_default_minus_ray": 3.2362034865229816e-06,
+    "map_two_cell_radii_minus_ray": 0.00265623620348876
+   },
+   {
+    "y_kpc": -0.7821617462110169,
+    "z_kpc": -2.34023587108004,
+    "map_default_minus_ray": 1.0064587620206566e-05,
+    "map_two_cell_radii_minus_ray": 0.0014370645876198296
+   },
+   {
+    "y_kpc": 0.0829659328535115,
+    "z_kpc": 168.2073332281554,
+    "map_default_minus_ray": 2.9090358598438115e-05,
+    "map_two_cell_radii_minus_ray": 0.005124090358595623
+   },
+   {
+    "y_kpc": -55.04274926827017,
+    "z_kpc": -101.32035224325888,
+    "map_default_minus_ray": 6.991558230140527e-07,
+    "map_two_cell_radii_minus_ray": -0.0030163008441768113
+   },
+   {
+    "y_kpc": 8.101481137688154,
+    "z_kpc": 51.78129502336495,
+    "map_default_minus_ray": -2.1958314952996716e-06,
+    "map_two_cell_radii_minus_ray": 0.0031888041685022017
+   },
+   {
+    "y_kpc": 161.063845454619,
+    "z_kpc": 30.0832795493655,
+    "map_default_minus_ray": 3.7823500420586242e-06,
+    "map_two_cell_radii_minus_ray": -0.0017542176499567574
+   },
+   {
+    "y_kpc": -85.15838371125079,
+    "z_kpc": 157.6407497115821,
+    "map_default_minus_ray": 1.874995017914216e-06,
+    "map_two_cell_radii_minus_ray": -0.00472312500498262
+   },
+   {
+    "y_kpc": -3.035153887792603,
+    "z_kpc": 64.48350833731698,
+    "map_default_minus_ray": -2.5380672710184626e-05,
+    "map_two_cell_radii_minus_ray": -0.004736380672710538
+   },
+   {
+    "y_kpc": -8.7888937105904,
+    "z_kpc": -103.81132557422444,
+    "map_default_minus_ray": 3.315812143966923e-06,
+    "map_two_cell_radii_minus_ray": -0.0032466841878573405
+   },
+   {
+    "y_kpc": 70.62781736117051,
+    "z_kpc": 99.26687800641514,
+    "map_default_minus_ray": -8.019036087603126e-06,
+    "map_two_cell_radii_minus_ray": 9.198096391216382e-05
+   },
+   {
+    "y_kpc": -113.41833845183139,
+    "z_kpc": -14.702749768060272,
+    "map_default_minus_ray": -9.403792127216093e-07,
+    "map_two_cell_radii_minus_ray": 0.0024690596207861404
+   },
+   {
+    "y_kpc": -50.68604036889235,
+    "z_kpc": -120.7758360062362,
+    "map_default_minus_ray": -1.863683772285185e-05,
+    "map_two_cell_radii_minus_ray": 0.00953936316227555
+   },
+   {
+    "y_kpc": -102.20781662060115,
+    "z_kpc": 169.6470636001282,
+    "map_default_minus_ray": -4.672226602053797e-06,
+    "map_two_cell_radii_minus_ray": 0.022851327773398822
+   },
+   {
+    "y_kpc": 140.9324713086918,
+    "z_kpc": -43.17519148617012,
+    "map_default_minus_ray": 8.714364522433016e-06,
+    "map_two_cell_radii_minus_ray": -0.000882285635476876
+   }
+  ]
+ },
+ "cgm-simba25_g6": {
+  "particles": 142672,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": -4.874195731474629e-07,
+   "max_abs_dex": 0.00033992520546988203
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.003307426509152833,
+   "max_abs_dex": 0.12513907479452868
+  },
+  "rays": [
+   {
+    "y_kpc": 234.6000781407597,
+    "z_kpc": 5.9979870313710535,
+    "map_default_minus_ray": -1.564909675977333e-05,
+    "map_two_cell_radii_minus_ray": -0.014793649096759509
+   },
+   {
+    "y_kpc": 252.17305250479887,
+    "z_kpc": -221.94909473337873,
+    "map_default_minus_ray": 2.7557024441904332e-05,
+    "map_two_cell_radii_minus_ray": -0.04390844297555674
+   },
+   {
+    "y_kpc": 56.845366214655314,
+    "z_kpc": -65.40087495034211,
+    "map_default_minus_ray": -6.616609559273456e-05,
+    "map_two_cell_radii_minus_ray": 0.04644683390440818
+   },
+   {
+    "y_kpc": 159.857963492372,
+    "z_kpc": -172.3388952435571,
+    "map_default_minus_ray": -3.47888875431579e-05,
+    "map_two_cell_radii_minus_ray": -0.033583788887543875
+   },
+   {
+    "y_kpc": 196.78244643904628,
+    "z_kpc": 23.267157190879345,
+    "map_default_minus_ray": 6.1571168110674535e-06,
+    "map_two_cell_radii_minus_ray": 0.012974157116808271
+   },
+   {
+    "y_kpc": 212.97458255058467,
+    "z_kpc": -12.097305567291755,
+    "map_default_minus_ray": -2.1483447483205964e-05,
+    "map_two_cell_radii_minus_ray": -0.008711483447481072
+   },
+   {
+    "y_kpc": -36.80251433323275,
+    "z_kpc": 152.99850664927487,
+    "map_default_minus_ray": 1.7957861107475992e-05,
+    "map_two_cell_radii_minus_ray": 0.003684957861107563
+   },
+   {
+    "y_kpc": 256.361057183021,
+    "z_kpc": -68.98074270748035,
+    "map_default_minus_ray": 3.570094229843335e-05,
+    "map_two_cell_radii_minus_ray": -0.0475122990577006
+   },
+   {
+    "y_kpc": 248.3019337748193,
+    "z_kpc": 227.17128333936353,
+    "map_default_minus_ray": -1.509216086503784e-05,
+    "map_two_cell_radii_minus_ray": 0.0323239078391353
+   },
+   {
+    "y_kpc": -170.66313637164166,
+    "z_kpc": 57.63739060652176,
+    "map_default_minus_ray": 1.92448867579742e-05,
+    "map_two_cell_radii_minus_ray": -0.01919575511324112
+   },
+   {
+    "y_kpc": 108.47674755703201,
+    "z_kpc": 234.4664172735359,
+    "map_default_minus_ray": 1.018537516017659e-05,
+    "map_two_cell_radii_minus_ray": -0.03435081462484035
+   },
+   {
+    "y_kpc": 87.71630156085132,
+    "z_kpc": -194.11849500789486,
+    "map_default_minus_ray": 1.4214439676862867e-05,
+    "map_two_cell_radii_minus_ray": -0.006837785560321663
+   },
+   {
+    "y_kpc": -1.129115444492811,
+    "z_kpc": -3.3783248523633915,
+    "map_default_minus_ray": 0.00033992520546988203,
+    "map_two_cell_radii_minus_ray": -0.12513907479452868
+   },
+   {
+    "y_kpc": 0.11976821495738932,
+    "z_kpc": 242.8212562745628,
+    "map_default_minus_ray": -5.045266341596744e-06,
+    "map_two_cell_radii_minus_ray": 0.0007689547336582336
+   },
+   {
+    "y_kpc": -79.45878024234645,
+    "z_kpc": -146.2643438055007,
+    "map_default_minus_ray": 1.473153208308986e-06,
+    "map_two_cell_radii_minus_ray": 0.002013473153208878
+   },
+   {
+    "y_kpc": 11.69516090520142,
+    "z_kpc": 74.75060015393319,
+    "map_default_minus_ray": -3.4265091528595804e-06,
+    "map_two_cell_radii_minus_ray": -0.003307426509152833
+   },
+   {
+    "y_kpc": 232.50903835836,
+    "z_kpc": 43.42771264988505,
+    "map_default_minus_ray": -4.874195731474629e-07,
+    "map_two_cell_radii_minus_ray": 0.02086051258042687
+   },
+   {
+    "y_kpc": -122.93319986845825,
+    "z_kpc": 227.567515341971,
+    "map_default_minus_ray": 9.252546366411707e-06,
+    "map_two_cell_radii_minus_ray": -0.05101974745363336
+   },
+   {
+    "y_kpc": -4.381496727141837,
+    "z_kpc": 93.08730007757856,
+    "map_default_minus_ray": 3.28706979502158e-05,
+    "map_two_cell_radii_minus_ray": -0.030874129302048914
+   },
+   {
+    "y_kpc": -12.687498048461691,
+    "z_kpc": -149.86027070097708,
+    "map_default_minus_ray": -1.828263529546348e-05,
+    "map_two_cell_radii_minus_ray": 0.04251471736470336
+   },
+   {
+    "y_kpc": 101.9571204800431,
+    "z_kpc": 143.2999831896558,
+    "map_default_minus_ray": -2.4834496766601433e-05,
+    "map_two_cell_radii_minus_ray": -0.0012228344967653015
+   },
+   {
+    "y_kpc": -163.72879171737208,
+    "z_kpc": -21.224640453269757,
+    "map_default_minus_ray": 2.8604917751806624e-05,
+    "map_two_cell_radii_minus_ray": 0.011101604917751473
+   },
+   {
+    "y_kpc": -73.16950909187548,
+    "z_kpc": -174.3499505272221,
+    "map_default_minus_ray": -6.939218639701039e-06,
+    "map_two_cell_radii_minus_ray": -0.03334293921863818
+   },
+   {
+    "y_kpc": -147.5454723441291,
+    "z_kpc": 244.89962664587648,
+    "map_default_minus_ray": -1.724871129482608e-06,
+    "map_two_cell_radii_minus_ray": 0.007580275128869829
+   },
+   {
+    "y_kpc": 203.44772773157058,
+    "z_kpc": -62.326974902731536,
+    "map_default_minus_ray": -2.227482180927609e-05,
+    "map_two_cell_radii_minus_ray": 0.019601725178191032
+   }
+  ]
+ },
+ "cgm-simba100_g723": {
+  "particles": 6496,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": 2.036333118482503e-05,
+   "max_abs_dex": 0.0008883094082570153
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.0038235939444994926,
+   "max_abs_dex": 0.3415916905917449
+  },
+  "rays": [
+   {
+    "y_kpc": 229.2661379732021,
+    "z_kpc": 5.86161493718987,
+    "map_default_minus_ray": -0.00019973800391781538,
+    "map_two_cell_radii_minus_ray": 0.04197726199608098
+   },
+   {
+    "y_kpc": 246.4395677396151,
+    "z_kpc": -216.9027912498773,
+    "map_default_minus_ray": 1.104144891783676e-05,
+    "map_two_cell_radii_minus_ray": -0.048683958551084316
+   },
+   {
+    "y_kpc": 55.55291233060353,
+    "z_kpc": -63.913900365100346,
+    "map_default_minus_ray": -9.362648617283753e-05,
+    "map_two_cell_radii_minus_ray": -0.04608362648617259
+   },
+   {
+    "y_kpc": 156.22338323420036,
+    "z_kpc": -168.42054464854763,
+    "map_default_minus_ray": 1.9881576406532986e-05,
+    "map_two_cell_radii_minus_ray": 0.004702881576406526
+   },
+   {
+    "y_kpc": 192.30833967979055,
+    "z_kpc": 22.73814788572963,
+    "map_default_minus_ray": 4.4031834718794016e-05,
+    "map_two_cell_radii_minus_ray": -0.017680968165283417
+   },
+   {
+    "y_kpc": 208.13232636065374,
+    "z_kpc": -11.822257474401198,
+    "map_default_minus_ray": -0.00010331175981903584,
+    "map_two_cell_radii_minus_ray": 0.004245688240182233
+   },
+   {
+    "y_kpc": -35.965760948387924,
+    "z_kpc": 149.51988513021786,
+    "map_default_minus_ray": 1.371598564503529e-06,
+    "map_two_cell_radii_minus_ray": -0.024764628401435118
+   },
+   {
+    "y_kpc": 250.5323526440327,
+    "z_kpc": -67.41237513816256,
+    "map_default_minus_ray": 2.9157746677554996e-05,
+    "map_two_cell_radii_minus_ray": 0.030361157746678913
+   },
+   {
+    "y_kpc": 242.6564639661985,
+    "z_kpc": 222.00624655539275,
+    "map_default_minus_ray": 2.052967451504628e-05,
+    "map_two_cell_radii_minus_ray": -0.003224470325484674
+   },
+   {
+    "y_kpc": -166.7828863502931,
+    "z_kpc": 56.3269290101498,
+    "map_default_minus_ray": -4.8661437862307366e-05,
+    "map_two_cell_radii_minus_ray": 0.026849338562136893
+   },
+   {
+    "y_kpc": 106.01038656676292,
+    "z_kpc": 229.13551606092733,
+    "map_default_minus_ray": 2.6894834146418134e-05,
+    "map_two_cell_radii_minus_ray": -0.003999105165853223
+   },
+   {
+    "y_kpc": 85.72195651223501,
+    "z_kpc": -189.70495667494,
+    "map_default_minus_ray": 4.2963142064422755e-05,
+    "map_two_cell_radii_minus_ray": -0.04313003685793504
+   },
+   {
+    "y_kpc": -1.1034435254085793,
+    "z_kpc": -3.3015142103044184,
+    "map_default_minus_ray": 0.0008883094082570153,
+    "map_two_cell_radii_minus_ray": -0.3415916905917449
+   },
+   {
+    "y_kpc": 0.11704512766084463,
+    "z_kpc": 237.30039685011462,
+    "map_default_minus_ray": 4.949807712861798e-05,
+    "map_two_cell_radii_minus_ray": -0.016157501922872797
+   },
+   {
+    "y_kpc": -77.65218076054452,
+    "z_kpc": -142.93883230231387,
+    "map_default_minus_ray": 4.785051993394518e-05,
+    "map_two_cell_radii_minus_ray": -0.07947114948006373
+   },
+   {
+    "y_kpc": 11.429256098124256,
+    "z_kpc": 73.05104731546021,
+    "map_default_minus_ray": 2.036333118482503e-05,
+    "map_two_cell_radii_minus_ray": -0.0512426366688139
+   },
+   {
+    "y_kpc": 227.22264072009602,
+    "z_kpc": 42.440326700467836,
+    "map_default_minus_ray": -3.861230145574268e-05,
+    "map_two_cell_radii_minus_ray": 0.010141387698542559
+   },
+   {
+    "y_kpc": -120.13815249293552,
+    "z_kpc": 222.39346970424737,
+    "map_default_minus_ray": 7.231957402353828e-05,
+    "map_two_cell_radii_minus_ray": 0.010104319574026022
+   },
+   {
+    "y_kpc": -4.281877658077008,
+    "z_kpc": 90.97083834019003,
+    "map_default_minus_ray": 6.778507658111721e-05,
+    "map_two_cell_radii_minus_ray": -0.01634321492342039
+   },
+   {
+    "y_kpc": -12.39903115619623,
+    "z_kpc": -146.45300108816224,
+    "map_default_minus_ray": 7.2815990534991215e-06,
+    "map_two_cell_radii_minus_ray": 0.018111281599054507
+   },
+   {
+    "y_kpc": 99.63899175388508,
+    "z_kpc": 140.04187030920303,
+    "map_default_minus_ray": 2.4434289528585396e-05,
+    "map_two_cell_radii_minus_ray": -0.0020555657104708303
+   },
+   {
+    "y_kpc": -160.00620310764884,
+    "z_kpc": -20.7420704424118,
+    "map_default_minus_ray": -7.759394449990964e-05,
+    "map_two_cell_radii_minus_ray": -0.0038235939444994926
+   },
+   {
+    "y_kpc": -71.50590443036529,
+    "z_kpc": -170.38587595529953,
+    "map_default_minus_ray": 2.154605006410293e-06,
+    "map_two_cell_radii_minus_ray": 0.029383154605003625
+   },
+   {
+    "y_kpc": -144.19083270498368,
+    "z_kpc": 239.33151274779613,
+    "map_default_minus_ray": 2.8235694642830822e-05,
+    "map_two_cell_radii_minus_ray": -0.08689876430535648
+   },
+   {
+    "y_kpc": 198.82207706876625,
+    "z_kpc": -60.90988946273194,
+    "map_default_minus_ray": 4.854808810961231e-06,
+    "map_two_cell_radii_minus_ray": 0.009253854808811468
+   }
+  ]
+ },
+ "cgm-camels_simba_mw30": {
+  "particles": 1392,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 64.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": 8.356918806029512e-05,
+   "max_abs_dex": 0.0015175478506712636
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.0191846275156351,
+   "max_abs_dex": 0.1753220453091302
+  },
+  "rays": [
+   {
+    "y_kpc": 275.10124434175725,
+    "z_kpc": 7.033474621802384,
+    "map_default_minus_ray": 8.356918806029512e-05,
+    "map_two_cell_radii_minus_ray": -0.054006430811938344
+   },
+   {
+    "y_kpc": 295.7080026712765,
+    "z_kpc": -260.26620547433936,
+    "map_default_minus_ray": 0.0002172129637436626,
+    "map_two_cell_radii_minus_ray": -0.04087678703625741
+   },
+   {
+    "y_kpc": 66.6591038871336,
+    "z_kpc": -76.69162867492176,
+    "map_default_minus_ray": -3.558370094225438e-05,
+    "map_two_cell_radii_minus_ray": -0.07828858370094238
+   },
+   {
+    "y_kpc": 187.45571196401954,
+    "z_kpc": -202.09134159597332,
+    "map_default_minus_ray": -8.628990778092316e-05,
+    "map_two_cell_radii_minus_ray": -0.003954289907778019
+   },
+   {
+    "y_kpc": 230.75480753896352,
+    "z_kpc": 27.283980236637774,
+    "map_default_minus_ray": 0.0001386437107129268,
+    "map_two_cell_radii_minus_ray": -0.005541356289288757
+   },
+   {
+    "y_kpc": 249.74234082598423,
+    "z_kpc": -14.185774536475833,
+    "map_default_minus_ray": 0.0001787664059165195,
+    "map_two_cell_radii_minus_ray": -0.0998692335940845
+   },
+   {
+    "y_kpc": -43.156070399529256,
+    "z_kpc": 179.41204408462363,
+    "map_default_minus_ray": 1.4568598054154336e-05,
+    "map_two_cell_radii_minus_ray": -0.06562843140194374
+   },
+   {
+    "y_kpc": 300.61902106231355,
+    "z_kpc": -80.88952188268433,
+    "map_default_minus_ray": -8.002703580700654e-06,
+    "map_two_cell_radii_minus_ray": -0.05948800270357779
+   },
+   {
+    "y_kpc": 291.16857716020274,
+    "z_kpc": 266.38994846317075,
+    "map_default_minus_ray": 5.553258031909536e-05,
+    "map_two_cell_radii_minus_ray": -0.1046194674196812
+   },
+   {
+    "y_kpc": -200.1262810787979,
+    "z_kpc": 67.58786272420764,
+    "map_default_minus_ray": 4.9837917373452e-05,
+    "map_two_cell_radii_minus_ray": 0.0008828379173735357
+   },
+   {
+    "y_kpc": 127.20408480503988,
+    "z_kpc": 274.94450837140084,
+    "map_default_minus_ray": 8.113912755902675e-06,
+    "map_two_cell_radii_minus_ray": 0.014475113912755688
+   },
+   {
+    "y_kpc": 102.85957233982049,
+    "z_kpc": -227.63095370488236,
+    "map_default_minus_ray": 0.00016004530912994142,
+    "map_two_cell_radii_minus_ray": 0.1753220453091302
+   },
+   {
+    "y_kpc": -1.3240450141670408,
+    "z_kpc": -3.961556100242319,
+    "map_default_minus_ray": 0.0015175478506712636,
+    "map_two_cell_radii_minus_ray": -0.16062645214933013
+   },
+   {
+    "y_kpc": 0.14044490193055026,
+    "z_kpc": 284.7417199651604,
+    "map_default_minus_ray": 0.0001354524226258036,
+    "map_two_cell_radii_minus_ray": -0.07473854757737541
+   },
+   {
+    "y_kpc": -93.1764792739423,
+    "z_kpc": -171.515300858431,
+    "map_default_minus_ray": 0.0001223066155837671,
+    "map_two_cell_radii_minus_ray": -0.019246693384417313
+   },
+   {
+    "y_kpc": 13.714203947824672,
+    "z_kpc": 87.65548281404153,
+    "map_default_minus_ray": 2.6879762454967704e-05,
+    "map_two_cell_radii_minus_ray": 0.014560879762452572
+   },
+   {
+    "y_kpc": 272.649209156325,
+    "z_kpc": 50.925037551485616,
+    "map_default_minus_ray": 9.063667643616213e-05,
+    "map_two_cell_radii_minus_ray": 0.011805636676434972
+   },
+   {
+    "y_kpc": -144.15628725594632,
+    "z_kpc": 266.854585635627,
+    "map_default_minus_ray": 0.00021441808498678938,
+    "map_two_cell_radii_minus_ray": -0.13566158191501287
+   },
+   {
+    "y_kpc": -5.1379147495119355,
+    "z_kpc": 109.15781566104761,
+    "map_default_minus_ray": -2.8389853675037102e-05,
+    "map_two_cell_radii_minus_ray": -0.009677389853674612
+   },
+   {
+    "y_kpc": -14.87785736636124,
+    "z_kpc": -175.7320256410801,
+    "map_default_minus_ray": -8.784957467256049e-05,
+    "map_two_cell_radii_minus_ray": 0.11711315042532533
+   },
+   {
+    "y_kpc": 119.55891462548124,
+    "z_kpc": 168.0391754429598,
+    "map_default_minus_ray": -6.282796008605374e-05,
+    "map_two_cell_radii_minus_ray": 0.06260917203991312
+   },
+   {
+    "y_kpc": -191.99479681757103,
+    "z_kpc": -24.88884507488342,
+    "map_default_minus_ray": -4.662751563699885e-05,
+    "map_two_cell_radii_minus_ray": -0.0191846275156351
+   },
+   {
+    "y_kpc": -85.80143348022708,
+    "z_kpc": -204.4495838240273,
+    "map_default_minus_ray": 0.0001423082406155629,
+    "map_two_cell_radii_minus_ray": 0.06660030824061636
+   },
+   {
+    "y_kpc": -173.01760238335615,
+    "z_kpc": 287.17889850270706,
+    "map_default_minus_ray": 8.491025849366451e-05,
+    "map_two_cell_radii_minus_ray": -0.008173089741504214
+   },
+   {
+    "y_kpc": 238.57077755906346,
+    "z_kpc": -73.08705302950156,
+    "map_default_minus_ray": 0.00017698030477930615,
+    "map_two_cell_radii_minus_ray": -0.026392019695222757
+   }
+  ]
+ },
+ "cgm-camels_crocodile_mw29": {
+  "particles": 19542,
+  "record": {
+   "code": "GADGET4-OSAKA SPH",
+   "kernel": "wendland_c4",
+   "radius": "from_volume",
+   "neighbour_number": 120.0,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324); it reproduces the stored densities of hosted objects to 0.18 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": -3.0559164169829955e-05,
+   "max_abs_dex": 0.00013057533302784918
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.007601580871128277,
+   "max_abs_dex": 0.13841058400228334
+  },
+  "rays": [
+   {
+    "y_kpc": 265.3310270442892,
+    "z_kpc": 6.783680857416982,
+    "map_default_minus_ray": 9.869037273446679e-05,
+    "map_two_cell_radii_minus_ray": -0.08609830962726406
+   },
+   {
+    "y_kpc": 285.2059366060665,
+    "z_kpc": -251.0228543991521,
+    "map_default_minus_ray": -6.358087112801059e-05,
+    "map_two_cell_radii_minus_ray": -0.007601580871128277
+   },
+   {
+    "y_kpc": 64.29170663529595,
+    "z_kpc": -73.96792642906837,
+    "map_default_minus_ray": -4.214387428547184e-05,
+    "map_two_cell_radii_minus_ray": 0.02525085612571587
+   },
+   {
+    "y_kpc": 180.79822466721623,
+    "z_kpc": -194.91407009342566,
+    "map_default_minus_ray": -6.731673083137935e-05,
+    "map_two_cell_radii_minus_ray": 0.022275683269167956
+   },
+   {
+    "y_kpc": 222.55955339721828,
+    "z_kpc": 26.31499001527544,
+    "map_default_minus_ray": 2.853053991813681e-05,
+    "map_two_cell_radii_minus_ray": -0.005011469460079354
+   },
+   {
+    "y_kpc": 240.87274467389653,
+    "z_kpc": -13.681966928895292,
+    "map_default_minus_ray": 6.464076681922393e-05,
+    "map_two_cell_radii_minus_ray": -0.02831435923318182
+   },
+   {
+    "y_kpc": -41.62338309192688,
+    "z_kpc": 173.04022755328123,
+    "map_default_minus_ray": -5.26771904709733e-05,
+    "map_two_cell_radii_minus_ray": -0.004742677190471056
+   },
+   {
+    "y_kpc": 289.94254023955824,
+    "z_kpc": -78.0167315113681,
+    "map_default_minus_ray": -3.7687109891493265e-05,
+    "map_two_cell_radii_minus_ray": 0.03237031289010872
+   },
+   {
+    "y_kpc": 280.8277287359925,
+    "z_kpc": 256.929112731315,
+    "map_default_minus_ray": 3.265596542689764e-05,
+    "map_two_cell_radii_minus_ray": -0.031160344034571352
+   },
+   {
+    "y_kpc": -193.01879867626477,
+    "z_kpc": 65.18748061373418,
+    "map_default_minus_ray": 1.2239195719132567e-05,
+    "map_two_cell_radii_minus_ray": -0.05006176080427949
+   },
+   {
+    "y_kpc": 122.68643330315558,
+    "z_kpc": 265.1798575499857,
+    "map_default_minus_ray": 9.637508975401943e-05,
+    "map_two_cell_radii_minus_ray": -0.04488762491024545
+   },
+   {
+    "y_kpc": 99.20651589767584,
+    "z_kpc": -219.5466431934995,
+    "map_default_minus_ray": -7.640724200186355e-05,
+    "map_two_cell_radii_minus_ray": 0.06252559275799996
+   },
+   {
+    "y_kpc": -1.277021571830403,
+    "z_kpc": -3.820861484236218,
+    "map_default_minus_ray": -9.158400228059804e-05,
+    "map_two_cell_radii_minus_ray": -0.13841058400228334
+   },
+   {
+    "y_kpc": 0.13545700297186158,
+    "z_kpc": 274.62912129491104,
+    "map_default_minus_ray": -2.468708208169801e-05,
+    "map_two_cell_radii_minus_ray": 0.0366243129179189
+   },
+   {
+    "y_kpc": -89.8673177625225,
+    "z_kpc": -165.42393706530436,
+    "map_default_minus_ray": 9.509721579092911e-07,
+    "map_two_cell_radii_minus_ray": 0.02629095097215739
+   },
+   {
+    "y_kpc": 13.22714416387987,
+    "z_kpc": 84.54239942375438,
+    "map_default_minus_ray": -3.0559164169829955e-05,
+    "map_two_cell_radii_minus_ray": 0.029098440835827688
+   },
+   {
+    "y_kpc": 262.9660758582044,
+    "z_kpc": 49.11643547136697,
+    "map_default_minus_ray": 9.904905935442798e-05,
+    "map_two_cell_radii_minus_ray": -0.02689495094064398
+   },
+   {
+    "y_kpc": -139.03657849324398,
+    "z_kpc": 257.37724832032603,
+    "map_default_minus_ray": -0.00013057533302784918,
+    "map_two_cell_radii_minus_ray": 0.04466342466697171
+   },
+   {
+    "y_kpc": -4.955441770595712,
+    "z_kpc": 105.28107718508318,
+    "map_default_minus_ray": 1.793585236242734e-05,
+    "map_two_cell_radii_minus_ray": -0.019813064147637505
+   },
+   {
+    "y_kpc": -14.34947044561909,
+    "z_kpc": -169.49090491934095,
+    "map_default_minus_ray": -8.16520127884246e-05,
+    "map_two_cell_radii_minus_ray": 0.024564347987212187
+   },
+   {
+    "y_kpc": 115.31278124816646,
+    "z_kpc": 162.0712662010609,
+    "map_default_minus_ray": -0.0001304839016711412,
+    "map_two_cell_radii_minus_ray": 0.03425551609833022
+   },
+   {
+    "y_kpc": -185.17610397821568,
+    "z_kpc": -24.004918049229786,
+    "map_default_minus_ray": -7.111980308849297e-05,
+    "map_two_cell_radii_minus_ray": -0.03607211980308733
+   },
+   {
+    "y_kpc": -82.75419662914746,
+    "z_kpc": -197.188559377856,
+    "map_default_minus_ray": -1.1696098599855986e-05,
+    "map_two_cell_radii_minus_ray": -0.01582669609859977
+   },
+   {
+    "y_kpc": -166.87288437011335,
+    "z_kpc": 276.9797434667767,
+    "map_default_minus_ray": -5.7462674664776614e-05,
+    "map_two_cell_radii_minus_ray": -0.012792462674664051
+   },
+   {
+    "y_kpc": 230.0979393385199,
+    "z_kpc": -70.49136724320718,
+    "map_default_minus_ray": 7.394647034786317e-05,
+    "map_two_cell_radii_minus_ray": -0.01798105352964896
+   }
+  ]
+ },
+ "cgm-camels_astrid_mw26": {
+  "particles": 26311,
+  "record": {
+   "code": "MP-Gadget SPH",
+   "kernel": "quintic_spline",
+   "radius": "from_volume",
+   "neighbour_number": 113.1,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": -9.7592304086902e-06,
+   "max_abs_dex": 0.00010394356836584961
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": 0.0031837378143322326,
+   "max_abs_dex": 0.07719316772722351
+  },
+  "rays": [
+   {
+    "y_kpc": 145.2232926081199,
+    "z_kpc": 3.712903391250677,
+    "map_default_minus_ray": -4.019298204127608e-05,
+    "map_two_cell_radii_minus_ray": 0.00930780701795797
+   },
+   {
+    "y_kpc": 156.10140150854676,
+    "z_kpc": -137.3920187240241,
+    "map_default_minus_ray": -7.37050733796707e-05,
+    "map_two_cell_radii_minus_ray": -0.04173370507337992
+   },
+   {
+    "y_kpc": 35.188697790004426,
+    "z_kpc": -40.48477082791918,
+    "map_default_minus_ray": -1.0710665197422031e-05,
+    "map_two_cell_radii_minus_ray": 0.027961289334804462
+   },
+   {
+    "y_kpc": 98.95606170285185,
+    "z_kpc": -106.68206937552114,
+    "map_default_minus_ray": 8.117706104826539e-05,
+    "map_two_cell_radii_minus_ray": -0.0386588229389524
+   },
+   {
+    "y_kpc": 121.81323649096527,
+    "z_kpc": 14.40294992085569,
+    "map_default_minus_ray": -1.797820840465647e-05,
+    "map_two_cell_radii_minus_ray": -0.015530978208403212
+   },
+   {
+    "y_kpc": 131.83657211434712,
+    "z_kpc": -7.4885335081370386,
+    "map_default_minus_ray": 2.0491777483755413e-06,
+    "map_two_cell_radii_minus_ray": -0.01773795082225149
+   },
+   {
+    "y_kpc": -22.781673177972436,
+    "z_kpc": 94.70988703764061,
+    "map_default_minus_ray": -4.722182492855609e-05,
+    "map_two_cell_radii_minus_ray": -0.02479522182493099
+   },
+   {
+    "y_kpc": 158.69388073382947,
+    "z_kpc": -42.70079814945031,
+    "map_default_minus_ray": 9.076818127695674e-05,
+    "map_two_cell_radii_minus_ray": -0.03945423181872343
+   },
+   {
+    "y_kpc": 153.70508257932931,
+    "z_kpc": 140.62468356366105,
+    "map_default_minus_ray": -6.3477508795983795e-06,
+    "map_two_cell_radii_minus_ray": -0.007382347750876761
+   },
+   {
+    "y_kpc": -105.64473288814449,
+    "z_kpc": 35.67898061908252,
+    "map_default_minus_ray": -2.491983749663973e-05,
+    "map_two_cell_radii_minus_ray": -0.001075919837496997
+   },
+   {
+    "y_kpc": 67.14980905590332,
+    "z_kpc": 145.14055320161611,
+    "map_default_minus_ray": 8.066067424650214e-05,
+    "map_two_cell_radii_minus_ray": 0.0017476606742441447
+   },
+   {
+    "y_kpc": 54.29857581049285,
+    "z_kpc": -120.16418419206619,
+    "map_default_minus_ray": 7.410532440843554e-05,
+    "map_two_cell_radii_minus_ray": -0.004583894675590727
+   },
+   {
+    "y_kpc": -0.6989505880963236,
+    "z_kpc": -2.091267242740173,
+    "map_default_minus_ray": -0.00010394356836584961,
+    "map_two_cell_radii_minus_ray": 0.047328056431634735
+   },
+   {
+    "y_kpc": 0.07413950866407504,
+    "z_kpc": 150.312406674793,
+    "map_default_minus_ray": 6.616772722267683e-05,
+    "map_two_cell_radii_minus_ray": 0.07719316772722351
+   },
+   {
+    "y_kpc": -49.1869644071262,
+    "z_kpc": -90.54127247927131,
+    "map_default_minus_ray": -3.0151261210420444e-05,
+    "map_two_cell_radii_minus_ray": 0.022354848738789457
+   },
+   {
+    "y_kpc": 7.239595944277852,
+    "z_kpc": 46.27248364458731,
+    "map_default_minus_ray": 6.325576670462851e-06,
+    "map_two_cell_radii_minus_ray": -0.0350496744233304
+   },
+   {
+    "y_kpc": 143.92888689188453,
+    "z_kpc": 26.882835979583888,
+    "map_default_minus_ray": -9.7592304086902e-06,
+    "map_two_cell_radii_minus_ray": 0.029500240769593233
+   },
+   {
+    "y_kpc": -76.0987131685351,
+    "z_kpc": 140.8699610440072,
+    "map_default_minus_ray": -9.127298048028365e-05,
+    "map_two_cell_radii_minus_ray": 0.03448172701952146
+   },
+   {
+    "y_kpc": -2.712255623740532,
+    "z_kpc": 57.623357691956954,
+    "map_default_minus_ray": 5.5434668716713986e-05,
+    "map_two_cell_radii_minus_ray": 0.01999543466871856
+   },
+   {
+    "y_kpc": -7.853877356559082,
+    "z_kpc": -92.76724080749095,
+    "map_default_minus_ray": -6.324177881111837e-05,
+    "map_two_cell_radii_minus_ray": 0.00959775822118658
+   },
+   {
+    "y_kpc": 63.113997481581066,
+    "z_kpc": 88.70625941140469,
+    "map_default_minus_ray": -5.6383991712039006e-05,
+    "map_two_cell_radii_minus_ray": 0.027216616008288952
+   },
+   {
+    "y_kpc": -101.35220080225007,
+    "z_kpc": -13.138581178127112,
+    "map_default_minus_ray": -3.52621856691826e-05,
+    "map_two_cell_radii_minus_ray": 0.0031837378143322326
+   },
+   {
+    "y_kpc": -45.29374888982939,
+    "z_kpc": -107.92696269450613,
+    "map_default_minus_ray": 2.272769805244934e-06,
+    "map_two_cell_radii_minus_ray": 0.010596272769802795
+   },
+   {
+    "y_kpc": -91.33432295951124,
+    "z_kpc": 151.5989697099521,
+    "map_default_minus_ray": 3.042480090442723e-05,
+    "map_two_cell_radii_minus_ray": 0.038418424800905626
+   },
+   {
+    "y_kpc": 125.9392116531684,
+    "z_kpc": -38.58195012299842,
+    "map_default_minus_ray": 1.8091922186158627e-05,
+    "map_two_cell_radii_minus_ray": -0.041111908077816395
+   }
+  ]
+ },
+ "cgm-camels_eagle_mw27": {
+  "particles": 8461,
+  "record": {
+   "code": "SWIFT SPHENIX SPH",
+   "kernel": "wendland_c2",
+   "radius": "from_volume",
+   "neighbour_number": 57.27,
+   "sampling_factor": 1.0,
+   "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.08 percent (median)"
+  },
+  "map_default_minus_ray": {
+   "median_dex": -1.0422489651773503e-05,
+   "max_abs_dex": 0.0002827531795368543
+  },
+  "map_two_cell_radii_minus_ray": {
+   "median_dex": -0.013595363933159632,
+   "max_abs_dex": 0.16945224682046245
+  },
+  "rays": [
+   {
+    "y_kpc": 259.1001208900072,
+    "z_kpc": 6.624376160661313,
+    "map_default_minus_ray": 0.00012332532675785046,
+    "map_two_cell_radii_minus_ray": -0.06893167467324446
+   },
+   {
+    "y_kpc": 278.50829764000656,
+    "z_kpc": -245.12795448576935,
+    "map_default_minus_ray": -1.0422489651773503e-05,
+    "map_two_cell_radii_minus_ray": 0.025657577510347807
+   },
+   {
+    "y_kpc": 62.78191113566788,
+    "z_kpc": -72.23089924027511,
+    "map_default_minus_ray": 3.969578103735216e-05,
+    "map_two_cell_radii_minus_ray": -0.010559304218961785
+   },
+   {
+    "y_kpc": 176.552446164372,
+    "z_kpc": -190.33680186953802,
+    "map_default_minus_ray": 7.587156735766598e-05,
+    "map_two_cell_radii_minus_ray": -0.029516128432643285
+   },
+   {
+    "y_kpc": 217.33307194721607,
+    "z_kpc": 25.69702145327733,
+    "map_default_minus_ray": -1.5807848257054502e-06,
+    "map_two_cell_radii_minus_ray": -0.07305158078482776
+   },
+   {
+    "y_kpc": 235.2162050527806,
+    "z_kpc": -13.360666201688161,
+    "map_default_minus_ray": -7.662457086610175e-05,
+    "map_two_cell_radii_minus_ray": 0.0021033754291366336
+   },
+   {
+    "y_kpc": -40.645919593750165,
+    "z_kpc": 168.97663412129208,
+    "map_default_minus_ray": -2.457303186886861e-05,
+    "map_two_cell_radii_minus_ray": 0.0015804269681325422
+   },
+   {
+    "y_kpc": 283.13366915315754,
+    "z_kpc": -76.18462413242213,
+    "map_default_minus_ray": -5.483307214149136e-05,
+    "map_two_cell_radii_minus_ray": -0.022500833072143678
+   },
+   {
+    "y_kpc": 274.2329054966354,
+    "z_kpc": 250.89551308951906,
+    "map_default_minus_ray": 3.68760039286542e-05,
+    "map_two_cell_radii_minus_ray": -0.027711123996073894
+   },
+   {
+    "y_kpc": -188.4860380942793,
+    "z_kpc": 63.65664918906833,
+    "map_default_minus_ray": -1.536393315859641e-05,
+    "map_two_cell_radii_minus_ray": -0.013595363933159632
+   },
+   {
+    "y_kpc": 119.80532414366047,
+    "z_kpc": 258.95250138736066,
+    "map_default_minus_ray": 0.00020964626956399002,
+    "map_two_cell_radii_minus_ray": -0.07316035373043661
+   },
+   {
+    "y_kpc": 96.87679781932786,
+    "z_kpc": -214.39091547682352,
+    "map_default_minus_ray": -0.00015150129633667575,
+    "map_two_cell_radii_minus_ray": -0.021814501296336886
+   },
+   {
+    "y_kpc": -1.2470326117766035,
+    "z_kpc": -3.7311342118474613,
+    "map_default_minus_ray": -0.0002827531795368543,
+    "map_two_cell_radii_minus_ray": 0.16945224682046245
+   },
+   {
+    "y_kpc": 0.13227599589981764,
+    "z_kpc": 268.17986316975436,
+    "map_default_minus_ray": -4.605799482959583e-05,
+    "map_two_cell_radii_minus_ray": 0.008345942005171025
+   },
+   {
+    "y_kpc": -87.7569169188931,
+    "z_kpc": -161.53920093395956,
+    "map_default_minus_ray": 3.754804196631767e-05,
+    "map_two_cell_radii_minus_ray": -0.027216451958032906
+   },
+   {
+    "y_kpc": 12.916524275612801,
+    "z_kpc": 82.55704639989068,
+    "map_default_minus_ray": -4.950698458472402e-05,
+    "map_two_cell_radii_minus_ray": 0.009588493015414201
+   },
+   {
+    "y_kpc": 256.79070707949467,
+    "z_kpc": 47.96300873698112,
+    "map_default_minus_ray": -2.4890088813123157e-05,
+    "map_two_cell_radii_minus_ray": 0.07924310991118588
+   },
+   {
+    "y_kpc": -135.77151039225905,
+    "z_kpc": 251.33312487801328,
+    "map_default_minus_ray": 9.6912395076032e-05,
+    "map_two_cell_radii_minus_ray": -0.026558087604922065
+   },
+   {
+    "y_kpc": -4.839070560754351,
+    "z_kpc": 102.80870703271313,
+    "map_default_minus_ray": 2.5904976894253195e-05,
+    "map_two_cell_radii_minus_ray": -0.011022095023108136
+   },
+   {
+    "y_kpc": -14.012494387046843,
+    "z_kpc": -165.51066207205238,
+    "map_default_minus_ray": 8.353231753943646e-05,
+    "map_two_cell_radii_minus_ray": -0.021699467682459783
+   },
+   {
+    "y_kpc": 112.6048313851199,
+    "z_kpc": 158.2652625788915,
+    "map_default_minus_ray": -7.09397162985681e-05,
+    "map_two_cell_radii_minus_ray": 0.03626306028370152
+   },
+   {
+    "y_kpc": -180.82751746439178,
+    "z_kpc": -23.44119810561,
+    "map_default_minus_ray": 9.761625925364115e-06,
+    "map_two_cell_radii_minus_ray": -0.04348323837407264
+   },
+   {
+    "y_kpc": -80.8108368991783,
+    "z_kpc": -192.55787814216166,
+    "map_default_minus_ray": -0.00010996924304507161,
+    "map_two_cell_radii_minus_ray": 0.023641030756955672
+   },
+   {
+    "y_kpc": -162.95412185753702,
+    "z_kpc": 270.4752844617221,
+    "map_default_minus_ray": -5.085458165510204e-05,
+    "map_two_cell_radii_minus_ray": 0.006985145418347827
+   },
+   {
+    "y_kpc": 224.6944300607576,
+    "z_kpc": -68.83598189731569,
+    "map_default_minus_ray": 4.195596458345108e-05,
+    "map_two_cell_radii_minus_ray": -0.04128604403541658
+   }
+  ]
+ }
+}

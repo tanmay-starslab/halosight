@@ -202,6 +202,7 @@ interface VoigtFitApiResponse {
   log10_n_total_err: number;
   resolving_power: number | null;
   elapsed_ms?: number;
+  warnings?: string[];
   components: Array<{
     index: number;
     v_center_kms: number;
@@ -2168,6 +2169,7 @@ export class VoigtLabModal {
         <span class="vl-kpi-label">${formatMathHtml('AOD $\\log N_a$ (Strong)')}</span>
         <span class="vl-kpi-val">${aodStr}</span>
       </div>
+      <div data-slot="fit-warnings" role="status" style="grid-column:1/-1;height:30px;overflow-y:auto;font-size:11px;line-height:15px;color:var(--accent-warn, #e8a33d);">${(this.fitResult?.warnings ?? []).map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>
     `;
   }
 

@@ -3736,6 +3736,7 @@ export function buildHostedIonSpectra(
       noisy,
       voigtFit,
       logNTotal,
+      ...(typeof entry.logN?.[ionKey] === 'number' && logNTotal === entry.logN[ionKey] ? { gasLogN: logNTotal } : {}),
       ewMilliA,
       components,
       fluxErr: new Float32Array(nPix).fill(sigmaNoise),
@@ -3897,6 +3898,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       ...(typeof s.b_turb_kms === 'number' ? { bTurbKms: s.b_turb_kms } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
+      ...(Number(s.log10_n_cm2) > 0 ? { gasLogN: Number(s.log10_n_cm2) } : {}),
       ewMilliA: Number(
         s.ew_angstrom != null ? Number(s.ew_angstrom) * 1000 : (s.ew_ma ?? s.ewMilliA ?? 0),
       ),
@@ -4749,6 +4751,7 @@ export function synthesize16IonSpectra(
       noisy,
       voigtFit,
       logNTotal,
+      ...(logNTotal > 0 ? { gasLogN: logNTotal } : {}),
       ewMilliA,
       components,
       fluxErr: new Float32Array(nPix).fill(sigmaNoise),

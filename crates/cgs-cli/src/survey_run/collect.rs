@@ -66,7 +66,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     }
     cols!(
         key, obj, suite, source, prov, dprov, idx, b, az, inc, seed, b_turb, ion, lam, logn, ew, ewe, ews,
-        logaod, logaode, dv90, vc, sat, fitn, chi2, ncell, nh, model, hisrc, estim, url
+        logaod, logaode, dv90, vc, sat, fitn, chi2, fitlogn, fitst, fitlim, fitoff, fitwarn, ncell, nh, model, hisrc, estim, url
     );
     let (
         mut c_key,
@@ -138,6 +138,11 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
                 f64::NAN
             });
             chi2.push(jf(io, "fit_red_chi2"));
+            fitlogn.push(jf(io, "fit_log_n"));
+            fitst.push(js(io, "fit_status"));
+            fitlim.push(jf(io, "fit_log_n_limit"));
+            fitoff.push(jf(io, "fit_minus_gas_dex"));
+            fitwarn.push(js(io, "fit_warnings"));
             ncell.push(r["num_cells"].as_i64().unwrap_or(-1));
             nh.push(jf(r, "total_nh_cm2"));
             model.push(js(r, "model"));
@@ -186,6 +191,11 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     ray_t.push("saturated", Col::I64(sat));
     ray_t.push("fit_n_components", Col::F64(fitn));
     ray_t.push("fit_reduced_chi2", Col::F64(chi2));
+    ray_t.push("fit_log_n", Col::F64(fitlogn));
+    ray_t.push("fit_column_status", Col::Str(fitst));
+    ray_t.push("fit_log_n_limit", Col::F64(fitlim));
+    ray_t.push("fit_minus_gas_dex", Col::F64(fitoff));
+    ray_t.push("fit_warnings", Col::Str(fitwarn));
     ray_t.push("num_cells", Col::I64(ncell));
     ray_t.push("total_nh_cm2", Col::F64(nh));
     ray_t.push("ionization_model", Col::Str(model));

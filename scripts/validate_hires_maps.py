@@ -310,7 +310,9 @@ class Bundle:
             if cols.size != 12 * n:
                 raise ValueError(f"truncated CGS1 columns ({cols.size} < {12 * n})")
             cols = cols.reshape(12, n)
-            f.seek(skip * 4 * n, 1)
+            # the cells' own hydrogen fraction is the last optional column
+            f.seek((skip - bool(fl & (1 << 6) and fl & (1 << 7))) * 4 * n, 1)
+            x_h = np.fromfile(f, "<f4", n).astype(np.float64) if fl & (1 << 6) and fl & (1 << 7) else np.full(n, XH)
             fr_raw = f.read(72)
             if len(fr_raw) < 72:
                 raise ValueError("truncated CGS1 frame trailer")
@@ -326,9 +328,10 @@ class Bundle:
         c = cols.astype(np.float64)
         self.x, self.y, self.z, self.vx, self.vy, self.vz, self.nh, self.T, self.Z, self.hsml, self.m, self.xhi = c
         self.pos = c[:3].T.copy()
-        # cell volume and kernel support exactly as volume.rs cell_volume_and_h_kpc
+        # cell volume and support of the `halosight` smoothing preset (two cell radii), as maps_support.rs
+        x_h = np.where(np.isfinite(x_h) & (x_h > 0.1) & (x_h <= 1.0), x_h, XH)
         ok = (self.m > 0) & np.isfinite(self.m) & (self.nh > 0) & np.isfinite(self.nh)
-        vol = np.where(ok, (self.m / np.where(ok, self.nh, 1.0)) * VOLC, 0.0)
+        vol = np.where(ok, (self.m / np.where(ok, self.nh, 1.0)) * VOLC * (x_h / XH), 0.0)
         hgas = np.where(ok, 2.0 * np.cbrt(vol * HGV), 0.0)
         hs = np.where(np.isfinite(self.hsml) & (self.hsml > 0), self.hsml, 0.0)
         self.h = np.where(ok, np.where(hs > 0, np.maximum(hgas, hs), hgas), hs)
@@ -376,7 +379,7 @@ def find_bundle(cache, oid):
 
 
 def ref_mass_bounds(B, view, half, n):
-    """Gas mass [Msun] (X_H=0.76 bookkeeping used by the kernels) the map must hold: cells wholly inside the
+    """Hydrogen over 0.76 [Msun] (the gas mass of cells with the default fraction) the map must hold: cells wholly inside the
     view box (lower) and every cell whose support reaches it (upper). Support is never cut, only floored."""
     half, n = _require_positive_box(half, n)
     pix = 2 * half / n
@@ -386,7 +389,7 @@ def ref_mass_bounds(B, view, half, n):
     reach = (np.abs(u) - r < half) & (np.abs(v) - r < half)
     fallback_ok = np.isfinite(B.nh) & np.isfinite(B.vol) & (B.nh > 0) & (B.vol > 0)
     fallback = np.where(fallback_ok, B.nh * B.vol / VOLC, 0.0)
-    w = np.where(B.ok, B.m, fallback)  # m_i for valid cells, nh V / VOLC otherwise
+    w = fallback
     return float(w[inside].sum()), float(w[reach].sum())
 
 
@@ -643,6 +646,7 @@ def body(oid, view, field, method, n, fov, **kw):
         fov_width=fov,
         fov_unit="kpc",
         weight="mass",
+        smoothing_preset="halosight",
     )
     if method == "column":
         b.pop("weight")
@@ -967,7 +971,7 @@ def cmd_extra(a):
         if len(tot) >= 2:
             vals = np.array(list(tot.values()))
             spread = float(vals.max() / vals.min() - 1)
-            totref = float(np.where(B.ok, B.m, B.nh * B.vol / VOLC).sum())
+            totref = float((B.nh * B.vol / VOLC).sum())
             add(
                 "orientation",
                 spread < 1e-3 and abs(vals.mean() / totref - 1) < 2e-3,
@@ -1263,7 +1267,7 @@ def cmd_cap(a):
                     sphMap(
                         pos,
                         B.h[sel],
-                        B.m[sel],
+                        (B.nh * B.vol / VOLC)[sel],
                         None,
                         [0, 1],
                         [fov, fov, L],
@@ -1759,7 +1763,7 @@ def cmd_temet(a):
                 if r["status"] != 200:
                     res["rows"].append(dict(view=view, field=fld, status=r["status"]))
                     continue
-                mass = B.m[sel]
+                mass = (B.nh * B.vol / VOLC)[sel] if fld == "nH" else B.m[sel]
                 col = np.asarray(
                     sphMap(
                         pos,
