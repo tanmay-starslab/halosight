@@ -105,6 +105,36 @@ describe('Refit Voigt', () => {
     });
   });
 
+  it('stepping to the next ion leaves the fit and the continuum behind', async () => {
+    await withDom(async ({ document }) => {
+      globalThis.fetch = (async () => Response.json(FIT)) as typeof fetch;
+      store.selectObject(CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!);
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const inner = pane as unknown as { spectra: IonSpectrum[]; zoomModal: IonZoomModal | null; openIonZoom(s: IonSpectrum): void };
+      const other = SPECTRA_LINE_CATALOG.find((t) => t.id === 'CIV_1548')!;
+      inner.spectra = [mgII(), { ...mgII(), ionId: other.id, label: other.label, wavelengthA: other.wavelengthA, logNTotal: 13.78, gasLogN: 13.78 }];
+      try {
+        inner.openIonZoom(inner.spectra[0]);
+        await tick(200);
+        const modal = inner.zoomModal!;
+        const el = (modal as unknown as { el: HTMLElement }).el;
+        el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!.click();
+        await tick();
+        assert.ok(el.querySelector('[data-slot="fit-logn"]'));
+        const state = modal as unknown as { continuumApplied: boolean };
+        state.continuumApplied = true;
+        assert.equal(modal.stepIon(1), true);
+        assert.match(el.querySelector('[data-slot="gas-logn"]')!.textContent!, /13\.78/);
+        assert.equal(el.querySelector('[data-slot="fit-logn"]'), null, "the last ion's fit is not this ion's");
+        assert.match(el.querySelector('[data-action="refit-voigt"]')!.textContent!, /Refit Voigt/);
+        assert.equal(state.continuumApplied, false);
+      } finally {
+        pane.destroy();
+      }
+    });
+  });
+
   it('a refit that finds no absorption lists none, not the catalogue components', async () => {
     await withDom(async ({ document }) => {
       const none = { ...FIT, optimal_n_comp: 0, components: [], warnings: [], column: { status: 'not_detected', log10_n_fit: 0 }, transitions: [{ vel_kms: V, model_flux: V.map(() => 1), component_fluxes: [] }] };

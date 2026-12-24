@@ -2548,34 +2548,11 @@ export class IonZoomModal {
       const nextSpec = list[nextIdx];
       const nextDetails = this.context.hostedMeta?.componentsByIonId[nextSpec.ionId] ?? null;
 
-      this.context = {
-        ...this.context,
-        spec: nextSpec,
-        detailComponents: nextDetails,
-      };
       this.hoveredCompIdx = null;
-      this.thermalHoverIdx = null;
-      this.thermalPartnerIonId = null;
-      this.cogHover = null;
-      this.cogDataset = null;
-      this.fitSourceBadge =
-        nextDetails && nextDetails.length > 0
-          ? 'Catalog Voigt Fit'
-          : nextSpec.components.length > 0
-            ? 'Voigt Model'
-            : 'LSF Profile';
-
-      this.rebuildDecompositionFromContext();
-      if (this.viewMode === 'thermal') {
-        this.recomputeThermalDecomposition();
-      }
-      this.syncHeaderAndTable();
-      if (this.viewMode === 'cog') {
-        this.ensureCogDataForActiveIon();
-      } else if (this.viewMode === 'voigt' && this.hoverVel !== null) {
-        this.updateHoverHud(this.hoverVel);
-      }
-      this.draw();
+      // The same path as any other change of ion: the last ion's refit and continuum must not carry over.
+      this.update({ ...this.context, spec: nextSpec, detailComponents: nextDetails }, { preserveView: true });
+      this.preserveViewUntil = performance.now() + 300;
+      if (this.viewMode === 'voigt' && this.hoverVel !== null) this.updateHoverHud(this.hoverVel);
 
       window.dispatchEvent(
         new CustomEvent('cgs:zoom-step-ion', {
