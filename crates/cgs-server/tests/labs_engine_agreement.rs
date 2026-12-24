@@ -305,9 +305,9 @@ async fn unechoed_out_of_range_numbers_are_400_with_the_field_name() {
     }
 }
 
-/// A host or env with yt but no trident: trident-yt runs upstream with yt alone, so status must say so.
+/// A host or env with yt but no trident: the spectra need Trident, so status must not promise upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stub_env_trident_yt_with_only_yt_is_importable_like_run_says() {
+async fn stub_env_trident_yt_with_only_yt_is_not_upstream() {
     if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
         return;
     }
@@ -320,9 +320,9 @@ async fn stub_env_trident_yt_with_only_yt_is_importable_like_run_says() {
     let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
     let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs));
     set_mode(&app, "trident-yt", "upstream").await;
-    assert_eq!(predicted(&app, "trident-yt", &json!({})).await, "upstream");
+    assert_eq!(predicted(&app, "trident-yt", &json!({})).await, "unavailable");
     set_mode(&app, "trident-yt", "auto").await;
-    assert_eq!(predicted(&app, "trident-yt", &json!({"prefer_upstream": true})).await, "upstream");
+    assert_eq!(predicted(&app, "trident-yt", &json!({"prefer_upstream": true})).await, "builtin_rust");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
