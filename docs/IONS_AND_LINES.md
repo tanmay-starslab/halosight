@@ -117,6 +117,11 @@ from the recorded fraction (computed by the run at the effective temperature).
   (rays) and bit for bit (maps) in the 23 suites whose file names the model the suite states. The 11 of them without an
   effective equation of state give the same bits as before. On TNG50 488530 a separate numpy sum agrees to 0.0006 dex for every
   ion; there the change is +0.53 dex in H I, +0.47 in Mg II and -1.69 in Si III (median), up to 1.16, 1.08 and 3.14.
+- **Emission moves most.** The hosted H-alpha map of TNG50 488530 held 190.6 times the light it holds now, Mg II 2798 62.5 times
+  and C IV 1548 3.2 times; O VI 1032 did not change. Gas at the effective temperature shone; at 1000 K it does not, and the
+  light of real star-forming regions is not modelled.
+- **Pressure and H2.** They are computed from the same cooled temperature, on every route, so they are lower in these cells than
+  the pressure the simulation followed. The hosted H2 map of 488530 held 1.296 times what it holds now.
 - **Not covered.** The pre-computed 3D ion cubes and the library spectra of the Trident objects were made without the rule.
   A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files follow
   the TNG rule there.

@@ -48,6 +48,10 @@ def test_the_document_quotes_the_hosted_against_local_check():
     med, lo, hi = zip(*(tng["after_minus_before_dex_median_min_max"][i] for i in ("HI", "MgII", "SiIII")))
     assert f"{med[0]:+.2f} dex in H I, {med[1]:+.2f} in Mg II and {med[2]:.2f} in Si III" in doc
     assert f"up to {hi[0]:.2f}, {hi[1]:.2f} and {-lo[2]:.2f}" in doc
+    maps = tng["map_total_before_over_after"]
+    assert f"held {maps['SB_Ha_6563']:.1f} times the light" in doc and f"2798 {maps['SB_MgII_2798']:.1f} times" in doc
+    assert f"1548 {maps['SB_CIV_1548']:.1f} times" in doc and maps["SB_OVI_1032"] == 1.0
+    assert f"H2 map of 488530 held {maps['H2']:.3f} times" in doc
     assert f"agrees to {tng['hosted_vs_numpy_max_dex']['all_ions']:.4f} dex" in doc
 
 

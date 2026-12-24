@@ -1,5 +1,5 @@
 {
- "note": "20 sightlines per object through its star-forming (else densest) cells and 192-pixel maps of 16 ions, 300 kpc wide or the object's extent; server of this change against the server of its parent commit 40b244120, against the same file opened locally (with the registry's kernel record added for particle data), and against a numpy nearest-cell sum with the c23.01 / FG20 table",
+ "note": "20 sightlines per object through its star-forming (else densest) cells, and 192-pixel maps of 16 ions, temperature, H2 and four emission lines, 300 kpc wide or the object's extent; server of this change against the server of its parent commit 40b244120, against the same file opened locally (with the registry's kernel record added for particle data), and against a numpy nearest-cell sum with the c23.01 / FG20 table. The temperature map is a mass-weighted mean, so its total is not a physical quantity.",
  "objects": {
   "CGM AGORA-AREPO": {
    "object": "agora_arepo_mw",
@@ -45,7 +45,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0046,
@@ -115,7 +121,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.112,
+    "SB_Ha_6563": 18.261,
+    "SB_MgII_2798": 8.767,
+    "SB_CIV_1548": 265.176,
+    "SB_OVI_1032": 26.023
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0009,
@@ -185,7 +197,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.218,
+    "SB_Ha_6563": 146.956,
+    "SB_MgII_2798": 34.65,
+    "SB_CIV_1548": 1018.346,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0002,
@@ -255,7 +273,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.14,
+    "SB_Ha_6563": 70.808,
+    "SB_MgII_2798": 20.789,
+    "SB_CIV_1548": 1162.769,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0003,
@@ -325,7 +349,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0002,
@@ -395,7 +425,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.296,
+    "SB_Ha_6563": 190.586,
+    "SB_MgII_2798": 62.505,
+    "SB_CIV_1548": 3.196,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0004,
@@ -465,7 +501,13 @@
     "NeVIII": 1.0,
     "OVII": 1.001,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.165,
+    "SB_Ha_6563": 6.143,
+    "SB_MgII_2798": 3.138,
+    "SB_CIV_1548": 3.116,
+    "SB_OVI_1032": 1.962
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0004,
@@ -535,7 +577,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0025,
@@ -564,7 +612,7 @@
   "CGM CAMELS-GZ28": {
    "object": "camels_gz28_3",
    "cells": 220375,
-   "rule": "not applied: each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate",
+   "rule": "not applied: each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Lee et al. 2024, arXiv:2403.10609, on the parameters of Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate",
    "rule_of_the_same_file_opened_locally": "sh03_eeos: cells with n_H >= 0.10 cm^-3 and T <= 5e5 K (no SFR recorded) at 1000 K",
    "rays_hosted_vs_local_max_relative": 5200000.0,
    "rays_hosted_vs_local_default_estimator": 5200000.0,
@@ -605,7 +653,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0003,
@@ -675,7 +729,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.102,
+    "SB_Ha_6563": 28.081,
+    "SB_MgII_2798": 10.922,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0001,
@@ -745,7 +805,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.067,
+    "SB_Ha_6563": 10.72,
+    "SB_MgII_2798": 7.353,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0003,
@@ -815,7 +881,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0002,
@@ -885,7 +957,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0118,
@@ -955,7 +1033,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.1,
+    "SB_Ha_6563": 557.839,
+    "SB_MgII_2798": 108.366,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0004,
@@ -1025,7 +1109,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.092,
+    "SB_Ha_6563": 1686.405,
+    "SB_MgII_2798": 97.972,
+    "SB_CIV_1548": 199.343,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0014,
@@ -1095,7 +1185,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0002,
@@ -1165,7 +1261,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0,
@@ -1235,7 +1337,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0026,
@@ -1305,7 +1413,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0,
@@ -1334,10 +1448,10 @@
   "ISM CosmicGrainII-GADGET4-CG10": {
    "object": "cosmicgrain_cg10_z0",
    "cells": 2660,
-   "rule": "sh03_eeos: cells with SFR > 0 at 1000 K",
-   "rule_of_the_same_file_opened_locally": "sh03_eeos: cells with SFR > 0 at 1000 K",
+   "rule": "sh03_eeos: cells with SFR > 0 and n_H >= 0.085 cm^-3 at 1000 K",
+   "rule_of_the_same_file_opened_locally": "sh03_eeos: cells with SFR > 0 and n_H >= 0.085 cm^-3 at 1000 K",
    "rays_hosted_vs_local_max_relative": 6.6e-14,
-   "rays_hosted_vs_local_default_estimator": 8.2e-15,
+   "rays_hosted_vs_local_default_estimator": 1.2e-14,
    "maps_identical_to_local": true,
    "rays_identical_to_before": false,
    "maps_identical_to_before": false,
@@ -1375,7 +1489,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.001,
+    "H2": 0.452,
+    "SB_Ha_6563": 114.245,
+    "SB_MgII_2798": 46.048,
+    "SB_CIV_1548": 102502.716,
+    "SB_OVI_1032": 1.132
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.041,
@@ -1445,7 +1565,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": null,
+    "SB_OVI_1032": null
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0108,
@@ -1476,8 +1602,8 @@
    "cells": 316090,
    "rule": "none: molecular clouds with an explicit chemical network, median temperature near 30 K; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)",
    "rule_of_the_same_file_opened_locally": "none: YtGeneric data has no effective equation of state",
-   "rays_hosted_vs_local_max_relative": 5e-13,
-   "rays_hosted_vs_local_default_estimator": 5e-13,
+   "rays_hosted_vs_local_max_relative": 6.4e-13,
+   "rays_hosted_vs_local_default_estimator": 6.4e-13,
    "maps_identical_to_local": true,
    "rays_identical_to_before": true,
    "maps_identical_to_before": true,
@@ -1515,7 +1641,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": null,
+    "SB_OVI_1032": null
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.003,
@@ -1585,7 +1717,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0001,
@@ -1655,7 +1793,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0,
@@ -1725,7 +1869,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": null,
+    "SB_OVI_1032": null
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0,
@@ -1795,7 +1945,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0004,
@@ -1826,7 +1982,7 @@
    "cells": 217865,
    "rule": "none: Grackle cooling to low temperature; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)",
    "rule_of_the_same_file_opened_locally": "none: GizmoFire data has no effective equation of state",
-   "rays_hosted_vs_local_max_relative": 1.7e-12,
+   "rays_hosted_vs_local_max_relative": 6.6e-13,
    "rays_hosted_vs_local_default_estimator": 2.9e-13,
    "maps_identical_to_local": true,
    "rays_identical_to_before": true,
@@ -1865,7 +2021,13 @@
     "NeVIII": 1.0,
     "OVII": 1.0,
     "OVIII": 1.0,
-    "FeXVII": 1.0
+    "FeXVII": 1.0,
+    "T": 1.0,
+    "H2": 1.0,
+    "SB_Ha_6563": 1.0,
+    "SB_MgII_2798": 1.0,
+    "SB_CIV_1548": 1.0,
+    "SB_OVI_1032": 1.0
    },
    "hosted_vs_numpy_max_dex": {
     "low_ions": 0.0002,
