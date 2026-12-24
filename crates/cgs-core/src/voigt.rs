@@ -2,7 +2,8 @@
 //! Deterministic Seeded Photon Noise, and Fast Multi-Component Voigt Fitter.
 //!
 //! Uses Weideman (1994) 40-term rational expansion of the Faddeeva function $w(z)$
-//! achieving $< 10^{-12}$ accuracy across the entire upper half-plane $a \ge 0$, $u \in \mathbb{R}$.
+//! with an absolute error below $3 \times 10^{-15}$ against mpmath ($a$ from $10^{-8}$ to 10, $u$ up to $10^4$).
+//! The relative error is below $10^{-12}$ for $a > 0.01$ and grows to $10^{-6}$ at $a = 10^{-8}$, where $H < 10^{-6}$.
 
 use crate::voigt_fit::fit_check::{check_column, weaker_lines, ColumnCheck, GasComparison};
 use crate::ionization::{band_of_wavelength, IonId, IonSpec, IonizationModel, ALL_IONS};
@@ -79,7 +80,7 @@ fn weideman_table() -> &'static WeidemanCoeffs {
 /// 1. Exact 4-term real 8-point Gauss-Hermite wing quadrature for $|z|^2 = u^2 + a^2 \ge 100$
 ///    ($< 1.2 \times 10^{-15}$ max abs error, $< 4.1 \times 10^{-13}$ max rel error).
 /// 2. 2×-unrolled real-coefficient Goertzel / Clenshaw recurrence over the Weideman (1994)
-///    40-term rational expansion in the core ($< 10^{-12}$ accuracy everywhere in the upper half-plane).
+///    40-term rational expansion in the core ($< 3 \times 10^{-15}$ absolute error).
 #[inline]
 pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
     if !a.is_finite() || !u.is_finite() {
@@ -287,7 +288,8 @@ fn voigt_gh8_batch4(u: [f64; 4], a: f64) -> [f64; 4] {
 ///    ($< 1.2 \times 10^{-15}$ abs, $< 4.1 \times 10^{-13}$ rel, ~10× fewer FLOPs than 40-term Weideman).
 /// 2. 2×-unrolled branchless 4-lane Goertzel/Clenshaw real-coefficient polynomial evaluation over the
 ///    precomputed 40-term Weideman (1994) expansion (zero `libm::fma` calls, clean SIMD autovectorization,
-///    $< 10^{-12}$ accuracy across the entire $(x, a)$ plane).
+///    $< 3 \times 10^{-15}$ absolute error). Lanes that straddle $|z| = 10$ all take it, so there the wing has its
+///    relative error.
 #[inline]
 pub fn voigt_profile_batch4(xs: [f64; 4], a: f64) -> [f64; 4] {
     if !a.is_finite() {
@@ -418,7 +420,8 @@ pub(crate) use with_avx2;
 
 with_avx2! {
     /// Evaluate the FP64 Voigt profile $H(x_i, a)$ across a contiguous slice `xs` into `out`: the values of
-    /// [`voigt_profile_batch4`] on each run of four points (the last run padded with zeros), to the bit.
+    /// [`voigt_profile_batch4`] on each run of four points (the last run padded with zeros), to the bit. The absolute
+    /// error is below 3e-15.
     pub fn voigt_profile_slice = voigt_slice_body(xs: &[f64], a: f64, out: &mut [f64])
 }
 
@@ -2909,15 +2912,6 @@ pub fn fit_voigt_components_with_lsf_at_z(
         }
     }
 
-    if components.is_empty() {
-        return VoigtFitResult {
-            components,
-            model_flux: vec![1.0; n],
-            reduced_chi2: continuum_reduced_chi2(),
-            ..Default::default()
-        };
-    }
-
     // Delegate well-formed single-ion fits to `voigt_fit::fit_voigt_lm` so both fitters share
     // identical bounds, LSF convolution, and Levenberg-Marquardt convergence (handling DLAs
     // up to logN=22.5 and narrow cold-ISM lines down to b=1 km/s).
@@ -2925,6 +2919,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
     if all_v_finite
         && n <= MAX_FIT_PIXELS
         && components.len() <= crate::voigt_fit::MAX_VOIGT_COMPONENTS
+        && valid_px.contains(&true)
     {
         let err_for_lm: Vec<f64> = clean_err
             .iter()
@@ -2936,66 +2931,120 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 }
             })
             .collect();
-        let lm_req = crate::voigt_fit::VoigtLmRequest {
-            transitions: vec![crate::voigt_fit::TransitionSpectrumInput {
-                line_id: None,
-                label: Some(spec.label.to_string()),
-                lambda_rest_a: Some(spec.lambda_a),
-                f_osc: Some(spec.f_osc),
-                gamma_s: Some(spec.gamma_s),
-                vel_kms: v_slice.to_vec(),
-                flux: clean_flux.clone(),
-                flux_err: err_for_lm,
-                resolving_power,
-                lsf,
-                redshift: Some(z_eff),
-            }],
-            initial_components: components
-                .iter()
-                .map(|c| crate::voigt_fit::VoigtComponentGuess {
-                    v_center_kms: c.v_center_kms,
-                    log10_n_cm2: c.log10_n_cm2,
-                    b_kms: c.b_kms,
-                    fixed: false,
-                    fix_v: false,
-                    fix_log_n: false,
-                    fix_b: false,
-                    tie_v_to: None,
-                    tie_b_to: None,
-                })
-                .collect(),
+        let line = crate::voigt_fit::TransitionSpectrumInput {
+            line_id: None,
+            label: Some(spec.label.to_string()),
+            lambda_rest_a: Some(spec.lambda_a),
+            f_osc: Some(spec.f_osc),
+            gamma_s: Some(spec.gamma_s),
+            vel_kms: v_slice.to_vec(),
+            // a masked pixel starts no component
+            flux: (0..n).map(|i| if valid_px[i] { clean_flux[i] } else { 1.0 }).collect(),
+            flux_err: err_for_lm,
             resolving_power,
             lsf,
             redshift: Some(z_eff),
-            v_fit_min_kms: None,
-            v_fit_max_kms: None,
-            max_iterations: Some(80),
-            object_name: None,
         };
-        if let Ok(lm_res) = crate::voigt_fit::fit_voigt_lm(&lm_req) {
-            if let Some(tr_out) = lm_res.transitions.into_iter().next() {
-                let mut model_flux = tr_out.model_flux;
-                if descending {
-                    model_flux.reverse();
+        let observed_order = |mut flux: Vec<f64>| {
+            if descending {
+                flux.reverse();
+            }
+            flux
+        };
+        let components_of = |fitted: Vec<(f64, f64, f64)>| {
+            let component = |(v_center_kms, log10_n_cm2, b_kms)| VoigtComponent { log10_n_cm2, b_kms, v_center_kms };
+            fitted.into_iter().map(component).collect()
+        };
+        // The deblender's own search, for the spectra this fit is not made for.
+        let search = || {
+            let d = crate::blind_finder::deblend_line(&line, max_components).ok()?;
+            let reasons = d.column.map_or(0, |c| c.reasons.len());
+            Some(VoigtFitResult {
+                components: components_of(d.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect()),
+                model_flux: observed_order(d.transitions.into_iter().next()?.model_flux),
+                reduced_chi2: d.chi2_red,
+                // the caller judges the column with the weaker lines
+                warnings: d.warnings.into_iter().skip(reasons).collect(),
+                ..Default::default()
+            })
+        };
+        // Peaks say nothing where the flux is zero, in a damped trough.
+        if crate::voigt_fit::damped_start(&line).is_some() {
+            if let Some(found) = search() {
+                return found;
+            }
+        }
+        // The peaks can be noise: one component from the deepest point is the simpler model, and the BIC decides
+        // between them. That one must beat no absorption at all, as in the deblender.
+        let fit = |initial_components, max_iterations| {
+            crate::voigt_fit::fit_voigt_lm(&crate::voigt_fit::VoigtLmRequest {
+                transitions: vec![line.clone()],
+                initial_components,
+                resolving_power,
+                lsf,
+                redshift: Some(z_eff),
+                v_fit_min_kms: None,
+                v_fit_max_kms: None,
+                max_iterations: Some(max_iterations),
+                object_name: None,
+            })
+            .ok()
+        };
+        let one = |max_iterations| fit(vec![crate::blind_finder::deepest_start(&line)], max_iterations);
+        // chi^2 a component must be worth
+        let price = 3.0 * (valid_px.iter().filter(|&&v| v).count() as f64).ln();
+        let bic = |r: &crate::voigt_fit::VoigtLmResult| r.chi2 + r.components.len() as f64 * price;
+        let none: f64 =
+            (0..n).filter(|&i| valid_px[i]).map(|i| ((line.flux[i] - 1.0) / line.flux_err[i]).powi(2)).sum();
+        let must_gain = crate::blind_finder::DEFAULT_DELTA_BIC_THRESHOLD;
+        // A few iterations tell the clear cases, noise and blends; only the others need the whole fit.
+        let probe = one(12);
+        let noise = probe.as_ref().is_some_and(|p| none - p.chi2 < 0.5 * (price + must_gain));
+        let peaks = (components.len() > 1 && !noise).then(|| {
+            let guess = |c: &VoigtComponent| crate::voigt_fit::VoigtComponentGuess {
+                v_center_kms: c.v_center_kms,
+                log10_n_cm2: c.log10_n_cm2,
+                b_kms: c.b_kms,
+                ..crate::voigt_fit::FREE_COMPONENT
+            };
+            fit(components.iter().map(guess).collect(), 80)
+        });
+        let peaks = peaks.flatten();
+        let blend = probe.zip(peaks.as_ref()).is_some_and(|(p, k)| bic(&p) > bic(k) + 50.0);
+        let single = if noise || blend { None } else { one(80) };
+        if noise || single.as_ref().is_some_and(|r| bic(r) > none - must_gain) {
+            return VoigtFitResult {
+                model_flux: vec![1.0; n],
+                reduced_chi2: continuum_reduced_chi2(),
+                ..Default::default()
+            };
+        }
+        if let Some(lm_res) = single.into_iter().chain(peaks).min_by(|a, b| bic(a).total_cmp(&bic(b))) {
+            let fitted: Vec<_> = lm_res.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+            if crate::voigt_fit::fit_check::fit_in_doubt(&line, &fitted) {
+                if let Some(found) = search() {
+                    return found;
                 }
-                let fitted: Vec<VoigtComponent> = lm_res
-                    .components
-                    .into_iter()
-                    .map(|c| VoigtComponent {
-                        log10_n_cm2: c.log10_n_cm2,
-                        b_kms: c.b_kms,
-                        v_center_kms: c.v_center_kms,
-                    })
-                    .collect();
+            }
+            if let Some(tr_out) = lm_res.transitions.into_iter().next() {
                 return VoigtFitResult {
-                    components: fitted,
-                    model_flux,
+                    components: components_of(fitted),
+                    model_flux: observed_order(tr_out.model_flux),
                     reduced_chi2: lm_res.chi2_red,
                     warnings: lm_res.warnings,
                     ..Default::default()
                 };
             }
         }
+    }
+
+    if components.is_empty() {
+        return VoigtFitResult {
+            components,
+            model_flux: vec![1.0; n],
+            reduced_chi2: continuum_reduced_chi2(),
+            ..Default::default()
+        };
     }
 
     // Precompute LSF convolution plan (tabulated COS or Gaussian) once for the fallback loop.

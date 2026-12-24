@@ -1,0 +1,162 @@
+//! A column is called measured only where the spectra fix it to 0.3 dex, damped H I is fitted from its wings, and the
+//! fits of a ray request and of the Spectra pane give one spectrum the same verdict (`docs/LINE_WIDTHS.md`).
+use cgs_core::blind_finder::{auto_deblend_voigt, AutoDeblendRequest};
+use cgs_core::voigt::{apply_photon_noise, fit_voigt_components_with_lsf_at_z, snr_per_pixel};
+use cgs_core::voigt_fit::fit_check::{check_column, weaker_lines, ColumnCheck, ColumnStatus};
+use cgs_core::voigt_fit::{evaluate_voigt_transition_flux_with_lsf_at_z, TransitionSpectrumInput};
+use cgs_core::IonId;
+use rayon::prelude::*;
+use serde_json::json;
+
+/// Lines `(v, log N, b)` seen by a spectrograph.
+struct Mock {
+    ion: IonId,
+    lines: Vec<(f64, f64, f64)>,
+    r: f64,
+    snr: f64,
+    seed: u64,
+}
+
+impl Mock {
+    fn one(ion: IonId, log_n: f64, b: f64, r: f64, snr: f64, seed: u64) -> Self {
+        Self { ion, lines: vec![(1.0, log_n, b)], r, snr, seed }
+    }
+
+    /// The line of the ion and its weaker lines, three pixels per FWHM.
+    fn spectra(&self) -> (TransitionSpectrumInput, Vec<TransitionSpectrumInput>) {
+        let fwhm = 299_792.458 / self.r;
+        let damped = self.lines.iter().any(|l| l.1 >= 18.5);
+        let (dv, half) = if damped { ((fwhm / 3.0).max(8.0), 8000.0) } else { (fwhm / 3.0, (8.0 * fwhm).max(600.0)) };
+        let m = (half / dv) as i32;
+        let vel: Vec<f64> = (-m..=m).map(|i| i as f64 * dv).collect();
+        let see = |k: u64, id: &str, lambda: f64, f: f64, gamma: f64| {
+            let r = Some(self.r);
+            let flux = evaluate_voigt_transition_flux_with_lsf_at_z(lambda, f, gamma, &vel, &self.lines, r, None, 0.0);
+            let (flux, err) = apply_photon_noise(&flux, snr_per_pixel(self.snr, dv, r), 1000 * self.seed + k);
+            let t = json!({"line_id": id, "lambda_rest_a": lambda, "f_osc": f, "gamma_s": gamma, "vel_kms": &vel,
+                "flux": flux, "flux_err": err, "resolving_power": self.r});
+            serde_json::from_value(t).unwrap()
+        };
+        let s = self.ion.spec();
+        let weaker = weaker_lines(s.name, s.lambda_a, s.f_osc);
+        let weaker = weaker.iter().zip(1..).map(|(l, k)| see(k, l.id, l.lambda_a, l.f_osc, l.gamma_s)).collect();
+        (see(0, s.label, s.lambda_a, s.f_osc, s.gamma_s), weaker)
+    }
+
+    /// Verdicts of the pane's fit and of the ray request's; `None` where a fit finds no line.
+    fn verdicts(&self) -> [Option<ColumnCheck>; 2] {
+        let (line, weaker) = self.spectra();
+        let fit = fit_voigt_components_with_lsf_at_z(
+            self.ion, &line.vel_kms, &line.flux, &line.flux_err, Some(self.r), None, 0.0, 6,
+        );
+        let components: Vec<_> = fit.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+        let ray = (!components.is_empty()).then(|| check_column(&line, &components, weaker.iter().cloned()));
+        let request = json!({"line_ids": [], "transitions": [line], "resolving_power": self.r, "weaker_lines": weaker});
+        let pane = auto_deblend_voigt(&serde_json::from_value::<AutoDeblendRequest>(request).unwrap()).unwrap();
+        [pane.column, ray]
+    }
+}
+
+fn all(mocks: Vec<Mock>) -> Vec<(Mock, [Option<ColumnCheck>; 2])> {
+    mocks.into_par_iter().map(|m| { let v = m.verdicts(); (m, v) }).collect()
+}
+
+fn status(c: &Option<ColumnCheck>) -> ColumnStatus {
+    c.as_ref().map_or(ColumnStatus::NotDetected, |c| c.status)
+}
+
+/// Single narrow lines at low resolution. In these 200 spectra the rules before this test called 17 columns of the
+/// pane and 10 of the ray request measured that are more than 0.3 dex off.
+#[test]
+fn an_unresolved_line_that_may_be_saturated_is_not_measured() {
+    let cases = [(IonId::MgII, 13.0, 3.0), (IonId::MgII, 13.5, 8.0), (IonId::SiIV, 14.0, 4.0), (IonId::CIV, 14.0, 5.0), (IonId::OVI, 15.0, 10.0)];
+    let mocks = cases.iter().flat_map(|&(ion, n, b)| {
+        [(2000.0, 20.0), (5000.0, 10.0)].into_iter().flat_map(move |(r, snr)| (1..21).map(move |seed| Mock::one(ion, n, b, r, snr, seed)))
+    });
+    let mut wrong = [0; 2];
+    for (m, verdicts) in all(mocks.collect()) {
+        for (c, wrong) in verdicts.iter().zip(&mut wrong) {
+            let Some(c) = c else { continue };
+            *wrong += usize::from(c.status == ColumnStatus::Measured && (c.log10_n_fit - m.lines[0].1).abs() > 0.3);
+            assert!(c.log10_n_limit.is_none_or(|l| l < m.lines[0].1 + 0.1), "{:?} {c:?}", m.lines);
+        }
+    }
+    assert!(wrong.iter().all(|&w| w <= 2), "{wrong:?} of 200 wrong columns called measured");
+}
+
+/// The other side: where the data do fix the column, no warning is raised.
+#[test]
+fn a_column_the_spectra_fix_is_measured() {
+    let cases = [(IonId::OVI, 14.0, 20.0, 20_000.0, 50.0), (IonId::CIV, 13.5, 10.0, 50_000.0, 20.0), (IonId::OVI, 14.0, 20.0, 5000.0, 100.0), (IonId::HI, 13.5, 25.0, 20_000.0, 30.0)];
+    let mocks = cases.iter().flat_map(|&(ion, n, b, r, snr)| (1..11).map(move |seed| Mock::one(ion, n, b, r, snr, seed)));
+    let flagged = |i: usize, v: &[(Mock, [Option<ColumnCheck>; 2])]| v.iter().filter(|(_, c)| status(&c[i]) != ColumnStatus::Measured).count();
+    let v = all(mocks.collect());
+    assert!(flagged(0, &v) <= 4 && flagged(1, &v) <= 4, "{} and {} of 40 flagged", flagged(0, &v), flagged(1, &v));
+}
+
+/// Narrow saturated lines spread over 100 km/s pass for one broad shallow line at R = 2,000. No single narrow line can
+/// do that, so only the comparison with the weaker line tells; without one the column stays open.
+#[test]
+fn a_comb_hidden_by_the_instrument_is_not_measured() {
+    let comb = |ion, log_n, seed| {
+        let lines = (0..7).map(|i| (-90.0 + 30.0 * i as f64, log_n, 3.0)).collect();
+        Mock { ion, lines, r: 2000.0, snr: 60.0, seed }
+    };
+    let mocks = (1..11).flat_map(|seed| [comb(IonId::MgII, 13.3, seed), comb(IonId::SiIII, 13.3, seed)]);
+    let mut alone = 0;
+    for (m, verdicts) in all(mocks.collect()) {
+        for c in verdicts.iter().flatten() {
+            assert_eq!(c.status, ColumnStatus::LowerLimit, "{:?} {}: {c:?}", m.ion, m.seed);
+            alone += usize::from(c.reasons == ["Unresolved, and no weaker line of this ion is there to test for hidden saturation."]);
+        }
+    }
+    assert!(alone >= 10, "{alone}: another rule catches these combs, so the test shows nothing");
+}
+
+/// Both fits used to fill a damped trough with saturated lines, at log N 1 to 5 dex too low.
+#[test]
+fn damped_columns_come_from_the_wings() {
+    let mocks = [19.0, 19.5, 20.3, 21.0].into_iter().flat_map(|n| {
+        [(5000.0, 10.0), (20_000.0, 20.0)].into_iter().flat_map(move |(r, snr)| (1..4).map(move |seed| Mock::one(IonId::HI, n, 25.0, r, snr, seed)))
+    });
+    let mut measured = 0;
+    for (m, verdicts) in all(mocks.collect()) {
+        for c in &verdicts {
+            let c = c.as_ref().unwrap();
+            assert!((c.log10_n_fit - m.lines[0].1).abs() < 0.1, "log N {} R {}: {c:?}", m.lines[0].1, m.r);
+            measured += usize::from(c.status == ColumnStatus::Measured);
+        }
+        assert_eq!(verdicts[0], verdicts[1]);
+    }
+    assert!(measured >= 44, "{measured} of 48 good damped fits called measured");
+}
+
+/// Wings settle a column only where they make the trough. Lines of log N = 17.4 side by side have a wing far wider than
+/// the instrument profile too, but their trough is that of their Doppler cores.
+#[test]
+fn saturated_lines_side_by_side_are_not_damped() {
+    let lines: Vec<_> = (0..6).map(|i| (-150.0 + 60.0 * i as f64, 17.4, 20.0)).collect();
+    let (line, _) = Mock { ion: IonId::HI, lines: lines.clone(), r: 100_000.0, snr: 20.0, seed: 1 }.spectra();
+    let c = check_column(&line, &lines, []);
+    assert_eq!(c.status, ColumnStatus::LowerLimit, "{c:?}");
+    assert!(c.reasons.iter().any(|r| r == "The line is saturated."), "{c:?}");
+}
+
+/// One spectrum, one verdict, whichever fit reads it: weak, strong, blended and absent lines.
+#[test]
+fn both_fits_give_the_same_verdict() {
+    let mut mocks = Vec::new();
+    for (ion, columns) in [(IonId::CIV, [11.5, 13.0, 14.5]), (IonId::MgII, [11.0, 12.0, 13.5]), (IonId::HI, [12.0, 13.5, 17.0])] {
+        for (n, r) in columns.into_iter().flat_map(|n| [2000.0, 20_000.0, 100_000.0].map(|r| (n, r))) {
+            mocks.extend([5.0, 20.0].into_iter().zip(1..).map(|(snr, seed)| Mock::one(ion, n, 12.0, r, snr, seed)));
+        }
+        let lines = vec![(-60.0, columns[1], 10.0), (20.0, columns[1] + 0.3, 15.0)];
+        mocks.push(Mock { ion, lines, r: 20_000.0, snr: 30.0, seed: 3 });
+    }
+    let (mut seen, n) = (std::collections::HashSet::new(), mocks.len());
+    for (m, v) in all(mocks) {
+        assert_eq!(status(&v[0]), status(&v[1]), "{:?} {:?} R {} S/N {}: {v:?}", m.ion, m.lines, m.r, m.snr);
+        seen.insert(status(&v[0]).id());
+    }
+    assert_eq!((seen.len(), n), (3, 57), "every verdict must occur");
+}

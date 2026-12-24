@@ -31,7 +31,7 @@ use crate::kinematics::C_KMS;
 use crate::snapshot::SplitMix64;
 use crate::voigt::{apply_photon_noise, convolve_lsf, SQRT_PI_E2_OVER_MEC};
 use crate::voigt_fit::{
-    evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
+    damped_start, evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
     TransitionFitOutput, TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest,
     LINE_ID_CATALOG, MAX_VOIGT_FIT_TRANSITIONS,
 };
@@ -2089,7 +2089,7 @@ fn extract_transition_slice(
 fn make_guess(v: f64, log_n: f64, b: f64) -> VoigtComponentGuess {
     VoigtComponentGuess {
         v_center_kms: v,
-        log10_n_cm2: log_n.clamp(11.0, 21.0),
+        log10_n_cm2: log_n.clamp(11.0, crate::voigt_fit::LOG_N_MAX),
         b_kms: b.clamp(3.0, 120.0),
         fixed: false,
         fix_v: false,
@@ -2098,6 +2098,31 @@ fn make_guess(v: f64, log_n: f64, b: f64) -> VoigtComponentGuess {
         tie_v_to: None,
         tie_b_to: None,
     }
+}
+
+/// Start of a one-component fit: the deepest point of the spectrum (smoothed over 3 pixels) and its apparent depth.
+pub(crate) fn deepest_start(t: &TransitionSpectrumInput) -> VoigtComponentGuess {
+    // Seed column densities from the transition's own atomic data (every caller fills it).
+    let lambda_cm = t.lambda_rest_a.unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a) * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * t.f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
+    let (p_vel, p_flx) = (&t.vel_kms, &t.flux);
+    let n_p = p_vel.len();
+    let mut min_idx = n_p / 2;
+    let mut min_sm = f64::INFINITY;
+    for i in 1..(n_p - 1) {
+        let f_sm = 0.25 * p_flx[i - 1] + 0.5 * p_flx[i] + 0.25 * p_flx[i + 1];
+        if f_sm < min_sm {
+            min_sm = f_sm;
+            min_idx = i;
+        }
+    }
+    let tau_pk = (-(min_sm.clamp(0.01, 0.96)).ln()).max(0.15);
+    let b0 = 20.0;
+    let log_n0 = ((tau_pk * b0 * 1e5) / coeff_tau.max(1e-24))
+        .max(1e11)
+        .log10()
+        .clamp(11.5, 19.5);
+    make_guess(p_vel[min_idx], log_n0, b0)
 }
 
 /// Find the deepest residual absorption trough across all fitted transitions (smoothed over 3 pixels).
@@ -2187,6 +2212,27 @@ fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendReques
     };
     let components: Vec<_> = best.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
     Some(crate::voigt_fit::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
+}
+
+/// [`auto_deblend_voigt`] on one spectrum, with the settings of the Spectra pane.
+pub(crate) fn deblend_line(line: &TransitionSpectrumInput, max_components: usize) -> Result<AutoDeblendResult, String> {
+    auto_deblend_voigt(&AutoDeblendRequest {
+        wave_a: Vec::new(),
+        flux_norm: Vec::new(),
+        flux_norm_err: Vec::new(),
+        preset: None,
+        redshift: line.redshift.unwrap_or(0.0),
+        line_ids: Vec::new(),
+        resolving_power: line.resolving_power,
+        v_window_kms: default_v_window(),
+        max_components,
+        delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+        object_name: None,
+        transitions: vec![line.clone()],
+        lsf: line.lsf,
+        null_test: true,
+        weaker_lines: Vec::new(),
+    })
 }
 
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
@@ -2353,52 +2399,39 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         ));
     }
 
-    // Seed column densities from the primary transition's own atomic data (both paths fill it).
-    let lambda_cm = transitions[0]
-        .lambda_rest_a
-        .unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a)
-        * 1e-8;
+    let lambda_cm = transitions[0].lambda_rest_a.unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a) * 1e-8;
     let coeff_tau =
         SQRT_PI_E2_OVER_MEC * transitions[0].f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
-
-    // Seed k = 1 at deepest smoothed optical depth peak of primary transition
-    let p_vel = &transitions[0].vel_kms;
-    let p_flx = &transitions[0].flux;
-    let n_p = p_vel.len();
-    let mut min_idx = n_p / 2;
-    let mut min_sm = f64::INFINITY;
-    for i in 1..(n_p - 1) {
-        let f_sm = 0.25 * p_flx[i - 1] + 0.5 * p_flx[i] + 0.25 * p_flx[i + 1];
-        if f_sm < min_sm {
-            min_sm = f_sm;
-            min_idx = i;
-        }
-    }
-    let tau_pk = (-(min_sm.clamp(0.01, 0.96)).ln()).max(0.15);
-    let b0 = 20.0;
-    let log_n0 = ((tau_pk * b0 * 1e5) / coeff_tau.max(1e-24))
-        .max(1e11)
-        .log10()
-        .clamp(11.5, 19.5);
 
     let mut fit_results: Vec<crate::voigt_fit::VoigtLmResult> = Vec::with_capacity(max_k);
     let mut bic_points: Vec<BicModelPoint> = Vec::with_capacity(max_k);
 
-    let mut current_guesses: Vec<VoigtComponentGuess> = vec![make_guess(p_vel[min_idx], log_n0, b0)];
+    let mut current_guesses: Vec<VoigtComponentGuess> = vec![deepest_start(&transitions[0])];
     let mut optimal_idx = 0usize;
 
-    for k in 1..=max_k {
-        let mut best_fit_k = fit_voigt_lm(&VoigtLmRequest {
+    let fit = |initial_components: Vec<VoigtComponentGuess>| {
+        fit_voigt_lm(&VoigtLmRequest {
             transitions: transitions.clone(),
             resolving_power: r_default,
             lsf: req.lsf,
             redshift: Some(req.redshift),
-            initial_components: current_guesses.clone(),
+            initial_components,
             max_iterations: Some(70),
             v_fit_min_kms: None,
             v_fit_max_kms: None,
             object_name: Some(obj_default.clone()),
-        })?;
+        })
+    };
+    for k in 1..=max_k {
+        // A damped trough is fitted from its wings; the thin start is for one that is not damped after all.
+        let from_wings = damped_start(&transitions[0]).filter(|_| k == 1).and_then(|start| fit(vec![start]).ok());
+        let mut best_fit_k = match from_wings {
+            Some(wings) if wings.chi2_red < 1.5 => wings,
+            wings => {
+                let thin = fit(current_guesses.clone())?;
+                wings.filter(|w| w.chi2 < thin.chi2).unwrap_or(thin)
+            }
+        };
 
         // For k >= 2, also test splitting the broadest previous component (classic VPFIT safeguard
         // against local minima on closely blended velocity profiles) and keep the lower-chi2 solution.
@@ -2418,22 +2451,12 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
                         .map(|(_, c)| make_guess(c.v_center_kms, c.log10_n_cm2, c.b_kms))
                         .collect();
                     let offset = (0.45 * wide_c.b_kms).clamp(8.0, 35.0);
-                    let half_log_n = (wide_c.log10_n_cm2 - 0.301).clamp(11.0, 20.5);
+                    let half_log_n = wide_c.log10_n_cm2 - 0.301;
                     let sub_b = (0.65 * wide_c.b_kms).clamp(6.0, 60.0);
                     split_guesses.push(make_guess(wide_c.v_center_kms - offset, half_log_n, sub_b));
                     split_guesses.push(make_guess(wide_c.v_center_kms + offset, half_log_n, sub_b));
 
-                    if let Ok(alt_fit) = fit_voigt_lm(&VoigtLmRequest {
-                        transitions: transitions.clone(),
-                        resolving_power: r_default,
-                        lsf: req.lsf,
-                        redshift: Some(req.redshift),
-                        initial_components: split_guesses,
-                        max_iterations: Some(70),
-                        v_fit_min_kms: None,
-                        v_fit_max_kms: None,
-                        object_name: Some(obj_default.clone()),
-                    }) {
+                    if let Ok(alt_fit) = fit(split_guesses) {
                         if alt_fit.chi2 < best_fit_k.chi2 {
                             best_fit_k = alt_fit;
                         }
