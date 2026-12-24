@@ -780,8 +780,15 @@ export class StudioStore {
   private applyInstrument(instrument: LinkedInstrument): void {
     // The preset first: selecting one also sets its own R and S/N.
     setObservatoryPreset(instrument.observatoryId);
-    this.updateSpectraControls(instrument.controls);
+    // A link leaves out the velocity window when it is the scale's own.
+    const velWindow = SCALE_PHYSICS[this.state.activeScale].defaultVelWindow;
+    this.updateSpectraControls({ velWindow, ...instrument.controls });
     setObservedRedshift(instrument.zObs);
+  }
+
+  /** True while the object a link names is still being looked up and a stand-in is on screen. */
+  isStandInShown(): boolean {
+    return this.pendingCatalogObject !== null;
   }
 
   private schedulePendingCatalogReconcile(): void {

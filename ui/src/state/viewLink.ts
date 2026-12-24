@@ -62,7 +62,7 @@ export function readViewParams(params: URLSearchParams): LinkedView | null {
     return Number.isFinite(n) ? n : undefined;
   };
   const rawSid = (params.get('sl') ?? '').trim();
-  const sightlineId = rawSid.length <= MAX_SIGHTLINE_ID_LEN && /^[^\s\u0000-\u001f<>"'\\]+$/.test(rawSid) ? rawSid : null;
+  const sightlineId = rawSid.length <= MAX_SIGHTLINE_ID_LEN && /^[^\s\p{Cc}<>"'\\]+$/u.test(rawSid) ? rawSid : null;
   const parts = (params.get('ray') ?? '').split(',').map((x) => (x.trim() === '' ? Number.NaN : Number(x)));
   const ray =
     parts.length === 3 && parts.every(Number.isFinite)

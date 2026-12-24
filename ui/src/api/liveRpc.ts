@@ -434,6 +434,8 @@ export class LiveRpcClient {
       this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
       const cur = store.get();
+      // Announcing a stand-in would move every other window to it and drop their sightline.
+      if (store.isStandInShown()) return;
       this.pushUiState({
         scale: cur.activeScale,
         halo: cur.activeObject.id,
@@ -756,6 +758,7 @@ export function initLiveRpcSync(token?: string): () => void {
   liveRpcClient.connect(token);
   const unsub = store.subscribe((state, changed) => {
     if (liveRpcClient.isApplyingRemoteState() || workspaceRouter.isApplyingRemoteSync()) return;
+    if (store.isStandInShown()) return;
     if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
       liveRpcClient.pushUiState({
         scale: state.activeScale,

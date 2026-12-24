@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_GALAXY, takeRetiredPresetNote } from '../../data/catalog';
+import { SCALE_PHYSICS } from '../../api/coreClient';
 import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from '../../lib/observatories';
 import {
   buildExportContext,
@@ -113,6 +114,10 @@ describe('links, reloads and sessions keep the sightline and the instrument', ()
       s.applyHashNavigation(`#scale=${OTHER.scale}&obj=${OTHER.id}&sl=ray_4&ray=0.3,5,90`);
       assert.equal(s.getSelectedSightlineId(), 'ray_4', 'the same object, another sightline');
       assert.equal(s.get().spectraControls.rUV, 2000, 'an address without R leaves R alone');
+      s.updateSpectraControls({ velWindow: 900 });
+      s.applyHashNavigation(`#scale=${OTHER.scale}&obj=${OTHER.id}&sl=ray_4&ray=0.3,5,90&r=2000&snr=10`);
+      const own = SCALE_PHYSICS[OTHER.scale].defaultVelWindow;
+      assert.equal(s.get().spectraControls.velWindow, own, 'a link without vw means the window of the scale');
     }, at('')));
 
   it('slider drags write the address once, after they stop', async () => {
@@ -138,7 +143,9 @@ describe('links, reloads and sessions keep the sightline and the instrument', ()
       takeRetiredPresetNote();
       const s = new StudioStore();
       s.applyHashNavigation('#scale=CGM&obj=cgm-999999999');
+      assert.equal(s.isStandInShown(), true);
       await new Promise((r) => setTimeout(r, 200));
+      assert.equal(s.isStandInShown(), false);
       assert.match(takeRetiredPresetNote() ?? '', /cgm-999999999|catalogue could not be read/);
     }, at(''));
   });

@@ -420,6 +420,17 @@ describe('live_token and OAuth code URL scrubbing', () => {
       // And what the tab channel delivered is not sent to the server again.
       workspaceRouter.runWithRemoteSyncSuppression(() => store.patch({ activeField: 'nH' }));
       assert.equal(sentPayloads.length, 0);
+
+      // Opening a link whose galaxy is still being looked up: the stand-in on screen is nobody else's business.
+      const standIn = store.isStandInShown;
+      store.isStandInShown = () => true;
+      try {
+        sock.emit('open');
+        store.patch({ activeField: 'OVI' });
+        assert.equal(sentPayloads.length, 0, 'a stand-in must not move the other windows');
+      } finally {
+        store.isStandInShown = standIn;
+      }
     } finally {
       stop();
       liveRpcClient.disconnect();
