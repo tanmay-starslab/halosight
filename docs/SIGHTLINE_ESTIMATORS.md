@@ -1,21 +1,36 @@
 # Sightline estimators
 
 How HaloSight turns gas elements into the path elements of a sightline, which estimator applies to which data, and what the choice costs.
-Code: `crates/cgs-core/src/kernel_ray.rs` (kernel integral) and `raycast.rs` (cells). Every response, export and survey table names the estimator it used, and those of spectra the turbulent broadening too ([LINE_WIDTHS.md](LINE_WIDTHS.md)).
+Code: `crates/cgs-core/src/kernel_ray.rs` (kernel integral, grid cells) and `raycast.rs` (nearest cell). Every response, export and survey table names the estimator it used, and those of spectra the turbulent broadening too ([LINE_WIDTHS.md](LINE_WIDTHS.md)).
 
 ## Which data uses which
 
 | Gas elements | Default | Decided from |
 |---|---|---|
 | Particles with a smoothing kernel: SPH (Gadget, SWIFT, EAGLE, Tipsy) and meshless finite mass or volume (GIZMO: FIRE-2, SIMBA, STARFORGE) | kernel integral | a kernel record |
-| Moving-mesh cells (AREPO: TNG, Illustris, Auriga, DREAMS) and grid or AMR cells | nearest cell | no kernel record |
+| Cubic cells of a uniform or adaptive grid (RAMSES, Enzo, FLASH, Athena++; hosted SILCC, TIGRESS) | grid cell intersection | a record with `kernel: cube` |
+| Moving-mesh cells (AREPO: TNG, Illustris, Auriga, DREAMS) | nearest cell | no record |
+| Grid cells that are not known cubes, or of which only one in `k` was loaded | nearest cell, with the reason in the reply | a `cube` record with `radius: unknown` or a sampling factor |
 | Particles whose support radius is not known | nearest cell, with the reason in the reply | a record with `radius: unknown` |
 
 The kernel record (`GasKernel`) holds the code, the kernel, the meaning of the stored radius, the neighbour number and the source. It is written down, never inferred from the cell values:
 
-- **Native snapshots**: the reader (`scripts/hdf5_mmap_bridge.py`) writes it when the file identifies a particle code and holds a smoothing length. A file that is not identified gets none.
-- **Hosted bundles**: `gas_kernel` of the dataset in `data/dataset_registry.json`. The simulation-format number inside a bundle is not enough: some hosted SPH suites carry the AREPO number.
+- **Native snapshots**: the reader (`scripts/hdf5_mmap_bridge.py`) writes it when the file identifies a particle code and holds a smoothing length. A file that is not identified gets none. Grids read through yt get a `cube` record with the origin and cell size of the root grid.
+- **Hosted bundles**: `gas_kernel` of the dataset in `data/dataset_registry.json`, or of the object in its `object_overrides`. The simulation-format number inside a bundle is not enough: some hosted SPH suites carry the AREPO number.
 - **CGS1 files** written by the reader or by `cgs` carry the record as a trailer (flag bit 14). A downloaded hosted bundle opened as a local file has no record and uses the nearest cell.
+
+## Grid cells
+
+Each cell the ray crosses contributes the chord through its own box, `dl = s_out - s_in`, from the intersection with its six faces in double precision. Until 0.9.4 grids used the nearest cell centre, which is the wrong cell beside a coarser neighbour: the plane halfway between two centres is not their common face when the cells differ in size.
+
+- **Which box.** The stored size is the cell side (`radius: cell_side`, hosted bundles) or the diameter of the sphere of the cell's volume (`cell_sphere`, native files; side = diameter times `(pi/6)^(1/3)`). It is never derived from mass and density.
+- **Where.** Positions are stored as f32, too coarse for the faces of a small cell far from the origin. The record's `lattice` (origin, and a length that is a whole number of sides of every cell) gives each cell back its exact faces. A cell that does not lie on that lattice to f32 rounding keeps its stored centre and side.
+- **Faces, edges, corners.** A cell owns its lower faces and not its upper ones, so a ray along a face or an edge has one owner and no length counts twice.
+- **Gaps** (outside a cut-out, or a missing cell) carry no gas and shorten `covered_path_kpc`. The nearest-cell rule fills them from the neighbours.
+- **Overlaps.** Where recorded boxes overlap, the smaller cell owns the path.
+- **Periodic boxes** wrap; a cell cut by the box face is found from both sides.
+- **Not a cube.** If the three sides of a cell differ, if cell sizes are not whole fractions of the root cell, or if cells fall below the 0.001 kpc floor of the stored size, the record says so and the ray uses the nearest cell with that reason. Of the hosted grids these are `silcc_s100_swrc_s2000`, whose cells are 0.03 percent shorter in z, and the five The Well objects, whose stored centres are 1/63 of the box apart while the stored side is 1/64 of it. Both are uniform, where the nearest centre is the right cell.
+- The cells are found with the tree of the kernel integral, over the spheres around the boxes. `estimator: nearest_cell` still gives the former path, unchanged to the last bit.
 
 ## Kernel integral
 
@@ -65,7 +80,7 @@ The default is the unnormalised sum because it conserves mass: the mean column o
 
 ## Nearest cell
 
-At each point the nearest gas element owns the ray, and the path is cut at the bisector planes (Nelson et al. 2025, arXiv:2510.19904, Appendix A). For moving-mesh codes this is the simulation's own volume partition. For particles it is not: the nearest particle is by construction a dense one near a clump, so clustered gas reads high. It stays available for any data as `estimator: nearest_cell`, unchanged to the last bit.
+At each point the nearest gas element owns the ray, and the path is cut at the bisector planes (Nelson et al. 2025, arXiv:2510.19904, Appendix A). For moving-mesh codes this is the simulation's own volume partition. On a grid it is that only where neighbours have the same size. For particles it is not: the nearest particle is by construction a dense one near a clump, so clustered gas reads high. It stays available for any data as `estimator: nearest_cell`, unchanged to the last bit.
 
 ## How to choose
 
@@ -78,7 +93,7 @@ At each point the nearest gas element owns the ray, and the path is cut at the b
 | App | Spectra, instrument menu, Sightline Ray |
 
 `kernel` on data without a usable record is an error (HTTP 422) that says what is missing. `ray.step_kpc` samples the nearest cell at a fixed step and cannot be combined with `kernel`.
-The reply has `estimator: { id, reason, gas_kernel }`, with `id` `kernel_integral`, `nearest_cell` or `nearest_cell_fixed_step`.
+The reply has `estimator: { id, reason, gas_kernel }`, with `id` `kernel_integral`, `grid_cell_intersection`, `nearest_cell` or `nearest_cell_fixed_step`.
 
 ## Results
 
@@ -234,6 +249,26 @@ on particle data, the part of the wider kernels that leaves the view, and within
 edge of the gas can change by more than 1 dex, because kernels now end elsewhere. Data without a kernel record and
 without a stored hydrogen fraction do not change at all.
 
+### Grid cells
+
+`scripts/validate_grid_cells.py`, result in `benchmarks/results/grid_cell_sightlines.json`. Per data set 40 rays, and three along a face, an edge or the box diagonal. The first two columns are the largest differences from a direct sum over every box; the path error is in cell sides. The next is against yt 4.4.1. Then what the nearest centre got wrong in `N_H` (dex; median, largest), over the whole ray and only between the outer faces, and the server's ray time in ms (medians of 9 interleaved rounds).
+
+| Data | path per cell | column | column, yt | nearest centre, whole ray | nearest centre, inside | ms per ray |
+|---|---|---|---|---|---|---|
+| RAMSES `output_00080`, 40 rays of the paper | 2e-12 | 2e-08 | 2e-08 | 0.0048, 0.027 | 0.0048, 0.027 | 0.42 to 0.14 |
+| Enzo `IsolatedGalaxy` | 2e-12 | 2e-08 | 6e-09 | 0.0195, 0.037 | 0.0001, 0.003 | 1.62 to 0.56 |
+| FLASH `GasSloshing` | 4e-13 | 4e-09 | 2e-07 | 0.0007, 0.004 | 0.0001, 0.003 | 1.92 to 0.99 |
+| `silcc_b6_1pc_s6000`, three cell sizes | 2e-13 | 2e-14 | - | 0.0052, 0.984 | 0.0002, 0.059 | 3.97 to 0.71 |
+| `silcc_s10_ks_rand_s0500`, uniform | 1e-13 | 2e-14 | - | 0.0199, 1.303 | 0.0000, 0.000 | 2.00 to 0.92 |
+| `tigress_r8_4pc_s0240_midplane`, uniform | 2e-13 | 4e-16 | - | 0.0370, 0.251 | 0.0000, 0.000 | 2.10 to 1.09 |
+
+On uniform grids both rules agree between the outer faces. The whole-ray difference there is path the nearest-cell rule adds outside the box (Limits).
+The path per cell equals yt's to 1e-11 sides on RAMSES and Enzo. On FLASH it differs by up to 1.5e-4 sides of a clipped corner: the file stores block edges as f32, yt uses them as they are, and HaloSight puts them back on the root lattice.
+
+RAMSES ion columns against yt's ray with the same ion fractions, 95th percentile in dex, before and after: HI 1215 0.019 to 0.0000, MgII 2796 0.000 to 0.0000, SiIII 1206 0.224 to 0.0000, SiIV 1402 0.164 to 0.0000, CIV 1548 0.054 to 0.0000, OVI 1031 0.026 to 0.0000. `N_H`, largest: 0.027 to 0.00000.
+
+Column maps do not look up the nearest centre. They spread every grid cell over a round spline of two cell radii, which conserves mass but not the cube: a pixel smaller than the cells differs from the exact column by 0.03 to 0.06 dex in the median and up to 0.29 dex. For TIGRESS 0.036 dex of that is the hydrogen fraction 0.76 the maps assume.
+
 ### Conservation
 
 | Patch | particles | kernel: summed column times area over the mass | 
@@ -301,6 +336,8 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 
 ## Limits
 
+- The nearest-cell path runs on past the outer faces of a cut-out by at least 0.05 kpc (the floor of the support pad), and that path carries the gas of the edge cells. In patches of 0.5 kpc and less this matters; it still applies to moving meshes and to grids without a usable record.
+- The 2D map method `voronoi_slice`, the Voronoi renderer and `ray.step_kpc` still take the nearest centre on grids, so near a change of resolution they can show the coarser or finer neighbour.
 - SPICE absorbers are found from path elements ordered by closest approach. Kernels overlap, so neighbours in that order can have different velocities, and `s_start` and `s_end` are positions of closest approach widened by half an element. The same holds for SALSA on yt SPH rays.
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
 - 3D cubes, spectral cubes, X-ray and Sunyaev-Zel'dovich maps, VO images and the quick FITS projection still use a

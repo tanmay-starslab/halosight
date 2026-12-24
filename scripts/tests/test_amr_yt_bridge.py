@@ -4,6 +4,7 @@ Run: python3 -m pytest -q scripts/tests/test_amr_yt_bridge.py
 """
 
 import io
+import json
 import os
 import struct
 import sys
@@ -256,7 +257,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
             dict(left_edge=[0.0] * 3, right_edge=[40.0] * 3, level=1, dimensions=[n] * 3, **fields((n,) * 3)),
         ]
         bbox = np.array([[0.0, 80.0]] * 3)
-        ds = yt.load_amr_grids(grids, [2 * n] * 3, length_unit="kpc", bbox=bbox)
+        ds = yt.load_amr_grids(grids, [n] * 3, length_unit="kpc", bbox=bbox)
         meta, arrays, _, _ = bridge.amr_cells_from_yt(ds, code_type=6)
         self.assertEqual(meta["num_cells"], n**3 - 64 + n**3)
         kpc_cm = 3.0856775814913673e21
@@ -264,6 +265,28 @@ class AmrCellsFromYtTest(unittest.TestCase):
         np.testing.assert_allclose(
             float(np.sum(arrays["mass_msun"], dtype=np.float64)), rho * (80.0 * kpc_cm) ** 3 / msun_g, rtol=1e-4
         )
+        # The record gives back every cell's faces: whole numbers of its own side from the origin.
+        rec = meta["gas_kernel"]
+        self.assertEqual((rec["kernel"], rec["radius"]), ("cube", "cell_sphere"))
+        side = arrays["hsml_kpc"] / bridge.SPHERE_DIAMETER_PER_SIDE
+        self.assertEqual(sorted(set(np.round(side, 4))), [5.0, 10.0])
+        at = rec["lattice"]["at"]
+        self.assertAlmostEqual(at["unit_kpc"], 10.0)
+        k = (arrays["x_kpc"] - at["origin_kpc"][0]) / side - 0.5
+        np.testing.assert_allclose(k, np.rint(k), atol=1e-4)
+        self.assertNotIn("sampling_factor", rec)
+        strided = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=100)[0]["gas_kernel"]
+        self.assertGreater(strided["sampling_factor"], 1.0)
+
+    def test_cells_that_are_not_known_cubes_say_why(self):
+        shape = (8, 8, 8)
+        data = {"density": (np.full(shape, 1e-26), "g/cm**3")}
+        for side, word in ((40.0, "differ"), (80.0, None), (4e-3, "floor")):
+            bbox = np.array([[0.0, 80.0 if word != "floor" else side], [0.0, 80.0 if word != "floor" else side], [0.0, side]])
+            ds = yt.load_uniform_grid(data, shape, length_unit="kpc", bbox=bbox)
+            rec = bridge.amr_cells_from_yt(ds, code_type=11)[0]["gas_kernel"]
+            self.assertEqual(rec["radius"], "unknown" if word else "cell_sphere")
+            self.assertIn(word or "yt", rec["source"])
 
     def test_cgs1_periodic_flag_propagation(self):
         ds, _ = self._uniform_ds()
@@ -324,6 +347,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
         buf_c = io.BytesIO()
         bridge.write_cgs1(buf_c, meta_c, arrays_c)
         raw = buf_c.getvalue()
+        raw = raw[: -4 - len(json.dumps(meta_c["gas_kernel"]))]  # the cell record comes last
         flags_c = struct.unpack_from("<4sIQddddddII", raw)[10]
         self.assertTrue(flags_c & bridge.CGS1_FLAG_COSMOLOGY)
         after_cosmo = (
