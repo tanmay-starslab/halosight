@@ -37,6 +37,7 @@ use cgs_core::{
         DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED, MAX_ABSORBER_RADIAL_BINS, MAX_SURVEY_RAYS,
     },
 };
+use crate::bridge_worker::LoadControl;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -437,6 +438,7 @@ fn run_command_bounded_with_timeout(
 
 struct InspectDaemon {
     child: Arc<Mutex<std::process::Child>>,
+    python: String,
     pg_guard: Arc<crate::security::ChildProcessGroupGuard>,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
@@ -456,7 +458,7 @@ enum InspectDaemonError {
 
 impl InspectDaemon {
     fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
-        let python = resolve_python_executable();
+        let python = crate::bridge_worker::bridge_python();
         let mut cmd = std::process::Command::new(&python);
         cmd.arg(bridge)
             .arg("--inspect-daemon")
@@ -508,6 +510,7 @@ impl InspectDaemon {
         }
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
+            python,
             pg_guard,
             stdin: std::io::BufWriter::new(stdin),
             stdout: std::io::BufReader::new(stdout),
@@ -680,7 +683,7 @@ fn run_bridge_inspect_oneshot(
     path: &std::path::Path,
     primary_only: bool,
 ) -> Result<serde_json::Value, String> {
-    let python = resolve_python_executable();
+    let python = crate::bridge_worker::bridge_python();
     let mut cmd = std::process::Command::new(&python);
     cmd.arg(bridge).arg("--inspect");
     if primary_only {
@@ -786,7 +789,12 @@ where
 
     // Check out any idle daemon under a brief lock so `slot` is NEVER held across
     // `InspectDaemon::spawn` or multi-second IPC (`inspect_with_limits`).
-    let mut daemon_opt = slot.lock().ok().and_then(|mut guard| guard.take());
+    // One started with another interpreter predates the install that gave us this one.
+    let mut daemon_opt = slot
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .filter(|d| d.python == crate::bridge_worker::bridge_python());
     if daemon_opt.is_none() {
         daemon_opt = InspectDaemon::spawn(bridge).ok();
     }
@@ -932,6 +940,7 @@ fn load_hdf5_via_bridge_generalized(
     bbox: Option<[f64; 6]>,
     snap_cache: Option<&cgs_core::derived_cache::DerivedDiskCache>,
     star_coords_npy: &std::path::Path,
+    control: Option<&LoadControl>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), String> {
     let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
         "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
@@ -944,7 +953,7 @@ fn load_hdf5_via_bridge_generalized(
             star_coords_npy,
             Some(&bridge),
             |cmd| {
-                crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+                crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd, control)
                     .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
             },
         )
@@ -992,7 +1001,7 @@ fn load_hdf5_via_bridge_generalized(
     let _ = std::fs::remove_file(star_coords_npy);
     let (mut snap, stderr_text, star_hsml_slot) =
         bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
-            crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+            crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd, control)
                 .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
         })
         // Keep the bridge's own message, as before the cache existed.
@@ -1010,6 +1019,7 @@ fn load_hdf5_via_bridge_generalized(
             .and_then(|json| serde_json::from_str::<StreamingLoadStats>(json.trim()).ok())
     });
     let mut stats = parsed_stats.unwrap_or(StreamingLoadStats {
+        center_source: None,
         shards_total,
         shards_read: cull_plan
             .as_ref()
@@ -1946,10 +1956,10 @@ fn inspect_simulation_blocking_with_roots(
                         .get("sim_code")
                         .and_then(|v| v.as_str())
                         .map(map_sim_code_label);
-                    // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA", "STARFORGE")
+                    // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA", "STARFORGE") and /Config (AREPO)
                     // and drives the unit conversion, so its verdict wins over field-only rules.
                     manifest.sim_code = if let Some(
-                        bc @ (SimCodeKind::Simba | SimCodeKind::GizmoStarforge),
+                        bc @ (SimCodeKind::Simba | SimCodeKind::GizmoStarforge | SimCodeKind::ArepoTng),
                     ) = bridge_code
                     {
                         bc
@@ -2094,6 +2104,7 @@ pub(crate) async fn simulation_inspect_handler(
     State(state): State<AppState>,
     Json(req): Json<SimulationInspectRequest>,
 ) -> Response {
+    note_managed_python(&state);
     let path = req.path;
     let cache_root = state.cache.root().to_path_buf();
     let res =
@@ -2118,9 +2129,10 @@ fn open_simulation_blocking(
     target: String,
     subvolume: SubvolumeFilter,
     bbox: Option<[f64; 6]>,
+    control: Option<&LoadControl>,
 ) -> Result<SimulationOpenResponse, String> {
     let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
-    open_simulation_blocking_with_roots(state, target, subvolume, bbox, &roots)
+    open_simulation_blocking_with_roots(state, target, subvolume, bbox, &roots, control)
 }
 
 fn open_simulation_blocking_with_roots(
@@ -2129,6 +2141,7 @@ fn open_simulation_blocking_with_roots(
     subvolume: SubvolumeFilter,
     bbox: Option<[f64; 6]>,
     allowed_roots: &[PathBuf],
+    control: Option<&LoadControl>,
 ) -> Result<SimulationOpenResponse, String> {
     let clean = target.trim().to_string();
     if clean.is_empty() {
@@ -2157,6 +2170,7 @@ fn open_simulation_blocking_with_roots(
             (
                 preset_snap,
                 StreamingLoadStats {
+                    center_source: None,
                     shards_total: 1,
                     shards_read: 1,
                     shards_skipped: 0,
@@ -2235,6 +2249,7 @@ fn open_simulation_blocking_with_roots(
                 (
                     snap,
                     StreamingLoadStats {
+                        center_source: None,
                         shards_total: 1,
                         shards_read: 1,
                         shards_skipped: 0,
@@ -2266,6 +2281,7 @@ fn open_simulation_blocking_with_roots(
                 bbox,
                 state.snap_cache.as_deref(),
                 coords.path(),
+                control,
             )?;
             deferred_star_hsml = crate::star_hsml::Pending::for_snapshot(coords, &snap, slot);
             let fmt = if shard_set.format == FileFormat::AmrYt {
@@ -2307,6 +2323,11 @@ fn open_simulation_blocking_with_roots(
         );
     }
 
+    // Nobody is waiting for it any more: keep the snapshot that is on screen.
+    if control.is_some_and(LoadControl::cancelled) {
+        return Err(crate::bridge_worker::LOAD_STOPPED.to_string());
+    }
+
     let halo_cells = streaming_stats.as_ref().and_then(|s| s.halo_cells.clone());
     let base = state.star_hsml.publish(state, deferred_star_hsml, snap, clean);
     state.set_halo_cells(halo_cells);
@@ -2324,6 +2345,48 @@ fn open_simulation_blocking_with_roots(
     })
 }
 
+/// Opens a file as a job in Activity. The job is stopped by its Cancel button there and when the
+/// client goes away: axum then drops this future, and with it `job`.
+async fn open_simulation_job(
+    state: AppState,
+    target: String,
+    subvolume: SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+) -> Result<Result<SimulationOpenResponse, String>, tokio::task::JoinError> {
+    note_managed_python(&state);
+    let name = target.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    let job = (!is_builtin_preset_name(target.trim()))
+        .then(|| Arc::new(state.ai_workspace.start_job(format!("Open {name}"))));
+    let control = job.as_ref().map(|j| {
+        let progress = Arc::downgrade(j);
+        LoadControl {
+            cancel: Arc::clone(&j.cancel),
+            on_progress: Box::new(move |percent| {
+                if let Some(j) = progress.upgrade() {
+                    j.set_progress(percent);
+                }
+            }),
+        }
+    });
+    let res = tokio::task::spawn_blocking(move || {
+        open_simulation_blocking(&state, target, subvolume, bbox, control.as_ref())
+    })
+    .await;
+    if let Some(j) = &job {
+        j.finish(match &res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("The load crashed"),
+        });
+    }
+    res
+}
+
+/// The managed environment can appear while the server runs, so every read looks for it.
+fn note_managed_python(state: &AppState) {
+    crate::bridge_worker::note_managed_python(state.envs.managed_python_for_group("cgm"));
+}
+
 pub(crate) async fn simulation_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SimulationOpenRequest>,
@@ -2334,10 +2397,7 @@ pub(crate) async fn simulation_open_handler(
     if let Err(msg) = validate_open_params(&subvolume, bbox) {
         return bad_request(msg);
     }
-    let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state, target, subvolume, bbox)
-    })
-    .await;
+    let res = open_simulation_job(state, target, subvolume, bbox).await;
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
@@ -2866,10 +2926,7 @@ pub(crate) async fn snapshot_open_handler(
     if let Err(msg) = validate_open_params(&subvolume, bbox) {
         return bad_request(msg);
     }
-    let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state, target, subvolume, bbox)
-    })
-    .await;
+    let res = open_simulation_job(state, target, subvolume, bbox).await;
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
@@ -3382,7 +3439,7 @@ if "--inspect-daemon" in sys.argv:
             radius_kpc: None,
             max_cells: Some(0),
         };
-        let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, None)
+        let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, None, None)
             .expect_err("max_cells = 0 must be rejected");
         assert!(err.contains("max_cells"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3448,8 +3505,8 @@ if "--inspect-daemon" in sys.argv:
                 radius_kpc: None,
                 max_cells: Some(2000),
             },
-            None,
-        )
+            None, None,
+)
         .expect("full preset open");
         let cropped = open_simulation_blocking(
             &state,
@@ -3459,8 +3516,8 @@ if "--inspect-daemon" in sys.argv:
                 radius_kpc: None,
                 max_cells: Some(2000),
             },
-            Some([-30.0, -30.0, -30.0, 30.0, 30.0, 30.0]),
-        )
+            Some([-30.0, -30.0, -30.0, 30.0, 30.0, 30.0]), None,
+)
         .expect("bbox preset open");
         assert!(
             cropped.meta.num_cells < full.meta.num_cells,
@@ -3478,8 +3535,8 @@ if "--inspect-daemon" in sys.argv:
             &state,
             cgs_path.to_string_lossy().into_owned(),
             SubvolumeFilter::default(),
-            Some([-25.0, -25.0, -25.0, 25.0, 25.0, 25.0]),
-        )
+            Some([-25.0, -25.0, -25.0, 25.0, 25.0, 25.0]), None,
+)
         .expect("bbox cgs1 open");
         assert!(
             cropped_cgs.meta.num_cells < 1000 && cropped_cgs.meta.num_cells > 0,
@@ -3558,8 +3615,8 @@ if "--inspect-daemon" in sys.argv:
             out_dir.to_string_lossy().into_owned(),
             SubvolumeFilter::default(),
             None,
-            &roots,
-        )
+            &roots, None,
+)
         .unwrap_err();
         assert!(err_open.contains("outside allowed data roots"), "{err_open}");
 
@@ -3936,8 +3993,8 @@ with h5py.File(sf_path, "w") as f:
                 bad_target.to_string_lossy().into_owned(),
                 SubvolumeFilter::default(),
                 None,
-                &roots,
-            )
+                &roots, None,
+)
             .expect_err("escaping shard/sidecar symlink must be rejected by open");
             assert!(
                 open_err.contains("outside allowed data roots"),
@@ -4260,7 +4317,7 @@ mod r4_t4w2_sim_hardening_tests {
                 "NaN bbox",
             ),
         ] {
-            let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, bbox)
+            let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, bbox, None)
                 .expect_err(label);
             assert!(!err.is_empty(), "{label}");
         }

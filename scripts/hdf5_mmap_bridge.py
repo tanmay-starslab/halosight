@@ -6061,6 +6061,8 @@ def _describe_error(exc: Exception, target: str) -> str:
     """Turn the common bridge failures into an actionable one-line message."""
     msg = str(exc)
     if isinstance(exc, ImportError) and "h5py" in msg:
+        if os.environ.get("CGS_PYTHON"):
+            return f"CGS_PYTHON points to {sys.executable}, which has no h5py. Install h5py there or unset CGS_PYTHON"
         return f"h5py is not installed for {sys.executable}; pip install h5py or set CGS_PYTHON ({msg})"
     if isinstance(exc, KeyError) and "Header" in msg:
         return f"not a Gadget/Arepo/GIZMO/SWIFT snapshot (no Header group): {target}"

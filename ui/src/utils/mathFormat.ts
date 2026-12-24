@@ -1227,3 +1227,8 @@ export function formatPrettyUnits(raw: string): string {
         .join(''),
     );
 }
+
+/** `41718, 44230, 46424 kpc`, with decimals only in small boxes. */
+export function formatCenterKpc(c: readonly number[]): string {
+  return `${c.map((v) => (Math.abs(v) >= 100 ? v.toFixed(0) : String(Number(v.toPrecision(3))))).join(', ')} kpc`;
+}

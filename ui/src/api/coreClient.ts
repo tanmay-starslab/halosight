@@ -856,6 +856,8 @@ export interface SubvolumeFilterOptions {
 }
 
 export interface StreamingLoadStats {
+  /** How the view centre was chosen. */
+  center_source?: string;
   shards_total: number;
   shards_read: number;
   shards_skipped: number;

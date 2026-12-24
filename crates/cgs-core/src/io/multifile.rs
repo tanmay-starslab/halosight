@@ -62,6 +62,9 @@ impl SubvolumeFilter {
 /// Extraction telemetry emitted by bounded-RAM subvolume loaders.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamingLoadStats {
+    /// How the view centre was chosen (`"typed"`, `"galaxy with the most stars"`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_source: Option<String>,
     pub shards_total: usize,
     pub shards_read: usize,
     pub shards_skipped: usize,
@@ -2150,6 +2153,7 @@ impl SubvolumeChunkAccumulator {
         }
 
         let stats = StreamingLoadStats {
+            center_source: None,
             shards_total,
             shards_read,
             shards_skipped,
@@ -3014,6 +3018,7 @@ fn load_hdf5_subvolume_impl(
                 SimFormat::Gadget4,
             );
             let stats = StreamingLoadStats {
+                center_source: None,
                 shards_total,
                 shards_read: 0,
                 shards_skipped: shards_total,
@@ -3064,6 +3069,7 @@ fn load_hdf5_subvolume_impl(
             .map(|p| p.selected_shards.len().min(shards_total))
             .unwrap_or(shards_total);
         StreamingLoadStats {
+            center_source: None,
             shards_total,
             shards_read,
             shards_skipped: shards_total.saturating_sub(shards_read),
@@ -3136,6 +3142,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         SimFormat::CgsBinary,
                     );
                     let stats = StreamingLoadStats {
+                        center_source: None,
                         shards_total: shard_set.shards.len(),
                         shards_read: 0,
                         shards_skipped: shard_set.shards.len(),
@@ -3176,6 +3183,7 @@ pub fn load_multifile_subvolume_with_bbox(
                         SimFormat::NumpyNpz,
                     );
                     let stats = StreamingLoadStats {
+                        center_source: None,
                         shards_total: shard_set.shards.len(),
                         shards_read: 0,
                         shards_skipped: shard_set.shards.len(),

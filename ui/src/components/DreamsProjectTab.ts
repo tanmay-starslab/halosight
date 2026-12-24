@@ -35,6 +35,7 @@ let nextDreamsInstanceId = 0;
 export interface DreamsProjectTabOptions {
   onOpenLocalDestination?: (localPath: string) => void;
   onBrowseLocalFiles?: (localPath?: string) => void;
+  onShowHosted?: () => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -248,7 +249,8 @@ export class DreamsProjectTab {
           </div>
         </div>
         <div class="dreams-access-notice" data-slot="dreams-access-notice">
-          Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies in the CGM tab, not the snapshots.
+          Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies, not the snapshots.
+          <button type="button" class="mini-pill-btn" data-action="dreams-show-hosted">Show the 12 galaxies</button>
         </div>
         <div class="dreams-local-row">
           <button
@@ -398,6 +400,10 @@ export class DreamsProjectTab {
       if (this.destroyed) return;
       uisfx.play('click');
       if (this.lastPlan.local_destination) this.opts.onOpenLocalDestination?.(this.lastPlan.local_destination);
+    });
+
+    this.el.querySelector('[data-action="dreams-show-hosted"]')?.addEventListener('click', () => {
+      if (!this.destroyed) this.opts.onShowHosted?.();
     });
 
     this.openLocalFolderBtn.addEventListener('click', () => {

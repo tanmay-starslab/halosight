@@ -13,7 +13,7 @@ import {
 } from '../state/railSections';
 import { store } from '../state/store';
 import { SPECTRA_SOURCE_LABEL } from './explorerHudModel';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatCenterKpc } from '../utils/mathFormat';
 import '../styles/rail-sections.css';
 
 const TITLES: Record<SectionId, string> = { recent: 'Recent', activity: 'Activity', session: 'Session' };
@@ -199,10 +199,14 @@ export class RailSections {
       ['3D tier', gpuTierText() ?? 'Not reported yet'],
       ['Server', a === null ? 'Checking' : a ? 'Online' : 'Offline'],
     ];
+    const c = st?.activeObject?.hdf5Path ? st.activeObject.centerKpc : undefined;
+    const center = c
+      ? `<button type="button" class="rail-kv rail-kv-btn" data-change-center data-tooltip="${escapeHtml(`${formatCenterKpc(c)}, ${st?.activeObject?.centerSource ?? 'from the file'}. Click to change`)}"><span>Centre</span><span class="rail-kv-v">${escapeHtml(st?.activeObject?.centerSource ?? formatCenterKpc(c))}</span></button>`
+      : '';
     return {
       html: rows
         .map(([k, v]) => `<div class="rail-kv" data-tooltip="${escapeHtml(v)}"><span>${escapeHtml(k)}</span><span class="rail-kv-v">${escapeHtml(v)}</span></div>`)
-        .join(''),
+        .join('') + center,
       count: '',
     };
   }
@@ -223,6 +227,10 @@ export class RailSections {
       writeOpen(this.open);
       this.renderAll();
       if (this.open[id] && id === 'activity') void activityStore.pollNow();
+      return;
+    }
+    if (raw.closest('[data-change-center]')) {
+      store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'local' });
       return;
     }
     const cancel = raw.closest('[data-cancel]');

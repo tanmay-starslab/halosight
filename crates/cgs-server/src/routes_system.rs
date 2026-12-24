@@ -1283,7 +1283,16 @@ fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
     {
         return Some("ramses");
     }
+    // An Enzo output is the parameter file beside `<name>.hierarchy`; it usually has no extension.
+    let mut hierarchy = path.as_os_str().to_owned();
+    hierarchy.push(".hierarchy");
+    if std::path::Path::new(&hierarchy).is_file() {
+        return Some("enzo");
+    }
     let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext.eq_ignore_ascii_case("athdf") {
+        return Some("athena");
+    }
     if ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5") {
         Some("hdf5")
     } else if ext.eq_ignore_ascii_case("fits")
@@ -1328,10 +1337,11 @@ fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> 
 enum SnapshotDirKind {
     Hdf5Multifile { shard_count: usize, total_bytes: u64 },
     Ramses { total_bytes: u64 },
+    Enzo { total_bytes: u64 },
 }
 
 /// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
-/// or RAMSES `output_*` (`info_<digits>.txt`) directories without opening HDF5 files.
+/// or RAMSES `output_*` (`info_<digits>.txt`) and Enzo (`*.hierarchy`) directories without opening HDF5 files.
 fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<SnapshotDirKind> {
     if matches!(
         dir_name,
@@ -1343,6 +1353,7 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<Snaps
     let rd = std::fs::read_dir(dir_path).ok()?;
     let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
     let mut has_ramses_info = false;
+    let mut has_enzo_hierarchy = false;
     let mut total_dir_bytes = 0u64;
 
     for item in rd {
@@ -1376,6 +1387,7 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<Snaps
         if is_ramses_info_file_name(&fname) {
             has_ramses_info = true;
         }
+        has_enzo_hierarchy |= fname.ends_with(".hierarchy");
         if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&fname) {
             groups.entry(prefix).or_default().push((idx, ep));
         }
@@ -1411,6 +1423,11 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<Snaps
 
     if has_ramses_info {
         return Some(SnapshotDirKind::Ramses {
+            total_bytes: total_dir_bytes,
+        });
+    }
+    if has_enzo_hierarchy {
+        return Some(SnapshotDirKind::Enzo {
             total_bytes: total_dir_bytes,
         });
     }
@@ -1580,9 +1597,11 @@ pub(crate) fn list_local_fs_dir_with_roots(
                         format: Some("hdf5-multifile".to_string()),
                     });
                 }
-                Some(SnapshotDirKind::Ramses {
-                    total_bytes: snap_bytes,
-                }) => {
+                Some(
+                    kind @ (SnapshotDirKind::Ramses { total_bytes: snap_bytes }
+                    | SnapshotDirKind::Enzo { total_bytes: snap_bytes }),
+                ) => {
+                    let enzo = matches!(kind, SnapshotDirKind::Enzo { .. });
                     entries.push(FsEntry {
                         name,
                         path: resolved_path.to_string_lossy().into_owned(),
@@ -1592,7 +1611,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
                         is_simulation: true,
                         is_snapshot_dir: true,
                         shard_count: 0,
-                        format: Some("ramses".to_string()),
+                        format: Some(if enzo { "enzo" } else { "ramses" }.to_string()),
                     });
                 }
                 None => {
@@ -2311,6 +2330,35 @@ mod bounded_http_tests {
             parse_dot_hdf5_shard("snapshot_099.0.H5"),
             Some(("snapshot_099".to_string(), 0, "h5"))
         );
+    }
+
+    #[test]
+    fn enzo_and_athena_outputs_are_listed() {
+        let base = std::env::temp_dir().join(format!("cgs-enzo-list-{}", std::process::id()));
+        let run = base.join("galaxy0030");
+        std::fs::create_dir_all(&run).unwrap();
+        for name in ["galaxy0030", "galaxy0030.hierarchy", "galaxy0030.cpu0000", "notes.txt"] {
+            std::fs::write(run.join(name), b"InitialTime = 1\n").unwrap();
+        }
+        std::fs::write(base.join("AM06.out1.00300.athdf"), b"x").unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let list = |dir: &std::path::Path| {
+            list_local_fs_dir_with_roots(Some(dir.to_string_lossy().into_owned()), std::slice::from_ref(&base))
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| (e.name, e.is_simulation, e.format.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            list(&base),
+            [
+                ("galaxy0030".to_string(), true, "enzo".to_string()),
+                ("AM06.out1.00300.athdf".to_string(), true, "athena".to_string()),
+            ]
+        );
+        assert_eq!(list(&base.join("galaxy0030")), [("galaxy0030".to_string(), true, "enzo".to_string())]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
