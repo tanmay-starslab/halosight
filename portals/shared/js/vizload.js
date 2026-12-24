@@ -229,10 +229,11 @@ export async function decodeAtlas(blobs, n, kind, shipped = false) {
 /* FE-10: the same in a 2-worker pool (decode_worker.js), so gas and star cubes decode in parallel off the main thread;
    any worker failure falls back to decodeAtlas on this thread */
 const dPool = []; let dN = 0, dBroken = false; const dP = new Map();
-function decodeOffThread(blobs, n, kind) {
-  if (dBroken || typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof document === "undefined") return decodeAtlas(blobs, n, kind);
+/* makeLoader calls this too, so the workers' code downloads before the cube files and not behind them. -> false: no workers here */
+function startPool() {
+  if (dBroken || typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof document === "undefined") return false;
   try {
-    if (dPool.length < 2) {
+    while (dPool.length < 2) {
       const w = new Worker(new URL("./decode_worker.js", import.meta.url), {type: "module"});
       w.onmessage = ev => {
         const data = ev?.data;
@@ -246,6 +247,12 @@ function decodeOffThread(blobs, n, kind) {
         for (const p of ps) decodeAtlas(p.blobs, p.n, p.kind).then(p.resolve, p.reject); };
       dPool.push(w);
     }
+    return true;
+  } catch { dBroken = true; return false; }
+}
+function decodeOffThread(blobs, n, kind) {
+  if (!startPool()) return decodeAtlas(blobs, n, kind);
+  try {
     const id = ++dN, dW = dPool[(id - 1) % dPool.length];
     return new Promise((resolve, reject) => { dP.set(id, {resolve, reject, blobs, n, kind}); dW.postMessage({id, blobs, n, kind}); });
   } catch { dBroken = true; return decodeAtlas(blobs, n, kind); }
@@ -260,6 +267,7 @@ export function makeLoader(opts = {}) {
   const useCache = Boolean(cache) && hasCaches();
   let fallbackDead = false;      // FE-15: the fallback base answered 404 for every file once: not deployed, skip it
   const packfileSource = packfile ?? globalThis.__CGS_PACKFILE_SOURCE__ ?? null;
+  startPool();
 
   function findPackfileEntry(kind, key, level) {
     if (!packfileSource || typeof packfileSource !== "object" || !Array.isArray(packfileSource.entries) || packfileSource.entries.length === 0) return null;
