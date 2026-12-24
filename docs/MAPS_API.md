@@ -66,8 +66,8 @@ percentile of the difference per pixel:
 
 The totals differ because the volume of a cell goes as `X_H`, whose median is 0.750 and 0.748 here and which is lower in
 metal-rich gas; for the cube the map also counts whole every cell that reaches into its depth window. The kernel radius
-only moves signal between pixels. In the FIRE-2 X-ray map, at the edges of
-sparse hot gas, single pixels differ by orders of magnitude. The spectral cube has no 2D map here; it is compared with
+only moves signal between pixels. In the FIRE-2 X-ray map 1% of the pixels differ by more than 0.5 dex, the worst by
+11 dex. The spectral cube has no 2D map here; it is compared with
 itself at the default rule's radius and hydrogen fraction. VO images come from the X-ray and Sunyaev-Zel'dovich code and
 were not measured separately. The XRISM and SZ lab has its own, smaller kernel and was not measured.
 
