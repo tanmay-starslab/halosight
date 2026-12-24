@@ -256,6 +256,7 @@ describe('small Spectra rows', () => {
     const flat = new Float32Array([1, 1, 1]);
     const s = { ...spectrum('SiIII_1206'), intrinsic: flat, gasLogN: 15.7, logNTotal: 15.7 };
     assert.equal(absorbsOutsideWindow(s), true);
+    assert.equal(absorbsOutsideWindow({ ...s, intrinsic: new Float32Array([0.94, 1, 1]) }), true, 'only the wing is in the window');
     assert.equal(absorbsOutsideWindow({ ...s, gasLogN: 11 }), false);
     assert.equal(absorbsOutsideWindow({ ...s, intrinsic: new Float32Array([1, 0.4, 1]) }), false);
   });

@@ -15,14 +15,15 @@ export function columnLabels(spec: IonSpectrum, digits: number): string[] {
   return [`${gas}log₁₀ N ${n}`, `${gas}N ${n}`, `N ${n}`];
 }
 
-/** The gas would absorb at least 10 percent spread over 200 km/s, and the drawn window shows none of it. */
+/** The gas would absorb at least 10 percent spread over 200 km/s, and the drawn window shows at most the edge of it. */
 export function absorbsOutsideWindow(spec: IonSpectrum): boolean {
   const flux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
   if (!spec.gasLogN || flux.length === 0) return false;
   const atom = spec.atom ? { f: spec.atom.f, lam: spec.atom.lam0_A } : lineOf(spec);
   const tau = (1.4975e-15 * 10 ** spec.gasLogN * atom.f * atom.lam) / 200;
   if (tau < 0.1) return false;
-  for (const f of flux) if (f < 0.97) return false;
+  const expected = 1 - Math.exp(-tau);
+  for (const f of flux) if (1 - f > 0.25 * expected) return false;
   return true;
 }
 
