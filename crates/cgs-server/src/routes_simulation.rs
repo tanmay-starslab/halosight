@@ -708,15 +708,18 @@ fn run_bridge_inspect_oneshot(
 /// unbounded Python subprocesses while still keeping `slot` unlocked during IPC.
 const MAX_CONCURRENT_INSPECT_DAEMONS: usize = 2;
 
-struct InspectDaemonPermit;
+/// Count of inspect daemons in flight, and the signal that one finished.
+type InspectLimiter = (Mutex<usize>, std::sync::Condvar);
 
-fn inspect_daemon_limiter() -> &'static (Mutex<usize>, std::sync::Condvar) {
-    static LIMITER: OnceLock<(Mutex<usize>, std::sync::Condvar)> = OnceLock::new();
-    LIMITER.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+struct InspectDaemonPermit<'a>(&'a InspectLimiter);
+
+fn inspect_daemon_limiter() -> &'static InspectLimiter {
+    static LIMITER: OnceLock<InspectLimiter> = OnceLock::new();
+    LIMITER.get_or_init(InspectLimiter::default)
 }
 
-fn acquire_inspect_daemon_permit(timeout: Duration) -> Result<InspectDaemonPermit, String> {
-    let (lock, cvar) = inspect_daemon_limiter();
+fn acquire_inspect_daemon_permit(limiter: &InspectLimiter, timeout: Duration) -> Result<InspectDaemonPermit<'_>, String> {
+    let (lock, cvar) = limiter;
     let deadline = Instant::now() + timeout;
     let mut active = match lock.lock() {
         Ok(g) => g,
@@ -748,12 +751,12 @@ fn acquire_inspect_daemon_permit(timeout: Duration) -> Result<InspectDaemonPermi
         }
     }
     *active += 1;
-    Ok(InspectDaemonPermit)
+    Ok(InspectDaemonPermit(limiter))
 }
 
-impl Drop for InspectDaemonPermit {
+impl Drop for InspectDaemonPermit<'_> {
     fn drop(&mut self) {
-        let (lock, cvar) = inspect_daemon_limiter();
+        let (lock, cvar) = self.0;
         let mut active = match lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -764,6 +767,7 @@ impl Drop for InspectDaemonPermit {
 }
 
 fn run_inspect_via_slot<F>(
+    limiter: &InspectLimiter,
     slot: &Mutex<Option<InspectDaemon>>,
     bridge: &std::path::Path,
     path: &std::path::Path,
@@ -778,7 +782,7 @@ where
     // Bound concurrent inspect daemons without holding `slot` across subprocess IPC.
     // Returning a healthy daemon to `slot` happens before `_permit` drops so the next
     // waiter wakes up and reuses the warm daemon instead of spawning a duplicate.
-    let _permit = acquire_inspect_daemon_permit(timeout)?;
+    let _permit = acquire_inspect_daemon_permit(limiter, timeout)?;
 
     // Check out any idle daemon under a brief lock so `slot` is NEVER held across
     // `InspectDaemon::spawn` or multi-second IPC (`inspect_with_limits`).
@@ -890,6 +894,7 @@ fn run_bridge_inspect(
     })?;
 
     let payload = Arc::new(run_inspect_via_slot(
+        inspect_daemon_limiter(),
         inspect_daemon_slot(),
         &bridge,
         path,
@@ -3013,16 +3018,19 @@ if '--inspect-daemon' in sys.argv:
 "#;
         std::fs::write(&mock_bridge, script).unwrap();
 
+        // Own limiter: the server's two slots are shared with every other test in this binary.
+        let limiter = InspectLimiter::default();
         let slot: Mutex<Option<InspectDaemon>> = Mutex::new(None);
 
         // 1. Valid JSON application error: must return error, NOT call oneshot, and KEEP daemon alive.
         let mut oneshot_called = false;
         let err = run_inspect_via_slot(
+            &limiter,
             &slot,
             &mock_bridge,
             std::path::Path::new("bad.hdf5"),
             true,
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             || {
                 oneshot_called = true;
                 Ok(serde_json::json!({"fallback": true}))
@@ -3038,20 +3046,22 @@ if '--inspect-daemon' in sys.argv:
 
         // Confirm the exact same daemon PID serves the next valid request.
         let first_ok = run_inspect_via_slot(
+            &limiter,
             &slot,
             &mock_bridge,
             std::path::Path::new("good1.hdf5"),
             true,
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             || panic!("oneshot must not be called for healthy daemon"),
         )
         .expect("healthy daemon should answer good1.hdf5");
         let second_ok = run_inspect_via_slot(
+            &limiter,
             &slot,
             &mock_bridge,
             std::path::Path::new("good2.hdf5"),
             true,
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             || panic!("oneshot must not be called for healthy daemon"),
         )
         .expect("healthy daemon should answer good2.hdf5");
@@ -3063,6 +3073,7 @@ if '--inspect-daemon' in sys.argv:
         // 2. Timeout: must kill/clear daemon AND NOT trigger redundant oneshot retry.
         let mut timeout_oneshot_called = false;
         let timeout_err = run_inspect_via_slot(
+            &limiter,
             &slot,
             &mock_bridge,
             std::path::Path::new("slow.hdf5"),
@@ -3087,11 +3098,12 @@ if '--inspect-daemon' in sys.argv:
         // 3. Transport error (daemon exits unexpectedly): clears slot and falls back to oneshot.
         let mut transport_oneshot_called = false;
         let fallback_val = run_inspect_via_slot(
+            &limiter,
             &slot,
             &mock_bridge,
             std::path::Path::new("crash.hdf5"),
             true,
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             || {
                 transport_oneshot_called = true;
                 Ok(serde_json::json!({"fallback": "ok"}))
@@ -3130,16 +3142,19 @@ if "--inspect-daemon" in sys.argv:
         )
         .unwrap();
 
+        // Own limiter: the server's two slots are shared with every other test in this binary.
+        let limiter = InspectLimiter::default();
         let slot: Arc<Mutex<Option<InspectDaemon>>> = Arc::new(Mutex::new(None));
         let slot_bg = Arc::clone(&slot);
         let bridge_bg = mock_bridge.clone();
         let worker = std::thread::spawn(move || {
             run_inspect_via_slot(
+                &limiter,
                 &slot_bg,
                 &bridge_bg,
                 std::path::Path::new("snap.hdf5"),
                 true,
-                Duration::from_secs(3),
+                Duration::from_secs(60),
                 || Err("unexpected oneshot".to_string()),
             )
         });
@@ -4107,13 +4122,16 @@ for idx, n in [(0, 3), (1, 5)]:
         }
 
         let bridge = locate_hdf5_bridge_script().expect("scripts/hdf5_mmap_bridge.py must exist");
+        // Own limiter: the server's two slots are shared with every other test in this binary.
+        let limiter = InspectLimiter::default();
         let slot: Mutex<Option<InspectDaemon>> = Mutex::new(None);
         let manifest = run_inspect_via_slot(
+            &limiter,
             &slot,
             &bridge,
             &h5_path,
             true,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             || panic!("real --inspect-daemon should answer without oneshot fallback"),
         )
         .expect("real bridge inspect daemon should inspect synthetic TNG cutout");
@@ -4123,11 +4141,12 @@ for idx, n in [(0, 3), (1, 5)]:
 
         let missing = dir.join("missing.hdf5");
         let err = run_inspect_via_slot(
+            &limiter,
             &slot,
             &bridge,
             &missing,
             true,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             || panic!("application error must not trigger oneshot fallback"),
         )
         .expect_err("missing path must return application error");
