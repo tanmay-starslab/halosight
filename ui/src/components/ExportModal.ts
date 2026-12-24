@@ -357,8 +357,9 @@ export function buildReproducibleScriptsForContext(
       : [
           '',
           `    # 2. Active analysis view (${tabTitle}) radial profiles`,
-          `    profiles = cgs.radial_profiles(scale=${pyScale}, n_bins=24)`,
-          '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
+          // `scale` would ask for the server's demo halo.
+          '    profiles = cgs.radial_profiles(n_bins=24)',
+          '    print(f"Radial profile bins: {len(profiles[\'bins\'])}")',
         ]),
   ].join('\n');
 

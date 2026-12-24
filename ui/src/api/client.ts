@@ -1668,6 +1668,14 @@ export interface RadialProfilesResponse {
   redshift: number;
 }
 
+/** The server holds no gas cells to bin for this object. */
+export class NoGasCellsError extends Error {
+  constructor() {
+    super('Radial profiles need gas cells. Open a snapshot file of this object');
+    this.name = 'NoGasCellsError';
+  }
+}
+
 /**
  * Compute 3D thermodynamic, precipitation (t_cool/t_ff), entropy, hydrostatic mass,
  * and multi-phase mass-flux radial profiles via Rust cgs-server
@@ -1688,6 +1696,8 @@ export async function fetchRadialProfiles(
   if (!json || typeof json !== 'object' || !Array.isArray(json.bins) || !json.scorecard) {
     throw new Error('Malformed radial profile response');
   }
+  // Without gas cells the server answers with an analytic halo, which is not this object's gas.
+  if (/reference/i.test(json.source_kind ?? '')) throw new NoGasCellsError();
   return json;
 }
 
