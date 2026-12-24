@@ -66,8 +66,8 @@ pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
 /// Hottest gas [K] taken for gas on the effective equation of state when no SFR is recorded. The
-/// SH03 temperature stays below 10^5.6 K at every density of the hosted TNG, Illustris and Auriga
-/// cells; denser gas above it is cluster-core or black-hole-heated gas, whose recorded SFR is zero.
+/// hottest star-forming cell of four TNG cutouts that record SFR is at 10^5.34 K; dense gas above the
+/// limit is cluster-core or black-hole-heated gas, and none of it forms stars there.
 pub const EEOS_NOSFR_MAX_TEMP_K: f64 = 5.0e5;
 /// SIMBA / MUFASA pressurized-ISM hydrogen number-density threshold [cm^-3]
 /// (Davé et al. 2016, MNRAS 462, 3265; Davé et al. 2019, MNRAS 486, 2827, Sec. 2.4).
@@ -218,6 +218,13 @@ pub struct SfGasRecord {
     pub nh_threshold_cm3: Option<f64>,
     /// Where the statement comes from, or why the rule cannot be applied.
     pub source: String,
+}
+
+impl SfGasRecord {
+    /// Gas whose temperatures are used as they are.
+    pub fn as_given(source: &str) -> Self {
+        Self { model: Some(SfGasModel::None), nh_threshold_cm3: None, source: source.into() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1179,7 +1186,8 @@ impl GasSnapshot {
         let threshold = self.meta.sf_gas.as_ref().and_then(|r| r.nh_threshold_cm3);
         let cells = match (self.has_sfr(), model) {
             (true, SfGasModel::SimbaPressurizedIsm) => "SFR > 0 and n_H >= 0.13 cm^-3".into(),
-            (true, _) => "SFR > 0".into(),
+            (true, SfGasModel::EaglePolytrope) => "SFR > 0 and n_H above the EAGLE threshold for their metallicity".into(),
+            (true, _) => format!("SFR > 0 and n_H >= {EEOS_SF_NH_FLOOR_CM3:.3} cm^-3"),
             (false, SfGasModel::SimbaPressurizedIsm) => {
                 "n_H >= 0.13 cm^-3 near the pressure floor (no SFR recorded)".to_string()
             }
@@ -4201,7 +4209,7 @@ mod tests {
         let mut s = no_sfr_cells();
         s.sfr_msun_yr = vec![0.0, 0.0, 1.0, 0.0, 0.0];
         assert_eq!(s.apply_eeos_cold_phase(), 1);
-        assert_eq!(s.cold_phase(), "sh03_eeos: cells with SFR > 0 at 1000 K");
+        assert_eq!(s.cold_phase(), "sh03_eeos: cells with SFR > 0 and n_H >= 0.085 cm^-3 at 1000 K");
     }
 
     #[test]

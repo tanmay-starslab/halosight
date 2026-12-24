@@ -1,14 +1,16 @@
 """The per-suite table of docs/IONS_AND_LINES.md, and the cell selection behind it."""
 
+import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-from cold_phase_by_suite import on_eos  # noqa: E402
+_spec = importlib.util.spec_from_file_location("cold_phase_by_suite", ROOT / "scripts/cold_phase_by_suite.py")
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+on_eos = _mod.on_eos
 
 
 def test_the_document_table_is_the_saved_result():
@@ -47,6 +49,21 @@ def test_the_document_quotes_the_hosted_against_local_check():
     assert f"{med[0]:+.2f} dex in H I, {med[1]:+.2f} in Mg II and {med[2]:.2f} in Si III" in doc
     assert f"up to {hi[0]:.2f}, {hi[1]:.2f} and {-lo[2]:.2f}" in doc
     assert f"agrees to {tng['hosted_vs_numpy_max_dex']['all_ions']:.4f} dex" in doc
+
+
+def test_the_document_quotes_the_check_of_the_density_cut_and_the_temperature_limit():
+    doc = " ".join((ROOT / "docs/IONS_AND_LINES.md").read_text().split())
+    r = json.loads((ROOT / "benchmarks/results/cold_phase_against_sfr.json").read_text()).values()
+    missed = [c["missed_percent_of_star_forming_mass"] for c in r]
+    added = [c["added_percent_of_selected_mass"] for c in r]
+    assert f"misses {min(missed):.1f} to {max(missed):.1f} percent" in doc
+    assert f"and {min(added):.1f} to {max(added):.1f} percent of the mass it takes" in doc
+    assert sum(c["of_them_star_forming"] for c in r) == 0
+    assert f"none of the {sum(c['dense_cells_hotter_than_limit'] for c in r)} cells" in doc
+    assert f"the hottest star-forming cell is at 10^{max(c['hottest_star_forming_log_t'] for c in r):.2f} K" in doc
+    clusters = json.loads((ROOT / "benchmarks/results/cold_phase_by_suite.json").read_text())["ICM TNG-Cluster"]
+    assert f"is {clusters['dense_cells_above_limit_percent']} percent of the cells above" in doc
+    assert f"multiply their H I by {clusters['hi_without_limit_over_with']:.1f}" in doc
 
 
 def test_on_eos_follows_the_engine_rule():

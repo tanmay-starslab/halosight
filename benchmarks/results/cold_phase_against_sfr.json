@@ -1,0 +1,34 @@
+{
+ "TNG50-1 488530": {
+  "star_forming_cells": 340245,
+  "missed_percent_of_star_forming_mass": 0.13,
+  "added_percent_of_selected_mass": 3.69,
+  "dense_cells_hotter_than_limit": 15,
+  "of_them_star_forming": 0,
+  "hottest_star_forming_log_t": 5.1
+ },
+ "TNG50-1 569251": {
+  "star_forming_cells": 41777,
+  "missed_percent_of_star_forming_mass": 1.46,
+  "added_percent_of_selected_mass": 1.45,
+  "dense_cells_hotter_than_limit": 0,
+  "of_them_star_forming": 0,
+  "hottest_star_forming_log_t": 4.58
+ },
+ "TNG50-1 143881": {
+  "star_forming_cells": 970439,
+  "missed_percent_of_star_forming_mass": 0.59,
+  "added_percent_of_selected_mass": 3.69,
+  "dense_cells_hotter_than_limit": 301,
+  "of_them_star_forming": 0,
+  "hottest_star_forming_log_t": 5.34
+ },
+ "TNG300-1 group 1481": {
+  "star_forming_cells": 2664,
+  "missed_percent_of_star_forming_mass": 0.0,
+  "added_percent_of_selected_mass": 5.84,
+  "dense_cells_hotter_than_limit": 4,
+  "of_them_star_forming": 0,
+  "hottest_star_forming_log_t": 5.21
+ }
+}

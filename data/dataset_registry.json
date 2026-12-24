@@ -2255,7 +2255,7 @@
    },
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -2430,7 +2430,7 @@
    ],
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -2608,7 +2608,7 @@
    ],
    "sf_gas": {
     "model": null,
-    "source": "each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate"
+    "source": "each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Lee et al. 2024, arXiv:2403.10609, on the parameters of Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate"
    }
   },
   {
@@ -2638,7 +2638,7 @@
    ],
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "Springel & Hernquist (2003) two-phase gas (Grand et al. 2017, arXiv:1610.01159); its stored cells reach the equation of state at n_H = 0.10 to 0.11 cm^-3"
+    "source": "Springel & Hernquist (2003) two-phase gas (Grand et al. 2017, arXiv:1610.01159). The paper derives a threshold of 0.13 cm^-3, but the stored cells reach the equation of state at n_H = 0.10 to 0.11 cm^-3, so the model's default is used"
    }
   },
   {
@@ -2668,7 +2668,7 @@
    ],
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -2698,7 +2698,7 @@
    ],
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -3877,7 +3877,7 @@
    },
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -4046,7 +4046,7 @@
    },
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Weinberger et al. 2017, arXiv:1703.02970, Pillepich et al. 2018)"
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {

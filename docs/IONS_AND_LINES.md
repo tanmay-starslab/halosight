@@ -95,12 +95,12 @@ the temperature of the cold phase before the ion tables and the thermal line wid
 from the recorded fraction (computed by the run at the effective temperature).
 
 - **Which cells.** Where the data record a star formation rate, the cells with SFR > 0. Otherwise the suite's stated
-  threshold, n_H >= 0.10 cm^-3 unless the record says another, and T <= 5 x 10^5 K. In two TNG50 cutouts that record the
-  rate, the density cut alone takes 0.1 and 1.5 percent too little and 3.7 and 1.5 percent too much of the star-forming gas
-  mass. The gas it takes wrongly is at 10^4 K just above the threshold.
+  threshold, n_H >= 0.10 cm^-3 unless the record says another, and T <= 5 x 10^5 K. In four TNG cutouts that record the
+  rate ([saved results](../benchmarks/results/cold_phase_against_sfr.json)) the density cut alone misses 0.0 to 1.5 percent of
+  the star-forming mass, and 1.4 to 5.8 percent of the mass it takes does not form stars.
 - **Why the temperature limit.** Cores of clusters hold gas above 0.10 cm^-3 at 10^6 to 10^8 K. In 11 TNG-Cluster objects that
-  is 93 percent of all cells above the threshold. In one TNG50 and one TNG300 cutout that record the rate, none of the 305 cells
-  above 0.11 cm^-3 and hotter than 10^5.7 K forms stars, and the equation of state itself stays below 10^5.7 K.
+  is 93.5 percent of the cells above the threshold, and cooling it would multiply their H I by 12.8. In the four cutouts none
+  of the 320 cells above 0.11 cm^-3 and hotter than the limit forms stars, and the hottest star-forming cell is at 10^5.34 K.
 - **Which suites.** The dataset's own statement decides (`sf_gas` in `data/dataset_registry.json`, each with its reference).
   The format number inside a bundle does not: AGORA, CROCODILE and GZ28 bundles all carry the number of TNG. Codes that follow
   cold gas explicitly are left as they are. GZ28 has an effective equation of state whose threshold varies from zoom to zoom

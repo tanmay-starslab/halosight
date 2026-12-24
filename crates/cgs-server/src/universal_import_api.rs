@@ -968,28 +968,31 @@ fn load_blocking(
          mapping_opt: Option<SchemaMapping>,
          units_opt: Option<&UnitConversionSpec>,
          dataset_name_opt: Option<&str>|
-         -> Result<(GasSnapshot, ImportDiagnostics, String, bool), UniversalImportError> {
+         -> Result<(GasSnapshot, ImportDiagnostics, String), UniversalImportError> {
             let mapping = mapping_opt.unwrap_or_else(|| {
                 let col_names: Vec<String> = raw.columns.keys().cloned().collect();
                 suggest_schema_mapping(&col_names)
             });
             check_required_mapping_for_load(&raw, &mapping)?;
             let units = resolve_units_for_mapping(&raw, &mapping, units_opt);
-            let (snap, mut diag) =
+            let (mut snap, mut diag) =
                 convert_to_gas_snapshot(&raw, &mapping, &units, dataset_name_opt)?;
             diag.warnings
                 .extend(ignored_units_override_warning(&raw, units_opt));
             // Tabular catalogs (ECSV, CSV/TSV/IPAC) supply explicit physical/catalog
             // temperatures and must not be overwritten by AREPO sub-grid eEOS clamping.
-            let apply_eeos = !matches!(
+            if matches!(
                 raw.detection.format,
                 DatasetFormat::AstropyEcsv | DatasetFormat::TabularCsvTsv | DatasetFormat::Unknown
-            );
-            Ok((snap, diag, source, apply_eeos))
+            ) {
+                let why = "the temperatures of an imported table are used as given";
+                snap.meta.sf_gas = Some(cgs_core::SfGasRecord::as_given(why));
+            }
+            Ok((snap, diag, source))
         };
 
     let dataset_name = sanitize_dataset_name(req.dataset_name.as_deref());
-    let (mut snapshot, diagnostics, source, apply_eeos) = if is_direct_path_only {
+    let (mut snapshot, diagnostics, source) = if is_direct_path_only {
         if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let allowed_roots = crate::security::allowed_data_roots(None, true);
             let canonical = validate_import_path_with_roots(p, &allowed_roots)?;
@@ -1018,7 +1021,7 @@ fn load_blocking(
                         );
                     }
                 }
-                (snap, diag, sanitized_file_label(&canonical), true)
+                (snap, diag, sanitized_file_label(&canonical))
             } else {
                 let (raw, source) = parse_validated_path(&canonical, req.max_cells, &allowed_roots)?;
                 finalize_raw_load(
@@ -1051,9 +1054,7 @@ fn load_blocking(
             dataset_name.as_deref(),
         )?
     };
-    if apply_eeos {
-        apply_eeos_unless_grid_code(&mut snapshot);
-    }
+    apply_eeos_unless_grid_code(&mut snapshot);
 
     bail_if_cancelled(cancelled)?;
     let index = cgs_core::raycast::SpatialIndex::build(&snapshot);
@@ -2316,6 +2317,7 @@ x,y,z,n_H,T_K,sfr_msun_yr
                 "CSV with SFR > 0 and n_H > 0.085 must not be eEOS-clamped, got {}",
                 snap.temp_k[0]
             );
+            assert_eq!(snap.cold_phase(), "none: the temperatures of an imported table are used as given");
         }
 
         // 4. /api/import/load on uploaded .ipac table

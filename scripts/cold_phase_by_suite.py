@@ -2,10 +2,13 @@
 """What the cold-phase rule does to each hosted suite (docs/IONS_AND_LINES.md, section 3).
 
     python scripts/cold_phase_by_suite.py OUT.json BUNDLE.cgs1 [BUNDLE.cgs1 ...]
+    python scripts/cold_phase_by_suite.py --against-sfr OUT.json CUTOUT.hdf5 [CUTOUT.hdf5 ...]
 
 Each BUNDLE is a hosted `gas.cgs1` whose file name is the object's id (`<rawId>.cgs1`), so that its suite and that
 suite's `sf_gas` record can be looked up. Reads the cells with numpy only and evaluates the shipped CLOUDY c23.01 /
 FG20 table at z = 0. "before" is what hosted objects gave up to 0.9.4: star-forming gas at its stored temperature.
+
+The second form checks the density cut used without a star formation rate against TNG cutouts that record one.
 """
 
 from __future__ import annotations
@@ -92,7 +95,36 @@ def ion_mass(c, table, sel, temp):
     return hyd * x, mg
 
 
+def against_sfr(argv):
+    """Star-forming mass the density cut misses or adds in TNG cutouts (z = 0) that record the star formation rate."""
+    import h5py
+
+    res = {}
+    for path in argv[1:]:
+        with h5py.File(path) as f:
+            g, h = f["PartType0"], float(f["Header"].attrs["HubbleParam"])
+            x_h = g["GFM_Metals"][:, 0].astype("f8") if "GFM_Metals" in g else X_H
+            nh = g["Density"][:].astype("f8") * 1e10 * h**2 * 1.98841e33 / 3.0856776e21**3 * x_h / 1.67262e-24
+            mu = 4 / (1 + 3 * X_H + 4 * X_H * g["ElectronAbundance"][:].astype("f8"))
+            temp = 2 / 3 * g["InternalEnergy"][:].astype("f8") * 1e10 * mu * 1.6726e-24 / 1.380649e-16
+            mass, sf = g["Masses"][:].astype("f8"), g["StarFormationRate"][:] > 0
+        cut = nh >= SH03_NH
+        hot = (nh >= 0.11) & (temp > HOT_K)
+        res[Path(path).stem] = {
+            "star_forming_cells": int(sf.sum()),
+            "missed_percent_of_star_forming_mass": round(100 * mass[sf & ~cut].sum() / mass[sf].sum(), 2),
+            "added_percent_of_selected_mass": round(100 * mass[cut & ~sf].sum() / mass[cut].sum(), 2),
+            "dense_cells_hotter_than_limit": int(hot.sum()),
+            "of_them_star_forming": int((hot & sf).sum()),
+            "hottest_star_forming_log_t": round(float(np.log10(temp[sf].max())), 2),
+        }
+    Path(argv[0]).write_text(json.dumps(res, indent=1) + "\n")
+    print(json.dumps(res, indent=1))
+
+
 def main(argv):
+    if argv[0] == "--against-sfr":
+        return against_sfr(argv[1:])
     out, files = Path(argv[0]), argv[1:]
     suites = {
         o["rawId"]: (o["scale"], o["suite"]) for o in json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
@@ -112,6 +144,10 @@ def main(argv):
         new = ion_mass(c, table, sel, np.where(sel, np.minimum(c["temp"], cold), c["temp"]))
         old = ion_mass(c, table, was, c["temp"])
         t = tot[" ".join(suite)]
+        if rec.get("model") in ("SpringelHernquist03", "EaglePolytrope") and c["sfr"] is None:
+            hot = (c["nh"] >= SH03_NH) & (c["temp"] > HOT_K)
+            unlimited = ion_mass(c, table, sel | hot, np.where(sel | hot, np.minimum(c["temp"], cold), c["temp"]))
+            t.update(dense=int((c["nh"] >= SH03_NH).sum()), hot=int(hot.sum()), hi_unlimited=float(unlimited[0].sum()))
         t.update(objects=1, cells=sel.size, cooled=int((sel & (c["temp"] > cold)).sum()))
         t.update(hi=float(new[0].sum()), hi_cooled=float(new[0][sel].sum()), hi_before=float(old[0].sum()))
         if new[1] is not None:
@@ -124,6 +160,9 @@ def main(argv):
             "hi_in_cooled_percent": round(100 * t["hi_cooled"] / t["hi"], 1),
             "hi_before_over_after": round(t["hi_before"] / t["hi"], 3),
             "mg2_before_over_after": round(t["mg2_before"] / t["mg2"], 3) if t["mg2"] else None,
+            # dense gas above the temperature limit, and total H I if it were cooled too
+            "dense_cells_above_limit_percent": round(100 * t["hot"] / t["dense"], 1) if t["dense"] else None,
+            "hi_without_limit_over_with": round(t["hi_unlimited"] / t["hi"], 3) if t["dense"] else None,
         }
         for s, t in sorted(tot.items())
     }
