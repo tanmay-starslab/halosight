@@ -856,6 +856,8 @@ export interface SubvolumeFilterOptions {
 }
 
 export interface StreamingLoadStats {
+  /** How the view centre was chosen. */
+  center_source?: string;
   shards_total: number;
   shards_read: number;
   shards_skipped: number;
@@ -1387,6 +1389,9 @@ export async function openNativeSnapshot(
       cells: Number(meta.num_cells ?? data.cells ?? base.cells),
       hdf5Path: pathOrPreset,
       ...(reader ? { reader } : {}),
+      ...(Array.isArray(meta.center_kpc) && streamingStats?.center_source
+        ? { centerKpc: meta.center_kpc, centerSource: streamingStats.center_source }
+        : {}),
     },
     latencyMs,
     source: 'rust-local',

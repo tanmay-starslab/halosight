@@ -180,6 +180,7 @@ pub mod transients;
 pub mod trident_yt_toolkit;
 pub mod universal_import;
 pub mod vo_interop;
+mod transmission;
 pub mod voigt;
 pub mod voigt_fit;
 pub mod voigtfit_toolkit;
