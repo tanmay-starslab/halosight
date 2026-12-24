@@ -126,7 +126,8 @@ fn model_and_jacobian(trs: &[ResolvedTransition], comps: &[CompState]) -> ModelE
         }
         let flux_pad: Vec<f64> = tau.iter().map(|&t| (-t.min(500.0)).exp()).collect();
         let mut m_out = vec![0.0_f64; n];
-        tr.observe(&mut flux_pad.clone(), &mut m_out);
+        let mut pix = vec![0.0_f64; n_m];
+        tr.observe(&flux_pad, 0..n_m, 1.0, &mut pix, &mut m_out);
         let rows: Vec<usize> = (0..n).filter(|&i| tr.mask[i]).collect();
         model.extend(rows.iter().map(|&i| m_out[i]));
         let mut d_pad = vec![0.0_f64; n_m];
@@ -135,7 +136,7 @@ fn model_and_jacobian(trs: &[ResolvedTransition], comps: &[CompState]) -> ModelE
             for i in 0..n_m {
                 d_pad[i] = if tau[i] < 500.0 { -flux_pad[i] * dtau[q * n_m + i] } else { 0.0 };
             }
-            tr.observe(&mut d_pad, &mut d_out);
+            tr.observe(&d_pad, 0..n_m, 0.0, &mut pix, &mut d_out);
             for (r, &i) in rows.iter().enumerate() {
                 jac[(row0 + r) * p + q] = d_out[i];
             }
