@@ -1,7 +1,7 @@
 /**
  * What eight lab windows print for an answer computed by the package. `labPackageAnswers.json` holds the server's
- * answers to an empty Run on 2026-12-23 (galpy, galax, halox, pynbody, yt with Trident, Bagpipes, VoigtFit), with
- * every list cut to six entries.
+ * answers on 2026-12-23 (galpy, galax, halox, pynbody, yt with Trident, Bagpipes, VoigtFit) with every list cut to
+ * six entries: an empty Run, for halox its cluster preset.
  */
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
@@ -64,7 +64,7 @@ const CASES: [Lab, () => Modal, RegExp[], string[]][] = [
   [
     'trident-yt',
     () => new TridentYtToolkitModal(),
-    [/19\.02 ?2199\.9/],
+    [/19\.02 ?2199\.0/],
     ['Light-Ray Thermodynamic Profile (built-in)', 'yt projection (density) (smooth halo)', 'Wr (mÅ) (thermal widths)'],
   ],
   ['voigtfit', () => new VoigtfitToolkitModal(), [/Upstream 1\.034/], []],

@@ -380,7 +380,7 @@ def galfit(a: dict[str, Any]) -> Iterator[Row]:
 
     up = a["upstream_result"]  # the window merges this block into its metrics
     im = np.array(a["data_image"], float).reshape(a["height"], a["width"])
-    im = im - np.median(im)
+    im = im - a["fitted_model"]["sky_level"]
     seg = detect_sources(im, 1.5 * im.std(), 5).data
     seg = (seg == seg[a["height"] // 2, a["width"] // 2]).astype(int)
     m = statmorph.source_morphology(im, seg, gain=100.0)[0]

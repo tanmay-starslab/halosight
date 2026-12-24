@@ -88,6 +88,9 @@ fn build_galfit_worker_payload(
             obj.insert("inline_image".to_string(), serde_json::json!(shown.data_image));
             obj.insert("width".to_string(), serde_json::json!(shown.width));
             obj.insert("height".to_string(), serde_json::json!(shown.height));
+            // The galaxy fills the frame, so the median the worker would subtract is not the sky.
+            obj.insert("sky_level".to_string(), serde_json::json!(shown.fitted_model.sky_level));
+            obj.insert("psf_fwhm_px".to_string(), serde_json::json!(shown.psf_fwhm_px));
         }
     }
     serde_json::json!({
@@ -602,6 +605,8 @@ mod tests {
         let p = super::build_galfit_worker_payload(&req, &serde_json::json!({}), None, &shown);
         assert_eq!(p["params"]["inline_image"], serde_json::json!(shown.data_image));
         assert_eq!((p["params"]["width"].as_u64(), p["params"]["height"].as_u64()), (Some(shown.width as u64), Some(shown.height as u64)));
+        assert_eq!(p["params"]["sky_level"], serde_json::json!(shown.fitted_model.sky_level));
+        assert_eq!(p["params"]["psf_fwhm_px"], serde_json::json!(shown.psf_fwhm_px));
         let file = std::path::PathBuf::from("/data/cutout.fits");
         let p = super::build_galfit_worker_payload(&req, &serde_json::json!({}), Some(&file), &shown);
         assert!(p["params"].get("inline_image").is_none(), "an uploaded file is measured itself");
