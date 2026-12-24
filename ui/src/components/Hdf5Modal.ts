@@ -2676,12 +2676,13 @@ export class Hdf5Modal {
       this.updateRegionSummaryBadge();
     }
     this.regionPath = path;
+    this.syncCenterInUse(path);
   }
 
   /** Show the centre the open file is drawn around where a new one is typed. */
-  private syncCenterInUse(): void {
+  private syncCenterInUse(path = this.pathInput.value.trim()): void {
     const obj = store.get().activeObject;
-    const c = obj?.hdf5Path ? obj.centerKpc : undefined;
+    const c = obj?.hdf5Path && (!path || path === obj.hdf5Path) ? obj.centerKpc : undefined;
     [this.regionCxInput, this.regionCyInput, this.regionCzInput].forEach((el, i) => {
       el.placeholder = c ? formatCenterKpc([c[i]]).replace(' kpc', '') : 'XYZ'[i];
     });
@@ -2702,8 +2703,9 @@ export class Hdf5Modal {
     if (typed.some((v) => !v)) return 'Type all three centre values, or none.';
     const info = this.inspectionOf(path);
     const box = info && /^hdf5/i.test(info.format) && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
-    return box && typed.some((v) => Number(v) < 0 || Number(v) > box)
-      ? `This centre is outside the file's box (0 to ${Math.round(box)} kpc).`
+    // Isolated runs are centred on 0, so a negative value inside the box size is fine.
+    return box && typed.some((v) => Math.abs(Number(v)) > box)
+      ? `This centre is outside the file's box (${Math.round(box)} kpc wide).`
       : null;
   }
 
@@ -3024,7 +3026,9 @@ export class Hdf5Modal {
           : { ok: false, error: error ?? 'The install did not start' };
         if (this.destroyed || seq !== this.openReqId) return;
         if (res.ok) await retry();
-        else say(`Install failed: ${res.error ?? 'stopped'}`, true);
+        else if (/CGS_ENABLE_LOCAL_TERMINAL/.test(res.error ?? '')) {
+          say('This server does not allow installs. Restart it with CGS_ENABLE_LOCAL_TERMINAL=1, or set CGS_PYTHON to a Python with h5py and yt.', true);
+        } else say(`Install failed: ${res.error ?? 'stopped'}`, true);
       } catch (err) {
         say(`Install failed: ${err instanceof Error ? err.message : String(err)}`, true);
       }

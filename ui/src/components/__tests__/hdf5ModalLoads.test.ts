@@ -5,6 +5,7 @@ import { activityStore } from '../../state/activityStore';
 import { store } from '../../state/store';
 import { explainReadError, Hdf5Modal } from '../Hdf5Modal';
 import { RailSections } from '../RailSections';
+import { sanitizeNativeSnapshot } from '../../state/workspaceRouter';
 
 type Json = Record<string, unknown>;
 type Call = { url: string; body: Json; signal?: AbortSignal | null };
@@ -12,6 +13,9 @@ type Reply = Response | Promise<Response>;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+/** Fails instead of hanging the run when a load is never let go. */
+const within = (p: Promise<void>) =>
+  Promise.race([p, settle(2000).then(() => assert.fail('the load was not stopped'))]);
 const settle = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 
 const inspection = (path: string, gas: number, extra: Json = {}) => ({
@@ -89,14 +93,14 @@ describe('Open Simulation loads', () => {
       await settle();
       assert.match(m.feedback(), /^Opening a\.hdf5, 0 s/);
       m.el.querySelector<HTMLButtonElement>('[data-action="cancel-open"]')!.click();
-      await load;
+      await within(load);
       assert.equal(opens(calls)[0].signal?.aborted, true);
       assert.equal(m.feedback(), 'Load stopped.');
 
       const second = m.open('/sims/a.hdf5');
       await settle();
       store.patch({ hdf5ModalOpen: false });
-      await second;
+      await within(second);
       assert.equal(opens(calls)[1].signal?.aborted, true);
       assert.equal(m.feedback(), '');
     });
@@ -120,7 +124,12 @@ describe('Open Simulation loads', () => {
           rail.destroy();
         }
         assert.match(m.feedback(), /Centre 41718, 44230, 46424 kpc \(galaxy with the most stars\)/);
-        assert.deepEqual(['region-cx', 'region-cy', 'region-cz'].map((s) => m.field(s).placeholder), ['41718', '44230', '46424']);
+        const hints = () => ['region-cx', 'region-cy', 'region-cz'].map((s) => m.field(s).placeholder);
+        assert.deepEqual(hints(), ['41718', '44230', '46424']);
+        await m.inspect('/sims/other.hdf5');
+        assert.deepEqual(hints(), ['X', 'Y', 'Z'], "one file's centre is no hint for another");
+        const synced = sanitizeNativeSnapshot(JSON.parse(JSON.stringify(store.get().activeObject)));
+        assert.deepEqual([synced?.centerKpc?.length, synced?.centerSource], [3, 'galaxy with the most stars']);
       },
     );
   });
@@ -140,7 +149,10 @@ describe('Open Simulation loads', () => {
         type(['41718', '44230', '46424']);
         await m.open('/sims/arepo.hdf5');
         assert.equal(opens(calls).length, 2);
-        assert.equal(m.feedback(), "This centre is outside the file's box (0 to 40000 kpc).");
+        assert.equal(m.feedback(), "This centre is outside the file's box (40000 kpc wide).");
+        type(['-50', '-20', '30']);
+        await m.open('/sims/arepo.hdf5');
+        assert.deepEqual(opens(calls)[2].body.center_kpc, [-50, -20, 30], 'isolated runs straddle zero');
         type(['100', '', '']);
         await m.open('/sims/arepo.hdf5');
         assert.equal(m.feedback(), 'Type all three centre values, or none.');
@@ -197,6 +209,21 @@ describe('Open Simulation loads', () => {
         await settle(80);
         assert.equal(opens(calls).length, 2, 'the open is repeated once the readers are there');
         assert.equal(store.get().activeObject.hdf5Path, '/sims/snap.hdf5');
+      },
+    );
+  });
+
+  it('says what to do when the server does not allow installs', async () => {
+    await withModal(
+      ({ url }) => {
+        if (url.endsWith('/api/envs/cgm/install')) return json({ error: 'Installing packages needs CGS_AUTH_TOKEN or CGS_ENABLE_LOCAL_TERMINAL=1 on cgs-server.' }, 403);
+        return url.includes('/api/simulation/') ? json({ error: 'h5py is not installed for /usr/bin/python3; pip install h5py' }, 400) : undefined;
+      },
+      async (m) => {
+        await m.open('/sims/snap.hdf5');
+        m.el.querySelector<HTMLButtonElement>('[data-action="install-reader"]')!.click();
+        await settle(60);
+        assert.match(m.feedback(), /does not allow installs\. Restart it with CGS_ENABLE_LOCAL_TERMINAL=1/);
       },
     );
   });
