@@ -22,6 +22,7 @@ import math
 import shutil
 import statistics
 import struct
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -104,9 +105,12 @@ def with_record(src: Path, dst: Path) -> dict:
     """Copy a hosted CGS1 bundle and append the record of its suite (flag bit 14, last trailer)."""
     raw_id = src.parent.name
     objects = json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
-    suite = next(o["suite"] for o in objects if o["rawId"] == raw_id)
+    obj = next(o for o in objects if o["rawId"] == raw_id)
     registry = json.loads((REPO / "data/dataset_registry.json").read_text())["datasets"]
-    record = next(d["gas_kernel"] for d in registry if d["suite"] == suite)
+    data = next(d for d in registry if (d["scale"], d["suite"]) == (obj["scale"], obj["suite"]))
+    record = data.get("object_overrides", {}).get(obj["id"], {}).get("gas_kernel") or data["gas_kernel"]
+    if record["radius"] == "unknown":
+        raise SystemExit(f"{raw_id} uses the nearest cell: {record['source']}")
     shutil.copyfile(src, dst)
     head = struct.Struct("<4sIQddddddII")
     with dst.open("r+b") as f:
@@ -131,7 +135,7 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--half-kpc", type=float, help="half width of the region random rays cross")
     ap.add_argument("--rounds", type=int, default=9)
-    ap.add_argument("--scratch", type=Path, default=Path("/tmp"))
+    ap.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()))
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     out: dict = {"input": str(a.path), "kind": a.kind}
