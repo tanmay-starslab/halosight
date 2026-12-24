@@ -18,6 +18,12 @@ describe('scripts for the drawn ray', () => {
     assert.match(python, /p1=\[40, -20, 300\]/);
     assert.doesNotMatch(python, /cast_ray\(|radial_profiles/, 'those read the server file or its procedural gas');
     assert.match(cli, /\/api\/hosted\/raycast/);
+    // cgs-core SynthesisConfig: these have no default, and the server refuses a request without them
+    for (const key of ['v_min_kms', 'v_max_kms', 'num_pixels', 'resolving_power', 'snr', 'noise_seed', 'run_voigt_fit']) {
+      assert.ok(cli.includes(`"${key}":`), `curl ${key}`);
+      assert.ok(python.includes(`"${key}": `), `python ${key}`);
+    }
+    assert.match(python, /"run_voigt_fit": False/);
   });
 
   it('cast a local file without naming an object, which would swap in procedural gas', () => {

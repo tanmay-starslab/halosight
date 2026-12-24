@@ -50,6 +50,7 @@ export interface ExportContext {
   rUV?: number;
   snr?: number;
   bTurbKms?: number;
+  velWindow?: number;
   azimuthDeg?: number;
   inclinationDeg?: number;
   /** End points [kpc, gas cell axes] of the drawn ray. */
@@ -252,6 +253,7 @@ export function buildReproducibleScriptsForContext(
     | 'rUV'
     | 'snr'
     | 'bTurbKms'
+    | 'velWindow'
     | 'activeTab'
     | 'rayEnds'
     | 'hostedBaseUrl'
@@ -294,7 +296,20 @@ export function buildReproducibleScriptsForContext(
   const along = ends.p1.map((x, i) => x - ends.p0[i]);
   const length = Math.hypot(...along);
   const direction = along.map((x) => Number((x / length).toFixed(8)));
-  const synthesis = { redshift: zVal, resolving_power: rPower, snr, b_turb_kms: bTurb };
+  // Every field the server requires, with the values Spectra sends.
+  const vWin = Number.isFinite(ctx.velWindow) && ctx.velWindow! > 0 ? ctx.velWindow! : 600;
+  const synthesis = {
+    v_min_kms: -vWin,
+    v_max_kms: vWin,
+    num_pixels: 241,
+    redshift: zVal,
+    resolving_power: rPower,
+    snr,
+    b_turb_kms: bTurb,
+    noise_seed: 42,
+    run_voigt_fit: false,
+  };
+  const pySynthesis = JSON.stringify(synthesis).replace('false', 'False').replace(/([:,])/g, '$1 ');
 
   const cast = hosted
     ? [
@@ -306,7 +321,7 @@ export function buildReproducibleScriptsForContext(
         `        suite=${pySuite},`,
         `        p0=${vec(ends.p0)},${bNote}`,
         `        p1=${vec(ends.p1)},`,
-        `        synthesis={"redshift": ${zVal}, "resolving_power": ${rPower}.0, "snr": ${snr}.0, "b_turb_kms": ${bTurb}},`,
+        `        synthesis=${pySynthesis},`,
       ]
     : [
         '    # 1. Cast the sightline shown in the app through the file open on the server',
@@ -318,6 +333,10 @@ export function buildReproducibleScriptsForContext(
         `        resolving_power=${rPower}.0,`,
         `        snr=${snr}.0,`,
         `        b_turb_kms=${bTurb},`,
+        `        v_min_kms=${-vWin},`,
+        `        v_max_kms=${vWin},`,
+        '        num_pixels=241,',
+        '        noise_seed=42,',
       ];
   const python = [
     '#!/usr/bin/env python3',

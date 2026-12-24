@@ -738,6 +738,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     rUV: st.spectraControls.rUV,
     snr: st.spectraControls.snr,
     bTurbKms: st.spectraControls.bTurbKms,
+    velWindow: st.spectraControls.velWindow,
     azimuthDeg: st.ray.azimuthDeg,
     inclinationDeg: st.ray.inclinationDeg,
     rayEnds: host.spectra.getCastEnds?.() ?? undefined,
