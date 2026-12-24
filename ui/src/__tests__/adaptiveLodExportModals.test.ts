@@ -348,12 +348,13 @@ describe('ExportModal hardening (offline)', () => {
         rUV: -500,
         snr: Number.NaN,
         activeTab: 'spectra',
+        rayEnds: { p0: [0, 0, -250], p1: [0, 0, 250] },
       },
       'http://127.0.0.1:8790',
     );
     assert.equal(/NaN|Infinity/.test(python), false);
     assert.equal(/NaN|Infinity/.test(cli), false);
-    assert.match(python, /length_kpc=500\.0/);
+    assert.match(python, /length_kpc=500,/);
     assert.match(python, /resolving_power=20000\.0/);
     assert.match(python, /snr=30\.0/);
 

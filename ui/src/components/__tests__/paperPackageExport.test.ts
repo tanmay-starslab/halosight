@@ -19,6 +19,7 @@ function makeMockContext(overrides: Partial<ExportContext> = {}): ExportContext 
     rVirKpc: 215,
     redshift: 0.25,
     activeField: 'OVI',
+    rayEnds: { p0: [0, 45, -250], p1: [0, 45, 250] },
     activeTab: 'spectra',
     theme: 'light',
     rUV: 20000,

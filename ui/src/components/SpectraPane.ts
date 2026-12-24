@@ -39,6 +39,7 @@ import {
   fetchCellAttribution,
   fetchLineCatalog,
   fetchLineSpectra,
+  castRayEnds,
   lineCastKey,
   type CastSightlineResult,
   type LineCastParams,
@@ -1541,6 +1542,7 @@ export class SpectraPane {
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' = 'hf-cloud';
   private serverWatchTimer: number | null = null;
+  private castDone: Promise<void> = Promise.resolve();
   /** The stored ray the sliders start from: a moved ray is this one displaced, and back at its values it is this one. */
   private rayBase: {
     objectId: string;
@@ -1550,6 +1552,8 @@ export class SpectraPane {
     p1: Vec3;
     /** End points in simulation-box axes (hosted library) rather than in those of the gas cells. */
     boxFrame: boolean;
+    /** The same ray in the axes of the gas cells, once the disk frame is read. */
+    cells?: { p0: Vec3; p1: Vec3 };
     ionModel?: string;
   } | null = null;
   /** What the sliders read for the stored ray: they have coarser steps than its values. */
@@ -3564,6 +3568,12 @@ export class SpectraPane {
       ionModel: library ? hosted.ionModel : undefined,
     };
     this.rayRest = null;
+    const base = this.rayBase;
+    if (library && publishesGasCells(st.activeObject)) {
+      void libraryRayForCast(st.activeObject, base, new AbortController().signal)
+        .then((cells) => (base.cells = cells))
+        .catch(() => {});
+    }
   }
 
   /** End points of the ray the sliders ask for, or null when its angles are all there is (a local file without a survey). */
@@ -8838,7 +8848,17 @@ export class SpectraPane {
     this.draw();
   }
 
-  async castRay(): Promise<void> {
+  /** Settles when the spectra of the current ray are drawn, or failed; starts the first cast if none ran yet. */
+  whenDrawn(): Promise<void> {
+    return this.pendingInitialCast ? this.castRay() : this.castDone;
+  }
+
+  castRay(): Promise<void> {
+    this.castDone = this.runCast();
+    return this.castDone;
+  }
+
+  private async runCast(): Promise<void> {
     this.pendingInitialCast = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -9064,6 +9084,18 @@ export class SpectraPane {
       store.updateTelemetry({ connected: true });
       if (this.spectra.length === 0 && !this.abortCtrl) void this.castRay();
     }, 4000);
+  }
+
+  /** Impact parameter of the stored ray that is drawn; null for a ray from the sliders, whose b is the store's. */
+  getDrawnImpactKpc(): number | null {
+    return this.activeHosted?.bKpc ?? null;
+  }
+
+  /** End points [kpc, gas cell axes] of the drawn ray, for scripts that cast it again. */
+  getCastEnds(): { p0: Vec3; p1: Vec3 } | null {
+    if (this.spectra.length === 0 || !this.lastCastParams) return null;
+    if (this.lastSource === 'hf-cloud') return this.rayBase?.sid === this.activeHosted?.sid ? (this.rayBase?.cells ?? null) : null;
+    return castRayEnds(this.lastCastParams);
   }
 
   /** Which ray the drawn spectra belong to, for files. */

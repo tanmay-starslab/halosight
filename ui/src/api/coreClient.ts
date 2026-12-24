@@ -4348,6 +4348,12 @@ function buildRayRequest(params: RayCastParams) {
   return { rayPayload, synthesisPayload, halfBoxKpc, rayLengthKpc };
 }
 
+/** End points [kpc, gas cell axes] of the line a cast with these parameters follows. */
+export function castRayEnds(params: RayCastParams): { p0: [number, number, number]; p1: [number, number, number] } {
+  const { origin_kpc: o, direction: d, length_kpc: len } = buildRayRequest(params).rayPayload;
+  return { p0: o, p1: [o[0] + d[0] * len, o[1] + d[1] * len, o[2] + d[2] * len] };
+}
+
 async function castSightlineRayInternal(params: {
   engineMode: EngineMode;
   object: CosmicObject;

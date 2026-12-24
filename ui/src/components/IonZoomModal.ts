@@ -7433,7 +7433,7 @@ export class IonZoomModal {
     const atom = getAtomicParams(spec);
     const lam0A = atom.lam0A;
     const topHeaderH = opts.forExport ? 42 : 0;
-    const footerH = opts.forExport ? 26 : 0;
+    const footerH = opts.forExport ? 40 : 0;
     const pad = { top: 14 + topHeaderH, right: 20, bottom: 46 + footerH, left: 64 };
     const panelGap = isWaveAxis ? 24 : 12;
     const usableH = Math.max(120, h - pad.top - pad.bottom - panelGap);
@@ -7444,11 +7444,12 @@ export class IonZoomModal {
     const topY = pad.top;
     const botY = topY + topH + panelGap;
 
-    const fMin = -0.08;
     const fMax = 1.24;
     const lineBandH = this.lineOverlayEnabled ? 42 : 0;
     const fluxTopY = topY + lineBandH;
     const fluxH = Math.max(80, topH - lineBandH);
+    // Room for the legend below F = -0.05, so it never covers the bottom of a line.
+    const fMin = fMax - (fMax + 0.05) / (1 - 30 / fluxH);
 
     // Determine symmetric residual range comfortably framing ±1σ and ±3σ
     let maxAbsRes = 3.2;
@@ -7528,7 +7529,7 @@ export class IonZoomModal {
         { align: 'left', color: pal.textMuted },
       );
       ctx.textAlign = 'right';
-      ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
+      ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 26);
     }
 
     // X-axis tick positions (shared by both flux and residual panels) in active velocity frame

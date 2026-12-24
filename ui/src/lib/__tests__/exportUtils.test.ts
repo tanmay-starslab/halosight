@@ -125,6 +125,8 @@ describe('exportUtils — Python & shell script escaping', () => {
         model: 'c17-fg11',
         estimator: 'nearest_cell',
         activeTab: 'radial',
+        rayEnds: { p0: [0, 45, -250], p1: [0, 45, 250] },
+        hostedBaseUrl: '',
       },
       'http://127.0.0.1:8790/path?q=\'$(id)"',
     );

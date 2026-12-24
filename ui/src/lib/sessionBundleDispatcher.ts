@@ -717,6 +717,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
   const halfBoxPhys = obj.boxSize * 0.5;
   const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
   const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+  const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
   const activeTab = host.getActiveRightTab(host.spectra.el);
 
   return {
@@ -727,7 +728,8 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     ionModel: host.spectra.getShownIonModel(),
     model: st.cloudyModel,
     estimator: st.spectraControls.estimator,
-    bKpc,
+    // The stored ray's own b: the sliders keep the default until the first spectrum is drawn.
+    bKpc: host.spectra.getDrawnImpactKpc?.() ?? bKpc,
     rVirKpc,
     redshift: obj.redshift,
     activeField: st.activeField,
@@ -738,6 +740,9 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     bTurbKms: st.spectraControls.bTurbKms,
     azimuthDeg: st.ray.azimuthDeg,
     inclinationDeg: st.ray.inclinationDeg,
+    rayEnds: host.spectra.getCastEnds?.() ?? undefined,
+    hostedBaseUrl: isLocal ? undefined : (obj.baseUrl ?? ''),
+    spectraReady: () => host.spectra.whenDrawn?.() ?? Promise.resolve(),
     capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),
     captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
       const curTab = host.getActiveRightTab(host.spectra.el);
