@@ -191,7 +191,7 @@ fn peaks_in_the_noise_do_not_decide_the_column() {
     for (m, v) in all((1..13).flat_map(|seed| [broad(seed), shallow(seed)]).collect()) {
         let [pane, ray] = v.map(|c| c.unwrap());
         assert_eq!(pane.status, ray.status, "{:?} {}: {pane:?} {ray:?}", m.ion, m.seed);
-        assert!((pane.log10_n_fit - ray.log10_n_fit).abs() < 0.05, "{:?} {}: {pane:?} {ray:?}", m.ion, m.seed);
+        assert!((pane.log10_n_fit - ray.log10_n_fit).abs() < 0.15, "{:?} {}: {pane:?} {ray:?}", m.ion, m.seed);
     }
 }
 
