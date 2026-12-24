@@ -274,6 +274,8 @@ export class LabsHubModal {
   private tabsWrap!: HTMLElement;
   private bodyEl!: HTMLElement;
   private gridEl!: HTMLElement;
+  /** HTML last written to each grid, without icon numbers. Only `writeGrid` may change their rows. */
+  private readonly gridHtml = new Map<HTMLElement, string>();
   private countEl!: HTMLElement;
   private emptyEl!: HTMLElement;
   private backendBannerEl!: HTMLElement;
@@ -1158,11 +1160,11 @@ export class LabsHubModal {
     const showSection = this.toolkitsOnly || visibleToolkits.length > 0;
     this.toolkitsEl.hidden = !showSection;
     if (!showSection) {
-      this.toolkitsGridEl.innerHTML = '';
+      this.writeGrid(this.toolkitsGridEl, '');
       return { count: 0, favoriteKeys: [], bestRank: Infinity };
     }
 
-    this.toolkitsGridEl.innerHTML = visibleToolkits
+    const html = visibleToolkits
       .map((spec) => {
         const favKey = favoriteKeyForToolkit(spec.id);
         const starred = favorites.has(favKey);
@@ -1204,6 +1206,7 @@ export class LabsHubModal {
         `;
       })
       .join('');
+    this.writeGrid(this.toolkitsGridEl, html);
     return {
       count: visibleToolkits.length,
       favoriteKeys: visibleToolkits.map((spec) => favoriteKeyForToolkit(spec.id)),
@@ -1437,6 +1440,15 @@ export class LabsHubModal {
     `;
   }
 
+  /** One opening renders up to three times; an unchanged list keeps its rows and the focus in them. */
+  private writeGrid(el: HTMLElement, html: string): void {
+    // every render numbers its icon gradients anew (`-i12-bg`): that alone is no change
+    const key = html.replace(/-i\d+(?=[-")])/g, '');
+    if (this.gridHtml.get(el) === key) return;
+    this.gridHtml.set(el, key);
+    el.innerHTML = html;
+  }
+
   private renderGrid(): void {
     if (this.destroyed) return;
     const hadMenuFocus =
@@ -1461,7 +1473,7 @@ export class LabsHubModal {
       const totalToolkits = getToolkitRegistry().length;
       this.missionsEl.hidden = true;
       this.gridEl.hidden = true;
-      this.gridEl.innerHTML = '';
+      this.writeGrid(this.gridEl, '');
       this.countEl.textContent =
         visibleToolkitCount === totalToolkits ? '' : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
       if (visibleToolkitCount === 0) {
@@ -1507,8 +1519,8 @@ export class LabsHubModal {
     );
     // Enter opens the first row, so the section holding the best name match goes on top.
     if (visible.length > 0 && labNameRank(visible[0].title, this.searchQuery) < bestToolkitRank) {
-      this.toolkitsEl.before(this.gridEl);
-    } else {
+      if (this.toolkitsEl.previousElementSibling !== this.gridEl) this.toolkitsEl.before(this.gridEl);
+    } else if (this.toolkitsEl.nextElementSibling !== this.gridEl) {
       this.toolkitsEl.after(this.gridEl);
     }
     const hasSearch = this.searchQuery.trim().length > 0;
@@ -1529,7 +1541,7 @@ export class LabsHubModal {
     }
 
     if (visible.length === 0 && visibleToolkitCount === 0) {
-      this.gridEl.innerHTML = '';
+      this.writeGrid(this.gridEl, '');
       const msgEl = this.emptyEl.querySelector<HTMLElement>('.labs-hub-empty-msg');
       if (msgEl) {
         msgEl.textContent =
@@ -1574,9 +1586,9 @@ export class LabsHubModal {
           </div>`,
         );
       }
-      this.gridEl.innerHTML = groups.join('');
+      this.writeGrid(this.gridEl, groups.join(''));
     } else {
-      this.gridEl.innerHTML = visible.map(renderRow).join('');
+      this.writeGrid(this.gridEl, visible.map(renderRow).join(''));
     }
     if (hadMenuFocus) {
       this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);

@@ -15,8 +15,8 @@ import {
   type LabHubEntry,
   type LabsHubCategoryId,
 } from '../../data/labsHubCatalog';
-import { resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
-import { resetLabsListCacheForTests } from '../../lib/labClient';
+import { resetBackendsStatusCacheForTests, setCachedBackendsStatus } from '../../lib/backendProvenance';
+import { resetLabsListCacheForTests, setCachedLabsList } from '../../lib/labClient';
 import { toggleShowExplanationsPreference } from '../../lib/scienceExplainer';
 import { BUILTIN_TOOLKIT_IDS } from '../../lib/toolkitIds';
 import { clearLabFavorites, resetLabFavoritesCacheForTests, toggleLabFavorite } from '../../state/labFavorites';
@@ -185,6 +185,109 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
           'true',
         );
       } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('writes the lists only when they change, keeps focus, and always shows what a full rebuild would', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabsListCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      const labs = (available: boolean) => ({
+        labs: [{ id: 'mesa', name: 'MESA', summary: '', engine: { available, version: available ? '1' : null, python: 'python3' } }],
+      });
+      const backends = (available: boolean) =>
+        ({ packages: [{ id: 'trident', name: 'Trident', available, version: available ? '1' : null }] }) as unknown as Parameters<
+          typeof setCachedBackendsStatus
+        >[0];
+      setCachedBackendsStatus(backends(false));
+      setCachedLabsList(labs(false));
+
+      const hub = new LabsHubModal(createStubActions());
+      document.body.appendChild(hub.el);
+      const inner = hub as unknown as { gridHtml: Map<unknown, string>; renderGrid(): void };
+      const grid = hub.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
+      const toolkits = hub.el.querySelector<HTMLElement>('[data-slot="toolkits-grid"]')!;
+      const body = hub.el.querySelector<HTMLElement>('[data-slot="body"]')!;
+      // rows written or moved: any child added to or removed from a list, or the list itself moved in the body
+      let writes = 0;
+      const observer = new window.MutationObserver((records) => {
+        for (const r of records) if ([grid, toolkits, body].includes(r.target as unknown as HTMLElement)) writes += 1;
+      });
+      observer.observe(body as never, { childList: true, subtree: true });
+      const settle = async () => {
+        await flushRaf();
+        const n = writes;
+        writes = 0;
+        return n;
+      };
+      // icon gradients get new numbers on every render
+      const html = (el: HTMLElement) => el.outerHTML.replace(/-i\d+(?=[-")&])/g, '');
+      const look = () => [html(grid), html(toolkits), Array.from(body.children).indexOf(grid)];
+      const sameAsRebuild = async (after: string) => {
+        const shown = look();
+        inner.gridHtml.clear();
+        inner.renderGrid();
+        assert.deepEqual(shown, look(), `after ${after}`);
+        const rows = grid.childElementCount + toolkits.childElementCount;
+        assert.equal((await settle()) > 0, rows > 0, 'the forced rebuild was a real one');
+      };
+
+      try {
+        hub.open();
+        await settle();
+        hub.close();
+        hub.open();
+        assert.equal(await settle(), 0, 'reopening an unchanged hub writes no rows');
+        await sameAsRebuild('reopening');
+
+        const star = grid.querySelector<HTMLButtonElement>('[data-action="toggle-star"]')!;
+        star.focus();
+        setCachedLabsList(labs(false));
+        setCachedBackendsStatus(backends(false));
+        assert.equal(await settle(), 0, 'an unchanged status writes no rows');
+        assert.equal(document.activeElement, star, 'and leaves the focus where it was');
+
+        const menu = toolkits.querySelector<HTMLButtonElement>('[data-action="open-window-mode-menu"]')!;
+        const before = look();
+        menu.click();
+        assert.notDeepEqual(look(), before, 'the open menu marks its button');
+        setCachedLabsList(labs(false));
+        assert.deepEqual(look(), before, 'a refresh closes it without a trace');
+        assert.equal(document.activeElement, menu);
+
+        const search = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+        const type = (text: string) => {
+          search.value = text;
+          search.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        };
+        const press = (selector: string) => hub.el.querySelector<HTMLButtonElement>(selector)!.click();
+        const actions: Array<[string, () => void]> = [
+          ['a new lab status', () => setCachedLabsList(labs(true))],
+          ['a new backend status', () => setCachedBackendsStatus(backends(true))],
+          ['starring', () => press('[data-slot="grid"] [data-action="toggle-star"]')],
+          ['a search', () => type('voigt')],
+          ['a search with a best match among the labs', () => type(LABS_HUB_CATALOG[0].title)],
+          ['a search without a match', () => type('zzzz-no-match')],
+          ['clearing the search', () => type('')],
+          ['a category', () => press('[data-category="cgm-spectroscopy"]')],
+          ['toolkits only', () => press('[data-action="toggle-toolkits-filter"]')],
+          ['starred only', () => press('[data-action="toggle-starred-filter"]')],
+          ['all labs', () => press('[data-category="all"]')],
+          ['a backend setting', () => settingsStore.setBackendMode('prospector', 'preview')],
+        ];
+        for (const [name, act] of actions) {
+          act();
+          await settle();
+          await sameAsRebuild(name);
+        }
+      } finally {
+        observer.disconnect();
+        settingsStore.setBackendMode('prospector', 'auto');
+        clearLabFavorites();
         hub.destroy();
       }
     });
