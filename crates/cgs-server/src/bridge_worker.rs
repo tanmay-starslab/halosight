@@ -41,9 +41,12 @@ const BRIDGE_WORKER_ERROR_MSG_MAX_BYTES: usize = 4 * 1024;
 const BRIDGE_WORKER_MAX_CMD_ARGS: usize = 256;
 const BRIDGE_WORKER_MAX_ARG_BYTES: usize = 1024 * 1024;
 const BRIDGE_WORKER_MAX_IDLE_RSS_MB_CAP: f64 = 1_048_576.0;
-pub(crate) const BRIDGE_WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Long, because a load shows its progress and can be stopped; it only ends a reader that hangs.
+pub(crate) const BRIDGE_WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const BRIDGE_WORKER_STAR_HSML_TIMEOUT: Duration = Duration::from_secs(180);
-/// 2 GiB ceiling (5.62M-star / 3.58M-gas TNG50 cutout is ~536 MB of CGS1).
+/// How often a running request looks at its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// 2 GiB ceiling, checked by the bridge before it reads (5.62M-star / 3.58M-gas TNG50 cutout is ~536 MB of CGS1).
 pub(crate) const BRIDGE_WORKER_MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_BRIDGE_WORKERS: usize = 2;
 
@@ -61,7 +64,9 @@ pub enum BridgeWorkerError {
     Application { message: String, recycle: bool },
     /// Worker exceeded the request timeout and was killed by the watchdog.
     Timeout(String),
-    /// Pipe/IO failure, unexpected EOF (e.g. killed mid-load), oversized payload, or corrupt framing.
+    /// The reply outgrew the byte limit; the worker was killed. Asking again would only repeat the read.
+    TooLarge(String),
+    /// Pipe/IO failure, unexpected EOF (e.g. killed mid-load), or corrupt framing.
     Transport(String),
 }
 
@@ -69,13 +74,70 @@ impl std::fmt::Display for BridgeWorkerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Application { message, .. } => write!(f, "{message}"),
-            Self::Timeout(msg) | Self::Transport(msg) => write!(f, "{msg}"),
+            Self::Timeout(msg) | Self::TooLarge(msg) | Self::Transport(msg) => write!(f, "{msg}"),
         }
+    }
+}
+
+/// Error text of a load the user stopped.
+pub(crate) const LOAD_STOPPED: &str = "Load stopped";
+
+/// Lets the caller of a load stop it and follow it.
+pub struct LoadControl {
+    pub cancel: Arc<AtomicBool>,
+    pub on_progress: Box<dyn Fn(u8) + Send + Sync>,
+}
+
+impl LoadControl {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// Interpreter of the managed `cgm` environment, as last reported by `note_managed_python`.
+fn managed_python_slot() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn note_managed_python(python: Option<std::path::PathBuf>) {
+    *managed_python_slot().lock().unwrap_or_else(|e| e.into_inner()) =
+        python.map(|p| p.to_string_lossy().into_owned());
+}
+
+/// True when `python` can import both readers. Asked once per interpreter.
+fn has_readers(python: &str) -> bool {
+    static KNOWN: OnceLock<Mutex<std::collections::HashMap<String, bool>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(ok) = known.lock().unwrap_or_else(|e| e.into_inner()).get(python) {
+        return *ok;
+    }
+    let mut cmd = Command::new(python);
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
+    let ok = cmd
+        .args(["-c", "import importlib.util as u, sys; sys.exit(not (u.find_spec('h5py') and u.find_spec('yt')))"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    known.lock().unwrap_or_else(|e| e.into_inner()).insert(python.to_string(), ok);
+    ok
+}
+
+/// Python that reads local files: the usual one, or the managed `cgm` environment when the usual one lacks a reader.
+pub(crate) fn bridge_python() -> String {
+    let host = resolve_python_executable();
+    let managed = managed_python_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match managed {
+        Some(m) if !has_readers(&host) => m,
+        _ => host,
     }
 }
 
 pub struct BridgeWorker {
     child: Arc<Mutex<Child>>,
+    python: String,
     pid: u32,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -180,7 +242,7 @@ impl BridgeWorker {
             return Err("Bridge worker script path must not be empty".to_string());
         }
         validate_max_idle_rss_mb(max_idle_rss_mb)?;
-        let python = resolve_python_executable();
+        let python = bridge_python();
         let mut cmd = Command::new(&python);
         crate::security::prepare_isolated_std_subprocess(&mut cmd);
         cmd.arg(bridge_script).arg("--bridge-worker");
@@ -228,6 +290,7 @@ impl BridgeWorker {
 
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
+            python,
             pid,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::with_capacity(64 * 1024, stdout),
@@ -284,6 +347,17 @@ impl BridgeWorker {
         timeout: Duration,
         max_payload_bytes: usize,
     ) -> Result<BridgeWorkerReply, BridgeWorkerError> {
+        self.execute_controlled(req, timeout, max_payload_bytes, None)
+    }
+
+    /// `execute_request` that kills the worker as soon as `control` is cancelled.
+    fn execute_controlled(
+        &mut self,
+        req: &serde_json::Value,
+        timeout: Duration,
+        max_payload_bytes: usize,
+        control: Option<&LoadControl>,
+    ) -> Result<BridgeWorkerReply, BridgeWorkerError> {
         if !req.is_object() {
             return Err(BridgeWorkerError::Application {
                 message: "Bridge worker request must be a JSON object".to_string(),
@@ -302,17 +376,26 @@ impl BridgeWorker {
         let done_wd = Arc::clone(&done);
         let timed_out_wd = Arc::clone(&timed_out);
         let child_wd = Arc::clone(&self.child);
+        let cancel_wd = control.map(|c| Arc::clone(&c.cancel));
         let watchdog_handle = match std::thread::Builder::new()
             .name("cgs-bridge-watchdog".to_string())
             .spawn(move || {
                 let (lock, cvar) = &*done_wd;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (guard, wait_res) = cvar
-                    .wait_timeout_while(guard, timeout, |finished| !*finished)
-                    .unwrap_or_else(|e| e.into_inner());
-                if !*guard && wait_res.timed_out() {
-                    timed_out_wd.store(true, Ordering::Release);
-                    kill_child(&child_wd);
+                let started = Instant::now();
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
+                    if cancel_wd.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        kill_child(&child_wd);
+                        return;
+                    }
+                    let left = timeout.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        timed_out_wd.store(true, Ordering::Release);
+                        kill_child(&child_wd);
+                        return;
+                    }
+                    let wait = if cancel_wd.is_some() { left.min(CANCEL_POLL) } else { left };
+                    guard = cvar.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner()).0;
                 }
             }) {
             Ok(h) => h,
@@ -327,39 +410,50 @@ impl BridgeWorker {
             handle: Some(watchdog_handle),
         };
 
-        let header_line = match read_bounded_line(&mut self.stdout, BRIDGE_WORKER_HEADER_MAX_BYTES)
-        {
-            Ok(line) => line,
-            Err(err) => {
-                if timed_out.load(Ordering::Acquire) {
-                    return Err(BridgeWorkerError::Timeout(format!(
-                        "Bridge worker timed out after {}s",
-                        timeout.as_secs()
-                    )));
+        let header = loop {
+            let header_line = match read_bounded_line(&mut self.stdout, BRIDGE_WORKER_HEADER_MAX_BYTES)
+            {
+                Ok(line) => line,
+                Err(err) => {
+                    if timed_out.load(Ordering::Acquire) {
+                        return Err(BridgeWorkerError::Timeout(format!(
+                            "Bridge worker timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                    return Err(self.transport_error(err));
                 }
-                return Err(self.transport_error(err));
+            };
+
+            if timed_out.load(Ordering::Acquire) {
+                return Err(BridgeWorkerError::Timeout(format!(
+                    "Bridge worker timed out after {}s",
+                    timeout.as_secs()
+                )));
             }
-        };
 
-        if timed_out.load(Ordering::Acquire) {
-            return Err(BridgeWorkerError::Timeout(format!(
-                "Bridge worker timed out after {}s",
-                timeout.as_secs()
-            )));
-        }
+            if header_line.is_empty() {
+                return Err(self.transport_error(
+                    "Bridge worker terminated unexpectedly before sending response header",
+                ));
+            }
 
-        if header_line.is_empty() {
-            return Err(self.transport_error(
-                "Bridge worker terminated unexpectedly before sending response header",
-            ));
-        }
+            let header: serde_json::Value = match serde_json::from_str(header_line.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(
+                        self.transport_error(format!("Invalid JSON header from bridge worker: {e}"))
+                    );
+                }
+            };
 
-        let header: serde_json::Value = match serde_json::from_str(header_line.trim()) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(
-                    self.transport_error(format!("Invalid JSON header from bridge worker: {e}"))
-                );
+            match header.get("progress").and_then(|v| v.as_u64()) {
+                Some(percent) => {
+                    if let Some(c) = control {
+                        (c.on_progress)(percent.min(100) as u8);
+                    }
+                }
+                None => break header,
             }
         };
 
@@ -402,13 +496,15 @@ impl BridgeWorker {
                 break;
             }
             let Some(new_len) = payload.len().checked_add(chunk_len) else {
-                return Err(self.transport_error(format!(
-                    "Bridge worker payload exceeded {max_payload_bytes} byte limit"
+                self.kill_and_collect_stderr();
+                return Err(BridgeWorkerError::TooLarge(format!(
+                    "The selected cells do not fit in one load (payload exceeded {max_payload_bytes} byte limit). Choose Auto, a cell budget or a smaller region"
                 )));
             };
             if new_len > max_payload_bytes {
-                return Err(self.transport_error(format!(
-                    "Bridge worker payload exceeded {max_payload_bytes} byte limit"
+                self.kill_and_collect_stderr();
+                return Err(BridgeWorkerError::TooLarge(format!(
+                    "The selected cells do not fit in one load (payload exceeded {max_payload_bytes} byte limit). Choose Auto, a cell budget or a smaller region"
                 )));
             }
             // Read large declared chunks incrementally so a corrupt/truncated header
@@ -783,6 +879,19 @@ pub fn run_via_slot(
     max_payload_bytes: usize,
     max_idle_rss_mb: Option<f64>,
 ) -> Result<BridgeWorkerReply, String> {
+    run_controlled(slot, bridge_script, req, timeout, max_payload_bytes, max_idle_rss_mb, None)
+}
+
+fn run_controlled(
+    slot: &Mutex<Option<BridgeWorker>>,
+    bridge_script: &Path,
+    req: &serde_json::Value,
+    timeout: Duration,
+    max_payload_bytes: usize,
+    max_idle_rss_mb: Option<f64>,
+    control: Option<&LoadControl>,
+) -> Result<BridgeWorkerReply, String> {
+    let stopped = || control.is_some_and(LoadControl::cancelled);
     if bridge_script.as_os_str().is_empty() {
         return Err("Bridge worker script path must not be empty".to_string());
     }
@@ -791,10 +900,14 @@ pub fn run_via_slot(
         .checked_add(timeout)
         .ok_or_else(|| "Bridge worker timeout duration overflow".to_string())?;
     let _permit = acquire_bridge_worker_permit(timeout)?;
+    if stopped() {
+        return Err(LOAD_STOPPED.to_string());
+    }
 
     let mut worker_opt = slot.lock().ok().and_then(|mut guard| guard.take());
     if let Some(ref w) = worker_opt {
-        if !w.is_alive() {
+        // A worker of another interpreter predates the install that gave us this one.
+        if !w.is_alive() || w.python != bridge_python() {
             worker_opt = None;
         }
     }
@@ -808,7 +921,7 @@ pub fn run_via_slot(
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(50));
 
-        match worker.execute_request(req, ipc_timeout, max_payload_bytes) {
+        match worker.execute_controlled(req, ipc_timeout, max_payload_bytes, control) {
             Ok(reply) => {
                 if !reply.recycle {
                     if let Ok(mut guard) = slot.lock() {
@@ -829,12 +942,17 @@ pub fn run_via_slot(
                 }
                 return Err(message);
             }
+            Err(_) if stopped() => return Err(LOAD_STOPPED.to_string()),
             Err(BridgeWorkerError::Transport(_)) if used_pooled => {
                 drop(worker);
                 worker = BridgeWorker::spawn(bridge_script, max_idle_rss_mb)?;
                 used_pooled = false;
             }
-            Err(BridgeWorkerError::Timeout(msg)) | Err(BridgeWorkerError::Transport(msg)) => {
+            Err(
+                BridgeWorkerError::Timeout(msg)
+                | BridgeWorkerError::TooLarge(msg)
+                | BridgeWorkerError::Transport(msg),
+            ) => {
                 drop(worker);
                 return Err(msg);
             }
@@ -846,15 +964,18 @@ pub fn run_via_slot(
 pub(crate) fn run_load_command_via_worker(
     bridge_script: &Path,
     cmd: &Command,
+    control: Option<&LoadControl>,
 ) -> Result<(Vec<u8>, String), String> {
-    let req = load_request_from_command(cmd)?;
-    let reply = run_via_slot(
+    let mut req = load_request_from_command(cmd)?;
+    req["progress"] = control.is_some().into();
+    let reply = run_controlled(
         bridge_worker_slot(),
         bridge_script,
         &req,
         BRIDGE_WORKER_LOAD_TIMEOUT,
         BRIDGE_WORKER_MAX_PAYLOAD_BYTES,
         None,
+        control,
     )?;
     Ok((reply.payload, reply.stats_stderr))
 }
@@ -1202,6 +1323,98 @@ for raw in sys.stdin:
             format!("CGS1-PID-{recovered_pid}").into_bytes()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stopping a load used to look like a crash of the pooled worker, which was retried: a second reader then
+    /// read the whole file again. The same retry repeated every load that outgrew the byte limit.
+    #[test]
+    fn a_stopped_or_oversized_load_ends_the_reader_and_is_not_read_again() {
+        let dir = unique_tmp_dir("cgs-bridge-worker-stop");
+        let mock = dir.join("mock_stop.py");
+        let reads = dir.join("reads.txt");
+        std::fs::write(
+            &mock,
+            format!(
+                r#"import json, os, struct, sys, time
+out = sys.stdout.buffer
+def say(o):
+    out.write((json.dumps(o) + "\n").encode()); out.flush()
+for raw in sys.stdin:
+    mode = json.loads(raw).get("snapshot")
+    if mode != "ok":
+        with open({reads:?}, "a") as f:
+            f.write(str(os.getpid()) + "\n")
+    if mode == "slow":
+        say({{"progress": 37}})
+        time.sleep(60)
+    say({{"ok": True}})
+    body = b"x" * (4096 if mode == "big" else 4)
+    out.write(struct.pack("<I", len(body)) + body + struct.pack("<I", 0))
+    say({{"ok": True, "recycle": False}})
+"#,
+                reads = reads.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let slot = Mutex::new(None::<BridgeWorker>);
+        let run = |mode: &str, control: Option<&LoadControl>| {
+            let req = serde_json::json!({"op": "load", "snapshot": mode});
+            run_controlled(&slot, &mock, &req, Duration::from_secs(50), 1024, None, control)
+        };
+        let read_count = || std::fs::read_to_string(&reads).unwrap_or_default().lines().count();
+
+        run("ok", None).unwrap();
+        assert!(slot.lock().unwrap().is_some(), "the next load must start from a pooled worker");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (stop, log) = (Arc::clone(&cancel), Arc::clone(&seen));
+        let control = LoadControl {
+            cancel,
+            on_progress: Box::new(move |p| {
+                log.lock().unwrap().push(p);
+                stop.store(true, Ordering::SeqCst); // the user presses Cancel at 37%
+            }),
+        };
+        let started = Instant::now();
+        assert_eq!(run("slow", Some(&control)).unwrap_err(), LOAD_STOPPED);
+        assert!(started.elapsed() < Duration::from_secs(30), "the reader slept on");
+        assert_eq!(*seen.lock().unwrap(), vec![37]);
+        assert_eq!(read_count(), 1, "a stopped load was read again");
+        assert!(slot.lock().unwrap().is_none(), "the stopped reader still holds its memory");
+        assert_eq!(run("ok", Some(&control)).unwrap_err(), LOAD_STOPPED, "a load stopped while it queued must not start");
+
+        run("ok", None).unwrap();
+        let err = run("big", None).unwrap_err();
+        assert!(err.contains("Choose Auto"), "{err}");
+        assert_eq!(read_count(), 2, "an oversized load was read again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_of_another_python_is_replaced_and_missing_readers_are_noticed() {
+        let dir = unique_tmp_dir("cgs-bridge-worker-python");
+        let mock = dir.join("mock_pid.py");
+        std::fs::write(
+            &mock,
+            r#"import json, os, struct, sys
+for raw in sys.stdin:
+    b = str(os.getpid()).encode()
+    sys.stdout.buffer.write(b'{"ok": true}\n' + struct.pack("<I", len(b)) + b + struct.pack("<I", 0) + b'{"ok": true}\n')
+    sys.stdout.buffer.flush()
+"#,
+        )
+        .unwrap();
+        let slot = Mutex::new(None::<BridgeWorker>);
+        let pid = || {
+            let req = serde_json::json!({"op": "load"});
+            run_via_slot(&slot, &mock, &req, Duration::from_secs(20), 1024, None).unwrap().payload
+        };
+        let first = pid();
+        assert_eq!(pid(), first, "a healthy worker is reused");
+        slot.lock().unwrap().as_mut().unwrap().python = "/before/the/install/python3".into();
+        assert_ne!(pid(), first, "the worker from before the install must not answer");
+        assert!(!has_readers("/no/such/python3"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

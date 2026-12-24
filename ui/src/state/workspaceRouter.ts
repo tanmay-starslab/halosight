@@ -588,6 +588,10 @@ export function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
   if (hasOwn(r, 'nRays') && typeof r.nRays === 'number' && Number.isFinite(r.nRays)) {
     obj.nRays = normalizeZero(r.nRays);
   }
+  if (Array.isArray(r.centerKpc) && r.centerKpc.length === 3 && r.centerKpc.every((v) => Number.isFinite(v))) {
+    obj.centerKpc = [r.centerKpc[0], r.centerKpc[1], r.centerKpc[2]];
+    if (typeof r.centerSource === 'string') obj.centerSource = sanitizeSyncText(r.centerSource, 80);
+  }
   return obj;
 }
 
