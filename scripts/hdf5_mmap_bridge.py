@@ -3051,6 +3051,7 @@ def _estimate_dense_center(
 
 
 MAIN_GALAXY_APERTURE_KPC = 30.0
+NO_HALO_WARNING = "No halo found at the centre, so Rvir stands for the size of the box"
 
 
 # Set by the worker: receives the percentage of the gas rows read so far.
@@ -4832,6 +4833,8 @@ def load_parttype0_multifile(
             r200_box, _ = estimate_r200(r_min_kpc=10.0)
             if r200_box is not None and r200_box >= 10.0:
                 rvir_kpc = r200_box
+            else:
+                _warn_once(NO_HALO_WARNING)
 
     if has_lowres_dm and n > 0:
         _check_lowres_dm_contamination(
@@ -5621,6 +5624,10 @@ def amr_cells_from_yt(
         # The middle of a cosmological box is empty more often than not; whole box and crops share one centre.
         center = ds.find_max(("gas", "density"))[1].to("kpc").d.astype(np.float64)
         center_source = "densest gas"
+    elif has_radius and ptype is not None and not np.any(per):
+        # An isolated SPH run can sit anywhere in its domain: crop around the centre of its full load.
+        center = np.asarray(amr_cells_from_yt(ds, code_type, 1_000_000, ptype=ptype, x_h=x_h)[0]["center_kpc"])
+        center_source = "densest gas"
     else:
         center, center_source = ds.domain_center.to("kpc").d.astype(np.float64), "middle of the box"
 
@@ -5776,6 +5783,20 @@ def amr_cells_from_yt(
     r_p90 = float(np.percentile(finite_norms, 90.0)) if finite_norms.size else 0.5 * view_extent_kpc
     if not math.isfinite(r_p90):
         r_p90 = 0.5 * view_extent_kpc
+    rvir_kpc = min(r_p90, 0.5 * view_extent_kpc)
+    no_halo = []
+    if getattr(ds, "cosmological_simulation", False) and not has_radius and bbox is None:
+        # R200c of the halo in the middle, from its gas and the cosmic baryon fraction.
+        r200, _ = _estimate_r200c_kpc(
+            r_gas_kpc=norms, m_gas_msun=masses_msun, gas_stride_scale=float(n_raw) / max(n, 1), shards=[],
+            active_shard_indices=[], coord_scale=1.0, mass_scale_msun=1.0, center=center, periodic_box=None,
+            a=1.0 / (1.0 + float(ds.current_redshift)), h=float(ds.hubble_constant), omega_m=float(ds.omega_matter),
+            omega_lambda=float(ds.omega_lambda), r_max_kpc=0.5 * view_extent_kpc, r_min_kpc=10.0,
+        )
+        if r200 is not None:
+            rvir_kpc = r200
+        else:
+            no_halo = [NO_HALO_WARNING]
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
     arrays = {
@@ -5813,7 +5834,7 @@ def amr_cells_from_yt(
         "crop_radius_kpc": crop_radius_kpc,
         "view_extent_kpc": view_extent_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
-        "rvir_kpc": max(min(r_p90, 0.5 * view_extent_kpc), MIN_POSITIVE_EXTENT_KPC),
+        "rvir_kpc": max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
         "code_type": code_type,
         "periodic": is_periodic_full_box,
         "periodic_origin_kpc": periodic_origin_kpc,
@@ -5852,7 +5873,8 @@ def amr_cells_from_yt(
             for k, d in defaulted
         ]
         + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else [])
-        + stride_warnings,
+        + stride_warnings
+        + no_halo,
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.

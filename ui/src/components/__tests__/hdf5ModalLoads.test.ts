@@ -290,6 +290,17 @@ describe('Open Simulation loads', () => {
     );
   });
 
+  it('does not call a load stopped from Activity an error', async () => {
+    await withModal(
+      ({ url, body }) => (url.includes('/inspect') ? json(inspection(String(body.path), 10)) : url.includes('/open') ? json({ error: 'Load stopped' }, 400) : undefined),
+      async (m) => {
+        await m.open('/sims/snap.hdf5');
+        const line = m.el.querySelector('[data-slot="feedback"]')!;
+        assert.deepEqual([line.textContent, line.classList.contains('is-error')], ['Load stopped', false]);
+      },
+    );
+  });
+
   it('says what to do when the server does not allow installs', async () => {
     await withModal(
       ({ url }) => {

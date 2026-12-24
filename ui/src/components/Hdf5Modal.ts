@@ -1512,7 +1512,7 @@ export class Hdf5Modal {
                 />
               </label>
               <div class="sim-region-field">
-                <span class="sim-region-label">Center (x, y, z kpc) <span class="sim-region-subhint">blank = main galaxy</span></span>
+                <span class="sim-region-label">Center (x, y, z kpc) <span class="sim-region-subhint">blank = automatic</span></span>
                 <div class="sim-region-xyz">
                   <input type="number" class="studio-input mono sim-region-num" data-slot="region-cx" step="any" placeholder="X" aria-label="Center X in kpc" />
                   <input type="number" class="studio-input mono sim-region-num" data-slot="region-cy" step="any" placeholder="Y" aria-label="Center Y in kpc" />
@@ -2415,7 +2415,7 @@ export class Hdf5Modal {
       info.gasCount > 0 || info.dmCount > 0 || info.starsCount > 0 || info.bhCount > 0;
 
     const recognised =
-      hasPartCounts || info.isFitsCube || info.fields.length > 0 || info.boxSizeKpc !== null || info.redshift !== null;
+      info.raw.sim_code !== 'YtGeneric' || hasPartCounts || info.fields.length > 0 || info.boxSizeKpc !== null;
 
     const firstTileLabel = !hasPartCounts && info.isFitsCube ? 'Voxels' : 'Gas';
     const firstTileCount = !hasPartCounts && info.isFitsCube ? info.voxelCount : info.gasCount;
@@ -2962,7 +2962,8 @@ export class Hdf5Modal {
       const { text, needsReader } = explainReadError(err instanceof Error ? err.message : String(err));
       // The line below says it; a card without counts would contradict it.
       if (!this.inspectionOf(cleanPath)?.gasCount) this.inspectCardEl.hidden = true;
-      this.feedbackEl.classList.add('is-error');
+      // Cancel in Activity ends the load from the server's side; that is no error.
+      this.feedbackEl.classList.toggle('is-error', text !== 'Load stopped');
       this.feedbackEl.textContent = text;
       if (needsReader) this.offerReaderInstall(() => this.openPath(path, objectOverride));
       if (objectOverride) {
