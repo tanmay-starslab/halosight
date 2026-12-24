@@ -569,7 +569,8 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         await flushAsync(20);
         assert.match(slot('ms-empty-text').textContent ?? '', /TNG100-1 Subhalo 433936: No real cells hosted/);
         assert.equal(slot('ms-empty').hidden, false);
-        assert.equal(slot('ms-scorecard').textContent, '');
+        assert.equal(slot('ms-scorecard').style.visibility, 'hidden');
+        assert.doesNotMatch(slot('ms-scorecard').textContent ?? '', /\d dex/);
         assert.deepEqual(compared, []);
 
         hosted = (id) => makeJsonResponse({ available: true, object_id: id, bytes: 60e6, cached: false, n_cells: 9, route: 'cells' });
@@ -581,13 +582,15 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         await flushAsync(20);
         assert.equal(compared.length, 1);
         assert.equal(slot('ms-empty').hidden, true);
-        assert.notEqual(slot('ms-scorecard').textContent, '');
+        assert.equal(slot('ms-scorecard').style.visibility, '');
+        assert.match(slot('ms-scorecard').textContent ?? '', /\d dex/);
 
         // the server goes away: the old numbers must not stay under the new names
         globalThis.fetch = (() => Promise.reject(new TypeError('Failed to fetch'))) as typeof fetch;
         modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
         await flushAsync(20);
-        assert.equal(slot('ms-scorecard').textContent, '');
+        assert.equal(slot('ms-scorecard').style.visibility, 'hidden');
+        assert.doesNotMatch(slot('ms-scorecard').textContent ?? '', /\d dex/);
         assert.match(slot('ms-empty-text').textContent ?? '', /did not answer/);
         assert.equal(button.textContent, 'Try Again');
       } finally {

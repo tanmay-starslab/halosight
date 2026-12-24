@@ -293,7 +293,7 @@
 }
 
 .ms-readout-bar {
-  min-height: 26px;
+  min-height: 27px;
   box-sizing: border-box;
   padding: 5px 10px;
   font-size: 10.5px;
@@ -347,8 +347,6 @@
 }
 
 .ms-scorecard {
-  /* two rows of tiles: the plots below stay put while a comparison loads */
-  min-height: 138px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;

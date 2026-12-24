@@ -1415,7 +1415,7 @@ export class MultiSimCompareModal {
     const btn = this.emptyEl.querySelector<HTMLButtonElement>('[data-action="load-cells"]')!;
     btn.textContent = button;
     btn.hidden = !button;
-    this.scorecardEl.innerHTML = '';
+    this.renderScorecard();
     this.readoutEl.textContent = '';
     this.drawAllCanvases();
   }
@@ -1532,10 +1532,11 @@ export class MultiSimCompareModal {
 
   private renderScorecard(): void {
     const d = this.data;
-    if (!d || !this.scorecardEl) return;
-    const sc = d.scorecard;
-    const simALabel = escapeMathHtml(d.sim_a.suite ?? '');
-    const simBLabel = escapeMathHtml(d.sim_b.suite ?? '');
+    // without a comparison the tiles are empty and hidden, so the plots below keep their place
+    this.scorecardEl.style.visibility = d ? '' : 'hidden';
+    const sc = d?.scorecard ?? ({} as Partial<MultiSimScorecard> as MultiSimScorecard);
+    const simALabel = escapeMathHtml(d?.sim_a.suite ?? this.simA.suite ?? '');
+    const simBLabel = escapeMathHtml(d?.sim_b.suite ?? this.simB.suite ?? '');
 
     const kpiHtml = [
       {
