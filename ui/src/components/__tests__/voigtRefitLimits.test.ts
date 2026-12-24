@@ -31,7 +31,7 @@ const WARNING = 'The line is saturated, so the column is a lower limit.';
 const FIT = {
   optimal_n_comp: 1, chi2_red: 0.97, n_pix: 41, bic: 40, bic_null: 900,
   components: [{ v_center_kms: 1.2, v_err_kms: 0.8, log10_n_cm2: 14.09, log_n_err_dex: 0.05, b_kms: 25, b_err_kms: 2 }],
-  warnings: [WARNING],
+  warnings: [WARNING, 'Component 3 (v = 1.2 km/s): these data do not constrain b.'],
   column: { status: 'lower_limit', log10_n_fit: 14.09, log10_n_limit: 14.02, reasons: ['saturated'] },
   transitions: [{ vel_kms: V, model_flux: FLUX, component_fluxes: [FLUX] }],
 };
@@ -68,7 +68,8 @@ describe('Refit Voigt', () => {
         assert.equal(bodies.length, 1, 'fitted by the server, with its limit checks');
         assert.match(text('gas-logn')!, /15\.54/, 'the catalogue value stays on screen');
         assert.match(text('fit-logn')!, /Fit.*> 14\.02/);
-        assert.equal(text('refit-warnings'), WARNING);
+        assert.equal(text('table-meta'), WARNING, 'in view beside the table title');
+        assert.equal(text('refit-warnings'), 'At v = 1.2 km/s: these data do not constrain b.');
         assert.match(el.querySelector('tr[data-comp-idx="0"]')!.textContent!, />14\.02SAT/);
         assert.equal(inner.spectra[0], spec);
         assert.equal(spec.logNTotal, 15.54);

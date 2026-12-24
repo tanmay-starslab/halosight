@@ -9016,7 +9016,11 @@ export class SpectraPane {
         retry: unavailable?.retry,
       });
       this.setStaleLoadingUi(false);
-      this.showNoSpectra(sanitizeErrorMessage(err, 'Spectrum failed'));
+      this.showNoSpectra(
+        unavailable?.unreachable
+          ? 'Server not reachable. The spectrum loads when it answers again'
+          : sanitizeErrorMessage(err, 'Spectrum failed'),
+      );
       dispatchSpectraCast({
         objectId: st.activeObject.id,
         source: null,

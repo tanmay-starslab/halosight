@@ -2166,6 +2166,11 @@ export function sliceSpectrumWindow(
   return { vSlice, fSlice };
 }
 
+/** The fit's warnings about single components, or about the line as a whole. */
+function refitNotes(fit: IonFit | null, ofComponents: boolean): string[] {
+  return (fit?.warnings ?? []).filter((w) => w.startsWith('Component ') === ofComponents);
+}
+
 function catalogBadge(ctx: IonZoomContext): string {
   if (ctx.detailComponents && ctx.detailComponents.length > 0) return 'Catalog Voigt Fit';
   return ctx.spec.components.length > 0 ? 'Voigt Model' : 'LSF Profile';
@@ -2632,7 +2637,7 @@ export class IonZoomModal {
               class="primary-btn"
               data-action="refit-voigt"
               data-cursor="pointer"
-              data-tooltip="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
+              data-tooltip="Fit the noisy spectrum again on the server"
               style="height:28px;padding:0 10px;font-size:12px;"
             >
               ${iconSvg('refresh', 12)}
@@ -4938,6 +4943,9 @@ export class IonZoomModal {
   private setRefitButtonLabel(text: string): void {
     const label = this.refitBtn?.querySelector('span');
     if (label) label.textContent = text;
+    if (this.refitBtn) {
+      this.refitBtn.dataset.tooltip = this.refit ? 'Show the catalogue values again' : 'Fit the noisy spectrum again on the server';
+    }
   }
 
   private showActiveDecomposition(): void {
@@ -5196,7 +5204,10 @@ export class IonZoomModal {
     }
     const bEff = sumN > 0 ? Math.sqrt(Math.max(4, sumVar / sumN)) : 0;
 
-    const warnings = this.refit?.warnings.join(' ') ?? '';
+    // The server numbers components in fit order, the table by velocity.
+    const warnings = refitNotes(this.refit, true).map((w) => w.replace(/^Component \d+ \((v = [^)]+)\)/, 'At $1')).join(' ');
+    const general = refitNotes(this.refit, false).join(' ');
+    if (general) this.tableMetaEl.textContent = general;
     this.tableFootEl.innerHTML = `
       <tr>
         <td>Total (${this.decomposed.length})</td>
