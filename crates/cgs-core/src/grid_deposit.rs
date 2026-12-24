@@ -53,6 +53,27 @@ pub(crate) struct Frame {
     pub pix_y: f64,
     pub gx: usize,
     pub gy: usize,
+    /// The caller's grid is followed by one entry per block of [`BLOCK`] by [`BLOCK`] pixels
+    /// ([`Frame::blocks`]). A block wholly inside a cell of an aligned view is then given once there.
+    pub with_blocks: bool,
+}
+
+/// Side of a pixel block.
+const BLOCK: usize = 8;
+
+impl Frame {
+    /// Blocks per row and in all; those cut by the right or upper side of the map are never used.
+    pub(crate) fn blocks(&self) -> (usize, usize) {
+        let row = self.gx / BLOCK;
+        (row, if self.with_blocks { row * (self.gy / BLOCK) } else { 0 })
+    }
+
+    /// The block entry pixel `p` belongs to.
+    pub(crate) fn block_of(&self, p: usize) -> Option<usize> {
+        let (row, n) = self.blocks();
+        let (x, y) = (p % self.gx / BLOCK, p / self.gx / BLOCK);
+        (n > 0 && x < row && y < self.gy / BLOCK).then_some(self.gx * self.gy + y * row + x)
+    }
 }
 
 enum View {
@@ -64,7 +85,7 @@ enum View {
 
 pub(crate) struct GridDeposit {
     boxes: CellBoxes,
-    f: Frame,
+    pub(crate) f: Frame,
     view: View,
     inv_pix: f64,
     /// Pixel edges closer to a face than this [pixels] are that face up to f64 rounding.
@@ -79,6 +100,8 @@ pub(crate) struct Scratch {
     /// Per pixel of a row: its own part, and the depth `a + b x` that starts there and runs to the
     /// end of the row.
     parts: Vec<[f64; 3]>,
+    /// The pixels of the row with a part.
+    touched: Vec<usize>,
     edges: Vec<Edge>,
     /// The edges of a whole cell in pixels, kept while the cells have the same width.
     scaled: Vec<Edge>,
@@ -138,7 +161,7 @@ impl GridDeposit {
                 let cam = &self.f.camera;
                 self.tilted(chord, side, [dot(mid, cam.right), dot(mid, cam.up), dot(mid, cam.los)], s, &mut row)
             }
-            View::Sky(grid) => self.sky(grid, side, dist, lo, hi, s, &mut row),
+            View::Sky(grid) => self.sky(grid, side, dist, [lo, hi], s, &mut row),
         }
     }
 
@@ -185,7 +208,16 @@ impl GridDeposit {
             }
             s.ax.clear();
             s.ax.extend(xs.clone().map(|p| overlap(x, p) / width_x));
+            let inside = |(a, b): (f64, f64), n: usize| (a.max(0.0).ceil() as usize).div_ceil(BLOCK)..(b.min(n as f64) as usize) / BLOCK;
+            let bx = if self.f.with_blocks { inside(x, gx) } else { 0..0 };
             for y in pieces(range(axes[1]), self.f.half_y, inv_y) {
+                let by = if bx.is_empty() { 0..0 } else { inside(y, gy) };
+                if !by.is_empty() {
+                    s.row.clear();
+                    s.row.resize(bx.len(), depth / (width_x * width_y));
+                    let per_row = self.f.blocks().0;
+                    by.clone().for_each(|b| row(gx * gy + b * per_row + bx.start, &s.row));
+                }
                 for iy in span(y, gy) {
                     let wy = overlap(y, iy) / width_y * depth;
                     if wy <= 0.0 {
@@ -193,7 +225,13 @@ impl GridDeposit {
                     }
                     s.row.clear();
                     s.row.extend(s.ax.iter().map(|w| w * wy));
-                    row(iy * gx + xs.start, &s.row);
+                    let first = iy * gx + xs.start;
+                    if by.contains(&(iy / BLOCK)) {
+                        row(first, &s.row[..bx.start * BLOCK - xs.start]);
+                        row(iy * gx + bx.end * BLOCK, &s.row[bx.end * BLOCK - xs.start..]);
+                    } else {
+                        row(first, &s.row);
+                    }
                     hit = true;
                 }
             }
@@ -279,10 +317,10 @@ impl GridDeposit {
         let n = xs.len();
         // pixel edges relative to the cell centre
         let left = xs.start as f64 - cx;
+        s.parts.clear();
+        s.parts.resize(n + 1, [0.0; 3]);
         for iy in ys {
             let (r0, r1) = (iy as f64 - cy, (iy + 1) as f64 - cy);
-            s.parts.clear();
-            s.parts.resize(n + 1, [0.0; 3]);
             for e in edges {
                 let (ya, yb) = (e.y0.max(r0), e.y1.min(r1));
                 if yb <= ya {
@@ -302,6 +340,7 @@ impl GridDeposit {
                 if x < left {
                     // left of the view: all of the row's pixels are on the right of this part
                     let to = if q.0 <= left { q.1 } else { y_at(left) };
+                    s.touched.push(0);
                     run(&mut s.parts[0], y, to);
                     if q.0 <= left {
                         continue;
@@ -310,6 +349,7 @@ impl GridDeposit {
                 }
                 let mut k = (x - left) as usize;
                 while k < n {
+                    s.touched.push(k);
                     let end = left + (k + 1) as f64;
                     let last = q.0 <= end;
                     let (x2, y2) = if last { q } else { (end, y_at(end)) };
@@ -325,19 +365,36 @@ impl GridDeposit {
                     (x, y, k) = (x2, y2, k + 1);
                 }
             }
-            let (mut a, mut b) = (0.0, 0.0);
+            // Between two edges the depth is one linear function of the pixel.
+            s.touched.push(n);
+            s.touched.sort_unstable();
+            let (mut a, mut b, mut from) = (0.0, 0.0, 0);
             s.row.clear();
-            s.row.extend(s.parts[..n].iter().enumerate().map(|(k, r)| {
-                (a, b) = (a + r[1], b + r[2]);
-                r[0] + a + b * (left + k as f64 + 0.5)
-            }));
+            for i in 0..s.touched.len() {
+                // the run an edge starts lies one pixel on
+                for k in [s.touched[i], s.touched[i] + 1] {
+                    if k < from || k > n {
+                        continue;
+                    }
+                    s.row.extend((from..k).map(|p| a + b * (left + p as f64 + 0.5)));
+                    from = k;
+                    if k < n {
+                        let r = std::mem::take(&mut s.parts[k]);
+                        (a, b) = (a + r[1], b + r[2]);
+                        s.row.push(r[0] + a + b * (left + k as f64 + 0.5));
+                        from = k + 1;
+                    }
+                }
+            }
+            s.touched.clear();
+            s.parts[n] = [0.0; 3];
             emit(iy, &mut s.row);
         }
         hit
     }
 
     /// `lo` and `hi` are the corners relative to the observer.
-    fn sky(&self, grid: &SkyGrid, side: f64, dist: f64, lo: V3, hi: V3, s: &mut Scratch, row: &mut impl FnMut(usize, &[f64])) -> bool {
+    fn sky(&self, grid: &SkyGrid, side: f64, dist: f64, [lo, hi]: [V3; 2], s: &mut Scratch, row: &mut impl FnMut(usize, &[f64])) -> bool {
         use std::f64::consts::{FRAC_PI_2, PI};
         let cam = &self.f.camera;
         let mid: V3 = [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]));
@@ -390,7 +447,7 @@ impl GridDeposit {
         for y in rays_y {
             let start = (y / ny_ray - rows.start()) * width;
             let (sl, cl) = (-FRAC_PI_2 + (y as f64 + 0.5) * slat).sin_cos();
-            for (x, sc) in rays_x.clone().zip(s.ax.chunks_exact(2)) {
+            for (x, sc) in rays_x.clone().zip(s.ax.as_chunks::<2>().0) {
                 let d: V3 = [0, 1, 2].map(|a| cl * (sc[1] * cam.los[a] + sc[0] * cam.right[a]) + sl * cam.up[a]);
                 let (mut t0, mut t1) = (0.0_f64, self.f.half_depth);
                 for a in 0..3 {
@@ -720,7 +777,7 @@ mod tests {
 
     fn frame(camera: ProjectionCamera, center: V3, half: f64, n: usize) -> Frame {
         let pix = 2.0 * half / n as f64;
-        Frame { camera, center, period: None, half_x: half, half_y: half, half_depth: f64::INFINITY, pix, pix_y: pix, gx: n, gy: n }
+        Frame { camera, center, period: None, half_x: half, half_y: half, half_depth: f64::INFINITY, pix, pix_y: pix, gx: n, gy: n, with_blocks: false }
     }
 
     /// `sum n V share / pixel area` in f64: density times path [cm^-3 kpc].
@@ -859,7 +916,7 @@ mod tests {
                         let f = Frame { half_depth: 0.5 * depth, ..frame(cam, c, 0.5 * n as f64 / width, n) };
                         let (pix, half) = (f.pix, f.half_x);
                         let (u, v, d) = (dot(c, cam.right), dot(c, cam.up), dot(c, cam.los));
-                        let window = (depth < 9.0).then(|| [d - 0.5 * depth, d + 0.5 * depth]);
+                        let window = (depth < 9.0).then_some([d - 0.5 * depth, d + 0.5 * depth]);
                         for (p, got) in column(&s, f, false).iter().enumerate() {
                             let (x, y) = ((p % n) as f64 * pix - half + u, (p / n) as f64 * pix - half + v);
                             // mean path in the pixel, in cell sides
@@ -936,23 +993,30 @@ mod tests {
         let cells = octree(4, 2.0, [-4.0; 3], 0.4, 19);
         let mut s = snapshot(&cells, [-4.0; 3], 2.0, |i| 1e-3 * (1 + i % 37) as f32);
         s.temp_k = (0..cells.len()).map(|i| 1e4 * (1 + i * 7 % 91) as f32).collect();
-        let (n, half, depth) = (45, 3.7, 3.1);
-        let pix = 2.0 * half / n as f64;
+        s.vz_kms = (0..cells.len()).map(|i| (i * 13 % 101) as f32).collect();
+        let (half, depth) = (3.7, 3.1);
         let over = |a: f64, b: f64, c: f64, d: f64| (b.min(d) - a.max(c)).max(0.0);
-        for (method, weight) in [
-            (MapMethod::Weighted, MapWeight::Mass),
-            (MapMethod::Slice { thickness_kpc: depth }, MapWeight::Volume),
-            (MapMethod::Weighted, MapWeight::None),
-            (MapMethod::MaxIp, MapWeight::Mass),
-            (MapMethod::MinIp, MapWeight::Mass),
+        let t = MapField::Cell(VolumeField::T);
+        // the finer map holds blocks of pixels inside the larger cells
+        for (n, field, method, weight) in [
+            (45, t, MapMethod::Weighted, MapWeight::Mass),
+            (45, t, MapMethod::Slice { thickness_kpc: depth }, MapWeight::Volume),
+            (150, t, MapMethod::Weighted, MapWeight::None),
+            (45, t, MapMethod::MaxIp, MapWeight::Mass),
+            (150, t, MapMethod::MaxIp, MapWeight::Mass),
+            (150, t, MapMethod::MinIp, MapWeight::Mass),
+            (45, MapField::VelSigmaLos, MapMethod::Weighted, MapWeight::Mass),
+            (150, MapField::VelSigmaLos, MapMethod::Weighted, MapWeight::Mass),
         ] {
+            let pix = 2.0 * half / n as f64;
+            let sigma = field == MapField::VelSigmaLos;
             for deposition in [Deposition::Fast, Deposition::Exact(SphKernel::CubicSpline)] {
-                let req = MapRequest { field: MapField::Cell(VolumeField::T), method, weight, deposition, depth_kpc: Some(depth), ..request(face(), half, n) };
+                let req = MapRequest { field, method, weight, deposition, depth_kpc: Some(depth), ..request(face(), half, n) };
                 let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
                 assert_eq!(map.deposition, DEPOSIT_ALIGNED);
                 for (p, v) in map.values.iter().enumerate() {
                     let (x, y) = ((p % n) as f64 * pix - half, (p / n) as f64 * pix - half);
-                    let (mut num, mut den, mut lo, mut hi) = (0.0, 0.0, f64::MAX, 0.0_f64);
+                    let (mut num, mut sq, mut den, mut lo, mut hi) = (0.0, 0.0, 0.0, f64::MAX, 0.0_f64);
                     for (i, (c, d)) in cells.iter().enumerate() {
                         let part = over(c[0], c[0] + d, x, x + pix) * over(c[1], c[1] + d, y, y + pix) * over(c[2], c[2] + d, -0.5 * depth, 0.5 * depth);
                         if part > 1e-12 {
@@ -961,16 +1025,17 @@ mod tests {
                                 MapWeight::None => d.powi(-3),
                                 _ => 1.0,
                             };
-                            let t = s.temp_k[i] as f64;
-                            (num, den, lo, hi) = (num + w * t, den + w, lo.min(t), hi.max(t));
+                            let t = if sigma { s.vz_kms[i] } else { s.temp_k[i] } as f64;
+                            (num, sq, den, lo, hi) = (num + w * t, sq + w * t * t, den + w, lo.min(t), hi.max(t));
                         }
                     }
                     let want = match method {
                         MapMethod::MaxIp => hi,
                         MapMethod::MinIp => lo,
+                        _ if sigma => 10f64.powf((sq / den - (num / den).powi(2)).max(0.0).sqrt()),
                         _ => num / den,
                     };
-                    assert!((*v as f64 - want.log10()).abs() < 1e-6, "{method:?} {weight:?} pixel {p}: {v} {}", want.log10());
+                    assert!((*v as f64 - want.log10()).abs() < if sigma { 1e-3 } else { 1e-6 }, "{field:?} {method:?} {weight:?} pixel {p}: {v} {}", want.log10());
                 }
             }
         }

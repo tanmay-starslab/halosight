@@ -267,7 +267,7 @@ The path per cell equals yt's to 1e-11 sides on RAMSES and Enzo. On FLASH it dif
 
 RAMSES ion columns against yt's ray with the same ion fractions, 95th percentile in dex, before and after: HI 1215 0.019 to 0.0000, MgII 2796 0.000 to 0.0000, SiIII 1206 0.224 to 0.0000, SiIV 1402 0.164 to 0.0000, CIV 1548 0.054 to 0.0000, OVI 1031 0.026 to 0.0000. `N_H`, largest: 0.027 to 0.00000.
 
-Column maps do not look up the nearest centre. They spread every grid cell over a round spline of two cell radii, which conserves mass but not the cube: a pixel smaller than the cells differs from the exact column by 0.03 to 0.06 dex in the median and up to 0.29 dex. For TIGRESS 0.036 dex of that is the hydrogen fraction 0.76 the maps assume.
+2D maps draw the same boxes ([MAPS_API.md](MAPS_API.md#grid-cells)): a map pixel is the mean of these sightlines over the pixel. Up to 0.9.4 maps spread every grid cell over a round spline of two cell radii, and a pixel smaller than the cells differed from the exact column by 0.03 to 0.06 dex in the median and up to 0.29 dex.
 
 ### Conservation
 
@@ -344,7 +344,7 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
 - 3D cubes, spectral cubes, X-ray and Sunyaev-Zel'dovich maps, VO images and the quick FITS projection still use a
   fixed number of cell radii and a hydrogen fraction of 0.76 in every cell; [MAPS_API.md](MAPS_API.md) gives the size of the
-  difference. The 2D field maps and panel grids follow the kernel record.
+  difference. The 2D field maps and panel grids follow the kernel record. All 2D maps draw recorded grid cells as boxes.
 - At the edge of a cut-out, kernels of particles outside it are missing.
 - A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so the equivalent width of a very weak line can be lower than its column implies.
 - A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.

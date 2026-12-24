@@ -923,10 +923,31 @@ fn render_field_map_opts_impl(
         Acc::Max => f64::NEG_INFINITY,
         Acc::Min => f64::INFINITY,
     };
+    let shift_vec = [0, 1, 2].map(|k| {
+        opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
+    });
+    let grid = gas_support.boxes.clone().map(|boxes| {
+        let frame = Frame {
+            camera: req.camera,
+            center: [0, 1, 2].map(|k| center[k] + shift_vec[k]),
+            period: snap.periodic_box_kpc(),
+            half_x: half,
+            half_y,
+            half_depth,
+            pix,
+            pix_y: pix,
+            gx,
+            gy,
+            with_blocks: true,
+        };
+        GridDeposit::new(boxes, frame, sky)
+    });
+    // grid cells also use an accumulator per block of pixels, kept after the pixels
+    let n_acc = n_pix + grid.as_ref().map_or(0, |g| g.f.blocks().1);
     let make = || Grids {
-        a: vec![init_a; n_pix],
-        b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
-        c: if sigma { vec![0.0; n_pix] } else if by_weight { vec![init_a; n_pix] } else { Vec::new() },
+        a: vec![init_a; n_acc],
+        b: if is_column { Vec::new() } else { vec![0.0; n_acc] },
+        c: if sigma { vec![0.0; n_acc] } else if by_weight { vec![init_a; n_acc] } else { Vec::new() },
         cells: 0,
         coarse_cells: 0,
         capped_cells: 0,
@@ -962,26 +983,8 @@ fn render_field_map_opts_impl(
     };
 
     // Cell displacement from the (shifted) view centre; `Vrad` keeps the unshifted one.
-    let shift_vec = [0, 1, 2].map(|k| {
-        opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
-    });
     // A periodic box wraps about the shifted view centre, not about the snapshot centre.
     let period = if opts.shift_kpc == [0.0; 3] { 0.0 } else { snap.periodic_box_kpc().unwrap_or(0.0) };
-    let grid = gas_support.boxes.clone().map(|boxes| {
-        let frame = Frame {
-            camera: req.camera,
-            center: [0, 1, 2].map(|k| center[k] + shift_vec[k]),
-            period: snap.periodic_box_kpc(),
-            half_x: half,
-            half_y,
-            half_depth,
-            pix,
-            pix_y: pix,
-            gx,
-            gy,
-        };
-        GridDeposit::new(boxes, frame, sky)
-    });
     let shifted = |d: [f64; 3]| crate::io::multifile::periodic_displacement(d, shift_vec, period);
     // Field value of cell `i`; `d0` is its unshifted displacement, `dir` the line-of-sight unit vector.
     let eval_val = |i: usize, d0: [f64; 3], dir: [f64; 3]| -> f64 {
@@ -1513,7 +1516,7 @@ fn render_field_map_opts_impl(
         })
         .reduce_with(|mut x, y| {
             if sigma {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     weighted_welford_merge(
                         &mut x.b[p],
                         &mut x.a[p],
@@ -1524,7 +1527,7 @@ fn render_field_map_opts_impl(
                     );
                 }
             } else if is_column {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     x.a[p] += y.a[p];
                 }
             } else if by_weight {
@@ -1534,7 +1537,7 @@ fn render_field_map_opts_impl(
                     }
                 }
             } else {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     x.a[p] = match acc {
                         Acc::Sum => x.a[p] + y.a[p],
                         Acc::Max => x.a[p].max(y.a[p]),
@@ -1577,6 +1580,25 @@ fn render_field_map_opts_impl(
         .unwrap_or_else(make) };
 
     let mut g = g;
+    if let Some(grid) = grid.as_ref().filter(|_| n_acc > n_pix) {
+        for p in 0..n_pix {
+            let Some(q) = grid.f.block_of(p) else { continue };
+            if sigma {
+                let (w, m, m2) = (g.b[q], g.a[q], g.c[q]);
+                weighted_welford_merge(&mut g.b[p], &mut g.a[p], &mut g.c[p], w, m, m2);
+                continue;
+            }
+            g.a[p] = match acc {
+                Acc::Sum => g.a[p] + g.a[q],
+                Acc::Max => g.a[p].max(g.a[q]),
+                Acc::Min => g.a[p].min(g.a[q]),
+            };
+            if !is_column {
+                g.b[p] += g.b[q];
+            }
+        }
+        [&mut g.a, &mut g.b, &mut g.c].into_iter().for_each(|v| v.truncate(n_pix));
+    }
     for lv in std::mem::take(&mut g.levels).into_iter().flatten() {
         match acc {
             Acc::Sum => {
@@ -2011,7 +2033,7 @@ pub fn render_stellar_composite(
         let kernel_weight = gas_support.projected_weight();
         let grid = gas_support.boxes.clone().map(|boxes| {
             let period = snap.periodic_box_kpc();
-            GridDeposit::new(boxes, Frame { camera: req.camera, center, period, half_x: half, half_y: half, half_depth, pix, pix_y: pix, gx: n, gy: n }, false)
+            GridDeposit::new(boxes, Frame { camera: req.camera, center, period, half_x: half, half_y: half, half_depth, pix, pix_y: pix, gx: n, gy: n, with_blocks: false }, false)
         });
         let (nz_col, _) = (0..snap.len())
             .into_par_iter()

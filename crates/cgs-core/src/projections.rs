@@ -617,6 +617,7 @@ pub fn project_multi_messenger_maps_with(
             pix_y: pix_kpc,
             gx: size,
             gy: size,
+            with_blocks: false,
         };
         crate::grid_deposit::GridDeposit::new(b, frame, false)
     });

@@ -1487,6 +1487,7 @@ pub fn project_snapshot_2d_fits_field(
             pix_y,
             gx: nx,
             gy: ny,
+            with_blocks: false,
         };
         crate::grid_deposit::GridDeposit::new(b, frame, false)
     });

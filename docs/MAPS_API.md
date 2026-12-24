@@ -31,7 +31,8 @@ fraction where the data store one, else 0.76, over the proton mass.
 ## Smoothing presets
 
 `smoothing_preset` names the support radius of a gas element, and `hsml_fac` multiplies it (default: the factor in the
-table). Without it, particle data with a kernel record use `kernel` and everything else uses `halosight`.
+table). Without it, particle data with a kernel record use `kernel`, recorded grid cells are drawn as their own boxes
+([Grid cells](#grid-cells)) and everything else uses `halosight`.
 
 | Preset | Support of a gas element | `hsml_fac` |
 |---|---|---|
@@ -40,7 +41,7 @@ table). Without it, particle data with a kernel record use `kernel` and everythi
 | `temet` | 2.5 cell radii, temet's gas default | 1.25 |
 
 A cell radius is the radius of a sphere of the cell's volume, `V = m X_H / (n_H m_p)`, with the cell's own `X_H` where
-the data store one. On moving-mesh and grid data `hsml_fac: 1.25` alone still means `temet`. On particle data it
+the data store one. A preset, or an `hsml_fac` other than 1, gives grid cells a kernel too. On moving-mesh and grid data `hsml_fac: 1.25` alone still means `temet`. On particle data it
 multiplies the kernel radius and is reported as `custom`; ask for `smoothing_preset: "temet"` there.
 
 The kernel record gives the shape as well: cubic, quartic or quintic spline, Wendland C2, C4 or C6. `deposition:
@@ -50,7 +51,8 @@ dust screen of stellar composites follow the default rule.
 ### Products that do not follow these presets
 
 These take `X_H = 0.76` in every cell and a radius of their own: 3D cubes and spectral cubes two cell radii, the X-ray
-and Sunyaev-Zel'dovich maps (`/api/projections/map`), VO images and the quick FITS projection at least three. Do not divide or
+and Sunyaev-Zel'dovich maps (`/api/projections/map`), VO images and the quick FITS projection at least three (except
+recorded grid cells: the last three draw their boxes, as the field maps do). Do not divide or
 subtract them and a 2D map without allowing for the difference. Measured on one FIRE-2 and one TNG50 object, 128 by 128
 pixels over two virial radii along z (`benchmarks/results/old_kernel_rule.json`, from
 `crates/cgs-core/examples/old_kernel_rule_check.rs`), as total over the 2D map's total, then the median and 99th
@@ -72,8 +74,51 @@ itself at the default rule's radius and hydrogen fraction. VO images come from t
 were not measured separately. The XRISM and SZ lab has its own, smaller kernel and was not measured.
 
 Every map answer, `X-CGS-Map-Settings` and the FITS card `SMOOTHPR` say which one was used: `smoothing_preset` is
-`kernel`, `halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas;
+`kernel`, `halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel, and grid cells drawn as boxes). The presets describe gas;
 temet's own default for stars is a factor 1.
+
+## Grid cells
+
+Cells of RAMSES, Enzo, FLASH and Athena++ data and of the hosted TIGRESS, SILCC and The Well patches are cubes, and maps
+draw them as cubes. A pixel holds the length of sight inside each cell's box, averaged over the pixel: the mean of the
+`grid_cell_intersection` sightlines ([SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md#grid-cells)) through it. Up to
+0.9.4 every cell was spread over a round kernel, which left a dot pattern with the period of the cells: 0.25 dex over a
+box of one density, with `fast` and the `exact_*` kernels alike.
+
+Which data are grid cells is read from the `cube` record that sightlines use, never guessed from the code or the values.
+The answer's `deposition`, the header `X-CGS-Map-Settings` and the FITS card `DEPOSIT` name the method:
+
+| `deposition` | View | Method |
+|---|---|---|
+| `grid_cells_exact` | along the grid axes | overlap of the cell's square with each pixel; exact |
+| `grid_cells_tilted` | any other orthographic view | the depth of a box is linear between its projected edges, so its integral over each pixel is exact too (scanline over the edges; agrees with the clipped polyhedron to 1e-10 of a cell side) |
+| `grid_cells_sky` | sky projections | each cell sampled by rays from the observer, at least 2 by 2 per pixel and 4 per cell side; cells finer than that keep their exact total |
+
+- `fast`, `exact_cubic` and `exact_wendland` give the same map: a box has no kernel. The Exact time limit does not apply.
+- `depth_kpc` and slices cut the cells at the window. A slice of no thickness takes the cells its plane cuts.
+- Weighted means weight each cell by the part of it in front of the pixel. `maxip` and `minip` take every cell that
+  covers part of the pixel.
+- The volume of a cell is its side cubed, not `m X_H / (n_H m_p)` with `X_H = 0.76`. Where the simulation has another
+  hydrogen fraction and the file does not store it (TIGRESS and SILCC, 1/1.4), columns were 0.027 dex too high before.
+- `histo`, `maxip_temet`, `minip_temet` and `voronoi_slice` keep the rules of their names. `voronoi_slice` takes the
+  nearest centre, so beside a change of resolution it can show the neighbour.
+- In a periodic box a view along the axes shows a cell cut by the box face on both sides. A tilted view draws it whole,
+  on the side of its centre.
+- 3D cubes and spectral cubes still use round kernels on grids.
+
+**Still round, with the reason in `deposition_reason`** (FITS card `DEPWHY`): a smoothing factor or preset was asked
+for; one cell in `k` was loaded; cells that are not cubes, not whole fractions of the root cell, or below the 0.001 kpc
+floor of the stored size. Of the hosted objects this is only `silcc_s100_swrc_s2000`, whose cells are 0.03 percent
+shorter in z.
+
+**The Well.** Its hosted cell centres run from face to face of the box, 1/63 apart, while the cells are 1/64 wide. The
+registry records this (`lattice: "centres_to_faces"`) and maps put every cell back in its place, up to half a cell from
+the stored centre at the edge; a file whose centres do not lie on that lattice keeps its own. Sightlines through these
+five objects still use the nearest stored centre.
+
+**Accuracy** (`scripts/validate_grid_maps.py`, `benchmarks/results/grid_cell_maps.json`):
+
+@@TABLE@@
 
 ## Cell sets
 
@@ -131,7 +176,7 @@ A field is offered only when the star block carries it. Each star's smoothing su
 
 ## Sky projections
 
-`projection` other than `ortho` puts an observer at the view centre (moved by `center_shift_kpc`). `lon = 0` is along `+los`, `lat` toward `+up`. `equirectangular` is 2:1, `mollweide` is 2:1 and `azimuthal` (equidistant, centred on the line of sight, edge at 180 degrees) is 1:1; with only `n_pix` the height defaults to that ratio. Cells go onto an internal equirectangular grid with an angular kernel of radius `h / r`, so column maps conserve `sum(f V / r^2)` per steradian; Mollweide and azimuthal maps are read from that grid by nearest pixel. Only `column` and `weighted` work; smoothing is refused; `depth_kpc` is the largest distance from the observer; `vel_los` is the radial velocity. `width`, `height` and `projection` are echoed, `half_extent_kpc` and `pixel_scale_kpc` are 0, and the FITS export uses `XLON-CAR`, `XLON-MOL` or `XLON-ARC` in degrees.
+`projection` other than `ortho` puts an observer at the view centre (moved by `center_shift_kpc`). `lon = 0` is along `+los`, `lat` toward `+up`. `equirectangular` is 2:1, `mollweide` is 2:1 and `azimuthal` (equidistant, centred on the line of sight, edge at 180 degrees) is 1:1; with only `n_pix` the height defaults to that ratio. Cells go onto an internal equirectangular grid with an angular kernel of radius `h / r`, so column maps conserve `sum(f V / r^2)` per steradian; Mollweide and azimuthal maps are read from that grid by nearest pixel. Grid cells are sampled by rays instead ([Grid cells](#grid-cells)). Only `column` and `weighted` work; smoothing is refused; `depth_kpc` is the largest distance from the observer; `vel_los` is the radial velocity. `width`, `height` and `projection` are echoed, `half_extent_kpc` and `pixel_scale_kpc` are 0, and the FITS export uses `XLON-CAR`, `XLON-MOL` or `XLON-ARC` in degrees.
 
 ## Export
 
@@ -144,7 +189,7 @@ A field is offered only when the star block carries it. Each star's smoothing su
 | `raster_width`, `raster_height` | PNG size in pixels, 16 up to the limit | the data size |
 | `resample` | `nearest` or `bilinear` when the PNG size differs from the data | `nearest` |
 
-The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FITS and `.npy` (shape `(n_pix_y, n_pix_x)`, float32, NaN where empty); the PNG is flipped so up is up, and empty pixels are transparent. The resolved settings travel with each file: FITS cards (`FIELD WEIGHT METHOD PROJ NPIXX NPIXY HALFX HALFY DEPTH HSMLFAC SMOOTH INCL AZIM SHIFT CLOUDY SNAP SMOOTHPR CELLSET CELLNAME SIMCODE`, plus `DEPOSIT`, `MAPKIND`, `VIEW`, `REDSHIFT`), a PNG `tEXt` chunk `cgs-settings` (JSON with `vmin`, `vmax`, `raster_px`), and for every format the response header `X-CGS-Map-Settings` (JSON). `.npy` has no room for extra header keys, so its settings are only in that response header. `/api/maps/fits` is unchanged and carries no settings cards.
+The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FITS and `.npy` (shape `(n_pix_y, n_pix_x)`, float32, NaN where empty); the PNG is flipped so up is up, and empty pixels are transparent. The resolved settings travel with each file: FITS cards (`FIELD WEIGHT METHOD PROJ NPIXX NPIXY HALFX HALFY DEPTH HSMLFAC SMOOTH INCL AZIM SHIFT CLOUDY SNAP SMOOTHPR CELLSET CELLNAME SIMCODE`, plus `DEPOSIT`, `DEPWHY`, `MAPKIND`, `VIEW`, `REDSHIFT`), a PNG `tEXt` chunk `cgs-settings` (JSON with `vmin`, `vmax`, `raster_px`), and for every format the response header `X-CGS-Map-Settings` (JSON). `.npy` has no room for extra header keys, so its settings are only in that response header. `/api/maps/fits` is unchanged and carries no settings cards.
 
 ## Errors, never a silent clamp
 
@@ -225,7 +270,7 @@ A local snapshot opened under a cell budget (`max_cells`) adds `load_sampling` t
 | `source`, `requested_source`, `object_id` | what was drawn, what was asked, the object |
 | `bundle_sha256`, `bundle_bytes`, `n_cells_total` | the bytes served; same id and hash means the same map for the same request |
 | `n_cells_in_view` | cells whose kernel support meets the view box (width, height and depth window) |
-| `cell_support_kpc` | `p10`, `p50`, `p90` of the kernel support radius of those cells, times `hsml_fac` (the size the kernels use); `null` when none |
+| `cell_support_kpc` | `p10`, `p50`, `p90` of the kernel support radius of those cells, times `hsml_fac` (the size the kernels use; half the diagonal for grid cells drawn as boxes); `null` when none |
 | `pixel_kpc`, `finer_than_cells` | pixel size; true when it is below `p50`, meaning most of the extra pixels are interpolation |
 | `support_capped_cells` | number of cells whose support was cut at 24 pixels (Fast `velsigma_los` with `weighted` or `slice`; 0 for all other fields, methods, or `exact_*` depositions) |
 | `region` | `{kind: "cutout_400kpc", outside_bundle}` |
