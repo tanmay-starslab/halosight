@@ -2343,7 +2343,7 @@ mod bounded_http_tests {
         std::fs::write(base.join("AM06.out1.00300.athdf"), b"x").unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let list = |dir: &std::path::Path| {
-            list_local_fs_dir_with_roots(Some(dir.to_string_lossy().into_owned()), std::slice::from_ref(&base))
+            list_local_fs_dir_with_roots(Some(crate::security::strip_windows_verbatim_prefix(dir.to_path_buf()).to_string_lossy().into_owned()), std::slice::from_ref(&base))
                 .unwrap()
                 .entries
                 .into_iter()
