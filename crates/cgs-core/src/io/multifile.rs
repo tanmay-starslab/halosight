@@ -30,7 +30,7 @@ pub const DEFAULT_STREAM_CHUNK_CELLS: usize = 262_144;
 /// Spatial region crop and memory budget parameters for out-of-core subvolume streaming.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubvolumeFilter {
-    /// Optional 3D spherical crop center `[x, y, z]` in physical kpc (`None` = auto dense center / origin).
+    /// Optional 3D spherical crop center `[x, y, z]` in physical kpc (`None` = the main galaxy, or the origin).
     #[serde(default)]
     pub center_kpc: Option<[f64; 3]>,
     /// Optional 3D spherical crop radius in physical kpc (`None` = full box / cutout).

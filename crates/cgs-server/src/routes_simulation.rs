@@ -59,7 +59,7 @@ pub struct SnapshotOpenRequest {
     /// Optional cell budget cap for bounded-RAM streaming (accepted alongside or instead of `num_cells`).
     #[serde(default)]
     pub max_cells: Option<usize>,
-    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = auto dense center).
+    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = the main galaxy).
     #[serde(default)]
     pub center_kpc: Option<[f64; 3]>,
     /// Optional spherical subvolume crop radius in physical kpc.
@@ -203,7 +203,7 @@ pub struct SimulationOpenRequest {
     /// Backward-compatible alias for `max_cells`.
     #[serde(default)]
     pub num_cells: Option<usize>,
-    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = auto dense center).
+    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = the main galaxy).
     #[serde(default)]
     pub center_kpc: Option<[f64; 3]>,
     /// Optional spherical subvolume crop radius in physical kpc.
@@ -2192,7 +2192,7 @@ fn open_simulation_blocking_with_roots(
         };
         if final_snap.is_empty() {
             return Err(
-                "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for auto halo center)"
+                "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for the main galaxy)"
                     .to_string(),
             );
         }
@@ -2318,7 +2318,7 @@ fn open_simulation_blocking_with_roots(
 
     if snap.is_empty() {
         return Err(
-            "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for auto halo center)"
+            "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for the main galaxy)"
                 .to_string(),
         );
     }
