@@ -760,7 +760,7 @@ export class SmartToolkitModal {
               <input id="sm-tk-seed" class="sm-tk-input" type="number" min="1" max="999999" step="1" value="${this.req.seed}" data-input="seed" />
             </div>
           </div>
-          <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run Bayesian MCMC Fit</button>
+          <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run</button>
           <div class="sm-tk-field">
             <label class="sm-tk-label" for="sm-tk-upload-input">User Photometry (CSV / FITS / JSON / DAT)</label>
             <input id="sm-tk-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
@@ -1330,7 +1330,7 @@ export class SmartToolkitModal {
     const btn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="run"]');
     if (!btn) return;
     btn.disabled = this.isRunning;
-    btn.textContent = this.isRunning ? 'Running Ensemble MCMC...' : 'Run Bayesian MCMC Fit';
+    btn.textContent = this.isRunning ? 'Running Ensemble MCMC...' : 'Run';
   }
 
   private renderErrorBox(): void {

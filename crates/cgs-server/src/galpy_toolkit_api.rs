@@ -5,7 +5,7 @@
 //!   (+ optional triaxial halo & rotating bar), computes Staeckel-fudge actions `(J_R, L_z, J_z)`,
 //!   Fardal+15 mock tidal stream spray, and canonical `run_galpy_gala.py` + BibTeX exports.
 
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, show_package_values};
 use crate::{backends_api::BackendExecutionMode, resolve_python_executable, AppState};
 use axum::{
     extract::State,
@@ -149,65 +149,15 @@ pub async fn galpy_run_handler(
     };
 
     if prefer_upstream {
-        let up_req = serde_json::json!({
-            "engine": requested_engine,
-            "workflow": "orbit",
-            "t_max_gyr": req.t_total_gyr.clamp(0.05, 5.0),
-            "n_steps": req.n_steps.clamp(16, 256),
-            "initial_conditions": [{
-                "label": req.preset_id,
-                "x_kpc": req.initial.x_kpc,
-                "y_kpc": req.initial.y_kpc,
-                "z_kpc": req.initial.z_kpc,
-                "vx_kms": req.initial.vx_kms,
-                "vy_kms": req.initial.vy_kms,
-                "vz_kms": req.initial.vz_kms,
-            }],
-        });
-        let (status, val) = run_managed_python_worker_value(
-            &state,
-            "galpy-gala",
-            "upstream_dynamics_worker.py",
-            &["run"],
-            up_req,
-        )
-        .await;
-        if status == StatusCode::OK
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("upstream_version")
-                .or_else(|| val.get("version"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_{requested_engine} ({ver})");
-            if let Ok(mut out_val) = serde_json::to_value(&payload) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    if let Some(orbits) = val.get("orbits") {
-                        obj.insert("upstream_orbits".to_string(), orbits.clone());
-                    }
-                    if let Some(actions) = val.get("actions") {
-                        obj.insert("upstream_actions".to_string(), actions.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                }
-                return (StatusCode::OK, Json(out_val)).into_response();
+        let mut input = cgs_core::galpy_toolkit::upstream_input(&req, &payload);
+        input["engine"] = serde_json::json!(requested_engine);
+        let mut answer = serde_json::json!(payload);
+        match show_package_values(&state, "galpy-gala", input, &mut answer).await {
+            Ok(()) => return (StatusCode::OK, Json(answer)).into_response(),
+            Err(why) if mode == BackendExecutionMode::Upstream => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": why }))).into_response();
             }
-        } else if mode == BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .or_else(|| val.get("fallback_reason"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for galpy-gala is set to 'upstream', but upstream galpy/gala execution failed.");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": err_msg })),
-            )
-                .into_response();
+            Err(_) => {}
         }
     }
 

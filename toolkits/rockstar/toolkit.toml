@@ -41,6 +41,7 @@ label = "Host halo log10(M_vir / M_sun)"
 default = 12.08
 min = 8.0
 max = 15.5
+help = "Used for the synthetic halo only. A loaded catalog brings its own masses."
 
 [[options]]
 id = "redshift"

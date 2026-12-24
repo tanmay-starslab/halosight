@@ -1,3 +1,4 @@
+import { quantityNote } from '../lib/engineProvenanceLine';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -1016,7 +1017,7 @@ export class GalpyToolkitModal {
               </div>
             </div>
 
-            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Integrate Orbit &amp; Actions</button>
+            <button type="button" id="galpy-run-btn" class="galpy-tk-btn primary" data-cursor="pointer">Run</button>
           </aside>
 
           <section class="galpy-tk-main" aria-label="Orbit integration diagnostics and visualizations">
@@ -1151,6 +1152,11 @@ export class GalpyToolkitModal {
         },
         onUpstreamResult: (res) => {
           this.applyUpstreamResult(res);
+        },
+        runInWindow: () => {
+          this.upstreamResult = null;
+          this.readInputsIntoRequest();
+          return this.runSimulation(true);
         },
         onStatusChanged: (mode, label) => {
           const badge = this.q('#galpy-tk-bridge-badge');
@@ -1381,7 +1387,7 @@ export class GalpyToolkitModal {
     }
   }
 
-  private async runSimulation(): Promise<void> {
+  private async runSimulation(requireUpstream = false): Promise<void> {
     if (this.runAbort) this.runAbort.abort();
     const ac = new AbortController();
     this.runAbort = ac;
@@ -1400,7 +1406,7 @@ export class GalpyToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/galpy-gala/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.req),
+        body: JSON.stringify(requireUpstream ? { ...this.req, engine_mode: 'upstream' } : this.req),
         signal: ac.signal,
       });
       const data = await resp.json();
@@ -1489,10 +1495,10 @@ export class GalpyToolkitModal {
     if (!this.result) return;
     const a = this.result.actions;
     const items: Array<[string, string]> = [
-      ['J_R (kpc km s⁻¹)', fmtFinite(a.j_r_kpc_kms, 1)],
+      [`J_R (kpc km s⁻¹)${quantityNote(this.result, 'actions.j_r_kpc_kms')}`, fmtFinite(a.j_r_kpc_kms, 1)],
       ['L_z (kpc km s⁻¹)', fmtFinite(a.l_z_kpc_kms, 1)],
-      ['J_z (kpc km s⁻¹)', fmtFinite(a.j_z_kpc_kms, 1)],
-      ['r_peri / r_apo (kpc)', `${fmtFinite(a.r_peri_kpc, 2)} / ${fmtFinite(a.r_apo_kpc, 2)}`],
+      [`J_z (kpc km s⁻¹)${quantityNote(this.result, 'actions.j_r_kpc_kms')}`, fmtFinite(a.j_z_kpc_kms, 1)],
+      [`r_peri / r_apo (kpc)${quantityNote(this.result, 'orbit')}`, `${fmtFinite(a.r_peri_kpc, 2)} / ${fmtFinite(a.r_apo_kpc, 2)}`],
       ['Eccentricity e', fmtFinite(a.eccentricity, 3)],
       ['z_max (kpc)', fmtFinite(a.z_max_kpc, 2)],
       ['v_c(8 kpc)', `${fmtFinite(this.result.v_circ_solar_kms, 1)} km s⁻¹`],

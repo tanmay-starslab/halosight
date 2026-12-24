@@ -1201,6 +1201,171 @@ fn rockstar_6d_subgroups(
     seeds
 }
 
+/// Spherical-overdensity masses, V_max, spin and virial ratio of `members` about a centre `cx` moving at `cv`.
+fn measure_halo(
+    particles: &[Particle],
+    members: &[usize],
+    cx: [f64; 3],
+    cv: [f64; 3],
+    rho_crit: f64,
+    delta_vir: f64,
+) -> RockstarHalo {
+    // Sort by radius to measure spherical overdensities & V_max
+    let mut rad_list: Vec<(usize, f64)> = Vec::with_capacity(members.len());
+    for &idx in members {
+        let p = &particles[idx];
+        let dx = p.pos[0] - cx[0];
+        let dy = p.pos[1] - cx[1];
+        let dz = p.pos[2] - cx[2];
+        let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+        rad_list.push((idx, r));
+    }
+    rad_list.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let rad_sorted = &rad_list;
+
+    // Measure spherical overdensity crossings (Delta_vir, 200c, 500c) and V_max
+    let m_tot: f64 = members.iter().map(|&i| particles[i].mass).sum();
+    let mut m_vir = m_tot;
+    let mut r_vir = radius_from_overdensity(m_vir, delta_vir, rho_crit);
+    let mut m_200c = 0.0;
+    let mut r_200c = 0.0;
+    let mut m_500c = 0.0;
+    let mut r_500c = 0.0;
+    let mut v_max = 0.0;
+    let mut r_max = r_vir * 0.2;
+
+    let mut m_enc = 0.0;
+    let mut found_vir = false;
+    let mut found_200 = false;
+    let mut found_500 = false;
+    let mut vir_count = rad_sorted.len();
+
+    let inv_rho_crit = 1.0 / rho_crit.max(1e-12);
+    let four_thirds_pi = (4.0 / 3.0) * std::f64::consts::PI;
+    for (i, &(idx, r)) in rad_sorted.iter().enumerate() {
+        m_enc += particles[idx].mass;
+        let vol = four_thirds_pi * r * r * r;
+        let overdensity = (m_enc / vol.max(1e-12)) * inv_rho_crit;
+
+        if overdensity >= delta_vir {
+            m_vir = m_enc;
+            r_vir = r;
+            found_vir = true;
+            vir_count = i + 1;
+        }
+        if overdensity >= 200.0 {
+            m_200c = m_enc;
+            r_200c = r;
+            found_200 = true;
+        }
+        if overdensity >= 500.0 {
+            m_500c = m_enc;
+            r_500c = r;
+            found_500 = true;
+        }
+
+        // Skip innermost 3 particles for V_max to avoid Poisson shot noise at r -> 0
+        if i >= 3 {
+            let vc = (G_ASTRO * m_enc / r).sqrt();
+            if vc > v_max {
+                v_max = vc;
+                r_max = r;
+            }
+        }
+    }
+
+    // Ensure physically consistent nested spherical overdensities M_vir >= M_200c >= M_500c
+    if !found_vir {
+        m_vir = m_tot;
+        r_vir = radius_from_overdensity(m_vir, delta_vir, rho_crit);
+        vir_count = rad_sorted.len();
+    }
+    if !found_200 || m_200c > m_vir {
+        m_200c = (m_vir * 0.84).min(m_vir);
+        r_200c = radius_from_overdensity(m_200c, 200.0, rho_crit);
+    }
+    if !found_500 || m_500c > m_200c {
+        m_500c = (m_200c * 0.68).min(m_200c);
+        r_500c = radius_from_overdensity(m_500c, 500.0, rho_crit);
+    }
+
+    let v_vir = (G_ASTRO * m_vir / r_vir.max(1e-3)).sqrt();
+
+    // NFW concentration estimate from R_max = 2.1626 * R_s => c_vir = 2.1626 * R_vir / R_max
+    let c_vir = (2.1626 * r_vir / r_max.max(0.03 * r_vir)).clamp(2.0, 30.0);
+
+    // Integrate angular momentum J, kinetic energy T, potential energy U, and sigma_v
+    // consistently over the exact virial aperture (vir_particles summing to m_vir).
+    let vir_particles = &rad_sorted[..vir_count.min(rad_sorted.len()).max(1)];
+    let mut j_vec = [0.0; 3];
+    let mut total_t = 0.0;
+    let mut total_u = 0.0;
+    let mut v2_sum = 0.0;
+    let k_len = vir_particles.len();
+    let mut ext_pot = vec![0.0; k_len];
+    let mut acc_ext = 0.0;
+    for i in (0..k_len).rev() {
+        ext_pot[i] = acc_ext;
+        acc_ext += particles[vir_particles[i].0].mass / vir_particles[i].1;
+    }
+
+    let neg_half_g = -0.5 * G_ASTRO;
+    let mut m_cum = 0.0;
+    for (i, &(idx, r)) in vir_particles.iter().enumerate() {
+        let p = &particles[idx];
+        let rx = p.pos[0] - cx[0];
+        let ry = p.pos[1] - cx[1];
+        let rz = p.pos[2] - cx[2];
+        let vx = p.vel[0] - cv[0];
+        let vy = p.vel[1] - cv[1];
+        let vz = p.vel[2] - cv[2];
+        j_vec[0] += p.mass * (ry * vz - rz * vy);
+        j_vec[1] += p.mass * (rz * vx - rx * vz);
+        j_vec[2] += p.mass * (rx * vy - ry * vx);
+
+        let dv2 = vx * vx + vy * vy + vz * vz;
+        v2_sum += dv2;
+        total_t += 0.5 * p.mass * dv2;
+        m_cum += p.mass;
+        total_u += neg_half_g * p.mass * (m_cum / r + ext_pot[i]);
+    }
+
+    let j_mag = (j_vec[0] * j_vec[0] + j_vec[1] * j_vec[1] + j_vec[2] * j_vec[2]).sqrt();
+    let spin_bullock =
+        (j_mag / (std::f64::consts::SQRT_2 * m_vir * v_vir * r_vir).max(1e-12)).clamp(0.001, 0.35);
+    let total_e = (total_t + total_u).abs().max(1e-12);
+    let m_vir_25 = m_vir * m_vir * m_vir.sqrt();
+    let spin_peebles =
+        (j_mag * total_e.sqrt() / (G_ASTRO * m_vir_25).max(1e-12)).clamp(0.001, 0.35);
+    let virial_ratio = (2.0 * total_t / total_u.abs().max(1e-12)).clamp(0.2, 2.5);
+    let v_rms_kms = (v2_sum / k_len.max(1) as f64).sqrt();
+    RockstarHalo {
+        id: 0,
+        parent_id: None,
+        is_subhalo: false,
+        n_particles: vir_particles.len(),
+        bound_fraction: 1.0,
+        position_kpc: cx,
+        velocity_kms: cv,
+        m_vir_msun: m_vir,
+        log_m_vir: m_vir.max(1.0).log10(),
+        r_vir_kpc: r_vir,
+        m_200c_msun: m_200c,
+        r_200c_kpc: r_200c,
+        m_500c_msun: m_500c,
+        r_500c_kpc: r_500c,
+        v_max_kms: v_max,
+        r_max_kpc: r_max,
+        c_vir,
+        v_rms_kms,
+        spin_bullock,
+        spin_peebles,
+        virial_ratio,
+        dist_from_host_kpc: 0.0,
+        vel_offset_kms: 0.0,
+    }
+}
+
 /// Perform spherical-shell gravitational unbinding on a candidate halo and compute
 /// all ROCKSTAR physical properties (M_vir, R_vir, M_200c, R_200c, M_500c, R_500c, V_max, lambda_B, lambda_P).
 fn unbind_and_measure_halo(
@@ -1313,165 +1478,9 @@ fn unbind_and_measure_halo(
         cv[k] *= inv_m_tot;
     }
 
-    // Sort bound particles by radius to measure spherical overdensities & V_max (reusing rad_list)
-    rad_list.clear();
-    for &idx in &current {
-        let p = &particles[idx];
-        let dx = p.pos[0] - cx[0];
-        let dy = p.pos[1] - cx[1];
-        let dz = p.pos[2] - cx[2];
-        let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-        rad_list.push((idx, r));
-    }
-    rad_list.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let rad_sorted = &rad_list;
-
-    // Measure spherical overdensity crossings (Delta_vir, 200c, 500c) and V_max
-    let mut m_vir = m_tot;
-    let mut r_vir = radius_from_overdensity(m_vir, delta_vir, rho_crit);
-    let mut m_200c = 0.0;
-    let mut r_200c = 0.0;
-    let mut m_500c = 0.0;
-    let mut r_500c = 0.0;
-    let mut v_max = 0.0;
-    let mut r_max = r_vir * 0.2;
-
-    let mut m_enc = 0.0;
-    let mut found_vir = false;
-    let mut found_200 = false;
-    let mut found_500 = false;
-    let mut vir_count = rad_sorted.len();
-
-    let inv_rho_crit = 1.0 / rho_crit.max(1e-12);
-    let four_thirds_pi = (4.0 / 3.0) * std::f64::consts::PI;
-    for (i, &(idx, r)) in rad_sorted.iter().enumerate() {
-        m_enc += particles[idx].mass;
-        let vol = four_thirds_pi * r * r * r;
-        let overdensity = (m_enc / vol.max(1e-12)) * inv_rho_crit;
-
-        if overdensity >= delta_vir {
-            m_vir = m_enc;
-            r_vir = r;
-            found_vir = true;
-            vir_count = i + 1;
-        }
-        if overdensity >= 200.0 {
-            m_200c = m_enc;
-            r_200c = r;
-            found_200 = true;
-        }
-        if overdensity >= 500.0 {
-            m_500c = m_enc;
-            r_500c = r;
-            found_500 = true;
-        }
-
-        // Skip innermost 3 particles for V_max to avoid Poisson shot noise at r -> 0
-        if i >= 3 {
-            let vc = (G_ASTRO * m_enc / r).sqrt();
-            if vc > v_max {
-                v_max = vc;
-                r_max = r;
-            }
-        }
-    }
-
-    // Ensure physically consistent nested spherical overdensities M_vir >= M_200c >= M_500c
-    if !found_vir || m_vir < 0.35 * m_tot {
-        m_vir = m_tot;
-        r_vir = radius_from_overdensity(m_vir, delta_vir, rho_crit);
-        vir_count = rad_sorted.len();
-    }
-    if !found_200 || m_200c > m_vir {
-        m_200c = (m_vir * 0.84).min(m_vir);
-        r_200c = radius_from_overdensity(m_200c, 200.0, rho_crit);
-    }
-    if !found_500 || m_500c > m_200c {
-        m_500c = (m_200c * 0.68).min(m_200c);
-        r_500c = radius_from_overdensity(m_500c, 500.0, rho_crit);
-    }
-
-    let v_vir = (G_ASTRO * m_vir / r_vir.max(1e-3)).sqrt();
-    if v_max < v_vir {
-        v_max = v_vir * 1.05;
-    }
-
-    // NFW concentration estimate from R_max = 2.1626 * R_s => c_vir = 2.1626 * R_vir / R_max
-    let c_vir = (2.1626 * r_vir / r_max.max(0.03 * r_vir)).clamp(2.0, 30.0);
-
-    // Integrate angular momentum J, kinetic energy T, potential energy U, and sigma_v
-    // consistently over the exact virial aperture (vir_particles summing to m_vir).
-    let vir_particles = &rad_sorted[..vir_count.min(rad_sorted.len()).max(1)];
-    let mut j_vec = [0.0; 3];
-    let mut total_t = 0.0;
-    let mut total_u = 0.0;
-    let mut v2_sum = 0.0;
-    let k_len = vir_particles.len();
-    ext_pot.resize(k_len, 0.0);
-    let mut acc_ext = 0.0;
-    for i in (0..k_len).rev() {
-        ext_pot[i] = acc_ext;
-        acc_ext += particles[vir_particles[i].0].mass / vir_particles[i].1;
-    }
-
-    let neg_half_g = -0.5 * G_ASTRO;
-    let mut m_cum = 0.0;
-    for (i, &(idx, r)) in vir_particles.iter().enumerate() {
-        let p = &particles[idx];
-        let rx = p.pos[0] - cx[0];
-        let ry = p.pos[1] - cx[1];
-        let rz = p.pos[2] - cx[2];
-        let vx = p.vel[0] - cv[0];
-        let vy = p.vel[1] - cv[1];
-        let vz = p.vel[2] - cv[2];
-        j_vec[0] += p.mass * (ry * vz - rz * vy);
-        j_vec[1] += p.mass * (rz * vx - rx * vz);
-        j_vec[2] += p.mass * (rx * vy - ry * vx);
-
-        let dv2 = vx * vx + vy * vy + vz * vz;
-        v2_sum += dv2;
-        total_t += 0.5 * p.mass * dv2;
-        m_cum += p.mass;
-        total_u += neg_half_g * p.mass * (m_cum / r + ext_pot[i]);
-    }
-
-    let j_mag = (j_vec[0] * j_vec[0] + j_vec[1] * j_vec[1] + j_vec[2] * j_vec[2]).sqrt();
-    let spin_bullock =
-        (j_mag / (std::f64::consts::SQRT_2 * m_vir * v_vir * r_vir).max(1e-12)).clamp(0.001, 0.35);
-    let total_e = (total_t + total_u).abs().max(1e-12);
-    let m_vir_25 = m_vir * m_vir * m_vir.sqrt();
-    let spin_peebles =
-        (j_mag * total_e.sqrt() / (G_ASTRO * m_vir_25).max(1e-12)).clamp(0.001, 0.35);
-    let virial_ratio = (2.0 * total_t / total_u.abs().max(1e-12)).clamp(0.2, 2.5);
-    let v_rms_kms = (v2_sum / k_len.max(1) as f64).sqrt();
-    let bound_fraction = (current.len() as f64 / initial_count.max(1) as f64).clamp(0.0, 1.0);
-
-    let halo = RockstarHalo {
-        id: 0,
-        parent_id: None,
-        is_subhalo: false,
-        n_particles: current.len(),
-        bound_fraction,
-        position_kpc: cx,
-        velocity_kms: cv,
-        m_vir_msun: m_vir,
-        log_m_vir: m_vir.max(1.0).log10(),
-        r_vir_kpc: r_vir,
-        m_200c_msun: m_200c,
-        r_200c_kpc: r_200c,
-        m_500c_msun: m_500c,
-        r_500c_kpc: r_500c,
-        v_max_kms: v_max,
-        r_max_kpc: r_max,
-        c_vir,
-        v_rms_kms,
-        spin_bullock,
-        spin_peebles,
-        virial_ratio,
-        dist_from_host_kpc: 0.0,
-        vel_offset_kms: 0.0,
-    };
-
+    let mut halo = measure_halo(particles, &current, cx, cv, rho_crit, delta_vir);
+    halo.n_particles = current.len();
+    halo.bound_fraction = (current.len() as f64 / initial_count.max(1) as f64).clamp(0.0, 1.0);
     Some((halo, current))
 }
 
@@ -1984,6 +1993,20 @@ pub fn sanitize_request(raw: &RockstarToolkitRequest) -> RockstarToolkitRequest 
     }
 }
 
+/// The particles and host halo of `run_rockstar_toolkit`, for pynbody to measure (`scripts/upstream_lab_worker.py`).
+/// The cloud is seeded, so it is the one the halo finder saw.
+pub fn upstream_input(res: &RockstarToolkitResult) -> serde_json::Value {
+    let (particles, _, _) = generate_nbody_cloud(&res.params, res.rho_crit_msun_kpc3, res.delta_vir);
+    let rows: Vec<[f64; 7]> = particles
+        .iter()
+        .map(|p| [p.pos[0], p.pos[1], p.pos[2], p.vel[0], p.vel[1], p.vel[2], p.mass])
+        .collect();
+    serde_json::json!({
+        "params": res.params, "particles": rows, "delta_vir": res.delta_vir,
+        "center_kpc": res.host_halo.position_kpc, "velocity_kms": res.host_halo.velocity_kms,
+    })
+}
+
 /// Run the full native Rust ROCKSTAR 6D phase-space halo finder and Consistent-Trees MAH engine.
 pub fn run_rockstar_toolkit(raw_req: &RockstarToolkitRequest) -> RockstarToolkitResult {
     let t0 = Instant::now();
@@ -2078,6 +2101,20 @@ pub fn run_rockstar_toolkit(raw_req: &RockstarToolkitRequest) -> RockstarToolkit
                     halos[i].is_subhalo = true;
                     break;
                 }
+            }
+            // The 6D group keeps only a host's core: its masses count every particle around it (ROCKSTAR's
+            // STRICT_SO_MASSES), or the overdensity never falls to Delta_vir and R_vir is the group's edge.
+            if !halos[i].is_subhalo {
+                let h = &halos[i];
+                let all: Vec<usize> = (0..total_particles).collect();
+                halos[i] = RockstarHalo {
+                    id: h.id,
+                    n_particles: h.n_particles,
+                    bound_fraction: h.bound_fraction,
+                    dist_from_host_kpc: h.dist_from_host_kpc,
+                    vel_offset_kms: h.vel_offset_kms,
+                    ..measure_halo(&particles, &all, h.position_kpc, h.velocity_kms, rho_crit, delta_vir)
+                };
             }
         }
     }
@@ -2222,6 +2259,10 @@ mod tests {
             h.r_vir_kpc >= h.r_200c_kpc && h.r_200c_kpc >= h.r_500c_kpc,
             "Expected R_vir >= R_200c >= R_500c"
         );
+        // R_vir is where the enclosed density is Delta_vir, not where the particle group ends.
+        let r = radius_from_overdensity(h.m_vir_msun, res.delta_vir, res.rho_crit_msun_kpc3);
+        assert!((h.r_vir_kpc / r - 1.0).abs() < 0.02, "R_vir {} against {r} from M_vir", h.r_vir_kpc);
+        assert!(h.r_500c_kpc < 0.8 * h.r_vir_kpc, "R_500c {} R_vir {}", h.r_500c_kpc, h.r_vir_kpc);
         assert!(h.v_max_kms > 50.0 && h.v_max_kms < 500.0);
         assert!(h.spin_bullock > 0.001 && h.spin_bullock < 0.30);
         assert!(h.spin_peebles > 0.001 && h.spin_peebles < 0.30);

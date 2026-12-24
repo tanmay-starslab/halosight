@@ -21,6 +21,7 @@ import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist'
 import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
 
@@ -1311,7 +1312,7 @@ export class GalaxToolkitModal {
             <span class="galax-tk-badge" data-galax-badge data-tooltip="Runs native Rust symplectic analytical preview; use Dynamics Workbench or exported run_galax.py for upstream JAX galax">Analytical Preview (Rust)</span>
           </div>
           <div class="galax-tk-header-actions">
-            <button type="button" class="galax-tk-btn primary" data-galax-run data-cursor="pointer" data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run Integration</button>
+            <button type="button" class="galax-tk-btn primary" data-galax-run data-cursor="pointer" data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run</button>
             <button type="button" class="galax-tk-btn" data-galax-popout data-cursor="pointer" data-tooltip="Open galax studio in a dedicated browser window">Pop Out</button>
             <button type="button" class="galax-tk-btn" data-galax-close data-cursor="pointer" data-tooltip="Close galax studio (Escape)" aria-label="Close">Close</button>
           </div>
@@ -1843,7 +1844,14 @@ export class GalaxToolkitModal {
 
   private renderBridgeBadge(): void {
     const badge = this.backdrop?.querySelector<HTMLElement>('[data-galax-badge]');
-    if (!badge || !this.bridgeStatus) return;
+    if (!badge) return;
+    if (engineModeOf(this.lastResult) === 'upstream') {
+      badge.textContent = 'Upstream (galax)';
+      badge.dataset.tooltip = 'The line under the result has the version and run time';
+      badge.classList.add('bridge-ready');
+      return;
+    }
+    if (!this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.galax_installed && s.jax_installed) {
       setDetectedOnlyBadge(badge, `galax ${s.galax_version ?? ''}`);
@@ -1895,6 +1903,7 @@ export class GalaxToolkitModal {
         return;
       }
       this.lastResult = payload;
+      this.renderBridgeBadge();
       this.setColdLoadingVisible(false);
       this.renderResults();
     } catch (err) {

@@ -131,8 +131,8 @@ export interface LabsHubStatusContext {
 
 /**
  * One plain status per lab:
- * - Real upstream: upstream package/manifest runs natively (not forced to preview)
- * - Installed: upstream package detected, non-manifest / non-native bridge
+ * - Real upstream: the lab's Run uses the upstream package (not forced to preview)
+ * - Installed: upstream package detected, but Run stays on the built-in model until asked or given a file
  * - Needs setup: upstream package or manifest known, not installed
  * - Checking…: probing local environment/manifests (never mislabel unprobed upstream labs as Preview)
  * - Preview: only genuine preview-only labs or explicit preview override in Settings
@@ -142,6 +142,7 @@ export function labsHubStatusText(
   ctx?: LabsHubStatusContext,
 ): LabsHubStatusLabel {
   if (prov?.mode === 'preview') return 'Preview';
+  if (ctx?.labEngine?.available && ctx.labEngine.run_uses_upstream === false) return 'Installed';
   if (prov?.kind === 'native' || ctx?.labEngine?.available) return 'Real upstream';
   if (prov?.installed) return 'Installed';
   if (ctx?.labEngine && !ctx.labEngine.available) return 'Needs setup';
@@ -220,8 +221,10 @@ function renderEngineLabel(
   const detail =
     label === 'Real upstream'
       ? ctx?.labEngine?.available
-        ? `Real upstream ${spec.externalCodeName}${ctx.labEngine.version ? ` (v${ctx.labEngine.version})` : ''} available via /api/labs.`
+        ? `Real upstream ${spec.externalCodeName}${ctx.labEngine.version ? ` (v${ctx.labEngine.version})` : ''} runs this lab.`
         : prov.tooltip
+      : label === 'Installed' && ctx?.labEngine?.run_uses_upstream === false
+        ? `${spec.externalCodeName} is installed and runs on your data. The plain Run uses the built-in model.`
       : label === 'Needs setup'
         ? ctx?.labEngine && !ctx.labEngine.available
           ? `Real upstream lab (${spec.externalCodeName}) needs setup${ctx.labEngine.env ? ` in ${ctx.labEngine.env}` : ''}. Click to configure in Settings > Scientific Backends.`

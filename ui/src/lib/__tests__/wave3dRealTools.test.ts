@@ -504,9 +504,10 @@ describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
     ['PynbodyToolkitModal', 'pynbody', 'cgm', (onNotify) => new PynbodyToolkitModal({ onNotify })],
     ['TridentYtToolkitModal', 'trident-yt', 'cgm', (onNotify) => new TridentYtToolkitModal({ onNotify })],
   ];
+  const OWN_RUN: Record<string, string> = { galpy: 'galpy-gala', pynbody: 'pynbody-tangos', 'trident-yt': 'trident-yt' };
   for (const [file, toolkit, group, create] of MODALS) {
     it(`${file} mounts Wave3dRealToolsBar for '${toolkit}' (${group}) with env refresh, upstream run and exports`, async () => {
-      await assertRealToolsModal({ file, toolkit, group, runPath: '/api/wave3d/upstream-run', create });
+      await assertRealToolsModal({ file, toolkit, group, ownRun: OWN_RUN[toolkit] && `/api/toolkits/${OWN_RUN[toolkit]}/run`, runPath: '/api/wave3d/upstream-run', create });
     });
   }
 });

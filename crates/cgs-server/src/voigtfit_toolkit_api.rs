@@ -14,7 +14,7 @@ use axum::{
     Json,
 };
 use cgs_core::voigtfit_toolkit::{
-    detect_local_voigtfit_bridge_with_python, run_upstream_voigtfit_comparison_with_python,
+    detect_local_voigtfit_bridge_with_python,
     run_voigtfit_toolkit, VoigtfitToolkitRequest, VoigtfitToolkitResult,
 };
 
@@ -77,7 +77,7 @@ pub async fn voigtfit_run_handler(
     })
     .await;
 
-    let mut payload = match res {
+    let payload = match res {
         Ok(Ok(payload)) => payload,
         Ok(Err(msg)) => {
             return (
@@ -101,27 +101,19 @@ pub async fn voigtfit_run_handler(
             .as_ref()
             .map(|(g, _)| g.clone())
             .or_else(|| crate::envs::group_for_toolkit("voigtfit").map(str::to_string));
-        let native_clone = payload.clone();
+        let mut shown = payload.clone();
         let up_res = tokio::task::spawn_blocking(move || {
-            run_upstream_voigtfit_comparison_with_python(&native_clone, managed_py.as_deref())
+            cgs_core::voigtfit_toolkit::show_voigtfit(&mut shown, managed_py.as_deref()).map(|()| shown)
         })
         .await;
         match up_res {
-            Ok(Ok(comp)) => {
-                let ver = comp.python_voigtfit_version.clone();
-                payload.engine = format!("upstream_voigtfit ({ver})");
-                payload.upstream_comparison = Some(comp);
-                if let Ok(mut out_val) = serde_json::to_value(&payload) {
-                    if let Some(obj) = out_val.as_object_mut() {
-                        obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                        obj.insert(
-                            "engine_used".to_string(),
-                            serde_json::json!(format!("upstream_voigtfit ({ver})")),
-                        );
-                        obj.insert("env_group".to_string(), serde_json::json!(env_group));
-                    }
-                    return (StatusCode::OK, Json(out_val)).into_response();
-                }
+            Ok(Ok(shown)) => {
+                let mut answer = serde_json::json!(shown);
+                answer["engine_mode"] = serde_json::json!("upstream");
+                answer["engine_used"] = answer["engine"].clone();
+                answer["env_group"] = serde_json::json!(env_group);
+                answer["builtin_quantities"] = serde_json::json!({});
+                return (StatusCode::OK, Json(answer)).into_response();
             }
             Ok(Err(err_msg)) if backend_pref == BackendExecutionMode::Upstream => {
                 let status = if err_msg.contains("not installed") {
@@ -157,18 +149,14 @@ pub async fn voigtfit_upstream_handler(
         .map(|(_, p)| p.to_string_lossy().into_owned());
     let res = tokio::task::spawn_blocking(move || -> Result<VoigtfitToolkitResult, (StatusCode, String)> {
         let mut native = run_voigtfit_toolkit(&req).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let comparison =
-            run_upstream_voigtfit_comparison_with_python(&native, managed_py.as_deref()).map_err(
-                |e| {
-                    let status = if e.contains("not installed") {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    (status, e)
-                },
-            )?;
-        native.upstream_comparison = Some(comparison);
+        cgs_core::voigtfit_toolkit::show_voigtfit(&mut native, managed_py.as_deref()).map_err(|e| {
+            let status = if e.contains("not installed") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, e)
+        })?;
         Ok(native)
     })
     .await;

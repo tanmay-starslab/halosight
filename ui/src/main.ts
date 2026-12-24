@@ -28,7 +28,7 @@ import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
 import { scheduleIdleWarmup } from './lib/idleWarmup';
 import { normalizeToolkitId } from './lib/toolkitIds';
-import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
+import { createToolkitPopoutActivator, openPoppedOutLab } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -6827,15 +6827,27 @@ function bootstrap(): () => void {
   // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
   let routedPopoutToolkit = false;
+  const bootToolkitPopout = (toolkitId: string): void => {
+    activateToolkitPopout(toolkitId, { updateUrl: false });
+    void openPoppedOutLab({
+      toolkitId,
+      search: window.location.search,
+      loadRegistry: () => import('./lib/toolkitRegistry'),
+      setTitle: (title) => {
+        document.title = title;
+      },
+      openLab: openLabByDeepLinkId,
+    });
+  };
   if (initialToolkit) {
-    activateToolkitPopout(initialToolkit, { updateUrl: false });
+    bootToolkitPopout(initialToolkit);
   } else if (initialPopoutMode) {
     const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
     if (initialPopoutWindow) {
       const route = resolvePopoutWindowRoute(initialPopoutWindow);
       if (route.kind === 'toolkit') {
         routedPopoutToolkit = true;
-        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+        bootToolkitPopout(route.toolkitId);
       } else if (route.kind === 'docs') {
         requestAnimationFrame(() => openDocsPortal());
       } else if (route.kind === 'terminal') {

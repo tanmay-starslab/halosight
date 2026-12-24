@@ -909,7 +909,7 @@ export class SwiftToolkitModal {
           <div class="swt-header-actions">
             <span class="swt-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical SPH preview; switches to Real Upstream when swiftsimio executes">Analytical Preview</span>
             <button type="button" class="swt-btn" data-cursor="pointer" data-swt-action="popout" aria-label="Open SWIFT studio in pop-out window">Pop Out</button>
-            <button type="button" class="swt-btn swt-btn-primary" data-cursor="pointer" data-swt-action="run" aria-label="Recompute SWIFT model">Run Model</button>
+            <button type="button" class="swt-btn swt-btn-primary" data-cursor="pointer" data-swt-action="run" aria-label="Run SWIFT model">Run</button>
             <button type="button" class="swt-btn" data-cursor="pointer" data-swt-action="close" aria-label="Close SWIFT studio">Close</button>
           </div>
         </header>
@@ -1070,6 +1070,7 @@ export class SwiftToolkitModal {
         upstreamLabel: 'swiftsimio',
         acceptExtensions: ['.hdf5', '.h5', '.csv', '.tsv', '.txt', '.dat', '.fits', '.fit'],
         uploadHint: 'HDF5 Snapshot / Catalog CSV',
+        upstreamNeedsUpload: true,
         getParams: () => ({ ...this.req }),
         getScriptExport: (upload, upstreamRes) => {
           if (!this.lastResult) return null;

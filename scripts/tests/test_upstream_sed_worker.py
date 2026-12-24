@@ -634,6 +634,13 @@ def test_galapy_provenance_is_analytical_preview_when_absent_and_bibtex_has_doi(
     assert "from galapy.Galaxy import GXY" in data["reproducible_script"]
 
 
+def test_probe_survives_a_package_that_exits_on_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """pymultinest calls sys.exit when libmultinest is missing; that ended the whole worker."""
+    (tmp_path / "exits_on_import.py").write_text("import sys\nsys.exit('no libmultinest')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert _load_worker_module().probe_package(["exits_on_import"]) == (False, None)
+
+
 def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify BAGPIPES calls real bagpipes.galaxy + bagpipes.fit (nautilus) and model_galaxy."""
     import ast
@@ -645,6 +652,7 @@ def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.Mo
     class FakeModelGalaxy:
         def __init__(self, comp, filt_list=None, spec_wavs=None):
             calls["model_galaxy"] += 1
+            calls["comp"] = comp
             self.wavelengths = np.geomspace(1000.0, 20000.0, 120)
             self.spectrum_full = np.full_like(self.wavelengths, 1e-19)
             if filt_list is not None:
@@ -670,6 +678,7 @@ def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.Mo
                 "redshift": rng.normal(2.1, 0.05, n),
                 "stellar_mass": rng.normal(10.2, 0.1, n),
                 f"{sfh_key}:massformed": rng.normal(10.3, 0.1, n),
+                f"{sfh_key}:tau": rng.uniform(0.2, 4.0, n),
                 "dust:Av": np.clip(rng.normal(0.5, 0.08, n), 0.05, 3.0),
                 f"{sfh_key}:age": np.clip(rng.normal(1.2, 0.1, n), 0.1, 3.0),
                 f"{sfh_key}:metallicity": np.clip(rng.normal(0.5, 0.05, n), 0.05, 2.0),
@@ -681,10 +690,16 @@ def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.Mo
         def __init__(self, galaxy, fit_instructions, run="halosight_run"):
             self.sfh_key = "delayed" if "delayed" in fit_instructions else "exponential"
             self.posterior = FakePosterior(self.sfh_key)
-            self.results = {"lnz": (-14.2, 0.3)}
+            # The posterior is a random subset of the sampler's draws, in the order of `indices`.
+            n = len(self.posterior.samples["redshift"])
+            self.posterior.indices = np.arange(n)[::-1]
+            self.results = {"lnz": (-14.2, 0.3), "lnlike": np.where(np.arange(n) == 20, 5.0, -9.0)}
+            calls["last_fit"] = self
 
         def fit(self, verbose=False, sampler="nautilus", n_live=100):
             calls["fit"] += 1
+            calls["dirs"] = (fake_utils.working_dir, os.getcwd())
+            sys.modules["bagpipes.fitting.fit"].Sampler("prior")
             calls["sampler"] = sampler
 
     fake_pipes = types.ModuleType("bagpipes")
@@ -692,6 +707,12 @@ def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.Mo
     fake_pipes.galaxy = FakeGalaxy
     fake_pipes.fit = FakeFit
     fake_pipes.model_galaxy = FakeModelGalaxy
+
+    fake_utils = types.SimpleNamespace(working_dir="/where/bagpipes/was/imported")
+    fake_pipes.utils = fake_utils
+    fake_fit = types.ModuleType("bagpipes.fitting.fit")
+    fake_fit.Sampler = lambda *a, **k: calls.update(sampler_seed=k.get("seed"))
+    monkeypatch.setitem(sys.modules, "bagpipes.fitting.fit", fake_fit)
 
     fake_naut = types.ModuleType("nautilus")
     fake_naut.__version__ = "1.0.5-fake"
@@ -726,6 +747,15 @@ def test_bagpipes_runs_real_upstream_fit_and_model_galaxy(monkeypatch: pytest.Mo
     assert out["fallback_reason"] is None
     assert calls["galaxy"] == 1 and calls["fit"] == 1 and calls["model_galaxy"] >= 1
     assert calls["sampler"] == "nautilus"
+    # bagpipes writes under utils.working_dir: the fit fails unless that is the job's own folder.
+    assert calls["dirs"][0] == calls["dirs"][1] != "/where/bagpipes/was/imported"
+    assert fake_utils.working_dir == "/where/bagpipes/was/imported"
+    assert calls["sampler_seed"] == 7
+    # The best model is one posterior draw, the most likely one, with its own tau and mass formed.
+    draw = {k: v[calls["last_fit"].posterior.indices.tolist().index(20)] for k, v in calls["last_fit"].posterior.samples.items()}
+    assert calls["comp"]["redshift"] == draw["redshift"]
+    assert calls["comp"]["delayed"]["tau"] == draw["delayed:tau"]
+    assert calls["comp"]["delayed"]["massformed"] == draw["delayed:massformed"]
     ast.parse(out["reproducible_script"])
 
     # Also test Path 2 (explicit builtin_affine_mcmc -> bagpipes.model_galaxy forward SPS)

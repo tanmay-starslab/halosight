@@ -414,6 +414,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "hmf_model": hmf_name,
                 "bias_model": bias_name,
                 "hod_model": "Zheng05",
+                # halomod's own k range starts at 0.01; interpolating below it repeated the k = 0.01 value.
+                "hm_logk_min": -3.0,
+                "hm_logk_max": 1.5,
                 "hod_params": {
                     "M_min": log_m_min,
                     "sig_logm": sigma_log_m,

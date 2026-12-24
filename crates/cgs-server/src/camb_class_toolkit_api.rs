@@ -344,6 +344,7 @@ pub async fn camb_class_toolkit_run_handler(
                     .filter(|x| x.is_finite())
                 {
                     resp.derived.sigma_8_z0 = v;
+                    resp.derived.sigma_8_z = v * resp.derived.growth_factor_z;
                 }
                 if let Some(v) = d.get("s_8").and_then(|x| x.as_f64()).filter(|x| x.is_finite()) {
                     resp.derived.s_8 = v;
@@ -377,6 +378,15 @@ pub async fn camb_class_toolkit_run_handler(
                 .and_then(|v| serde_json::from_value::<Vec<CmbSpectrumSample>>(v.clone()).ok())
             {
                 if cmb.len() >= 2 {
+                    // The first peak is read off the spectrum shown.
+                    if let Some(p) = cmb
+                        .iter()
+                        .filter(|p| (140..=320).contains(&p.ell))
+                        .max_by(|a, b| a.d_tt_uk2.total_cmp(&b.d_tt_uk2))
+                    {
+                        resp.derived.ell_peak1 = p.ell;
+                        resp.derived.d_tt_peak1_uk2 = p.d_tt_uk2;
+                    }
                     resp.cmb = cmb;
                 }
             }

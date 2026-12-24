@@ -586,8 +586,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         backend_pref: crate::backends_api::BackendExecutionMode,
         raw: &Value,
     ) -> bool {
-        // Handlers that call this default to the built-in engine; the three labs that default to
-        // upstream (radex, lenstronomy, phoebe) call `toolkit_guard::choose_engine_for` directly.
+        // The `/run` middleware has already added `prefer_upstream` for the labs that default to upstream.
         super::toolkit_guard::choose_engine(false, backend_pref, raw)
             != super::toolkit_guard::EngineChoice::Preview
     }
@@ -611,6 +610,51 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             crate::provenance::note_upstream_failure(why);
         }
         out
+    }
+
+    /// Put `over` on top of `base`: objects key by key, tables of equal length row by row, anything else whole.
+    fn overlay(base: &mut Value, over: Value) {
+        match (base, over) {
+            (Value::Object(b), Value::Object(o)) => {
+                for (k, v) in o {
+                    overlay(b.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (Value::Array(b), Value::Array(o)) if b.len() == o.len() && o.first().is_some_and(Value::is_object) => {
+                b.iter_mut().zip(o).for_each(|(b, o)| overlay(b, o));
+            }
+            (slot, v) => *slot = v,
+        }
+    }
+
+    /// Solve the built-in model's own problem (`input`) with the lab's package and put its values into `answer`,
+    /// the built-in model's answer. What the package does not provide stays, and is named in `builtin_quantities`.
+    /// `Err` leaves `answer` as it was, with the reason.
+    pub async fn show_package_values(
+        state: &AppState,
+        slug: &str,
+        input: Value,
+        answer: &mut Value,
+    ) -> Result<(), String> {
+        let request = json!({ "lab": slug, "input": input });
+        let (status, mut out) = run_managed_python_worker_value(state, slug, "upstream_lab_worker.py", &[], request).await;
+        if status != StatusCode::OK || out["engine_mode"] != "upstream" || !out["display"].is_object() {
+            let why = out["error"].as_str().unwrap_or("the upstream worker gave no answer");
+            return Err(why.to_string());
+        }
+        let version = out["version"].as_str().unwrap_or("installed").to_string();
+        let used = format!("upstream_{} ({version})", out["package"].as_str().unwrap_or(slug));
+        overlay(answer, out["display"].take());
+        if answer.get("engine").is_some_and(Value::is_string) {
+            answer["engine"] = json!(used);
+        }
+        answer["engine_mode"] = json!("upstream");
+        answer["engine_used"] = json!(used);
+        answer["upstream_version"] = json!(version);
+        answer["env_group"] = out["env_group"].take();
+        answer["builtin_quantities"] = out["builtin"].take();
+        answer["conventions"] = out["conventions"].take();
+        Ok(())
     }
 
     async fn run_managed_python_worker_inner(
@@ -718,8 +762,10 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             (status, out_buf, out_truncated, err_buf)
         };
 
+        // pianistpy's JAX halo takes 166 to 175 s warm; stay under the 300 s HTTP limit.
+        let limit = if toolkit_id == "pianistpy" { Duration::from_secs(290) } else { WORKER_TIMEOUT };
         let (status, out_buf, out_truncated, err_buf) =
-            match tokio::time::timeout(WORKER_TIMEOUT, io_fut).await {
+            match tokio::time::timeout(limit, io_fut).await {
                 Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
                     pg_guard.disarm();
                     (status, out_buf, out_truncated, err_buf)
@@ -748,7 +794,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                             "ok": false,
                             "toolkit": toolkit_id,
                             "engine_mode": "analytical_preview",
-                            "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
+                            "error": format!("Upstream {toolkit_id} worker timed out after {}s", limit.as_secs())
                         }),
                     );
                 }
@@ -1222,10 +1268,10 @@ pub mod toolkit_guard {
         ("camb-class", "camb", true),
         ("cigale", "pcigale", false),
         ("cloudy", "cloudy", false),
-        ("colossus", "colossus", false),
+        ("colossus", "colossus", true),
         ("dsps", "dsps", true),
         ("eazy-sextractor", "eazy", true),
-        ("emcee-dynesty", "emcee", false),
+        ("emcee-dynesty", "emcee", true),
         ("enzo-grackle", "gracklepy", false),
         ("galapy", "galapy", false),
         ("galax", "galax", true),
@@ -1233,7 +1279,7 @@ pub mod toolkit_guard {
         ("galpy-gala", "galpy", true),
         ("gizmo-fire", "gizmo_analysis", false),
         ("grizli", "grizli", false),
-        ("halotools", "halotools", false),
+        ("halotools", "halotools", true),
         ("halox", "halox", true),
         ("lenstronomy", "lenstronomy", true),
         ("linetools", "linetools", true),
@@ -1244,15 +1290,15 @@ pub mod toolkit_guard {
         ("powderday", "powderday", false),
         ("ppxf", "ppxf", true),
         ("prospector", "prospect", false),
-        ("pyigm", "pyigm", false),
+        ("pyigm", "pyigm", true),
         ("pynbody-tangos", "pynbody", true),
-        ("pyneb", "pyneb", false),
+        ("pyneb", "pyneb", true),
         ("radex", "pythonradex", true),
         ("ramses", "osyris", false),
         ("rascas", "rascas", false),
-        ("rbcodes", "rbcodes", false),
+        ("rbcodes", "rbcodes", true),
         ("rebound", "rebound", true),
-        ("rockstar", "ytree", true),
+        ("rockstar", "pynbody", true), // Run measures the halo with pynbody; ytree reads an uploaded tree
         ("skirt", "pts", false),
         ("smart", "smart", false),
         ("swift", "swiftsimio", false),
@@ -1268,6 +1314,58 @@ pub mod toolkit_guard {
             .iter()
             .find(|(s, _, _)| *s == slug)
             .map(|(s, m, d)| (*s, *m, *d))
+    }
+
+    /// GalaPy reads its SSP tables from `~/.galapy/galapy_database` unless its own config says otherwise.
+    fn galapy_ssp_dir_present() -> bool {
+        std::env::var_os("HOME").is_some_and(|h| {
+            std::path::Path::new(&h).join(".galapy/galapy_database/SSP").is_dir()
+        })
+    }
+
+    fn env_file_present(var: &str, rel: &str) -> bool {
+        std::env::var_os(var).filter(|v| !v.is_empty()).is_some_and(|v| {
+            let base = std::path::PathBuf::from(v);
+            if rel.is_empty() { base.is_file() } else { base.join(rel).is_file() }
+        })
+    }
+
+    /// What a lab's upstream `Run` needs besides its Python package and does not have, `None` when
+    /// nothing is missing. A `Run` without a file cannot use the snapshot readers, and three SED
+    /// packages install without the model data they synthesise from. The status routes, the
+    /// provenance line and the upstream-only error all read this one list.
+    pub fn missing_requirement(slug: &str) -> Option<&'static str> {
+        match slug {
+            "arepo-sublink" => Some("an uploaded AREPO or IllustrisTNG HDF5 file"),
+            "gizmo-fire" => Some("an uploaded GIZMO HDF5 snapshot"),
+            "ramses" => Some("an uploaded RAMSES output"),
+            "swift" => Some("an uploaded SWIFT HDF5 snapshot"),
+            "mesa" => cgs_core::mesa_toolkit::resolve_mesa_dir()
+                .is_none()
+                .then_some("a local MESA installation (MESA_DIR)"),
+            "dsps" => (!env_file_present("CGS_DSPS_SSP_FILE", "")
+                && !env_file_present("DSPS_DRN", "ssp_data_fsps_v3.2_lgmet_age.h5"))
+            .then_some("the DSPS SSP template file (CGS_DSPS_SSP_FILE)"),
+            "prospector" => (!env_file_present("SPS_HOME", "data/emlines_info.dat"))
+                .then_some("the FSPS data files (SPS_HOME)"),
+            "galapy" => (!galapy_ssp_dir_present()).then_some("the GalaPy database"),
+            _ => None,
+        }
+    }
+
+    /// Whether a default `Run` (no file, no engine chosen) reaches the upstream package once it is installed.
+    pub fn default_run_can_use_upstream(slug: &str) -> bool {
+        policy_for(slug).is_some_and(|p| p.2) && missing_requirement(slug).is_none()
+    }
+
+    /// Why a lab with a working upstream `Run` does not use it by default.
+    pub fn opt_in_reason(slug: &str) -> Option<&'static str> {
+        match slug {
+            "pianistpy" => Some("upstream pianistpy takes about 3 minutes, so it runs only when asked"),
+            "prospector" => Some("upstream prospector runs only when asked"),
+            "galapy" => Some("upstream galapy runs only when asked"),
+            _ => None,
+        }
     }
 
     /// Other backend ids a toolkit's saved mode may be stored under (its upstream package names); used
@@ -1433,16 +1531,17 @@ pub mod toolkit_guard {
     /// The engine block for one toolkit, from a probe of the env its `Run` uses.
     pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
         let (slug, module, default_upstream) = policy_for(slug)?;
-        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), and enzo-grackle
-        // supports legacy pygrackle fallback alongside primary gracklepy.
+        // enzo-grackle supports legacy pygrackle fallback alongside primary gracklepy.
         let modules: &[&str] = match slug {
-            "trident-yt" => &[module, "yt"],
             "enzo-grackle" => &[module, "pygrackle"],
             _ => &[module],
         };
         let probe = probe_managed_packages(state, slug, modules).await;
         let version = modules.iter().find_map(|m| probe.packages.get(*m).cloned().flatten());
         let importable = version.is_some();
+        let needs = missing_requirement(slug);
+        // MESA's Run executes the MESA_DIR binary; `mesa_reader` only reads uploaded tables.
+        let usable = needs.is_none() && (importable || slug == "mesa");
         let mode = backend_mode(state, slug);
         Some(json!({
             "slug": slug,
@@ -1453,8 +1552,9 @@ pub mod toolkit_guard {
             "upstream_version": version,
             "backend_mode": mode_name(mode),
             "default_run_tries_upstream": default_upstream,
-            "default_engine": engine_for(choose_engine(default_upstream, mode, request), importable),
-            "upstream_on_request": if importable { "upstream" } else { "unavailable" },
+            "default_engine": engine_for(choose_engine(default_upstream, mode, request), usable),
+            "upstream_on_request": if usable { "upstream" } else { "unavailable" },
+            "needs": needs,
         }))
     }
 
@@ -1595,6 +1695,27 @@ pub mod toolkit_guard {
         }
     }
 
+    /// serde's "invalid type: string \"abc\", expected f64" as the field that held the value and what it must be.
+    fn wrong_type_field(err: &str, sent: &Map<String, Value>) -> Option<(String, &'static str)> {
+        let (got, want) = err.split_once("invalid type: ")?.1.rsplit_once(", expected ")?;
+        let mut hits = sent.iter().filter(|(_, v)| match v {
+            Value::String(s) => got == format!("string {s:?}"),
+            Value::Bool(b) => got == format!("boolean `{b}`"),
+            Value::Null => got == "null",
+            Value::Array(_) => got == "sequence",
+            Value::Object(_) => got == "map",
+            Value::Number(n) => got.ends_with(&format!("`{n}`")),
+        });
+        let (Some((k, _)), None) = (hits.next(), hits.next()) else { return None };
+        let word = want.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        Some((k.clone(), match word {
+            "f64" | "f32" => "must be a number",
+            "usize" | "u8" | "u16" | "u32" | "u64" | "i32" | "i64" => "must be a whole number",
+            _ if want.starts_with("a boolean") => "must be true or false",
+            _ => "has the wrong type",
+        }))
+    }
+
     fn field_error(status: StatusCode, field: &str, msg: &str) -> Response {
         let safe_field = crate::api_helpers::truncate_error_value(field, 64);
         (
@@ -1606,6 +1727,14 @@ pub mod toolkit_guard {
         )
             .into_response()
     }
+
+    /// Numbers three toolkits clamp without echoing the value they used, so [`clamped_field`] cannot see
+    /// it: `(slug, JSON pointer, min, max)`, the same limits as the kernels.
+    const UNECHOED_BOUNDS: &[(&str, &str, f64, f64)] = &[
+        ("eazy-sextractor", "/eazy/z_min", 0.0, 14.5),
+        ("emcee-dynesty", "/burn_in_frac", 0.10, 0.60),
+        ("pynbody-tangos", "/align_radius_kpc", 1.0, 50.0),
+    ];
 
     /// Guards `POST /api/toolkits/<slug>/run`: a number the toolkit clamped by far is a 400 naming the
     /// field, a 4xx without a field name gets one when the request sent a single number, and a body that
@@ -1619,6 +1748,14 @@ pub mod toolkit_guard {
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "request body too large" }))).into_response();
         };
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        let slug = toolkit_slug(parts.uri.path(), "/run").unwrap_or_default().to_string();
+        for (_, ptr, lo, hi) in UNECHOED_BOUNDS.iter().filter(|b| b.0 == slug) {
+            let v = parsed.as_ref().and_then(|p| p.pointer(ptr)).and_then(Value::as_f64);
+            if v.is_some_and(|v| v < *lo || v > *hi) {
+                let field = ptr.rsplit('/').next().unwrap_or(ptr);
+                return field_error(StatusCode::BAD_REQUEST, field, &format!("must be between {lo} and {hi}"));
+            }
+        }
         let sent = parsed.as_ref().and_then(|v| v.as_object().cloned());
         let valid_json = parsed.is_some() || bytes.iter().all(u8::is_ascii_whitespace);
         let resp = next
@@ -1632,11 +1769,8 @@ pub mod toolkit_guard {
                 .into_response();
         }
         let Some(sent) = sent else { return resp };
-        if !sent.values().any(Value::is_number) {
-            return resp;
-        }
         let status = resp.status();
-        if !(status == StatusCode::OK || status.is_client_error()) {
+        if !(status.is_client_error() || status == StatusCode::OK && sent.values().any(Value::is_number)) {
             return resp;
         }
         let (rparts, rbody) = resp.into_parts();
@@ -1661,6 +1795,12 @@ pub mod toolkit_guard {
                 .and_then(|v| v.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or(&text);
+            if let Some((field, msg)) = wrong_type_field(err, &sent) {
+                return field_error(status, &field, msg);
+            }
+            if !sent.values().any(Value::is_number) {
+                return Response::from_parts(rparts, axum::body::Body::from(rbytes));
+            }
             let words: Vec<&str> = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
             if let Some(k) = sent.keys().find(|k| words.contains(&k.as_str())) {
                 if rjson.is_none() {
@@ -1720,6 +1860,13 @@ pub mod toolkit_guard {
         }
 
         #[test]
+        fn default_run_reaches_upstream_only_without_a_missing_file_or_opt_in() {
+            for (slug, want) in [("colossus", true), ("pyneb", true), ("swift", false), ("ramses", false), ("pianistpy", false), ("cloudy", false)] {
+                assert_eq!(default_run_can_use_upstream(slug), want, "{slug}");
+            }
+        }
+
+        #[test]
         fn default_engine_follows_mode_and_import() {
             use BackendExecutionMode::*;
             assert_eq!(default_engine(Auto, true, true), "upstream");
@@ -1728,6 +1875,17 @@ pub mod toolkit_guard {
             assert_eq!(default_engine(Upstream, false, true), "upstream");
             assert_eq!(default_engine(Upstream, false, false), "unavailable");
             assert_eq!(default_engine(Preview, true, true), "builtin_rust");
+        }
+
+        #[test]
+        fn a_type_error_names_the_field_in_plain_words() {
+            let f = |err: &str, v: Value| wrong_type_field(err, v.as_object().unwrap());
+            let e = r#"invalid colossus request payload: invalid type: string "abc", expected f64"#;
+            assert_eq!(f(e, json!({"omega_m":"abc","mdef":"200m"})), Some(("omega_m".into(), "must be a number")));
+            assert_eq!(f(e, json!({"omega_m":"abc","mdef":"abc"})), None);
+            let e = "invalid type: floating point `1.5`, expected usize";
+            assert_eq!(f(e, json!({"n_steps":1.5})), Some(("n_steps".into(), "must be a whole number")));
+            assert_eq!(f("redshift must be positive", json!({"redshift":-1})), None);
         }
 
         #[test]

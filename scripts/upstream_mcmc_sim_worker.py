@@ -1419,8 +1419,8 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
             }
 
     img = np.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
-    bg = float(np.median(img))
-    img_sub = img - bg
+    sky = _safe_float(params.get("sky_level"))
+    img_sub = img - (float(np.median(img)) if sky is None else sky)
     sigma = float(np.std(img_sub)) or 1.0
     segmap = _build_connected_segmap(img_sub, sigma)
 
@@ -1436,8 +1436,9 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
         try:
             from astropy.convolution import Gaussian2DKernel  # type: ignore
 
-            psf_kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
-            psf_kernel.normalize()
+            kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
+            kernel.normalize()
+            psf_kernel = np.asarray(kernel.array)  # statmorph does arithmetic on it; the kernel object cannot
         except Exception:
             psf_kernel = None
 

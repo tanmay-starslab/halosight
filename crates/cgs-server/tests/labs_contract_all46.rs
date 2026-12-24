@@ -517,6 +517,14 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
     let sid = "contract-sess-01";
     let sessions_dir = guard.path().join("cache/labs/sessions");
 
+    // A RAMSES output is a folder: any single file was accepted here, an .exe too, and then the run failed.
+    for name in ["setup.exe", "info_00001.txt"] {
+        let uri = format!("/api/labs/sessions/{sid}/inputs/snapshot?toolkit=ramses&name={name}");
+        let (st, _, body) = send_request(&app, Method::POST, &uri, &[], Body::from("MZ")).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("is a folder"), "{name}: {v}");
+    }
     // Traversal / invalid session IDs and filenames on /api/labs/sessions/{sid}/inputs/{slot}
     let bad_uploads: [(&str, &str); 9] = [
         (
@@ -1058,7 +1066,7 @@ entry = "adapter.py:run"
                 "inputs": { "lines": "example" },
                 "options": { "balmer_ratio": 99.0 }
             }),
-            "outside",
+            "it must be between",
         ),
         (
             "missing required input",

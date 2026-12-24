@@ -55,7 +55,9 @@ const MIN_CUSTOM_PIXELS: usize = 16;
 const MAX_CUSTOM_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
 const MAX_COMPONENTS: usize = 6;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// The probe finds `rb_spec` without importing it: that import takes 3.5 s warm, and the former 3 s limit
+/// made the upstream path unreachable.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_BRIDGE_PROCS: usize = 4;
 
@@ -662,6 +664,15 @@ pub struct AbsorptionMeasurements {
 pub struct RbcodesToolkitResult {
     pub preset_id: String,
     pub engine_used: String,
+    /// rbcodes version when `rb_spec` made the measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_version: Option<String>,
+    /// The column density is `rb_spec`'s too: it is kept only when both f-values agree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_n_from_rbcodes: bool,
+    /// Why a requested `rb_spec` measurement is not in the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     pub instrument: InstrumentPresetInfo,
     pub available_instruments: Vec<InstrumentPresetInfo>,
     pub transition_name: String,
@@ -1879,8 +1890,8 @@ pub fn detect_local_rbcodes_bridge_with_python(
     status
 }
 
-/// Uncached probe against a specific Python executable. Requires `import rbcodes` and
-/// `from rbcodes.GUIs.rb_spec import rb_spec` to succeed before reporting `rbcodes` ready.
+/// Uncached probe against a specific Python executable. Requires `import rbcodes` to
+/// succeed and `rbcodes.GUIs.rb_spec` to exist before reporting `rbcodes` ready.
 pub fn probe_local_rbcodes_uncached_for(
     python_exe: &str,
     isolate_managed_env: bool,
@@ -1894,9 +1905,8 @@ rb_ok = False
 if has("rbcodes"):
     try:
         import rbcodes
-        from rbcodes.GUIs.rb_spec import rb_spec  # noqa: F401
-        rb_ver = getattr(rbcodes, "__version__", "installed")
-        rb_ok = True
+        rb_ok = has("rbcodes.GUIs.rb_spec")
+        rb_ver = getattr(rbcodes, "__version__", "installed") if rb_ok else None
     except Exception:
         rb_ok = False
         rb_ver = None
@@ -2113,7 +2123,7 @@ print(json.dumps(out))
     let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
         payload_bytes,
-        Duration::from_secs(15),
+        Duration::from_secs(180),
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
     );
@@ -2216,15 +2226,24 @@ pub fn run_rbcodes_toolkit_with_python(
     );
 
     let mut engine_used = "native_rust_rbcodes".to_string();
-    if req.prefer_python_bridge && req.continuum_basis == ContinuumBasis::Legendre {
+    let mut upstream_version = None;
+    let mut log_n_from_rbcodes = false;
+    let mut fallback_reason = None;
+    if req.prefer_python_bridge && req.continuum_basis != ContinuumBasis::Legendre {
+        fallback_reason = Some("upstream rb_spec fits only Legendre continua".to_string());
+    } else if req.prefer_python_bridge {
         let resolved_py = python_exe
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(resolve_default_python_executable);
-        if detect_local_rbcodes_bridge_with_python(Some(&resolved_py), isolate_managed_env)
-            .rbcodes_installed
-        {
+        let bridge =
+            detect_local_rbcodes_bridge_with_python(Some(&resolved_py), isolate_managed_env);
+        if !bridge.rbcodes_installed {
+            fallback_reason = Some("rbcodes is not installed or did not import in time".to_string());
+        } else {
+            fallback_reason =
+                Some("upstream rb_spec gave no measurement for this line and window".to_string());
             if let Some(py_out) = try_run_python_rbcodes_bridge(
                 req,
                 &wave,
@@ -2250,6 +2269,7 @@ pub fn run_rbcodes_toolkit_with_python(
                 // column density only matches the request when that f-value equals req.f_osc.
                 // Synchronize linear col_density_aodm_cm2 and its uncertainty with log_n_aodm.
                 if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
+                    log_n_from_rbcodes = true;
                     measurements.log_n_aodm =
                         sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
                     measurements.log_n_aodm_err =
@@ -2290,6 +2310,8 @@ pub fn run_rbcodes_toolkit_with_python(
                     0.0
                 };
                 engine_used = "python_rbcodes_bridge".to_string();
+                upstream_version = bridge.rbcodes_version.clone();
+                fallback_reason = None;
             }
         }
     }
@@ -2299,6 +2321,9 @@ pub fn run_rbcodes_toolkit_with_python(
     Ok(RbcodesToolkitResult {
         preset_id: req.preset_id.clone(),
         engine_used,
+        upstream_version,
+        log_n_from_rbcodes,
+        fallback_reason,
         instrument: instrument_info(req.instrument),
         available_instruments: all_instrument_presets(),
         transition_name: req.transition_name.clone(),

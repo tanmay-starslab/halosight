@@ -53,16 +53,10 @@ fn scratch(tag: &str) -> PathBuf {
     d
 }
 
-/// "upstream" when the answer says the real package ran, else "builtin_rust".
+/// "upstream" when the provenance record says the real package produced the result, else "builtin_rust".
+/// `engine_used` is not enough: dsps names itself there after running only its cosmology.
 fn ran(answer: &Value) -> &'static str {
-    let used = answer["engine_used"].as_str().unwrap_or("").to_ascii_lowercase();
-    // camb-class and a few others say so in `engine_mode` / `execution_mode` and leave `engine_used` generic.
-    let says_upstream = ["engine_mode", "execution_mode"].iter().any(|k| answer[*k].as_str().is_some_and(|m| m.eq_ignore_ascii_case("upstream")));
-    if used.starts_with("upstream") || used.starts_with("external_") || used.starts_with("python_") || says_upstream {
-        "upstream"
-    } else {
-        "builtin_rust"
-    }
+    if answer["engine_provenance"]["kind"] == "upstream" { "upstream" } else { "builtin_rust" }
 }
 
 async fn set_mode(app: &Router, slug: &str, mode: &str) {
@@ -90,23 +84,11 @@ async fn predicted(app: &Router, slug: &str, request: &Value) -> String {
     row["default_engine"].as_str().unwrap().to_string()
 }
 
-/// Toolkits that answer an upstream-only Run with "upload your snapshot" before any engine is chosen.
-const NEEDS_UPLOAD_IN_UPSTREAM_MODE: &[&str] = &["arepo-sublink"];
-
 /// `None` when the answer agrees with the prediction, else why not. One rule:
 /// - predicted `upstream` or `builtin_rust`: a 200 whose engine is exactly that;
-/// - predicted `unavailable` (upstream insisted on, package missing): anything but an upstream answer
-///   (an error or a labelled preview);
-/// - an error is otherwise a disagreement, except `NEEDS_UPLOAD_IN_UPSTREAM_MODE` asking for its file.
+/// - predicted `unavailable` (upstream insisted on and not usable): an error, never a quiet preview.
 fn disagreement(slug: &str, label: &str, predicted: &str, status: StatusCode, answer: &Value) -> Option<String> {
-    let ok = if status == StatusCode::OK {
-        if predicted == "unavailable" { ran(answer) != "upstream" } else { ran(answer) == predicted }
-    } else {
-        predicted == "unavailable"
-            || (label.starts_with("upstream")
-                && NEEDS_UPLOAD_IN_UPSTREAM_MODE.contains(&slug)
-                && answer["error"].as_str().is_some_and(|e| e.contains("pload")))
-    };
+    let ok = if predicted == "unavailable" { !status.is_success() } else { status == StatusCode::OK && ran(answer) == predicted };
     (!ok).then(|| format!("{slug} [{label}]: status predicts {predicted}, Run answered {status} engine_used={} error={}", answer["engine_used"], answer["error"]))
 }
 
@@ -129,9 +111,14 @@ async fn every_toolkit_and_mode_agree_without_upstream_envs() {
             set_mode(&app, slug, mode).await;
         }
         for slug in &runnable {
-            let p = predicted(&app, slug, &json!({})).await;
-            let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;
-            findings.extend(disagreement(slug, mode, &p, st, &v));
+            for body in [json!({}), json!({"prefer_upstream": true}), json!({"engine_mode": "upstream"})] {
+                // grizli and mesa answer 422 or 400 to a field their request type does not know.
+                let p = predicted(&app, slug, &body).await;
+                let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(body.clone())).await;
+                if st != StatusCode::UNPROCESSABLE_ENTITY {
+                    findings.extend(disagreement(slug, &format!("{mode} {body}"), &p, st, &v));
+                }
+            }
         }
     }
     assert!(findings.is_empty(), "{} disagreements:\n{}", findings.len(), findings.join("\n"));
@@ -229,7 +216,7 @@ async fn stub_env_radex_run_follows_the_status_prediction_in_every_mode() {
 async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     // Process-wide; this binary's other tests use instant stubs, so two seconds are safe.
     std::env::set_var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS", "2");
-    let Some((app, _tmp, mode_file)) = stub_app("stub-slow", "slow") else { return };
+    let Some((app, tmp, mode_file)) = stub_app("stub-slow", "slow") else { return };
 
     let (st, v) = call(&app, Method::POST, "/api/toolkits/radex/run", Some(json!({}))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -237,6 +224,14 @@ async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     let reason = v["fallback_reason"].as_str().unwrap_or("");
     assert!(reason.starts_with(STILL_STARTING), "reason: {reason}");
     assert_eq!(v["retryable"], json!(true), "marker missing: {v}");
+
+    // An interpreter too slow even for the package look-up: phoebe answered "not installed" here.
+    let py = tmp.join("envs_root/envs/dyn/1111111111111111-1111111111111111/venv/bin/python");
+    write_shim(&tmp.join("envs_root"), "dyn", "{}", &mode_file, &mode_file);
+    std::fs::write(&py, "#!/bin/sh\nsleep 30\n").unwrap();
+    let (_, v) = call(&app, Method::POST, "/api/toolkits/phoebe/run", Some(json!({}))).await;
+    assert!(v["fallback_reason"].as_str().unwrap_or("").starts_with(STILL_STARTING), "{}", v["fallback_reason"]);
+    assert_eq!(v["retryable"], json!(true));
 
     // Insisting on upstream gets an error, not a quiet preview.
     let (st, _) = call(&app, Method::POST, "/api/toolkits/radex/run", Some(json!({"engine_mode": "upstream"}))).await;
@@ -258,9 +253,61 @@ async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     assert!(v["fallback_reason"].is_null() && v.get("retryable").is_none(), "{v}");
 }
 
-/// A host or env with yt but no trident: trident-yt runs upstream with yt alone, so status must say so.
+/// Labs whose upstream package only reads a file: with the package importable and no file, status must
+/// not promise upstream, and a Run that insists on it gets an error naming the file. swift answered 200
+/// with its analytic preview here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stub_env_trident_yt_with_only_yt_is_importable_like_run_says() {
+async fn stub_env_snapshot_labs_never_promise_upstream_without_a_file() {
+    if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let tmp = scratch("stub-files");
+    let (fixture, mode_file) = (tmp.join("fixture.json"), tmp.join("worker_mode"));
+    std::fs::write(&fixture, r#"{"engine_mode":"analytical_preview","upstream_available":true,"warnings":["Upload a snapshot"],"result":null}"#).unwrap();
+    std::fs::write(&mode_file, "ok").unwrap();
+    let root = tmp.join("envs_root");
+    write_shim(&root, "cgm", r#"{"swiftsimio":"12.4.0","gizmo_analysis":"1.1","osyris":"3.2.1","illustris_python":"1.1.1"}"#, &fixture, &mode_file);
+    let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
+    let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs));
+    for slug in ["swift", "gizmo-fire", "ramses", "arepo-sublink"] {
+        let uri = format!("/api/toolkits/{slug}/run");
+        let row = call(&app, Method::GET, &format!("/api/toolkit-engines?slug={slug}"), None).await.1["toolkits"][0].clone();
+        assert_eq!((&row["upstream_importable"], &row["upstream_on_request"]), (&json!(true), &json!("unavailable")), "{row}");
+        assert!(row["needs"].as_str().unwrap().contains("uploaded"), "{row}");
+        assert_eq!(predicted(&app, slug, &json!({"prefer_upstream": true})).await, "builtin_rust", "{slug}");
+        let (st, v) = call(&app, Method::POST, &uri, Some(json!({"prefer_upstream": true}))).await;
+        assert_eq!((st, ran(&v)), (StatusCode::OK, "builtin_rust"), "{slug}: {v}");
+        for (mode, body) in [("auto", json!({"engine_mode": "upstream"})), ("upstream", json!({}))] {
+            set_mode(&app, slug, mode).await;
+            assert_eq!(predicted(&app, slug, &body).await, "unavailable", "{slug} {mode}");
+            let (st, v) = call(&app, Method::POST, &uri, Some(body.clone())).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{slug} {mode} {body}: {v}");
+            assert!(!v["error"].as_str().unwrap_or("").is_empty(), "{v}");
+        }
+    }
+}
+
+/// Numbers these three toolkits clamp without echoing them were accepted with 200 at any value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unechoed_out_of_range_numbers_are_400_with_the_field_name() {
+    let tmp = scratch("unechoed");
+    let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()));
+    for (slug, bad, good, field) in [
+        ("eazy-sextractor", json!({"eazy": {"z_min": -1e30}}), json!({"eazy": {"z_min": 0.1}}), "z_min"),
+        ("emcee-dynesty", json!({"burn_in_frac": -1e30}), json!({"burn_in_frac": 0.4}), "burn_in_frac"),
+        ("pynbody-tangos", json!({"align_radius_kpc": -1e30}), json!({"align_radius_kpc": 5.0}), "align_radius_kpc"),
+    ] {
+        let uri = format!("/api/toolkits/{slug}/run");
+        let (st, v) = call(&app, Method::POST, &uri, Some(bad)).await;
+        assert_eq!((st, &v["field"]), (StatusCode::BAD_REQUEST, &json!(field)), "{slug}: {v}");
+        let (st, v) = call(&app, Method::POST, &uri, Some(good)).await;
+        assert_eq!(st, StatusCode::OK, "{slug}: {v}");
+    }
+}
+
+/// A host or env with yt but no trident: the spectra need Trident, so status must not promise upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stub_env_trident_yt_with_only_yt_is_not_upstream() {
     if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
         return;
     }
@@ -273,9 +320,9 @@ async fn stub_env_trident_yt_with_only_yt_is_importable_like_run_says() {
     let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
     let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs));
     set_mode(&app, "trident-yt", "upstream").await;
-    assert_eq!(predicted(&app, "trident-yt", &json!({})).await, "upstream");
+    assert_eq!(predicted(&app, "trident-yt", &json!({})).await, "unavailable");
     set_mode(&app, "trident-yt", "auto").await;
-    assert_eq!(predicted(&app, "trident-yt", &json!({"prefer_upstream": true})).await, "upstream");
+    assert_eq!(predicted(&app, "trident-yt", &json!({"prefer_upstream": true})).await, "builtin_rust");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -315,7 +362,7 @@ fn write_report(lines: &[String]) {
 #[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
 async fn real_envs_agree() {
     let (_, labs) = real_app();
-    let requests = [json!({}), json!({"engine_mode": "preview"}), json!({"prefer_upstream": true})];
+    let requests = [json!({}), json!({"engine_mode": "preview"}), json!({"prefer_upstream": true}), json!({"engine_mode": "upstream"})];
     let mut findings = Vec::new();
     let mut report = Vec::new();
     for slug in &labs {
@@ -341,12 +388,57 @@ async fn real_envs_agree() {
         }
         set_mode(&app, slug, "auto").await;
         // Not vacuous: the real package ran in some of the cases, and not in others.
-        if upstream_runs == 0 {
+        // A lab whose status names a missing file or model data has nothing upstream to compare; its
+        // cases above still check that it is never promised and never answers a required run with 200.
+        let needs = call(&app, Method::GET, &format!("/api/toolkit-engines?slug={slug}"), None).await.1["toolkits"][0]["needs"].clone();
+        report.push(format!("{slug}\tneeds={needs}\tupstream_runs={upstream_runs}"));
+        if upstream_runs == 0 && needs.is_null() {
             findings.push(format!("{slug}: the real upstream package never ran, so nothing was compared"));
         }
     }
     write_report(&report);
     assert!(findings.is_empty(), "{} disagreements:\n{}", findings.len(), findings.join("\n"));
+}
+
+/// The numbers of an empty-body Run in the labs whose default answer changed on 2026-12-23 (managed envs of
+/// that date). A change here changes what users get by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
+async fn real_envs_default_run_values_are_pinned() {
+    let (app, _) = real_app();
+    let mut bad = Vec::new();
+    for (slug, pins) in [
+        ("colossus", &[("/target_c200c", 4.63267), ("/target_r_sp_kpc_h", 1028.559)][..]),
+        ("halotools", &[("/summary/b_gal", 1.32763), ("/power_spectrum/0/p_gg", 5898.25), ("/projected_corr/0/wp_tot", 786.411)]),
+        ("pyigm", &[("/summary/l_z_lls", 1.136221), ("/summary/lambda_mfp_cddf_pmpc", 154.8706)]),
+        ("emcee-dynesty", &[("/parameters/0/mcmc_median", 54.8107), ("/parameters/0/mcmc_err_plus", 2.50662)]),
+        ("pyneb", &[("/te_primary_k", 8444.49), ("/ne_primary_cm3", 2949.585)]),
+        ("rbcodes", &[("/measurements/ew_rest_ma", 201.2158), ("/measurements/log_n_aodm", 14.344667)]),
+        ("linetools", &[("/analyses/0/ew_rest_ma", 627.1), ("/analyses/0/log_n_a", 14.506)]),
+        ("camb-class", &[("/derived/ell_peak1", 220.0), ("/derived/sigma_8_z0", 0.811062), ("/derived/r_d_mpc", 147.1027)]),
+        ("galfit", &[("/upstream_result/gini", 0.495504), ("/upstream_result/m20", -1.780804), ("/upstream_result/concentration", 2.732654), ("/upstream_result/rpetro_circ", 16.97602)]),
+        ("galpy-gala", &[("/actions/j_r_kpc_kms", 6.98051), ("/actions/staeckel_delta_kpc", 5.72252)]),
+        ("galax", &[("/summary/energy_initial_kms2", -108773.95)]),
+        ("halox", &[("/summary/n_gt_1e14_h3_mpc3", 3.2972467e-5), ("/summary/growth_rate_f", 0.5273864)]),
+        ("rockstar", &[("/host_halo/r_vir_kpc", 309.5019)]),
+        ("pynbody-tangos", &[("/alignment/axis_ratio_ca", 0.1125765), ("/r_vmax_kpc", 9.142881)]),
+        ("trident-yt", &[("/ion_summaries/0/ew_rest_ma", 2199.03), ("/ion_summaries/0/log_n_cm2", 19.018517)]),
+        ("bagpipes", &[("/summary/log10_mstar_msun", 10.81437), ("/summary/hdelta_a_angstrom", -1.0572)]),
+        ("voigtfit", &[("/summary/reduced_chi2", 1.033748)]),
+    ] {
+        let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({}))).await;
+        if st != StatusCode::OK || ran(&v) != "upstream" {
+            bad.push(format!("{slug}: {st} {}", v["engine_provenance"]));
+            continue;
+        }
+        for (ptr, want) in pins {
+            let got = v.pointer(ptr).and_then(Value::as_f64).unwrap_or(f64::NAN);
+            if ((got - want) / want).abs() > 1e-3 || got.is_nan() {
+                bad.push(format!("{slug}{ptr}: {got}, pinned {want}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Run with `CGS_UPSTREAM_WORKER_TIMEOUT_SECS=1` so the first import of the real package cannot finish.
@@ -363,7 +455,7 @@ async fn real_envs_cold_timeout_is_labelled_and_retryable() {
         let reason = v["fallback_reason"].as_str().unwrap_or("").to_string();
         report.push(format!("{slug}\tran={}\tretryable={}\treason={reason}", ran(&v), v["retryable"]));
         if ran(&v) == "builtin_rust" {
-            assert!(reason.starts_with(STILL_STARTING), "{slug}: fell back without saying why: {reason}");
+            assert!(reason.starts_with(STILL_STARTING), "{slug}: fell back without saying why: {reason:?} {}", v["engine_provenance"]);
             assert_eq!(v["retryable"], json!(true), "{slug}: not marked retryable");
             timed_out += 1;
         } else {

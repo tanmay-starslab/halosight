@@ -6880,8 +6880,25 @@ entry = "run.py:run"
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[tokio::test]
-    async fn live_cgm_census_voigt_toolkit_export_template_executes_end_to_end() {
+    /// The approve handler calls the router again from inside a tool, which takes about 1.9 MiB of stack in a
+    /// debug build: use the 8 MiB `cgs serve` gives its threads, not the 2 MiB of a test thread.
+    #[test]
+    fn live_cgm_census_voigt_toolkit_export_template_executes_end_to_end() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(live_cgm_census_end_to_end());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn live_cgm_census_end_to_end() {
         use axum::body::to_bytes;
         let tmp = std::env::temp_dir().join(format!("cgs-live-w159-{}", now_ms()));
         std::fs::create_dir_all(&tmp).unwrap();

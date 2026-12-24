@@ -1069,6 +1069,9 @@ pub struct PynebToolkitResponse {
     pub engine_used: String,
     #[serde(default)]
     pub external_engine_note: Option<String>,
+    /// PyNeb version when it solved the primary intersection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_version: Option<String>,
     pub te_primary_k: f64,
     pub ne_primary_cm3: f64,
     pub log_ne_primary: f64,
@@ -1497,6 +1500,7 @@ pub fn run_pyneb_toolkit_with_primary_override(
         preset: preset_clean,
         engine_used: "native_rust".to_string(),
         external_engine_note: None,
+        upstream_version: None,
         te_primary_k: te_primary,
         ne_primary_cm3: ne_primary,
         log_ne_primary: ne_primary.log10(),

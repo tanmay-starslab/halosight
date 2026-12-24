@@ -474,7 +474,7 @@ def test_emcee_dynesty_mocked_samplers_sanitize_and_redact(
     seen_p0: list[Any] = []
 
     class _FakeEnsembleSampler:
-        def __init__(self, nwalkers: int, ndim: int, log_prob: Any) -> None:
+        def __init__(self, nwalkers: int, ndim: int, log_prob: Any, moves: Any = None) -> None:
             self.nwalkers = nwalkers
             self.ndim = ndim
             self.log_prob = log_prob
@@ -489,6 +489,7 @@ def test_emcee_dynesty_mocked_samplers_sanitize_and_redact(
             return np.column_stack([np.full(10, 5.0), np.full(10, 3.0), np.full(10, 0.0)])
 
     fake_emcee.EnsembleSampler = _FakeEnsembleSampler  # type: ignore[attr-defined]
+    fake_emcee.moves = types.SimpleNamespace(StretchMove=lambda a: a)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "emcee", fake_emcee)
 
     tight = _valid_emcee_payload(

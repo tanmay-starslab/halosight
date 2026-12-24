@@ -487,15 +487,14 @@ pub async fn phoebe_run_handler(
     let (python_exe, env_group) = state
         .envs
         .toolkit_python("phoebe", resolve_python_executable);
-    let py_for_probe = python_exe.clone();
-    let grp_for_probe = env_group.map(str::to_string);
-    let bridge = tokio::task::spawn_blocking(move || {
-        detect_phoebe_bridge_with_python(Some(&py_for_probe), grp_for_probe.as_deref())
-    })
-    .await
-    .ok();
-
-    let phoebe_available = bridge.as_ref().is_some_and(|b| b.phoebe_available);
+    // An installed env goes straight to the worker, which reports a missing package itself: the 3 s look-up
+    // times out on a cold node and then said "not installed" for a minute.
+    let phoebe_available = env_group.is_some() || {
+        let py_for_probe = python_exe.clone();
+        tokio::task::spawn_blocking(move || detect_phoebe_bridge_with_python(Some(&py_for_probe), None))
+            .await
+            .is_ok_and(|b| b.phoebe_available)
+    };
     if !phoebe_available {
         let msg = "Upstream PHOEBE is not installed in the managed dyn environment; install via Settings -> Environments (dyn) or `pip install phoebe`.".to_string();
         if strict_upstream {

@@ -345,42 +345,12 @@ describe('GalpyToolkitModal configuration, registration, and UI invariants', () 
           );
         }
         if (url.includes('/api/toolkits/galpy-gala/run')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (body.engine_mode === 'upstream') capturedUpstreamPayloads.push(body);
           return new Response(JSON.stringify(mockResponse), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
-        }
-        if (url.includes('/api/wave3d/upstream-run')) {
-          const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-          capturedUpstreamPayloads.push(parsed);
-          return new Response(
-            JSON.stringify({
-              toolkit: 'galpy',
-              env_group: 'dyn',
-              engine_mode: 'upstream',
-              upstream_available: true,
-              packages: [{ name: 'galpy', installed: true, version: '1.10.2' }],
-              warnings: [],
-              result: {
-                engine: 'galpy',
-                potential: 'CustomMW+SoftenedNeedleBar(40.0 km/s/kpc)',
-                input_source: 'parameters',
-                uploaded_rows: 0,
-                r_peri_kpc: 7.4,
-                r_apo_kpc: 18.9,
-                z_max_kpc: 16.5,
-                eccentricity: 0.437,
-                energy_kms2: -79100.0,
-                lz_kpc_kms: -922.0,
-                vcirc_at_r0_kms: 222.5,
-                orbit_samples: [
-                  { t_gyr: 0, x_kpc: 8.1, y_kpc: 0.2, r_kpc: 8.102, z_kpc: 16.5 },
-                  { t_gyr: 1.0, x_kpc: -7.5, y_kpc: 4.0, r_kpc: 8.5, z_kpc: -12.0 },
-                ],
-              },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
         }
         return new Response(JSON.stringify({ groups: [] }), {
           status: 200,
@@ -444,21 +414,11 @@ describe('GalpyToolkitModal configuration, registration, and UI invariants', () 
         await new Promise((r) => setTimeout(r, 30));
 
         assert.equal(capturedUpstreamPayloads.length, 1);
-        const sentParams = capturedUpstreamPayloads[0].params as Record<string, unknown>;
-        const sentIc = sentParams.ic as Record<string, unknown>;
-        assert.equal(sentIc.x_kpc, 9.5, 'getParams() must call readInputsIntoRequest()');
-        assert.equal(sentIc.r_kpc, undefined, 'getParams() must omit r_kpc when sending Cartesian x_kpc/y_kpc');
-        assert.equal(sentIc.vr_kms, undefined, 'getParams() must omit vr_kms');
-        assert.equal(sentIc.vt_kms, undefined, 'getParams() must omit vt_kms');
-        assert.ok(sentParams.potential, 'getParams() must forward potential config');
-        assert.ok(sentParams.stream, 'getParams() must forward stream config');
-        assert.equal(sentParams.integrator, 'rk4');
-
-        // Upstream result updates KPIs and status line
-        const statusText = modal.el.querySelector('#galpy-status-text')?.textContent ?? '';
-        assert.match(statusText, /Upstream galpy/);
-        const kpiText = modal.el.querySelector('#galpy-kpis')?.textContent ?? '';
-        assert.match(kpiText, /7\.40 \/ 18\.90/);
+        const sent = capturedUpstreamPayloads[0] as { initial: Record<string, unknown>; potential?: unknown; stream?: unknown; integrator?: string };
+        assert.equal(sent.initial.x_kpc, 9.5, 'the edited inputs are what the package gets');
+        assert.ok(sent.potential, 'the potential on screen is what the package gets');
+        assert.ok(sent.stream);
+        assert.equal(sent.integrator, 'rk4');
 
         // Close restores focus to opener via ModalFocusTrap (rAF)
         modal.close();

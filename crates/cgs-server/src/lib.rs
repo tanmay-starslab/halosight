@@ -3646,6 +3646,10 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
 /// computes in `cgs-core` (docs/TOOLKIT_UPSTREAM_MATRIX.md).
 pub const TOOLKIT_ENGINE_USED_BUILTIN: &str = "builtin_rust";
 
+/// Request (and "Run Upstream" response) size buffered by `toolkit_engine_used_middleware`: above
+/// every route's own limit, so each route still answers an oversized body itself.
+const MAX_TOOLKIT_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum response body size buffered by `toolkit_engine_used_middleware` (16 MiB).
 pub const MAX_TOOLKIT_ENGINE_USED_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -3720,39 +3724,52 @@ async fn toolkit_engine_used_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let slug = (req.method() == axum::http::Method::POST)
+    let post = req.method() == axum::http::Method::POST;
+    let path = req.uri().path().to_string();
+    let run_slug = post
         .then(|| {
-            req.uri()
-                .path()
-                .strip_prefix("/api/")
+            path.strip_prefix("/api/")
                 .and_then(|rest| rest.strip_prefix("toolkits/"))
                 .and_then(|rest| rest.strip_suffix("/run"))
                 .filter(|slug| !slug.is_empty() && !slug.contains('/'))
                 .map(str::to_string)
         })
         .flatten();
-    let Some(slug) = slug else {
+    if run_slug.is_none() && !(post && provenance::is_action_path(&path)) {
         return next.run(req).await;
-    };
-    let mut req = req;
-    if toolkit_guard::policy_for(&slug).is_some_and(|p| p.2) {
-        let (parts, body) = req.into_parts();
-        let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(_) => {
-                return axum::response::IntoResponse::into_response((
-                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                    axum::Json(serde_json::json!({ "error": "Request body too large" })),
-                ))
-            }
-        };
-        let bytes = provenance::with_default_upstream(&slug, &bytes)
-            .map(axum::body::Bytes::from)
-            .unwrap_or(bytes);
-        let mut parts = parts;
-        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-        req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     }
+    let (mut parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_TOOLKIT_REQUEST_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(serde_json::json!({ "error": "Request body too large" })),
+            ))
+        }
+    };
+    let Some(slug) = run_slug else {
+        let request = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        let slug = provenance::action_slug(&path, &request);
+        let started = std::time::Instant::now();
+        let resp = next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await;
+        let Some(slug) = slug else { return resp };
+        let ms = started.elapsed().as_millis();
+        return splice_json_response(resp, MAX_TOOLKIT_REQUEST_BYTES, |b| provenance::splice_action(b, &slug, ms)).await;
+    };
+    let bytes = match provenance::with_default_upstream(&slug, &bytes) {
+        Some(b) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            axum::body::Bytes::from(b)
+        }
+        None => bytes,
+    };
+    let choice = toolkit_guard::choose_engine_for(
+        &slug,
+        toolkit_guard::backend_mode(&state, &slug),
+        &serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    );
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     let started = std::time::Instant::now();
     let (resp, noted) = provenance::UPSTREAM_REASON
         .scope(std::cell::RefCell::new(None), async {
@@ -3767,20 +3784,18 @@ async fn toolkit_engine_used_middleware(
         resp,
         &slug,
         ms,
-        provenance::Extra { noted, env_missing },
+        provenance::Extra { noted, env_missing, choice },
         MAX_TOOLKIT_ENGINE_USED_BODY_BYTES,
     )
     .await;
     apply_toolkit_engine_used_with_limit(resp, MAX_TOOLKIT_ENGINE_USED_BODY_BYTES).await
 }
 
-/// Splice the provenance record into a 2xx JSON object response (bounded read, like the splice above).
-async fn apply_provenance_with_limit(
+/// Rewrite the bytes of a 2xx JSON response (bounded read); `None` from `edit` leaves it as it was.
+async fn splice_json_response(
     resp: axum::response::Response,
-    slug: &str,
-    run_ms: u128,
-    extra: provenance::Extra,
     max_bytes: usize,
+    edit: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> axum::response::Response {
     let is_json = resp.status().is_success()
         && resp
@@ -3798,12 +3813,40 @@ async fn apply_provenance_with_limit(
             axum::Json(serde_json::json!({ "error": "Toolkit response too large" })),
         ));
     };
-    match provenance::splice(&bytes, slug, run_ms, extra) {
+    match edit(&bytes) {
         Some(b) => {
             parts.headers.remove(axum::http::header::CONTENT_LENGTH);
             axum::response::Response::from_parts(parts, axum::body::Body::from(b))
         }
         None => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
+/// Splice the provenance record into a 2xx JSON object response of `/run`.
+async fn apply_provenance_with_limit(
+    resp: axum::response::Response,
+    slug: &str,
+    run_ms: u128,
+    extra: provenance::Extra,
+    max_bytes: usize,
+) -> axum::response::Response {
+    let mut unmet = None;
+    let out = splice_json_response(resp, max_bytes, |b| {
+        let strict = extra.choice == toolkit_guard::EngineChoice::RequireUpstream;
+        let spliced = provenance::splice(b, slug, run_ms, extra)?;
+        if strict {
+            unmet = provenance::unmet_upstream(&spliced);
+        }
+        Some(spliced)
+    })
+    .await;
+    // Upstream was required and the built-in model answered: an error, never a quiet preview.
+    match unmet {
+        Some(error) => axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": error })),
+        )),
+        None => out,
     }
 }
 
@@ -5540,7 +5583,8 @@ async fn eazy_sextractor_run_handler(
     let (python_exe, _) = state
         .envs
         .toolkit_python("eazy-sextractor", resolve_python_executable);
-    let mut resp = tokio::task::spawn_blocking(move || {
+    let req_for_worker = req.clone();
+    let resp = tokio::task::spawn_blocking(move || {
         cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit_with_python(
             &req,
             Some(python_exe.as_str()),
@@ -5555,59 +5599,22 @@ async fn eazy_sextractor_run_handler(
     })?;
 
     if prefer_upstream {
-        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
-            &state,
-            "eazy-sextractor",
-            "upstream_eazy_sextractor_worker.py",
-            &[],
-            raw,
-        )
-        .await;
-        if status == axum::http::StatusCode::OK
-            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_sep ({ver})");
-            resp.engine.active_engine = eng_used.clone();
-            resp.engine.fallback_reason = None;
-            if let Some(gb) = val.get("global_background_adu").and_then(|v| v.as_f64()) {
-                resp.sextractor.global_back = gb;
+        // sep extracts from the image on screen, not from one of its own.
+        let input = serde_json::json!({ "request": req_for_worker.sextractor, "result": resp.sextractor });
+        let mut answer = serde_json::json!(resp);
+        match cosmo_igm_upstream::show_package_values(&state, "eazy-sextractor", input, &mut answer).await {
+            Ok(()) => {
+                answer["engine"]["active_engine"] = answer["engine_used"].clone();
+                answer["engine"]["fallback_reason"] = serde_json::Value::Null;
+                return Ok(axum::Json(answer));
             }
-            if let Some(grms) = val.get("global_rms_adu").and_then(|v| v.as_f64()) {
-                resp.sextractor.global_rms = grms;
+            Err(why) if backend_pref == backends_api::BackendExecutionMode::Upstream => {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "error": why })),
+                ));
             }
-            if let Some(n_det) = val.get("n_detected").and_then(|v| v.as_u64()) {
-                resp.sextractor.n_detected = n_det as usize;
-            }
-            if let Ok(mut out_val) = serde_json::to_value(&resp) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    if let Some(sources) = val.get("sources") {
-                        obj.insert("upstream_sep_sources".to_string(), sources.clone());
-                    }
-                    if let Some(n_det) = val.get("n_detected") {
-                        obj.insert("upstream_sep_n_detected".to_string(), n_det.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                }
-                return Ok(axum::Json(out_val));
-            }
-        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for eazy-sextractor is set to 'upstream', but sep/eazy is not installed in the managed 'sed' environment.");
-            return Err((
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({ "error": err_msg })),
-            ));
+            Err(_) => {}
         }
     }
 
@@ -5732,7 +5739,7 @@ async fn bagpipes_run_handler(
         ));
     }
     let req_clone = req.clone();
-    let mut result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req_clone))
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req_clone))
         .await
         .map_err(|e| {
             (
@@ -5742,65 +5749,24 @@ async fn bagpipes_run_handler(
         })?;
 
     if prefer_upstream {
-        let up_req = serde_json::to_value(&req).unwrap_or_else(|_| serde_json::json!({}));
-        let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
-            &state,
-            "bagpipes",
-            "upstream_bagpipes_prospector_worker.py",
-            &["--toolkit", "bagpipes"],
-            up_req,
-        )
-        .await;
-        if status == axum::http::StatusCode::OK
-            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_bagpipes ({ver})");
-            if let Some(up_sum) = val.get("summary") {
-                if let Some(m) = up_sum.get("log10_mstar_msun").and_then(|v| v.as_f64()) {
-                    if m.is_finite() {
-                        result.summary.log10_mstar_msun = m;
-                    }
-                }
-                if let Some(sfr) = up_sum.get("sfr_msun_yr").and_then(|v| v.as_f64()) {
-                    if sfr.is_finite() {
-                        result.summary.sfr_100myr_msun_yr = sfr;
-                    }
-                }
-                if let Some(age) = up_sum.get("mass_weighted_age_gyr").and_then(|v| v.as_f64()) {
-                    if age.is_finite() {
-                        result.summary.mass_weighted_age_gyr = age;
-                    }
-                }
+        let mut answer = serde_json::json!(result);
+        let input = cgs_core::bagpipes_toolkit::upstream_input(&result);
+        let shown = match cosmo_igm_upstream::show_package_values(&state, "bagpipes", input, &mut answer).await {
+            Ok(()) => {
+                let version = answer["upstream_version"].as_str().unwrap_or("").to_string();
+                cgs_core::bagpipes_toolkit::refresh_mock_files(&mut answer, &version)
             }
-            if let Ok(mut out_val) = serde_json::to_value(&result) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
-                    if let Some(note) = val.get("provenance_note") {
-                        obj.insert("provenance_note".to_string(), note.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                    obj.insert("upstream_bagpipes".to_string(), val);
-                }
-                return Ok(axum::Json(out_val));
+            Err(why) => Err(why),
+        };
+        match shown {
+            Ok(()) => return Ok(axum::Json(answer)),
+            Err(why) if backend_pref == backends_api::BackendExecutionMode::Upstream => {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "error": why })),
+                ));
             }
-        } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for bagpipes is set to 'upstream', but bagpipes is not installed in the managed 'sed' environment.");
-            return Err((
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({ "error": err_msg })),
-            ));
+            Err(_) => {}
         }
     }
 
@@ -7214,7 +7180,10 @@ pub mod ppxf_toolkit_api {
             None => (0.0, 150.0, 0.0, 100.0),
         };
 
+        let (template_wave, templates) = cgs_core::ppxf_toolkit::stellar_templates_for_upstream(prepared);
         let stdin_json = serde_json::json!({
+            "stellar_template_wave": template_wave,
+            "stellar_templates": templates,
             "wavelength_a": prepared.wavelength_a,
             "flux": prepared.data_flux,
             "flux_err": prepared.flux_err,

@@ -190,6 +190,10 @@ def test_run_halotools_halomod_passes_cosmology_hmf_and_emits_curves(
     assert res["version"] == "2.2.3"
     assert len(captured) == 1
     kw = captured[0]
+    # The output k grid is 1e-3 to 30 h/Mpc. halomod's default starts at 1e-2, which left P(k) flat below it.
+    assert 10.0 ** kw["hm_logk_min"] <= res["power_spectrum"][0]["k_h_mpc"] * (1 + 1e-9)
+    assert 10.0 ** kw["hm_logk_max"] >= res["power_spectrum"][-1]["k_h_mpc"] * (1 - 1e-9)
+    assert kw["tracer_concentration_params"] == {"norm": 1.4}
     assert kw["hmf_model"] == expected_hmf
     assert kw["bias_model"] == expected_bias
     assert abs(kw["sigma_8"] - 0.825) < 1e-12
@@ -295,3 +299,24 @@ def test_run_halotools_missing_package_fails_honestly() -> None:
     assert payload["ok"] is False
     assert payload["engine_mode"] == "analytical_preview"
     assert "halotools" in payload["error"].lower()
+
+
+def test_real_halomod_large_scale_power_is_bias_squared_times_linear() -> None:
+    """On large scales P_gg = b^2 P_lin. It read 34100 instead of 5900 at k = 0.001 before hm_logk_min was set."""
+    pytest.importorskip("halomod")
+    res = _load_worker().run_halotools({"preset": "sdss_mr21"})
+    assert res["ok"] is True, res
+    b2 = res["summary"]["b_gal"] ** 2
+    for p in res["power_spectrum"]:
+        if p["k_h_mpc"] < 0.01:
+            assert abs(p["p_gg"] / (b2 * p["p_lin"]) - 1.0) < 0.05, p
+
+
+def test_real_halomod_values_of_the_default_run() -> None:
+    """The lab's plain Run gives these numbers (halomod 2.2.3, the managed dyn env)."""
+    pytest.importorskip("halomod")
+    res = _load_worker().run_halotools({"preset": "sdss_mr21", "log_m_min": 12.78, "sigma_log_m": 0.68, "log_m0": 12.71, "log_m1": 13.76, "alpha": 1.15, "modulate_with_cen": True, "redshift": 0.1, "pi_max_mpc_h": 60, "sat_conc_ratio": 1, "halo_model": "tinker10", "omega_m": 0.3111, "omega_b": 0.0493, "h": 0.6766, "sigma_8": 0.8102, "n_s": 0.9665, "uploaded_rows": []})
+    assert res["summary"]["b_gal"] == pytest.approx(1.33119, rel=1e-3)
+    assert res["summary"]["n_gal_h3_mpc3"] == pytest.approx(1.69907e-3, rel=1e-3)
+    assert res["power_spectrum"][0]["p_gg"] == pytest.approx(6116.73, rel=1e-3)
+    assert res["projected_corr"][0]["wp_tot"] == pytest.approx(795.138, rel=1e-3)

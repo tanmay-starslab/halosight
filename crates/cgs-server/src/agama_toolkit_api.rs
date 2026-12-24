@@ -511,6 +511,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // Insisting on upstream is an error when agama is not there, never a quiet preview.
+            if body.contains("engine_mode") && resp.status() != StatusCode::OK {
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            }
             assert_eq!(resp.status(), StatusCode::OK);
             let val: serde_json::Value =
                 serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())

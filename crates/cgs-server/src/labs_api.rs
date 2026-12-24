@@ -273,10 +273,12 @@ pub fn validate_manifest(m: &LabManifest) -> Result<(), String> {
 fn check_option_value(o: &LabOption, v: &Value) -> Result<Value, String> {
     let bounds = |x: f64| -> Result<(), String> {
         if o.min.is_some_and(|lo| x < lo) || o.max.is_some_and(|hi| x > hi) {
-            return Err(format!(
-                "'{}' = {x} is outside [{:?}, {:?}]",
-                o.id, o.min, o.max
-            ));
+            let range = match (o.min, o.max) {
+                (Some(lo), Some(hi)) => format!("between {lo} and {hi}"),
+                (Some(lo), None) => format!("at least {lo}"),
+                (_, hi) => format!("at most {}", hi.unwrap_or(f64::INFINITY)),
+            };
+            return Err(format!("'{}' is {x}; it must be {range}", o.id));
         }
         Ok(())
     };
@@ -300,7 +302,7 @@ fn check_option_value(o: &LabOption, v: &Value) -> Result<Value, String> {
             .ok_or(format!("'{}' must be true or false", o.id)),
         "enum" => match v.as_str() {
             Some(s) if o.choices.iter().any(|c| c == s) => Ok(json!(s)),
-            _ => Err(format!("'{}' must be one of {:?}", o.id, o.choices)),
+            _ => Err(format!("'{}' must be one of {}", o.id, o.choices.join(", "))),
         },
         "string" => match v.as_str() {
             Some(s) if s.len() <= 1024 && !s.chars().any(char::is_control) => Ok(json!(s)),
@@ -530,6 +532,16 @@ fn has_allowed_ext(name: &str, slot: &LabInput) -> bool {
             .extensions
             .iter()
             .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
+}
+
+/// A file named as a text table must be text: every adapter reads these as UTF-8.
+fn check_text_table(name: &str, label: &str, body: &[u8]) -> Result<(), String> {
+    let lower = name.to_ascii_lowercase();
+    let text = [".csv", ".tsv", ".txt", ".ecsv"].iter().any(|e| lower.ends_with(e));
+    if text && (body.contains(&0) || std::str::from_utf8(body).is_err()) {
+        return Err(format!("{label}: {name} is not a text file (UTF-8)"));
+    }
+    Ok(())
 }
 
 /// Refuse an upload whose content cannot be what the slot asks for, so the job never fails later
@@ -834,6 +846,8 @@ async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabMa
         "python": security::sanitized_path_label(Path::new(python)),
         "env_group": env_group,
         "env": m.env,
+        // The lab framework itself always runs the package; this is about the lab's plain Run button.
+        "run_uses_upstream": crate::toolkit_guard::default_run_can_use_upstream(&m.id),
     });
     if let Some(caveat) = lab_preflight_caveat(&m.id) {
         engine["preflight"] = json!(caveat);
@@ -947,7 +961,15 @@ pub(crate) async fn lab_upload_handler(
             format!("{} is limited to {} bytes", spec.label, spec.max_bytes),
         );
     }
-    if let Err(e) = check_input_content(&spec.kind, &spec.label, &body) {
+    if spec.input_kind.as_deref() == Some("directory") && spec.extensions.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("{} is a folder; a single file cannot be used", spec.label),
+        );
+    }
+    if let Err(e) = check_text_table(&name, &spec.label, &body)
+        .and_then(|()| check_input_content(&spec.kind, &spec.label, &body))
+    {
         return err(StatusCode::BAD_REQUEST, e);
     }
     if m.id == "pyneb" && spec.kind == "line_flux_table" {
@@ -2119,6 +2141,19 @@ def run_script(action, inputs, options):
             assert!(e.starts_with("Line intensities"), "{e}");
         }
         assert!(check_input_content("other", "x", b"a b c").is_ok());
+        assert!(check_text_table("a.csv", "Table", "x,y\n1,\u{b5}\n".as_bytes()).is_ok());
+        assert!(check_text_table("a.CSV", "Table", &[0xff, 0xfe, 1]).unwrap_err().contains("a.CSV"));
+        assert!(check_text_table("a.txt", "Table", b"x\0y").is_err());
+        assert!(check_text_table("a.fits", "Image", &[0xff, 0]).is_ok());
+        let opt = |v: f64| {
+            let o: LabOption = serde_json::from_value(
+                json!({"id":"h0","type":"float","label":"H0","default":70.0,"min":45.0,"max":95.0}),
+            )
+            .unwrap();
+            check_option_value(&o, &json!(v))
+        };
+        assert!(opt(70.0).is_ok());
+        assert_eq!(opt(951.0).unwrap_err(), "'h0' is 951; it must be between 45 and 95");
     }
 
     #[test]

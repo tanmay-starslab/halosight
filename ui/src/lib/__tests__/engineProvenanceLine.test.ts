@@ -3,12 +3,16 @@ import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import {
   buildProvenanceLine,
+  engineModeOf,
   installProvenanceLineHook,
   isEngineProvenanceRecord,
   mountProvenanceLine,
   recordFromLabJob,
   type EngineProvenanceRecord,
+  markQuantities,
+  quantityNote,
 } from '../engineProvenanceLine';
+import { McmcSimRealToolsBar } from '../mcmcSimRealTools';
 import { getToolkitRegistry } from '../toolkitRegistry';
 
 const up = (toolkit: string): EngineProvenanceRecord => ({
@@ -35,6 +39,130 @@ describe('engine provenance line', () => {
     assert.equal(buildProvenanceLine(r!), 'Ran PyNeb 1.1.32, upstream code, 3.1 s');
     assert.equal(recordFromLabJob({ job, engines: [] })!.kind, 'preview');
     assert.equal(recordFromLabJob({ job: { ...job, status: 'running' }, engines: [] }), null);
+  });
+
+  it('says what the package did not compute', () => {
+    assert.equal(
+      buildProvenanceLine({ ...up('pyneb'), note: 'Built-in: abundances' }),
+      'Ran PyNeb 1.1.32, upstream code, 2.6 s. Built-in: abundances',
+    );
+    assert.equal(
+      buildProvenanceLine({ ...up('trident-yt'), package: 'yt+trident', version: 'yt 4.4.4, trident 1.4.2' }),
+      'Ran yt 4.4.4, trident 1.4.2, upstream code, 2.6 s',
+    );
+    const job = { toolkit: 'dsps', status: 'succeeded', created_ms: 0, finished_ms: 1000 };
+    const line = (summary: unknown) =>
+      buildProvenanceLine(recordFromLabJob({ job, summary, engines: [{ package: 'dsps', version: '0.4.8' }] })!);
+    assert.equal(line({ upstream_scope: 'cosmology_dust' }), 'Ran dsps 0.4.8, upstream code, 1.0 s. Cosmology and dust curve only, no SED');
+    assert.match(line({ upstream_scope: 'cosmology_sfh' }), /star formation history only, no SED$/);
+    assert.match(line({ fsps_sps_executed: false }), /Model and priors only, no SED$/);
+    assert.equal(line({ upstream_scope: 'sps' }), 'Ran dsps 0.4.8, upstream code, 1.0 s');
+    assert.equal(line({ fsps_sps_executed: true }), 'Ran dsps 0.4.8, upstream code, 1.0 s');
+  });
+
+  it('sits inside the card when the full-screen backdrop is the dialog', async () => {
+    await withDom(async ({ document }) => {
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      dlg.innerHTML = '<style></style><div class="gizmo-card"><header></header><div class="body"></div></div>';
+      document.body.appendChild(dlg);
+      const line = mountProvenanceLine(dlg, up('gizmo-fire'));
+      assert.equal(line.parentElement?.className, 'gizmo-card');
+      mountProvenanceLine(dlg, pre('gizmo-fire', null));
+      assert.equal(document.querySelectorAll('.hs-prov-line').length, 1);
+      // A dialog that is the card itself keeps the line at its own bottom.
+      const card = document.createElement('div');
+      card.setAttribute('role', 'dialog');
+      card.innerHTML = '<header></header><div></div>';
+      document.body.appendChild(card);
+      assert.equal(mountProvenanceLine(card, up('cloudy')).parentElement, card);
+    });
+  });
+
+  it('says at each label what the package did not compute or defines differently', async () => {
+    await withDom(async ({ document }) => {
+      const root = document.createElement('div');
+      root.innerHTML = '<h3 data-quantity="mah_track">Merger history</h3><i data-quantity="ew">W</i><b data-quantity="r_vir">R</b>';
+      const text = (): string => Array.from(root.children).map((c) => c.textContent).join('; ');
+      const answer = { builtin_quantities: { mah_track: 'merger history' }, conventions: { ew: 'thermal widths' } };
+      markQuantities(root, answer);
+      markQuantities(root, answer);
+      assert.equal(text(), 'Merger history (built-in); W (thermal widths); R');
+      markQuantities(root, {});
+      assert.equal(text(), 'Merger history; W; R', 'a preview is labelled once, by the badge');
+      assert.equal(quantityNote(null, 'ew'), '');
+    });
+  });
+
+  it('gives the header badge and the exports the same engine as the line', async () => {
+    assert.equal(engineModeOf({ engine_provenance: up('colossus') }), 'upstream');
+    assert.equal(engineModeOf({ engine_provenance: pre('colossus', null), engine_used: 'upstream_x' }), 'analytical_preview');
+    assert.equal(engineModeOf({}), 'analytical_preview');
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      let next = { ...up('galfit'), package: 'statmorph', version: '0.7.3', note: 'Built-in: colours' } as EngineProvenanceRecord;
+      w.fetch = (async () => new Response(JSON.stringify({ engine_provenance: next }), { status: 200 })) as typeof fetch;
+      installProvenanceLineHook(w);
+      const labels: string[] = [];
+      const bar = new McmcSimRealToolsBar({
+        toolkit: 'galfit', envGroup: 'sed', upstreamLabel: 'statmorph', acceptExtensions: ['.fits'], uploadHint: 'FITS',
+        getParams: () => ({}), getScriptExport: () => null, getJsonExport: () => null, getCsvExport: () => null,
+        onStatusChanged: (_mode, label) => labels.push(label),
+      });
+      document.body.appendChild(bar.el);
+      const badge = () => bar.el.querySelector('[data-rt-badge]')!.textContent!;
+      assert.match(badge(), /^Analytical Preview/);
+      await w.fetch('/api/toolkits/galfit/run');
+      assert.equal(badge(), 'Upstream (statmorph 0.7.3)');
+      assert.equal(bar.getEngineMode(), 'upstream');
+      assert.equal(bar.getProvenance().engine_label, 'Upstream (statmorph 0.7.3). Built-in: colours', 'exports say what was built in');
+      assert.equal(labels.at(-1), 'Upstream (statmorph 0.7.3)');
+      bar.clearUpstreamResult();
+      assert.equal(badge(), 'Upstream (statmorph 0.7.3)', 'the plain Run used upstream, so the badge stays');
+      await w.fetch('/api/toolkits/swift/run');
+      assert.equal(badge(), 'Upstream (statmorph 0.7.3)', "another lab's run is not this bar's");
+      next = pre('galfit', null);
+      await w.fetch('/api/toolkits/galfit/run');
+      assert.match(badge(), /^Analytical Preview/);
+      bar.dispose();
+    });
+  });
+
+  it('comes back after the lab rebuilds its dialog, and follows every Run Upstream route', async () => {
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      let next: EngineProvenanceRecord = up('linetools');
+      w.fetch = (async () =>
+        new Response(JSON.stringify({ engine_mode: 'upstream', engine_provenance: next }), { status: 200 })) as typeof fetch;
+      installProvenanceLineHook(w);
+      const host = document.createElement('div');
+      host.className = 'lt-tk-backdrop';
+      const html = '<div class="lt-tk-dialog" role="dialog"><div><button>Run</button></div><div></div></div>';
+      host.innerHTML = html;
+      document.body.appendChild(host);
+      // Nothing is focused on open, and the dialog is rebuilt while the run is in flight.
+      const pending = w.fetch('/api/toolkits/linetools/run', { method: 'POST' });
+      host.innerHTML = html;
+      await pending;
+      assert.ok(host.querySelector('.hs-prov-line'), 'line after a rebuild during the run');
+      host.innerHTML = html;
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.querySelectorAll('[role="dialog"] > .hs-prov-line').length, 1);
+      // Then the new dialog rebuilds its own content.
+      host.querySelector('[role="dialog"]')!.innerHTML = '<div><button>Run</button></div><div></div>';
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.querySelectorAll('[role="dialog"] > .hs-prov-line').length, 1);
+      for (const [i, route] of [
+        '/api/wave3d/upstream-run', '/api/mcmc-sim/upstream-run', '/api/upstream-sed/run',
+        '/api/upstream-dynamics/run', '/api/upstream-spec/run-step', '/api/toolkits/linetools/upstream',
+      ].entries()) {
+        next = { ...up('linetools'), run_ms: 1000 * (i + 1) };
+        host.querySelector('button')!.focus();
+        await w.fetch(route, { method: 'POST' });
+        const line = host.querySelector('.hs-prov-line');
+        assert.equal(line!.textContent, `Ran PyNeb 1.1.32, upstream code, ${i + 1}.0 s`, route);
+      }
+    });
   });
 
   it('never calls a preview upstream and has no dot or pipe separators', () => {
@@ -273,14 +401,18 @@ describe('engine provenance line', () => {
       assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-toolkit'), 'cloudy');
 
       // Unrelated endpoint with /api/toolkits/.../run in query string must NOT mount provenance
-      dlg.querySelector('.hs-prov-line')?.remove();
+      // (a fresh dialog: the first one puts its line back when it is removed).
+      dlg.remove();
+      const other = document.createElement('div');
+      other.setAttribute('role', 'dialog');
+      document.body.appendChild(other);
       nextBody = { engine_provenance: up('pyneb') };
       await w.fetch('/api/other?next=/api/toolkits/pyneb/run', { method: 'POST', body: '{}' });
-      assert.equal(dlg.querySelector('.hs-prov-line'), null);
+      assert.equal(other.querySelector('.hs-prov-line'), null);
 
       // Calling installProvenanceLineHook with no fetch is a safe no-op
       assert.doesNotThrow(() => installProvenanceLineHook({} as Window & typeof globalThis));
-      dlg.remove();
+      other.remove();
     });
   });
 });

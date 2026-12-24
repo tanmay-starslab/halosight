@@ -121,23 +121,6 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
     assert.ok(csv.includes('dln_hmf_dsigma8,dln_hmf_domega_m'));
     assert.ok(csv.includes('14.0000,'));
     assert.equal(Object.keys(HALOX_PRESET_MAP).length, 4);
-
-    const upstreamCsv = buildHaloxCsv(sample, [
-      {
-        log10_m_msun: 13.8,
-        log10_mass: 14.0,
-        dn_dlog10m_mpc3: 8.5e-6,
-        dn_dlnm_h3_mpc3: 1.2e-5,
-        sigma_m: 0.92,
-        nu: 1.83,
-        c_200: 4.9,
-        bias: 2.15,
-        dln_hmf_dsigma8: 4.5,
-        dln_hmf_domega_m: 3.1,
-      },
-    ]);
-    assert.ok(upstreamCsv.includes('dn_dlnM_upstream_halox'));
-    assert.ok(upstreamCsv.includes('14.0000,'));
   });
 
   it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click jax install, upstream halox run, and CSV/JSON export', () => {
@@ -148,7 +131,7 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
     assert.match(modalSrc, /formatEngineProvenance/);
     assert.match(modalSrc, /triggerToolkitEnvInstall/);
     assert.match(modalSrc, /probeToolkitEnvReady\('jax'/);
-    assert.match(modalSrc, /\/api\/upstream-dynamics\/run/);
+    assert.doesNotMatch(modalSrc, /upstream-dynamics/, 'both buttons run the window\'s own problem');
     assert.match(modalSrc, /Analytical Preview/);
     assert.match(modalSrc, /id="halox-install-env-btn"/);
     assert.match(modalSrc, /id="halox-run-upstream-btn"/);
@@ -271,45 +254,20 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
               { status: 400, headers: { 'Content-Type': 'application/json' } },
             );
           }
-          return new Response(JSON.stringify(sampleResult), {
+          const answer =
+            parsedBody?.engine_mode === 'upstream'
+              ? {
+                  ...sampleResult,
+                  summary: { ...sampleResult.summary, bias_at_1e14: 2.85 },
+                  upstream_version: '2.1.1',
+                  builtin_quantities: { 'mass_points.c_primary': 'concentration', 'summary.sound_horizon_mpc_h': 'sound horizon' },
+                  engine_provenance: { kind: 'upstream', toolkit: 'halox', package: 'halox', version: '2.1.1', call: 'x', run_ms: 1, reason: null, install_group: null },
+                }
+              : sampleResult;
+          return new Response(JSON.stringify(answer), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
-        }
-        if (url.includes('/api/upstream-dynamics/run')) {
-          return new Response(
-            JSON.stringify({
-              engine_mode: 'upstream',
-              upstream_version: '2.1.1',
-              hmf: [
-                {
-                  log10_m_msun: 12.32,
-                  log10_mass: 12.5,
-                  dn_dlog10m_mpc3: 6.6e-4,
-                  dn_dlnm_h3_mpc3: 9.4e-4,
-                  sigma_m: 1.36,
-                  nu: 1.24,
-                  c_200: 4.39,
-                  bias: 1.34,
-                  dln_hmf_dsigma8: 0.91,
-                  dln_hmf_domega_m: 5.09,
-                },
-                {
-                  log10_m_msun: 13.82,
-                  log10_mass: 14.0,
-                  dn_dlog10m_mpc3: 1.4e-5,
-                  dn_dlnm_h3_mpc3: 2.0e-5,
-                  sigma_m: 0.72,
-                  nu: 2.34,
-                  c_200: 3.9,
-                  bias: 2.85,
-                  dln_hmf_dsigma8: 6.4,
-                  dln_hmf_domega_m: 4.2,
-                },
-              ],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
         }
         return new Response('{}', { status: 404 });
       }) as typeof fetch;
@@ -387,7 +345,6 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
         assert.equal((modal.el.querySelector('#halox-preset') as HTMLSelectElement).value, 'custom');
         const internals = modal as unknown as {
           req: { sigma8: number };
-          upstreamResult: Record<string, unknown> | null;
           activeEngineMode: string;
           uploadedDataset: unknown;
           handleUploadedFile: (f: File) => Promise<void>;
@@ -395,31 +352,28 @@ describe('Dual-Engine halox Toolkit (UI, Icon, Registry, DeepLinks, CSV)', () =>
         };
         assert.equal(internals.req.sigma8, 0.785);
 
-        // 4. Run Upstream sends full cosmology, parses data.hmf + data.upstream_version, and updates badge/KPIs/plots
+        // 4. Run Upstream sends the same request as Run with the package required, and shows the package's values
         await new Promise((r) => setTimeout(r, 20));
         const upstreamBtn = modal.el.querySelector<HTMLButtonElement>('#halox-run-upstream-btn')!;
         assert.notEqual(upstreamBtn.style.display, 'none');
         upstreamBtn.click();
         await new Promise((r) => setTimeout(r, 20));
-        const upCall = fetchLog.find((c) => c.url.includes('/api/upstream-dynamics/run'));
-        assert.ok(upCall?.body, 'Expected POST /api/upstream-dynamics/run');
-        const cosmoSent = upCall!.body!.cosmology as Record<string, unknown>;
-        assert.equal(cosmoSent.sigma8, 0.785);
-        assert.equal(cosmoSent.hmf_model, 'tinker10');
-        assert.equal(cosmoSent.mdef, '500c');
-        assert.equal(cosmoSent.mass_unit, 'msun_h');
+        const sent = fetchLog.filter((c) => c.url.includes('/api/toolkits/halox/run')).at(-1)!.body!;
+        assert.equal(sent.engine_mode, 'upstream');
+        assert.equal(sent.sigma8, 0.785);
+        assert.equal(sent.hmf_model, 'tinker10');
+        assert.equal(sent.mdef, '500c');
         assert.equal(internals.activeEngineMode, 'upstream');
-        assert.ok(internals.upstreamResult !== null);
         const badge = modal.el.querySelector('#halox-bridge-badge')!;
         assert.ok(badge.textContent?.includes('Real Upstream'));
         assert.ok(badge.textContent?.includes('v2.1.1'));
         assert.equal(modal.el.querySelector('#halox-kpi-bias')!.textContent, '2.85');
-        assert.equal(modal.el.querySelector('#halox-status')!.textContent?.includes('2 HMF mass bins'), true);
+        assert.match(modal.el.querySelector('#halox-status')!.textContent ?? '', /Mpc \(built-in\)/, 'the sound horizon is not from halox');
 
-        // 5. Run native solver clears stale upstreamResult
+        // 5. A preview answer carries no built-in notes: the badge already says so for the whole window
         await internals.runSolver();
-        assert.equal(internals.upstreamResult, null);
         assert.equal(internals.activeEngineMode, 'analytical_preview');
+        assert.doesNotMatch(modal.el.querySelector('#halox-status')!.textContent ?? '', /built-in/);
 
         // 6. HDF5 upload gives explicit metadata notice instead of silent no-op
         const h5Bytes = new Uint8Array([0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a, 2, 0, 0, 0]);

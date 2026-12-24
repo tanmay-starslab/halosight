@@ -847,7 +847,7 @@ export class XspecToolkitModal {
                 </div>
               </div>
               <div class="xspec-actions">
-                <button type="button" class="xspec-btn xspec-btn-primary" data-cursor="pointer" data-xspec-fit>Fit Model</button>
+                <button type="button" class="xspec-btn xspec-btn-primary" data-cursor="pointer" data-xspec-fit>Run</button>
                 <button type="button" class="xspec-btn" data-cursor="pointer" data-xspec-eval>Evaluate</button>
               </div>
               <div class="xspec-status" data-xspec-status aria-live="polite">Ready</div>

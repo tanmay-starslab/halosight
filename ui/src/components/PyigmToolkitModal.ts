@@ -21,6 +21,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
 
@@ -863,7 +864,7 @@ export class PyigmToolkitModal {
               <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" data-cursor="pointer" aria-label="Host stellar mass log M_star" />
             </div>
 
-            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
+            <button type="button" class="pyigm-tk-btn primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute IGM/CGM statistics">Run</button>
 
             <div class="pyigm-tk-section-title">User Absorber / Sightline Data</div>
             <div class="pyigm-tk-field">
@@ -1475,7 +1476,7 @@ export class PyigmToolkitModal {
       if (gen !== this.runRequestGen) return;
       this.setColdLoadingVisible(false);
       this.upstreamResult = null;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(this.result);
       this.renderBridgeBadge();
       this.renderSummary();
       this.renderExportPanels();

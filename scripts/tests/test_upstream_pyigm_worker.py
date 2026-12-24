@@ -239,3 +239,12 @@ def test_run_pyigm_holds_edge_value_outside_fit_range_instead_of_stopping_in_pdb
     assert res["ok"] is True
     assert res["summary"]["fn_valid_z_range"] == [0.5, 3.0]
     assert res["summary"]["z_clamped_to_fn_range"] is True
+
+
+def test_real_pyigm_values_of_the_default_run() -> None:
+    """The lab's plain Run gives these numbers (pyigm 0.1.dev0, the managed cgm env)."""
+    pytest.importorskip("pyigm")
+    s = _load_worker().run_pyigm({'preset_id': 'kbss_z24', 'cddf_model': 'prochaska2014', 'redshift': 2.4, 'log_nhi_min': 12, 'log_nhi_max': 22, 'n_cddf_bins': 80, 'gamma_z': 1.5, 'dpl_log_n_star': 20.5, 'dpl_beta_1': 1.25, 'dpl_beta_2': 2.65, 'z_min': 0, 'z_max': 5.5, 'n_z_bins': 56, 'r_vir_kpc': 160, 'log_mstar': 10.4, 'log_nhi_threshold': 14.5, 'galaxy_population': 'star_forming', 'n_cgm_bins': 40})["summary"]
+    assert s["l_z_lls"] == pytest.approx(1.136221, rel=1e-3)
+    assert s["l_z_dla"] == pytest.approx(0.182037, rel=1e-3)
+    assert s["lambda_mfp_cddf_pmpc"] == pytest.approx(154.8706, rel=1e-3)

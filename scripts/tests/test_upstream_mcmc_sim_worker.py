@@ -414,6 +414,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
                     "seg_unique": sorted(int(v) for v in np.unique(segmap)),
                     "gain": kwargs.get("gain"),
                     "has_psf": "psf" in kwargs and kwargs["psf"] is not None,
+                    "psf": kwargs.get("psf"),
                 }
             )
             return [_FakeMorph()]
@@ -452,6 +453,9 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             self.assertEqual(res_fits["result"]["morph_class"], "Early-Type (E/S0)")
             self.assertEqual(res_fits["result"]["gain"], 100.0)  # explicit gain default, not snr
             self.assertTrue(recorded_calls[-1]["has_psf"])
+            # statmorph does arithmetic on the PSF: an astropy kernel object raised TypeError.
+            self.assertIs(type(recorded_calls[-1]["psf"]), np.ndarray)
+            self.assertAlmostEqual(float(recorded_calls[-1]["psf"].sum()), 1.0, places=9)
             self.assertEqual(recorded_calls[-1]["seg_unique"], [0, 1])
 
             # 2b. Non-2D CSV catalog upload must NOT crash or flip upstream_available to False

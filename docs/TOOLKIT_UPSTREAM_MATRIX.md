@@ -5,7 +5,7 @@ in a clean venv with every upstream package that pip could install. pip failed f
 error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.
 `scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.
 
-`docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the "35" below counts toolkits with an upstream code path, not toolkits that ran upstream (25 of 46 did in the 2026-12-17 measurement: 18 by default, 7 only when requested).
+`docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the "35" below counts toolkits with an upstream code path, not toolkits that ran upstream (24 of 46 did in the 2026-12-24 measurement: 23 by default, 1 only when requested).
 
 Measured 2026-12-17 (v0.9.3 server, managed envs installed, headless through the API): 25 of 46 toolkits ran real
 upstream code, not 35. The 35 below is the number of toolkits with an upstream path wired, not the number that ran.
@@ -18,6 +18,12 @@ through `/api/labs`. Still preview in every measured run: prospector (`SpecModel
 3.12), halotools (CAMB needs `T_cmb`), colossus (needs a mass definition), cigale (env needs git-lfs), the binary labs
 (cloudy, vpfit, xspec, skirt, mesa, rascas, thor, athena) and the dataset labs (ramses, arepo-sublink, gizmo-fire, swift,
 enzo-grackle, grizli). `dsps` reports upstream only when the SED itself ran upstream.
+
+Since 2026-12-23 the default Run also uses the package for `colossus`, `emcee-dynesty`, `halotools`, `pyigm`, `pyneb` and
+`rbcodes` (Legendre continua; other bases stay built in). `pianistpy` (about 3 minutes), `prospector` and `galapy` run
+upstream only when asked. The snapshot labs, `mesa`, `dsps`, `prospector` and `galapy` list in `needs`
+(`GET /api/toolkit-engines`) the file or model data a Run is missing, and their status says `builtin_rust` until it is there.
+A Run that requires upstream (`engine_mode="upstream"` or that backend mode) and cannot use it answers 503, never a preview.
 
 Two surfaces run a toolkit:
 
@@ -74,7 +80,7 @@ installed and are not verified.
 | rascas | not installed | native Rust | rt rascas | builtin_preview |
 | rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |
 | rebound | rebound 5.2.3 | native Rust or upstream (`execution_mode="upstream"` in auto/upstream mode) | none | - |
-| rockstar | not installed | native Rust or upstream (`engine_used="upstream"` via `prefer_upstream=true` or `/upstream`) | none | - |
+| rockstar | not installed | native Rust or upstream (`upstream_pynbody (<ver>)` via `prefer_upstream=true` or `/upstream`) | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
 | swift | not installed | native Rust or upstream `swiftsimio` reader (when confined `snapshot_path` `*.hdf5`/`*.h5` is supplied via `/run` or `/upstream`) | mcmc-sim swift | analytical_preview |
@@ -129,7 +135,7 @@ Endpoint upstream conditions:
 - ramses: `upstream_osyris` / `upstream_yt (<ver>)` via `POST /api/toolkits/ramses/run` when a RAMSES/AMR `upload_ref` is supplied and backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/ramses_toolkit_api.rs`, `scripts/upstream_mcmc_sim_worker.py`)
 - rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
 - rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
-- rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
+- rockstar: `upstream_pynbody (<ver>)`, pynbody measuring the built-in finder's host halo, via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
 - swift: `upstream_swiftsimio (<ver>)` HDF5 snapshot reader (compiled SWIFT C/MPI binary is external/user-installed only) via `POST /api/toolkits/swift/upstream` or `POST /api/toolkits/swift/run` when confined `snapshot_path` (`*.hdf5`/`*.h5`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/swift_toolkit_api.rs`, `scripts/upstream_mcmc_sim_worker.py`)
 - trident-yt: `upstream_yt` / `upstream_yt+trident (<ver>)` via `POST /api/toolkits/trident-yt/upstream` or `POST /api/toolkits/trident-yt/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/trident_yt_api.rs`, `scripts/upstream_wave3d_worker.py`)
 - voigtfit: `upstream_voigtfit (<ver>)` via `POST /api/toolkits/voigtfit/upstream` or `POST /api/toolkits/voigtfit/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/voigtfit_toolkit_api.rs`)

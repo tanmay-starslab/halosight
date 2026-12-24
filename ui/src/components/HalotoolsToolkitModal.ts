@@ -21,6 +21,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type HaloModelFamilyId = 'tinker10' | 'sheth_tormen';
 
 export type HodSurveyPresetId =
@@ -769,7 +770,7 @@ export class HalotoolsToolkitModal {
             <button type="button" class="ht-btn" data-cursor="pointer" id="ht-export-csv-btn">Export CSV</button>
             <button type="button" class="ht-btn" data-cursor="pointer" id="ht-export-json-btn">Export JSON</button>
             <button type="button" class="ht-btn" data-cursor="pointer" id="ht-popout-btn" aria-label="Pop out halotools studio in new window">Pop Out</button>
-            <button type="button" class="ht-btn primary" data-cursor="pointer" id="ht-run-btn">Run Model</button>
+            <button type="button" class="ht-btn primary" data-cursor="pointer" id="ht-run-btn">Run</button>
             <button type="button" class="ht-btn" data-cursor="pointer" id="ht-close-btn" aria-label="Close halotools studio">Close</button>
           </div>
         </div>
@@ -1681,7 +1682,7 @@ export class HalotoolsToolkitModal {
 
       this.result = payload;
       this.upstreamResult = null;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(payload);
       this.errorMessage = null;
       this.renderError();
       this.renderEngineBadge();
