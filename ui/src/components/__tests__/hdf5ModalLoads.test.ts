@@ -48,8 +48,9 @@ async function withModal(
     try {
       await run({
         el: modal.el,
-        open: (p) => inner.openPath(p),
-        inspect: (p) => inner.inspectPath(p),
+        // Every door fills the path field first.
+        open: (p) => { modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!.value = p; return inner.openPath(p); },
+        inspect: (p) => { modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!.value = p; return inner.inspectPath(p); },
         feedback: () => modal.el.querySelector('[data-slot="feedback"]')!.textContent ?? '',
         field: (slot) => modal.el.querySelector<HTMLInputElement>(`[data-slot="${slot}"]`)!,
       }, calls, document);
