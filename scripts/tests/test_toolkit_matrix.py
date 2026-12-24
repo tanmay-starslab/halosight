@@ -50,6 +50,13 @@ def test_a_partial_upstream_run_is_not_counted_as_upstream():
     assert g.measured_engine(full) == "upstream_halox (2.1.1)" and g.measured_note(full) == ""
 
 
+def test_a_new_measurement_replaces_the_old_list_of_builtin_quantities():
+    old = "2026-12-23: Built-in: orbit and stream. 2026-12-20: /api/labs (jax, galax 0.1.0) too"
+    assert g.merged_note("", old) == "2026-12-20: /api/labs (jax, galax 0.1.0) too"
+    assert g.merged_note("2026-12-24: Built-in: stream", old) == "2026-12-24: Built-in: stream. 2026-12-20: /api/labs (jax, galax 0.1.0) too"
+    assert g.merged_note("", "2026-12-23: Built-in: fit") == ""
+
+
 def test_docs_do_not_claim_35_ran_upstream():
     api = (ROOT / "docs/API.md").read_text()
     assert "TOOLKIT_ENGINE_STATUS.md" in api

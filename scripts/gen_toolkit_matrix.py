@@ -190,6 +190,14 @@ def measured_note(answer: dict) -> str:
     return str(text).replace("|", "/")
 
 
+def merged_note(scope: str, old: str) -> str:
+    """The new list of built-in quantities, then what a person wrote after the old one."""
+    hand = re.sub(r"^[\d-]+: Built-in: [^.]*\.?\s*", "", old)
+    if "Built-in:" in scope:
+        return f"{scope}. {hand}" if hand else scope
+    return hand or scope
+
+
 def render(snap: dict, meas: dict) -> str:
     if not isinstance(snap, dict) or not isinstance(snap.get("toolkits"), list):
         raise ValueError("snapshot JSON must be an object with a 'toolkits' list")
@@ -353,9 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             for slug, row in tk.items():
                 old = before.get(slug) or {}
                 if old.get("note") and all(old.get(k) == row.get(k) for k in ("default", "requested")):
-                    scope = row.get("note") or ""
-                    added = "Built-in:" in scope and "Built-in:" not in old["note"]
-                    row["note"] = f"{scope}. {old['note']}" if added else old["note"]
+                    row["note"] = merged_note(row.get("note") or "", old["note"])
             meas_out = {
                 "date": args.date,
                 "host": args.host,

@@ -1,5 +1,5 @@
 {
- "date": "2026-12-23",
+ "date": "2026-12-24",
  "envs_installed": [
   "cgm",
   "radex",
@@ -28,12 +28,12 @@
   },
   "bagpipes": {
    "default": "upstream_bagpipes (1.4.1)",
-   "note": "2026-12-23: Built-in: posterior, SFH, spectrum and photometry. 2026-12-20: /api/labs (sed, bagpipes 1.4.1) also available for forward BC03+Cloudy SPS (bagpipes.model_galaxy) or Nautilus Bayesian SED fitting (bagpipes.fit) with optional photometry/spectrum (#2993, #2935)",
+   "note": "2026-12-24: Built-in: posterior. 2026-12-20: /api/labs (sed, bagpipes 1.4.1) also available for forward BC03+Cloudy SPS (bagpipes.model_galaxy) or Nautilus Bayesian SED fitting (bagpipes.fit) with optional photometry/spectrum (#2993, #2935)",
    "requested": "upstream_bagpipes (1.4.1)"
   },
   "camb-class": {
    "default": "upstream_camb",
-   "note": "2026-12-23: Built-in: sound horizon at recombination, growth, equality and neutrino scales. 2026-12-20: /api/labs (dyn, camb 2.0.5 and classy/CLASS) also available for Boltzmann CMB spectra and linear/nonlinear matter P(k) with optional chi2 comparison (#2994, #2935)",
+   "note": "2026-12-24: Built-in: sound horizon at recombination, growth, equality and neutrino scales. 2026-12-20: /api/labs (dyn, camb 2.0.5 and classy/CLASS) also available for Boltzmann CMB spectra and linear/nonlinear matter P(k) with optional chi2 comparison (#2994, #2935)",
    "requested": "upstream_camb"
   },
   "cigale": {
@@ -57,12 +57,12 @@
   },
   "eazy-sextractor": {
    "default": "upstream_sep (1.4.1)",
-   "note": "2026-12-23: Built-in: photometric redshifts. 2026-12-20: /api/toolkits/eazy-sextractor/run reports upstream_sep (1.4.1); /api/labs (sed, eazy 0.8.7 + sep) also available for EAZY photometric redshift p(z) and SEP 2D source extraction/Kron photometry on uploaded or synthetic data (#3011, #2935)",
+   "note": "2026-12-24: Built-in: photometric redshifts. 2026-12-20: /api/toolkits/eazy-sextractor/run reports upstream_sep (1.4.1); /api/labs (sed, eazy 0.8.7 + sep) also available for EAZY photometric redshift p(z) and SEP 2D source extraction/Kron photometry on uploaded or synthetic data (#3011, #2935)",
    "requested": "upstream_sep (1.4.1)"
   },
   "emcee-dynesty": {
    "default": "upstream_emcee (3.1.6)",
-   "note": "2026-12-23: Built-in: nested sampling, chains and plots",
+   "note": "2026-12-24: Built-in: nested sampling, chains and plots",
    "requested": "upstream_emcee (3.1.6)"
   },
   "enzo-grackle": {
@@ -77,17 +77,17 @@
   },
   "galax": {
    "default": "upstream_galax (0.1.0)",
-   "note": "2026-12-23: Built-in: orbit, stream, gradients and rotation curve. 2026-12-20: /api/labs (jax, galax 0.1.0 + jax/unxt) also available for JAX-accelerated composite galactic potentials, rotation curves, and 3D orbit integration (#3014, #2935)",
+   "note": "2026-12-20: /api/labs (jax, galax 0.1.0 + jax/unxt) also available for JAX-accelerated composite galactic potentials, rotation curves, and 3D orbit integration (#3014, #2935)",
    "requested": "upstream_galax (0.1.0)"
   },
   "galfit": {
    "default": "upstream_statmorph (0.7.3)",
-   "note": "2026-12-23: Built-in: Sersic fit, images and profile. 2026-12-20: /api/labs (sed, statmorph 0.7.3) runs 2D Sersic/CAS/Gini-M20 morphology via statmorph in mode=auto/statmorph, while mode=galfit_binary adds strict external compiled-binary preflight requiring GALFIT_EXE or galfit on PATH (non-redistributable), failing honestly when absent (#3010, #2935)",
+   "note": "2026-12-24: Built-in: Sersic fit, images and profile. 2026-12-20: /api/labs (sed, statmorph 0.7.3) runs 2D Sersic/CAS/Gini-M20 morphology via statmorph in mode=auto/statmorph, while mode=galfit_binary adds strict external compiled-binary preflight requiring GALFIT_EXE or galfit on PATH (non-redistributable), failing honestly when absent (#3010, #2935)",
    "requested": "upstream_statmorph (0.7.3)"
   },
   "galpy-gala": {
    "default": "upstream_galpy (1.12.2)",
-   "note": "2026-12-23: Built-in: orbit, actions, stream and rotation curve. 2026-12-20: /api/labs (dyn, galpy 1.12.2 and gala) also available for 3D orbit integration, Staeckel action-angles, rotation curves, and tidal streams (#2994, #2935)",
+   "note": "2026-12-20: /api/labs (dyn, galpy 1.12.2 and gala) also available for 3D orbit integration, Staeckel action-angles, rotation curves, and tidal streams (#2994, #2935)",
    "requested": "upstream_galpy (1.12.2)"
   },
   "gizmo-fire": {
@@ -106,7 +106,7 @@
   },
   "halox": {
    "default": "upstream_halox (2.1.1)",
-   "note": "2026-12-23: Built-in: mass function, bias, concentration and power spectrum. 2026-12-20: /api/labs (jax, halox 2.1.1 + jax/jax_cosmo) also available for JAX-differentiable Tinker+08 HMF, sigma(M), Tinker+10 bias, and Duffy+08 c(M,z) (#3014, #2935)",
+   "note": "2026-12-24: Built-in: Tinker 2010 mass function, concentration, sound horizon. 2026-12-20: /api/labs (jax, halox 2.1.1 + jax/jax_cosmo) also available for JAX-differentiable Tinker+08 HMF, sigma(M), Tinker+10 bias, and Duffy+08 c(M,z) (#3014, #2935)",
    "requested": "upstream_halox (2.1.1)"
   },
   "lenstronomy": {
@@ -116,7 +116,7 @@
   },
   "linetools": {
    "default": "upstream_linetools (0.3.2)",
-   "note": "2026-12-23: Built-in: velocities, profiles, limits and ion totals. 2026-12-20: /api/labs (cgm, linetools 0.3.2) also available for XSpectrum1D, LineList, and AbsLine rest-EW/AODM analysis on uploaded or bundled demo 1D spectra (#2990, #2935)",
+   "note": "2026-12-24: Built-in: velocities, profiles, limits and ion totals. 2026-12-20: /api/labs (cgm, linetools 0.3.2) also available for XSpectrum1D, LineList, and AbsLine rest-EW/AODM analysis on uploaded or bundled demo 1D spectra (#2990, #2935)",
    "requested": "upstream_linetools (0.3.2)"
   },
   "mesa": {
@@ -131,7 +131,7 @@
   },
   "phoebe": {
    "default": "upstream_phoebe",
-   "note": "2026-12-23: Built-in: Roche geometry, masses and fit chi2. 2026-12-20: /api/labs (dyn, phoebe 2.5.4) also available for eclipsing binary Roche geometry light curves and radial velocities with optional LC/RV observations (#3005, #2935)",
+   "note": "2026-12-24: Built-in: Roche geometry, masses and fit chi2. 2026-12-20: /api/labs (dyn, phoebe 2.5.4) also available for eclipsing binary Roche geometry light curves and radial velocities with optional LC/RV observations (#3005, #2935)",
    "requested": "upstream_phoebe"
   },
   "pianistpy": {
@@ -156,17 +156,17 @@
   },
   "pyigm": {
    "default": "upstream_pyigm (0.1.dev0)",
-   "note": "2026-12-23: Built-in: CGM covering fraction",
+   "note": "2026-12-24: Built-in: CGM covering fraction",
    "requested": "upstream_pyigm (0.1.dev0)"
   },
   "pynbody-tangos": {
    "default": "upstream_pynbody (2.8.0)",
-   "note": "2026-12-23: Built-in: profiles, alignment and circularity. 2026-12-20: /api/labs (cgm, pynbody 2.8.0 + optional tangos) also available for snapshot centering, angular-momentum alignment, radial profiles, and tangos SQLite queries on uploaded or synthetic particle tables (#3010, #2935)",
+   "note": "2026-12-24: Built-in: Toomre Q and star formation, circularity, merger tree, rotation matrix. 2026-12-20: /api/labs (cgm, pynbody 2.8.0 + optional tangos) also available for snapshot centering, angular-momentum alignment, radial profiles, and tangos SQLite queries on uploaded or synthetic particle tables (#3010, #2935)",
    "requested": "upstream_pynbody (2.8.0)"
   },
   "pyneb": {
    "default": "external_pyneb",
-   "note": "2026-12-23: Built-in: abundances and diagnostic curves",
+   "note": "2026-12-24: Built-in: abundances and diagnostic curves",
    "requested": "external_pyneb"
   },
   "radex": {
@@ -186,7 +186,7 @@
   },
   "rbcodes": {
    "default": "python_rbcodes_bridge",
-   "note": "2026-12-23: Built-in: continuum curve and profiles",
+   "note": "2026-12-24: Built-in: column density, continuum curve and profiles",
    "requested": "python_rbcodes_bridge"
   },
   "rebound": {
@@ -196,7 +196,7 @@
   },
   "rockstar": {
    "default": "upstream_pynbody (2.8.0)",
-   "note": "2026-12-23: Built-in: Peebles spin and virial ratio, halo finder and subhalos, merger history, subhalo mass function",
+   "note": "2026-12-24: Built-in: Peebles spin and virial ratio, halo finder and subhalos, merger history, subhalo mass function",
    "requested": "upstream_pynbody (2.8.0)"
   },
   "skirt": {
@@ -221,12 +221,12 @@
   },
   "trident-yt": {
    "default": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)",
-   "note": "2026-12-23: Built-in: map, ray and spectrum. 2026-12-20: /api/labs (cgm, yt 4.4.4 + trident 1.4.2) also available for synthetic CGM sightline rays/spectra on uploaded HDF5 or uniform-grid halos, using ion_table/TRIDENT_ION_TABLE/~/.trident/config.tri when present or placeholder config to avoid interactive download (#3001, #2935)",
+   "note": "2026-12-24: Built-in: gas model along the ray and ion fractions. 2026-12-20: /api/labs (cgm, yt 4.4.4 + trident 1.4.2) also available for synthetic CGM sightline rays/spectra on uploaded HDF5 or uniform-grid halos, using ion_table/TRIDENT_ION_TABLE/~/.trident/config.tri when present or placeholder config to avoid interactive download (#3001, #2935)",
    "requested": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)"
   },
   "voigtfit": {
    "default": "upstream_voigtfit (3.22)",
-   "note": "2026-12-23: Built-in: fit and profiles. 2026-12-20: /api/labs (cgm, VoigtFit 3.22) also available for multi-component Voigt profile fitting with LSF convolution and Chebyshev continuum on uploaded or bundled demo 1D spectra (#2990, #2935)",
+   "note": "2026-12-20: /api/labs (cgm, VoigtFit 3.22) also available for multi-component Voigt profile fitting with LSF convolution and Chebyshev continuum on uploaded or bundled demo 1D spectra (#2990, #2935)",
    "requested": "upstream_voigtfit (3.22)"
   },
   "vpfit": {
