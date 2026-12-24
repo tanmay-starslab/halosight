@@ -84,6 +84,34 @@ fn an_unresolved_line_that_may_be_saturated_is_not_measured() {
     assert!(wrong.iter().all(|&w| w <= 2), "{wrong:?} of 200 wrong columns called measured");
 }
 
+/// The same where the instrument is good enough that no comb can hide: only the search for another column tells. The
+/// rules before it called 24 of these 160 columns measured and more than 0.3 dex off, in either fit; now 5.
+#[test]
+fn a_noisy_saturated_line_is_not_measured_at_moderate_resolution() {
+    let cases = [(IonId::MgII, 13.0), (IonId::MgII, 13.5), (IonId::SiIV, 13.5), (IonId::SiIV, 15.0)];
+    let mocks = cases.iter().flat_map(|&(ion, n)| (1..41).map(move |seed| Mock::one(ion, n, 3.5, 20_000.0, 10.0, seed)));
+    let mut wrong = [0; 2];
+    for (m, verdicts) in all(mocks.collect()) {
+        for (c, wrong) in verdicts.iter().zip(&mut wrong) {
+            let Some(c) = c else { continue };
+            *wrong += usize::from(c.status == ColumnStatus::Measured && (c.log10_n_fit - m.lines[0].1).abs() > 0.3);
+        }
+    }
+    assert!(wrong.iter().all(|&w| w <= 8), "{wrong:?} of 160 wrong columns called measured");
+}
+
+/// A fit that is a factor of 2 off, either way, in noise that allows it: the true column fits as well.
+#[test]
+fn a_column_twice_or_half_as_large_must_be_ruled_out() {
+    let check = |r: f64, log_n: f64, b: f64| {
+        let (line, _) = Mock::one(IonId::CIV, 13.3, 12.0, r, 12.0, 1).spectra();
+        check_column(&line, &[(1.0, log_n, b)], [])
+    };
+    let (low, high) = (check(20_000.0, 13.0, 20.0), check(50_000.0, 13.6, 4.0));
+    assert_eq!(low.reasons, ["A narrower line with twice the column fits as well."], "{low:?}");
+    assert_eq!(high.reasons, ["A broader line with half the column fits as well."], "{high:?}");
+}
+
 /// The other side: where the data do fix the column, no warning is raised.
 #[test]
 fn a_column_the_spectra_fix_is_measured() {
