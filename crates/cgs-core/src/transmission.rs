@@ -1,12 +1,12 @@
-//! `exp(-tau)` over a slice: the bits of `f64::exp`, at about a third of its cost.
+//! `exp(-tau)` over a slice: `f64::exp` at about a third of its cost.
 use crate::voigt::with_avx2;
 
 with_avx2! {
-    /// `out = exp(-min(tau, 500))` for `tau >= 0`, the same bits as `f64::exp`.
+    /// `out = exp(-min(tau, 500))` for `tau >= 0`, the same bits as `f64::exp` of glibc 2.28.
     ///
-    /// Each value is computed to better than 0.01 units in the last place before the final rounding. Where that rounding
-    /// is not clear by 0.047 units, within which a library may round the other way, `f64::exp` decides (one value in
-    /// seven). So a fit takes the same path as with `f64::exp`, whose last bit differs between systems.
+    /// Where the final rounding is not clear by `MARGIN`, `f64::exp` decides (one value in seven). glibc rounds the wrong
+    /// way up to 0.083 units in the last place from a tie just below 1, where the margin is 0.094, and up to 0.04
+    /// elsewhere (measured on 7e8 values). A library with larger errors can differ in the last bit.
     pub(crate) fn transmission_into = transmission_body(tau: &[f64], out: &mut [f64])
 }
 
@@ -116,8 +116,8 @@ const POW2: [[u64; 2]; 128] = [
 mod tests {
     use super::transmission_into;
 
-    /// The library's last bit is not specified, so only its bound is asserted here; on glibc 2.28 (the old exp) all of
-    /// 1.6e9 values agreed to the bit.
+    /// The library's last bit is not specified, so only its bound is asserted here. On glibc 2.28
+    /// all of 1.6e9 values agreed to the bit.
     #[test]
     fn transmission_matches_the_library_exponential() {
         let mut tau: Vec<f64> = (0..400_000).map(|i| (i as f64 * 0.618_033_988_749_895).fract()).collect();
