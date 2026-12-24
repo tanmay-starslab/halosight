@@ -201,7 +201,7 @@ export class RailSections {
     ];
     const c = st?.activeObject?.hdf5Path ? st.activeObject.centerKpc : undefined;
     const center = c
-      ? `<button type="button" class="rail-kv rail-kv-btn" data-change-center data-tooltip="${escapeHtml(`${formatCenterKpc(c)}, ${st?.activeObject?.centerSource ?? 'from the file'}. Click to change`)}"><span>Centre</span><span class="rail-kv-v">${escapeHtml(st?.activeObject?.centerSource ?? formatCenterKpc(c))}</span></button>`
+      ? `<button type="button" class="rail-kv rail-kv-btn" data-change-center data-tooltip="Choose another centre"><span>Centre</span><span class="rail-kv-v">${escapeHtml(formatCenterKpc(c))}</span><span class="rail-kv-v rail-kv-note">${escapeHtml(st?.activeObject?.centerSource ?? '')}</span></button>`
       : '';
     return {
       html: rows

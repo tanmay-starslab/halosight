@@ -111,7 +111,7 @@ describe('Open Simulation loads', () => {
         document.body.appendChild(rail.el);
         try {
           const row = rail.el.querySelector<HTMLElement>('[data-change-center]')!;
-          assert.match(row.dataset.tooltip ?? '', /41718, 44230, 46424 kpc, galaxy with the most stars/);
+          assert.match(row.textContent ?? '', /41718, 44230, 46424 kpc.*galaxy with the most stars/);
           assert.equal(store.get().hdf5ModalOpen, false);
           row.click();
           await settle();

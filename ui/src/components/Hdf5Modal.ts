@@ -2660,7 +2660,7 @@ export class Hdf5Modal {
       this.regionDetailsEl.open = true;
       this.regionRamHintEl.hidden = false;
       const sizeNote = info.totalSizeBytes > 0 ? `, ${formatFileSize(info.totalSizeBytes)}` : '';
-      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}). Auto loads one million of them, spread over the file. Pick a region to load every cell in it.`;
+      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}). Auto loads at most one million; in a smaller region they show more detail.`;
     } else {
       this.regionRamHintEl.hidden = true;
       this.regionRamHintEl.textContent = '';
