@@ -132,7 +132,6 @@ function makeRadialPoint(bPhys: number, logN: number, isActive = false): RadialS
     orientation: 'edge-on',
     isActive,
     isStarred: false,
-    isEstimated: false,
     nComp: 2,
   };
 }

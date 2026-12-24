@@ -91,23 +91,17 @@ describe('hosted custom ray card states', () => {
     m.card.destroy();
   });
 
-  test('procedural stand-in: named as such, not a failure, no retry', async () => {
-    const m = await mount(async (path) =>
-      path === '/api/hosted/raycast'
-        ? json({ available: false, source: 'hosted_option_b_unavailable', fallback_reason: 'No Option B CGS1 gas bundle published' }, 404)
-        : json({ source: 'rust-object-local', synthetic: true, data_provenance: 'procedural_stand_in', provenance: { snapshot_format: 'Synthetic' }, spectra }),
+  test('no gas cells: the cast fails and no stand-in is shown', async () => {
+    const m = await mount(async () =>
+      json({ available: false, source: 'hosted_option_b_unavailable', fallback_reason: 'No Option B CGS1 gas bundle published' }, 404),
     );
     await m.submit();
     await m.settle();
-    const t = m.q('#pk-msg').textContent ?? '';
-    assert.match(t, /procedural stand-in, not simulation data/);
-    assert.doesNotMatch(t, /Generation failed/);
-    assert.doesNotMatch(m.q('#pk-msg').className, /bad/);
-    assert.equal(m.q('#pk-submit').textContent, 'Generate this ray');
+    assert.equal(m.q('#pk-msg').textContent, 'Generation failed: No Option B CGS1 gas bundle published');
     m.card.destroy();
   });
 
-  test('server error: says the cast failed and what is shown, and offers Retry, which casts again', async () => {
+  test('server error: says the cast failed and why, and offers Retry, which casts again', async () => {
     let n = 0;
     const m = await mount(async () => {
       n += 1;
@@ -115,8 +109,7 @@ describe('hosted custom ray card states', () => {
     });
     await m.submit();
     await m.settle();
-    assert.match(m.q('#pk-msg').textContent ?? '', /the server did not cast the ray.*offline procedural preview, not simulation data/);
-    assert.doesNotMatch(m.q('#pk-msg').className, /bad/);
+    assert.equal(m.q('#pk-msg').textContent, 'Generation failed: upstream timeout');
     assert.equal(m.q('#pk-submit').textContent, 'Retry this ray');
     assert.equal((m.q('#pk-submit') as HTMLButtonElement).disabled, false);
     const before = n;
@@ -126,13 +119,13 @@ describe('hosted custom ray card states', () => {
     m.card.destroy();
   });
 
-  test('network failure: still a stand-in preview, honest about it, with Retry', async () => {
+  test('network failure: no preview, with Retry', async () => {
     const m = await mount(async () => {
       throw new TypeError('Failed to fetch');
     });
     await m.submit();
     await m.settle();
-    assert.match(m.q('#pk-msg').textContent ?? '', /not simulation data/);
+    assert.equal(m.q('#pk-msg').textContent, 'Generation failed: Server not reachable');
     assert.equal(m.q('#pk-submit').textContent, 'Retry this ray');
     m.card.destroy();
   });

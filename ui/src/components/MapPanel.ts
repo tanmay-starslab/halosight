@@ -41,8 +41,9 @@ interface FieldMapResponse {
 
 export interface MapPanelUpdate {
   objectId: string;
-  /** Object scale (ISM/CGM/ICM/IGM), used to pick the demo snapshot. */
   scale: string;
+  /** Where the object's gas is: hosted cells, the file open on the server, or a demo the user opened. */
+  gas: 'hosted' | 'file' | 'demo';
   lastSource: string;
   theme: string;
   /** Selected CLOUDY grid (`c17-fg11` or `c23-fg20`) for ion fields. */
@@ -267,7 +268,12 @@ export class MapPanel {
   }
 
   private body(): MapRenderBody {
-    return { ...buildMapRequest(this.state, FIELDS, this.last?.scale), model: this.last?.model };
+    return {
+      ...buildMapRequest(this.state, FIELDS, this.last?.scale),
+      model: this.last?.model,
+      // Without a source the server maps the open file, or its demo halo when none is open.
+      ...(this.last?.gas === 'hosted' ? { source: 'hosted_cells', object_id: this.last.objectId } : {}),
+    };
   }
 
   private syncControls(): void {
@@ -325,10 +331,18 @@ export class MapPanel {
   update(u: MapPanelUpdate): void {
     if (this.destroyed || !u || typeof u !== 'object') return;
     const themeChanged = this.last?.theme !== u.theme;
+    if (this.last && this.last.objectId !== u.objectId) this.clearMap();
     this.last = u;
     if (!this.isVisible) return;
     this.refresh();
     if (themeChanged) this.draw();
+  }
+
+  private clearMap(): void {
+    this.data = null;
+    this.image = null;
+    this.error = null;
+    if (this.isVisible) this.draw();
   }
 
   private clearErrorFlashTimer(): void {
@@ -339,7 +353,7 @@ export class MapPanel {
   }
 
   private refresh(): void {
-    if (this.destroyed || !this.isVisible) return;
+    if (this.destroyed || !this.isVisible || !this.last) return;
     const body = this.body();
     const key = JSON.stringify([body, this.last?.objectId, this.last?.lastSource]);
     if (key === this.fetchKey) return;
@@ -374,6 +388,7 @@ export class MapPanel {
       .then(async (res) => {
         if (isStale()) return null;
         if (!res || typeof res !== 'object') throw new Error('Empty map response');
+        if (res.status === 409) throw new Error('Gas cells not downloaded yet. Open 2D Maps to get them');
         if (!res.ok) {
           let serverMsg: string | undefined;
           try {
@@ -398,6 +413,9 @@ export class MapPanel {
           this.error = 'Empty map';
           return;
         }
+        if (this.last?.gas !== 'demo' && /^demo-/.test(map.snapshot_name ?? '')) {
+          throw new Error('The server no longer holds this file. Open it again');
+        }
         const image = this.rasterize(map);
         if (!image) {
           this.data = null;
@@ -411,6 +429,8 @@ export class MapPanel {
       })
       .catch((err: unknown) => {
         if (isStale()) return;
+        this.data = null;
+        this.image = null;
         this.error = mapErrorText(err);
         this.fetchKey = '';
       })
@@ -595,7 +615,9 @@ export class MapPanel {
         : '— kpc';
     ctx.fillText(extentLabel, x0, y0 + side + 3);
     ctx.textAlign = 'right';
-    const snapName = typeof this.data.snapshot_name === 'string' ? this.data.snapshot_name : '';
+    // Hosted cells carry the name of their file, which says nothing.
+    const snapName =
+      this.last?.gas === 'hosted' ? this.last.objectId : typeof this.data.snapshot_name === 'string' ? this.data.snapshot_name : '';
     ctx.fillText(
       [snapName, ionSourceTag(this.data)].filter(Boolean).join('  '),
       x0 + side,
@@ -689,7 +711,7 @@ export class MapPanel {
   }
 
   private async downloadFits(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || !this.data) return;
     const gen = (this.fitsDownloadGen += 1);
     this.fitsDownloadAbort?.abort();
     const ctrl = new AbortController();

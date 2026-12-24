@@ -3,10 +3,8 @@ import { describe, it } from 'node:test';
 import { modelChangeRecasts } from '../castModel';
 
 describe('modelChangeRecasts', () => {
-  it('recasts live spectra, including the hosted-fetch fallback', () => {
-    // The /api/spectrum fallback for a hosted object reports 'rust-local', so it recasts.
+  it('recasts live spectra', () => {
     assert.equal(modelChangeRecasts('rust-local'), true);
-    assert.equal(modelChangeRecasts('synthetic'), true);
   });
 
   it('keeps precomputed hosted catalog spectra', () => {
@@ -33,7 +31,7 @@ describe('modelChangeRecasts', () => {
     ];
     for (const input of badInputs) {
       assert.equal(
-        modelChangeRecasts(input as 'rust-local' | 'hf-cloud' | 'synthetic'),
+        modelChangeRecasts(input as 'rust-local' | 'hf-cloud'),
         true,
         `expected recast=true for ${String(input)}`,
       );

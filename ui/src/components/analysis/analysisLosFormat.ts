@@ -284,7 +284,6 @@ export function formatLosToolbarMeta(opts: {
   losSampleCount: number;
   radialPointCount: number;
   hasActiveCatalog: boolean;
-  radialIsEstimated: boolean;
   localSurveyMeta: { nRays: number; elapsedMs: number } | null;
   localSurveyObjectId: string | null;
 }): LosToolbarMetaView {
@@ -295,12 +294,11 @@ export function formatLosToolbarMeta(opts: {
     losSampleCount,
     radialPointCount,
     hasActiveCatalog,
-    radialIsEstimated,
     localSurveyMeta,
     localSurveyObjectId,
   } = opts;
 
-  const sourceText = isSalsa ? 'Simulation LOS Trace' : 'Multiphase Sightline Profile';
+  const sourceText = isSalsa ? 'Simulation LOS Trace' : 'No gas samples';
 
   let rayMetaText = '';
   let rayMetaTipTitle: string | null = null;
@@ -333,12 +331,10 @@ export function formatLosToolbarMeta(opts: {
         const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
         countPillText = `${localSurveyMeta.nRays} rays (${timeStr})`;
       } else {
-        const suffix = radialIsEstimated ? ' (CLOUDY est.)' : '';
-        countPillText = `${radialPointCount} sightlines${suffix}`;
+        countPillText = `${radialPointCount} sightlines`;
       }
     } else {
-      const nMulti = Math.max(0, radialPointCount - 1);
-      countPillText = `${nMulti} multi-ray samples`;
+      countPillText = 'This ray only';
     }
   }
 

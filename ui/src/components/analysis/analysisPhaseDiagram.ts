@@ -199,6 +199,27 @@ export interface PhaseDiagramRenderResult {
   cloudyBadge: { modelId: CloudyModelId; label: string } | null;
 }
 
+/** Says why a plot of the gas along the ray is empty. */
+export function drawPlotNote(
+  ctx: CanvasRenderingContext2D,
+  plot: { x: number; y: number; w: number; h: number },
+  pal: AnalysisPalette,
+): void {
+  ctx.save();
+  ctx.font = `500 12px ${UI_SANS}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const text = 'No gas samples for this ray. Move a ray slider in Spectra to cast it';
+  // On a plate above the middle, clear of the plots' own labels and zero lines.
+  const y = plot.y + plot.h * 0.3;
+  const w = Math.min(plot.w - 4, ctx.measureText(text).width + 16);
+  ctx.fillStyle = pal.cardBg;
+  ctx.fillRect(plot.x + (plot.w - w) / 2, y - 12, w, 24);
+  ctx.fillStyle = pal.textSecondary;
+  ctx.fillText(text, plot.x + plot.w / 2, y, plot.w - 12);
+  ctx.restore();
+}
+
 export function renderPhaseDiagram(params: PhaseDiagramRenderParams): PhaseDiagramRenderResult {
   const {
     ctx,
@@ -241,8 +262,7 @@ export function renderPhaseDiagram(params: PhaseDiagramRenderParams): PhaseDiagr
   ctx.fillStyle = pal.textPrimary;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  const srcTag = phaseFromRustSamples ? 'Voronoi Cells' : 'Multiphase Locus';
-  const phaseTitle = `Sightline T–nH Phase Diagram — ${srcTag}`;
+  const phaseTitle = `Sightline T–nH Phase Diagram${phaseFromRustSamples ? ' — Gas Cells' : ''}`;
   ctx.fillText(phaseTitle, plot.x, card.y + 19);
   const phaseTitleW = ctx.measureText(phaseTitle).width;
   const phaseRightEdge = card.x + card.w - 12;
@@ -461,6 +481,7 @@ export function renderPhaseDiagram(params: PhaseDiagramRenderParams): PhaseDiagr
     : null;
 
   const screenPts: Array<{ parcel: PhaseParcelPoint; sx: number; sy: number }> = [];
+  if (!phaseFromRustSamples) drawPlotNote(ctx, plot, pal);
   for (let i = 0; i < phaseParcels.length; i++) {
     const parcel = phaseParcels[i];
     const sx = mapX(parcel.logNh);

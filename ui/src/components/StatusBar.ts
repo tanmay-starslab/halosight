@@ -68,6 +68,8 @@ export interface StatusBarSpectraState {
   lsfLabel?: string;
   /** Why the Rest/Obs toggle does nothing now (z_obs = 0), or null. */
   frameReason?: string | null;
+  /** Redshift the absorber is observed at, when one is set. */
+  zObs?: number;
 }
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
@@ -353,6 +355,7 @@ export class StatusBar {
   readonly el: HTMLElement;
   private readonly actions: StatusBarActions;
   private dotEl!: HTMLElement;
+  private wasConnected = false;
   private leftCtxEl!: HTMLElement;
   private centerCtxEl!: HTMLElement;
   private activityBtnEl!: HTMLButtonElement;
@@ -786,13 +789,18 @@ export class StatusBar {
     this.el.dataset.workspaceLabel = wsLabel;
     this.el.dataset.experienceMode = settingsStore.get().experienceMode;
     this.dotEl.classList.toggle('connected', t.connected);
+    if (t.connected) this.wasConnected = true;
+    // Before the first answer the server may still be starting; after one, silence means it is gone.
+    this.dotEl.classList.toggle('is-down', !t.connected && this.wasConnected);
     this.syncActivity(activityStore.get());
 
     const engineLabel = t.connected
       ? this.remoteHost
         ? `Remote: ${this.remoteHost}`
         : 'Connected'
-      : 'Offline preview';
+      : this.wasConnected
+        ? 'Server not reachable'
+        : 'Not connected';
 
     if (ws === 'cgm') {
       const fpsText =
@@ -994,7 +1002,7 @@ export class StatusBar {
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
       const ionLabelText = spaceIonLabel(this.spectraState.activeIon.replace(/_/g, ' '));
-      const redshiftText = `z = ${obj.redshift.toFixed(2)}`;
+      const redshiftText = `z = ${(this.spectraState.zObs || obj.redshift).toFixed(2)}`;
 
       const existingIonSlot =
         this.renderedLeftWs === 'spectra'

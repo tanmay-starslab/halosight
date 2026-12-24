@@ -1,3 +1,4 @@
+import { columnValue } from './columnLabel';
 import '../../styles/velocity-stack-xcorr.css';
 import { selectionStore } from '../../state/selection';
 import {
@@ -532,9 +533,7 @@ export function drawVelocityStackCanvas(
       ctx.fillText(readout, rightEdge, midY + 0.5);
     } else {
       const useFullLogN = layout.rightMetricW >= 78;
-      const logNLabel = useFullLogN
-        ? `log_{10} N ${spec.logNTotal.toFixed(2)}`
-        : `N ${spec.logNTotal.toFixed(2)}`;
+      const logNLabel = useFullLogN ? `log_{10} N ${columnValue(spec, 2)}` : `N ${columnValue(spec, 2)}`;
       ctx.font = `500 11px ${UI_SANS}`;
       ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
       drawMathText(ctx, logNLabel, rightEdge, midY + 0.5, { align: 'right', baseline: 'middle' });

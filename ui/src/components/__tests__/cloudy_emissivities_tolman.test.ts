@@ -169,5 +169,6 @@ describe('CLOUDY emissivities (1+z)^-4 Tolman dimming client wiring (Issue #385)
     assert.match(fakeEl.innerHTML, /data-uvb-warning="true"/);
     assert.match(fakeEl.innerHTML, /CLOUDY c17\.03 \/ FG11/);
     assert.match(fakeEl.innerHTML, /data-emission-chip="OVI_1032"/);
+    assert.match(fakeEl.innerHTML, />Uniform model slab, not this object</, 'these numbers stand under a galaxy, whose gas they do not use');
   });
 });

@@ -262,7 +262,7 @@ describe('analysisPhaseDiagram', () => {
     assert.ok(res.cloudyBadge.label.includes('OVI'));
 
     const texts = calls.filter((c) => c.op === 'fillText').map((c) => String(c.args[0]));
-    assert.ok(texts.some((t) => t.includes('Voronoi Cells')));
+    assert.ok(texts.some((t) => t.includes('Gas Cells')));
     assert.ok(texts.some((t) => t.includes('f_ion:')));
   });
 

@@ -213,12 +213,40 @@ describe('R8 Track 7 Wave 7 — RadialProfilesPanel hardening', () => {
         assert.doesNotMatch(panel.el.querySelector('[data-rp-source-tag]')?.textContent ?? '', /\bNaN\b|\bInfinity\b/);
         assert.match(panel.el.querySelector('[data-rp-metrics]')?.textContent ?? '', /--/);
 
-        // A null server payload falls back gracefully through fetchRadialProfiles without throwing
+        // A null server payload is a failure, and the last profile does not stay on screen
         panel.refresh(true);
         await flushMicrotasks(12);
         assert.equal(calls, 2);
-        assert.match(panel.el.querySelector('[data-rp-source-tag]')?.textContent ?? '', /Virial Ref/);
+        assert.equal(panel.el.querySelector('[data-rp-source-tag]')?.textContent, '--');
         assert.doesNotMatch(panel.el.querySelector('[data-rp-metrics]')?.textContent ?? '', /\bNaN\b|\bInfinity\b/);
+      } finally {
+        panel.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('never shows the analytic halo the server sends for an object without gas cells, and asks once', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        return jsonResp(makeRadialResponse({ source_kind: 'Virial NFW+Beta Reference', num_cells: 0 }));
+      }) as typeof fetch;
+      const panel = new RadialProfilesPanel();
+      document.body.appendChild(panel.el);
+      try {
+        const update = { object: makeObject(), engineMode: 'hf-cloud', theme: 'dark', lastSource: 'hf-cloud' } as const;
+        panel.setVisible(true);
+        panel.update(update);
+        await flushMicrotasks(12);
+        panel.update(update);
+        await flushMicrotasks(12);
+        assert.equal(calls, 1);
+        assert.equal(panel.el.querySelector('[data-rp-cc-pill]')?.textContent, 'Profile unavailable');
+        assert.equal(panel.el.querySelector('[data-rp-metrics]')?.textContent, '');
+        assert.doesNotMatch(panel.el.textContent ?? '', /Weak Cool Core|24\.5/);
       } finally {
         panel.destroy();
         globalThis.fetch = origFetch;

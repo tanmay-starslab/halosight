@@ -173,7 +173,8 @@ export function buildSpectraLatexTable(
   const turb = widths.length > 0 ? [`% Turbulent broadening added to the thermal line widths: ${widths.join(', ')} km/s`] : [];
   const estimators = [...new Set(list.map((s) => s.estimator))].filter(Boolean);
   const est = estimators.length > 0 ? [`% Sightline estimator: ${estimators.join(', ')}`] : [];
-  return [table, ...turb, ...est, ...sources].join('\n');
+  const column = list.some((s) => s.gasLogN) ? ['% log N: column of the simulated gas along the ray. log N_AOD: measured from the noiseless spectrum'] : [];
+  return [table, ...column, ...turb, ...est, ...sources].join('\n');
 }
 
 export async function buildAndCopySpectraLatexTable(
@@ -269,14 +270,45 @@ export async function buildAndCopyCaliperLatexTable(
   return latex;
 }
 
+export interface SpectraFileSource {
+  sightline: string | null;
+  bKpc: number | null;
+  /** End points of the ray [kpc]. */
+  ends: { p0: readonly number[]; p1: readonly number[] } | null;
+  provenance: string;
+  ionModel: string;
+  zObs: number;
+}
+
+function impactKpc(st: StudioState, source: SpectraFileSource): number {
+  const bounds = getPhysicalRayBounds(st.activeObject);
+  return source.bKpc ?? st.ray.impactB * bounds.halfBox * bounds.toKpc;
+}
+
+/** `#` lines that say what the file is, as the fits CSV has. */
+export function spectraFileHeader(st: StudioState, source: SpectraFileSource): string[] {
+  const c = st.spectraControls;
+  const at = (p: readonly number[]): string => `(${p.map((x) => x.toFixed(2)).join(' ')})`;
+  return [
+    `object: ${st.activeObject.name} (${st.activeObject.suite}; id ${st.activeObject.id}; z = ${st.activeObject.redshift})`,
+    `sightline: ${source.sightline ?? 'new ray'}; b = ${impactKpc(st, source).toFixed(2)} kpc; azimuth ${st.ray.azimuthDeg.toFixed(1)} deg; inclination ${st.ray.inclinationDeg.toFixed(1)} deg`,
+    ...(source.ends ? [`end points [kpc]: ${at(source.ends.p0)} to ${at(source.ends.p1)}`] : []),
+    `R: UV ${c.rUV}; EUV ${c.rEUV}; X-ray ${c.rXray}. S/N per resolution element: ${c.snr}. Observed z: ${source.zObs}`,
+    `source: ${source.provenance}; ion model: ${source.ionModel}`,
+    'logN_total: column of the simulated gas along the ray, not a fit',
+  ].map((l) => `# ${l.replace(/[\r\n]+/g, ' ')}`);
+}
+
 export function exportSpectraCsvDownload(
   st: StudioState,
   visible: ReadonlyArray<IonSpectrum>,
   computeIonMetrics: (spec: IonSpectrum, state: StudioState) => IonMetrics,
+  source: SpectraFileSource,
 ): void {
   if (visible.length === 0) return;
   const rows: string[] = [
-    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,b_turb_kms,estimator,generated_line_source',
+    ...spectraFileHeader(st, source),
+    'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_err,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,b_turb_kms,estimator,generated_line_source',
   ];
   for (const s of visible) {
     if (!s.velocity || s.velocity.length === 0) continue;
@@ -292,9 +324,10 @@ export function exportSpectraCsvDownload(
       const v = Number.isFinite(s.velocity[i]) ? s.velocity[i].toFixed(2) : '0.00';
       const fInt = Number.isFinite(s.intrinsic[i]) ? s.intrinsic[i].toFixed(5) : '1.00000';
       const fNoisy = Number.isFinite(s.noisy[i]) ? s.noisy[i].toFixed(5) : '1.00000';
+      const err = s.fluxErr && Number.isFinite(s.fluxErr[i]) ? s.fluxErr[i].toFixed(5) : '';
       const fVoigt = Number.isFinite(s.voigtFit[i]) ? s.voigtFit[i].toFixed(5) : '1.00000';
       rows.push(
-        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen},${s.bTurbKms ?? ''},${s.estimator ?? ''},${source}`,
+        `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${err},${fVoigt},${logN},${ew},${bEff},${vCen},${s.bTurbKms ?? ''},${s.estimator ?? ''},${source}`,
       );
     }
   }
@@ -303,7 +336,8 @@ export function exportSpectraCsvDownload(
   const a = document.createElement('a');
   const safeId = st.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
   a.href = url;
-  a.download = `halosight_spectra_${safeId}.csv`;
+  const ray = (source.sightline ?? `b${impactKpc(st, source).toFixed(0)}_az${Math.round(st.ray.azimuthDeg)}_inc${Math.round(st.ray.inclinationDeg)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+  a.download = `halosight_spectra_${safeId}_${ray}.csv`;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();

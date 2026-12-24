@@ -181,6 +181,8 @@ export interface LatexKinematicsRow {
   ion: string;
   lambda0A: number;
   logN: number;
+  /** `logN` is a lower limit. */
+  logNIsLimit?: boolean;
   ewMa: number;
   ewErrMa: number;
   dv90Kms: number;
@@ -428,7 +430,7 @@ export function formatLatexTable(
   const bodyLines = rows.map((row) => {
     const ionEsc = escapeLatex(row.ion);
     const lamStr = fmtWaveLatex(row.lambda0A);
-    const logNStr = Number.isFinite(row.logN) && row.logN > 0 ? `$${row.logN.toFixed(2)}$` : '---';
+    const logNStr = Number.isFinite(row.logN) && row.logN > 0 ? `$${row.logNIsLimit ? '>' : ''}${row.logN.toFixed(2)}$` : '---';
     const ewStr = fmtEwLatex(row.ewMa, row.ewErrMa);
     const dv90Str = Number.isFinite(row.dv90Kms) && row.dv90Kms > 0 ? `$${row.dv90Kms.toFixed(1)}$` : '---';
     const vCenStr =

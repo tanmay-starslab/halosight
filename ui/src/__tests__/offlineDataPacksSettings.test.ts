@@ -485,15 +485,17 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
       requestedUrls.length = 0;
       clearClientDatasetCache();
       setPreferLocalOfflinePacks(false, storage);
-      const syntheticCube = await fetchVolumeCube({
-        engineMode: 'hf-cloud',
-        object: CATALOG_OBJECTS[0],
-        field: 'nH',
-        center: [0, 0, 0],
-        halfExtent: 100,
-        lodLevel: 2,
-      });
-      assert.equal(syntheticCube.source, 'synthetic');
+      await assert.rejects(
+        fetchVolumeCube({
+          engineMode: 'hf-cloud',
+          object: CATALOG_OBJECTS[0],
+          field: 'nH',
+          center: [0, 0, 0],
+          halfExtent: 100,
+          lodLevel: 2,
+        }),
+        /No gas cube/,
+      );
       assert.equal(
         requestedUrls.some((u) => u.includes('/api/packfile/')),
         false,

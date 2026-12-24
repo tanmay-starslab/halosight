@@ -1,5 +1,6 @@
 import {
   fetchRadialProfiles,
+  NoGasCellsError,
   runObsCrossmatch,
   type CoolCoreScorecard,
   type ObsCrossmatchResult,
@@ -582,6 +583,8 @@ export class RadialProfilesPanel {
 
   private loadingEl!: HTMLElement;
   private coldSkeletonEl!: HTMLElement;
+  /** Why there is no profile, once the server said this object has no cells. */
+  private emptyNote = '';
   private ccPillEl!: HTMLElement;
   private sourceTagEl!: HTMLElement;
   private csvBtnEl!: HTMLButtonElement;
@@ -940,7 +943,7 @@ export class RadialProfilesPanel {
     const u = this.lastUpdate;
     if (this.destroyed || !u || !u.object) return;
     const key = this.buildKey(u);
-    if (!force && this.lastFetchKey === key && this.data) {
+    if (!force && this.lastFetchKey === key && (this.data || this.emptyNote)) {
       this.draw();
       return;
     }
@@ -991,6 +994,7 @@ export class RadialProfilesPanel {
           return;
         }
         this.data = res;
+        this.emptyNote = '';
         this.loadingEl.classList.remove('active');
         this.coldSkeletonEl.hidden = true;
         this.syncHeaderAndScorecard(res);
@@ -1006,13 +1010,20 @@ export class RadialProfilesPanel {
         ) {
           return;
         }
-        this.lastFetchKey = null;
+        // No cells is a final answer; any other failure is asked again.
+        this.emptyNote = err instanceof NoGasCellsError ? err.message : '';
+        if (!this.emptyNote) this.lastFetchKey = null;
         this.loadingEl.classList.remove('active');
         this.coldSkeletonEl.hidden = true;
-        if (!this.data) {
-          this.ccPillEl.textContent = 'Profile unavailable';
-          this.scorecardMetricsEl.innerHTML = '';
-        }
+        // The profile on screen may be the last object's.
+        this.data = null;
+        this.ccPillEl.classList.remove('is-scc', 'is-wcc', 'is-ncc');
+        this.ccPillEl.textContent = 'Profile unavailable';
+        this.sourceTagEl.textContent = '--';
+        delete this.sourceTagEl.dataset.tooltip;
+        delete this.ccPillEl.dataset.tooltip;
+        this.scorecardMetricsEl.innerHTML = '';
+        this.resize();
       });
   }
 
@@ -1041,7 +1052,7 @@ export class RadialProfilesPanel {
     const numCells = Number.isFinite(res.num_cells) && res.num_cells > 0 ? res.num_cells : 0;
     const elapsedMs = Number.isFinite(res.elapsed_ms) && res.elapsed_ms >= 0 ? res.elapsed_ms : 0;
     const isLocal = sourceKind.toLowerCase().includes('voronoi');
-    const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
+    const shortSrc = isLocal ? '3D Voronoi' : sourceKind;
     const msStr = elapsedMs < 10 ? elapsedMs.toFixed(1) : Math.round(elapsedMs).toString();
     this.sourceTagEl.textContent = `${shortSrc}, ${msStr} ms`;
     this.sourceTagEl.dataset.tooltip = `${sourceKind}, ${snapshotName}${numCells > 0 ? ` (${numCells.toLocaleString()} cells)` : ''}, Computed in ${elapsedMs.toFixed(1)} ms`;
@@ -1222,7 +1233,8 @@ export class RadialProfilesPanel {
       ctx.fillStyle = pal.textMuted;
       ctx.font = `500 11.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('No populated radial shells in this sector', rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+      const text = this.data ? 'No populated radial shells in this sector' : this.emptyNote || 'Profile unavailable';
+      ctx.fillText(text, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, rect.w - 8);
       ctx.textAlign = 'left';
       return { rect, xMin: -2, xMax: 0.2, logX: true };
     }
