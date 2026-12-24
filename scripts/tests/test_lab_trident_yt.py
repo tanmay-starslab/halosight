@@ -105,7 +105,7 @@ def _install_stub_yt_trident(
     non_detection: bool = False,
 ):
     """Install minimal offline yt + trident stubs in sys.modules for unit tests."""
-    calls = {"load": [], "load_uniform_grid": [], "make_simple_ray": [], "make_spectrum": []}
+    calls = {"load": [], "load_uniform_grid": [], "make_simple_ray": [], "make_spectrum": [], "add_line": []}
 
     yt_mod = types.ModuleType("yt")
     yt_mod.__version__ = "4.4.4-stub"
@@ -185,7 +185,9 @@ def _install_stub_yt_trident(
 
     def fake_load_uniform_grid(data, shape, length_unit="kpc", bbox=None):
         calls["load_uniform_grid"].append((shape, length_unit))
-        return _FakeDataset(is_uniform=True)
+        ds = _FakeDataset(is_uniform=True)
+        ds.derived_field_list.extend(("gas", name) for name in data)
+        return ds
 
     yt_mod.load = fake_load
     yt_mod.load_uniform_grid = fake_load_uniform_grid
@@ -203,8 +205,19 @@ def _install_stub_yt_trident(
         return types.SimpleNamespace(r=r)
 
     class _FakeLineDatabase:
+        """The lines of Trident 1.4.2's own lines.txt that the adapter asks for: no Mg II 2796, no Si IV 1394."""
+
+        stock = {"H I 1216", "O VI 1032", "C IV 1548", "Si III 1206", "N V 1239", "Ne VIII 770"}
+
         def __init__(self, path):
             self.path = path
+
+        def select_lines(self, element, ion_state, wavelength):
+            name = f"{element} {ion_state} {wavelength}"
+            return [name] if name in self.stock else []
+
+        def add_line(self, element, ion_state, wavelength, gamma, f_value, field=None, identifier=None):
+            calls["add_line"].append((identifier, wavelength, gamma, f_value))
 
     class _FakeSpectrumGenerator:
         def __init__(self, lambda_min=1000.0, lambda_max=1100.0, dlambda=0.01, line_database=None):
@@ -397,6 +410,23 @@ def test_offline_stub_execution_and_lab_context(tmp_path, monkeypatch):
     assert any("X-IFU" in w for w in res_xifu["warnings"])
 
 
+def test_lines_missing_from_trident_list_are_added(monkeypatch):
+    """Trident deposits nothing for a line its list lacks, which read as a non-detection."""
+    spec = importlib.util.spec_from_file_location("trident_yt_adapter_lines", LAB_DIR / "adapter.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    calls = _install_stub_yt_trident(monkeypatch)
+    for ion in ("H I", "O VI", "C IV", "Mg II", "Si III", "Si IV", "N V", "Ne VIII"):
+        assert mod.compute({}, _defaults(ions=ion, figure=False))["trident_executed"] is True, ion
+    assert calls["add_line"] == [("Mg II 2796", 2796.3543, 2.625e8, 0.6155), ("Si IV 1394", 1393.7602, 8.81e8, 0.513)]
+
+    # A line that is neither listed nor known is refused, not reported as tau = 0.
+    monkeypatch.setattr(sys.modules["trident"].LineDatabase, "stock", set())
+    res = mod.compute({}, _defaults(ions="O VI", figure=False))
+    assert res["trident_executed"] is False and res["spectrum"] is None
+    assert any("no O VI 1032" in w for w in res["warnings"])
+
+
 def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     py = _upstream_python()
     if py is None:
@@ -432,14 +462,30 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert out_py.returncode == 0, out_py.stderr
     assert json.loads((job1 / "run_py_results.json").read_text(encoding="utf-8")) == res1
 
-    # 2. Non-detection ion (Mg II at log_t_k=5.5) must yield max_tau=0.0 and ew_rest_ma=0.0 (no LSF boundary artifact)
+    # 2. Mg II 2796 and Si IV 1394 are not in Trident's own line list. Their optical depth must carry the
+    # reported column whether or not the installed list has them: int tau dv = 2.654e-15 N f lambda.
+    for ion, f_osc in (("Mg II", 0.6155), ("Si IV", 0.513)):
+        job_line = tmp_path / f"synth_{ion.replace(' ', '')}"
+        job_line.mkdir()
+        proc_l, job_l_out, _ = _run_job(
+            py, job_line, {}, _defaults(ions=ion, instrument="HIRES", redshift=0.2, figure=False), env=clean_env
+        )
+        assert proc_l.returncode == 0, proc_l.stdout + proc_l.stderr
+        res_l = json.loads((job_l_out / "artifacts" / "results.json").read_text(encoding="utf-8"))
+        spec_l = res_l["spectrum"]
+        vel = spec_l["velocity_kms"]
+        tau_dv = sum(spec_l["tau"]) * (vel[-1] - vel[0]) / (len(vel) - 1)
+        column = 10 ** res_l["lines"][0]["log10_col_dens_cm2"]
+        assert tau_dv == pytest.approx(2.654e-15 * column * f_osc * spec_l["rest_wave_a"], rel=0.02), ion
+
+    # 3. A real non-detection (Mg II at 1e7.5 K) must yield max_tau=0.0 and ew_rest_ma=0.0 (no LSF boundary artifact)
     job_nd = tmp_path / "synth_nondetect"
     job_nd.mkdir()
     proc_nd, job_nd_out, _ = _run_job(
         py,
         job_nd,
         {},
-        _defaults(ions="Mg II", instrument="MUSE", log_t_k=5.5, redshift=0.2, figure=False),
+        _defaults(ions="Mg II", instrument="MUSE", log_t_k=7.5, redshift=0.2, figure=False),
         env=clean_env,
     )
     assert proc_nd.returncode == 0, proc_nd.stdout + proc_nd.stderr
@@ -448,7 +494,7 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert res_nd["spectrum"]["ew_rest_ma"] == 0.0
     assert any("dlambda" in w for w in res_nd["warnings"])
 
-    # 3. Broad LSF (MUSE) must conserve EW of O VI without +25% boundary inflation
+    # 4. Broad LSF (MUSE) must conserve EW of O VI without +25% boundary inflation
     job_muse = tmp_path / "synth_muse"
     job_muse.mkdir()
     proc_m, job_m_out, _ = _run_job(
@@ -462,7 +508,7 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     res_m = json.loads((job_m_out / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res_m["spectrum"]["ew_rest_ma"] == pytest.approx(res1["spectrum"]["ew_rest_ma"], rel=0.05)
 
-    # 4. Input variation changes outputs
+    # 5. Input variation changes outputs
     job2_dir = tmp_path / "synth_civ"
     job2_dir.mkdir()
     opts2 = _defaults(ions="C IV", instrument="HIRES", log_nh_cm3=-2.5, redshift=0.5, figure=False)
@@ -472,7 +518,7 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert res2["spectrum"]["trident_line"] == "C IV 1548"
     assert res2["log10_h_col_dens_cm2"] > res1["log10_h_col_dens_cm2"] + 0.5
 
-    # 5. Real HDF5 dataset (demo_cgm_halo.hdf5) via yt.load without ion table runs yt cleanly & honestly
+    # 6. Real HDF5 dataset (demo_cgm_halo.hdf5) via yt.load without ion table runs yt cleanly & honestly
     job3_dir = tmp_path / "hdf5_demo"
     job3_dir.mkdir()
     proc3, job3, _ = _run_job(py, job3_dir, {"dataset": str(DEMO)}, _defaults(redshift=0.5, figure=True), env=clean_env)
@@ -484,7 +530,7 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert any("overrides requested redshift" in w for w in res3["warnings"])
     assert (job3 / "artifacts" / "spectrum.png").is_file()
 
-    # 6. Incompatible HDF5 (demo_swift_snap.hdf5 fails yt.load) fails loudly with honest error
+    # 7. Incompatible HDF5 (demo_swift_snap.hdf5 fails yt.load) fails loudly with honest error
     if SWIFT_DEMO.is_file():
         job4_dir = tmp_path / "bad_swift"
         job4_dir.mkdir()

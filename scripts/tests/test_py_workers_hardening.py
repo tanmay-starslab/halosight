@@ -131,6 +131,7 @@ def test_wave3d_worker_isolates_stdout_and_sanitizes_nan(tmp_path: Path) -> None
             class LineDatabase:
                 def __init__(self, *_a, **_kw): pass
                 def add_line(self, *_a, **_kw): pass
+                def select_lines(self, *_a, **_kw): return []
             def make_simple_ray(*_a, **_kw):
                 print("CHATTY_TRIDENT_RAY")
                 return object()

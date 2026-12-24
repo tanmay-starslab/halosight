@@ -2017,7 +2017,8 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
             primary_ion_name, primary_meta = resolved_ions[0]
             ldb = trident.LineDatabase("lines.txt")
             for _k, meta in resolved_ions:
-                if meta["custom_line"]:
+                # A line list that already has the line must not count it twice.
+                if meta["custom_line"] and not ldb.select_lines(identifier=meta["line"]):
                     ldb.add_line(
                         meta["element"],
                         meta["ion_state"],
