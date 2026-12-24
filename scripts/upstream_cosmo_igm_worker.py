@@ -2272,33 +2272,38 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
     if hasattr(results, "get_matter_power_spectrum"):
         import numpy as np
 
-        kh, z_arr, pk_lin_arr = results.get_matter_power_spectrum(
-            minkh=1e-4, maxkh=10.0, npoints=num_k
-        )
-        z_idx = int(np.argmin(np.abs(np.asarray(z_arr, dtype=float) - z_pk)))
-        pk_lin_z = np.asarray(pk_lin_arr[z_idx], dtype=float)
-        pk_nl_z = pk_lin_z
-        if nonlinear_model != "linear" and hasattr(results, "get_nonlinear_matter_power_spectrum"):
-            try:
-                _, z_nl, pk_nl_arr = results.get_nonlinear_matter_power_spectrum(
-                    minkh=1e-4, maxkh=10.0, npoints=num_k
-                )
-                z_nl_idx = int(np.argmin(np.abs(np.asarray(z_nl, dtype=float) - z_pk)))
-                pk_nl_z = np.asarray(pk_nl_arr[z_nl_idx], dtype=float)
-            except Exception:
-                pk_nl_z = pk_lin_z
+        def pk_at_z(res: Any) -> Any:
+            """P(k) at `z_pk`, non-linear when the parameters of `res` ask for it."""
+            k_arr, z_arr, pk = res.get_matter_power_spectrum(minkh=1e-4, maxkh=10.0, npoints=num_k)
+            return k_arr, np.asarray(pk[int(np.argmin(np.abs(np.asarray(z_arr, dtype=float) - z_pk)))], dtype=float)
+
+        kh, pk_nl_z = pk_at_z(results)
+        pk_lin_z = pk_nl_z
+        if nonlinear_model != "linear" and camb_model is not None:
+            results.Params.NonLinear = camb_model.NonLinear_none
+            pk_lin_z = pk_at_z(results)[1]
+        pk_massless_z = pk_lin_z
+        if mnu > 0.0:
+            # The same baryons and cold dark matter without neutrino mass, like the built-in reference.
+            ref = pars.copy()
+            ref.set_cosmology(H0=h0, ombh2=ombh2, omch2=omch2, mnu=0.0, nnu=n_eff, tau=tau)
+            ref.WantCls = False
+            if camb_model is not None:
+                ref.NonLinear = camb_model.NonLinear_none
+            pk_massless_z = pk_at_z(camb.get_results(ref))[1]
         for idx, k_h in enumerate(kh):
             k_h_f = float(k_h)
             p_lin_f = max(1e-12, float(pk_lin_z[idx]))
-            p_nl_f = max(1e-12, float(pk_nl_z[idx])) if idx < len(pk_nl_z) else p_lin_f
+            p_nl_f = max(1e-12, float(pk_nl_z[idx]))
+            p_ref_f = max(1e-12, float(pk_massless_z[idx]))
             pk_out.append(
                 {
                     "k_h_mpc": k_h_f,
                     "k_mpc": k_h_f * h,
                     "p_lin_mpc3_h3": p_lin_f,
                     "p_nl_mpc3_h3": p_nl_f,
-                    "p_massless_nu_mpc3_h3": p_lin_f,
-                    "nu_suppression_ratio": 1.0,
+                    "p_massless_nu_mpc3_h3": p_ref_f,
+                    "nu_suppression_ratio": p_lin_f / p_ref_f,
                     "nl_boost_ratio": p_nl_f / max(1e-12, p_lin_f),
                 }
             )

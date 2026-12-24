@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import math
@@ -56,9 +57,15 @@ def _install_fake_camb(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self.NonLinearModel = FakeNonLinearModel()
             self.WantTensors = False
             self.NonLinear = 0
+            self.reference = False  # a copy: the massless-neutrino run, which must not overwrite `captured`
+
+        def copy(self) -> FakeCAMBparams:
+            ref = copy.copy(self)
+            ref.reference = True
+            return ref
 
         def set_cosmology(self, **kwargs: Any) -> None:
-            captured["cosmology"] = dict(kwargs)
+            captured["reference_cosmology" if self.reference else "cosmology"] = dict(kwargs)
 
         def set_dark_energy(self, **kwargs: Any) -> None:
             captured["dark_energy"] = dict(kwargs)
@@ -72,9 +79,10 @@ def _install_fake_camb(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     class FakeCAMBResults:
         def __init__(self, pars: FakeCAMBparams) -> None:
-            self.pars = pars
-            captured["want_tensors"] = pars.WantTensors
-            captured["nonlinear"] = pars.NonLinear
+            self.Params = pars
+            if not pars.reference:
+                captured["want_tensors"] = pars.WantTensors
+                captured["nonlinear"] = pars.NonLinear
 
         def get_derived_params(self) -> dict[str, float]:
             return {
@@ -120,14 +128,11 @@ def _install_fake_camb(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             pk = np.zeros((len(redshifts), npoints), dtype=float)
             for i, z in enumerate(redshifts):
                 pk[i] = 2.5e4 * (kh / 0.02) / (1.0 + (kh / 0.02) ** 3.2) / ((1.0 + z) ** 1.4)
+            if self.Params.reference:
+                pk = pk * 1.03
+            if self.Params.NonLinear:  # like CAMB: this method returns non-linear power when the parameters ask for it
+                pk = pk * (1.0 + 4.0 * np.maximum(0.0, kh - 0.1) ** 1.2)
             return kh, redshifts, pk
-
-        def get_nonlinear_matter_power_spectrum(
-            self, minkh: float = 1e-4, maxkh: float = 10.0, npoints: int = 160
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            kh, redshifts, pk_lin = self.get_matter_power_spectrum(minkh, maxkh, npoints)
-            boost = 1.0 + 4.0 * np.maximum(0.0, kh - 0.1) ** 1.2
-            return kh, redshifts, pk_lin * boost[None, :]
 
     camb_mod.CAMBparams = FakeCAMBparams  # type: ignore[attr-defined]
     camb_mod.get_results = lambda pars: FakeCAMBResults(pars)  # type: ignore[attr-defined]
@@ -243,6 +248,11 @@ def test_run_camb_forwards_cpl_neff_tensors_nonlinear_and_returns_spectra(
     assert captured["matter_power"]["redshifts"] == [0.5, 0.0]
     assert len(res["cmb"]) > 50
     assert len(res["matter_pk"]) == 64
+    # The linear curve is linear, and the neutrino suppression is measured against a massless run.
+    last = res["matter_pk"][-1]
+    assert last["nl_boost_ratio"] == pytest.approx(1.0 + 4.0 * 9.9**1.2)
+    assert captured["reference_cosmology"]["mnu"] == 0.0
+    assert last["nu_suppression_ratio"] == pytest.approx(1 / 1.03)
     assert res["derived"]["r_d_mpc"] == pytest.approx(147.09)
     assert res["derived"]["s_8"] > 0.5
 

@@ -270,13 +270,19 @@ def camb_class(a: dict[str, Any]) -> Iterator[Row]:
     d, p = a["derived"], a["params"]
     get = lambda *k: next(p[x] for x in k if x in p)  # noqa: E731
     r = camb.get_results(camb.set_params(H0=get("h0", "H0"), ombh2=get("omega_b_h2", "ombh2"), omch2=get("omega_c_h2", "omch2"), mnu=get("sum_mnu_ev", "mnu"), tau=get("tau_reio", "tau"),
-                                         As=d["a_s"], ns=get("n_s", "ns"), lmax=2500, WantTransfer=True))
+                                         As=d["a_s"], ns=get("n_s", "ns"), lmax=2500, WantTransfer=True,
+                                         halofit_version="mead2020" if p.get("nonlinear_model") == "hmcode2020" else "takahashi"))
     t = r.get_cmb_power_spectra(CMB_unit="muK")["total"][:, 0]
     peak = 100 + int(np.argmax(t[100:400]))
     yield "first peak ell", d["ell_peak1"], peak, 0.01
     yield "first peak height", d["d_tt_peak1_uk2"], float(t[peak]), 2e-3
     yield "sigma8", d["sigma_8_z0"], float(r.get_sigma8_0()), 1e-3
     yield "drag scale", d["r_d_mpc"], float(r.get_derived_params()["rdrag"]), 1e-3
+    k = min(a["matter_pk"], key=lambda q: abs(q["k_h_mpc"] - 1.0))  # strongly non-linear: the two curves must differ
+    pk = {nl: float(r.get_matter_power_interpolator(nonlinear=nl).P(0.0, k["k_h_mpc"])) for nl in (False, True)}
+    if p.get("redshift_pk", 0.0) == 0.0:
+        yield "linear P(k = 1)", k["p_lin_mpc3_h3"], pk[False], 0.01
+        yield "non-linear P(k = 1)", k["p_nl_mpc3_h3"], pk[True], 0.02
 
 
 def halotools(a: dict[str, Any]) -> Iterator[Row]:
