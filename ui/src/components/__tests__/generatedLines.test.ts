@@ -364,7 +364,8 @@ describe('SpectraPane lines on the fly', () => {
   });
 
   it('asks for no LSF with null, which the server accepts, not 0, which it refuses', async () => {
-    await withLibraryPane(async (pane, _inner, mock) => {
+    await withLibraryPane(async (pane, inner, mock) => {
+      inner.scheduleCast = () => {};
       const before = settingsStore.get().lsfMode;
       settingsStore.update({ lsfMode: 'none' });
       try {

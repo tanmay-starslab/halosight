@@ -44,6 +44,7 @@ import {
   type LineCastParams,
   type CellAttributionParams,
   computeVelocityXcorr,
+  defaultRayLengthKpc,
   fetchHostedCatalog,
   formatPhysicalLength,
   getPhysicalRayBounds,
@@ -63,6 +64,7 @@ import {
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  hostedEntryInclinationDeg,
   hostedSelectionRay,
   type VelocityXcorrResult,
 } from '../api/coreClient';
@@ -171,6 +173,7 @@ import type {
   SpectralBand,
   SpectraViewMode,
   StudioState,
+  RayGeometry,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -240,7 +243,14 @@ import {
   gridColumns,
   sameLineIds,
 } from '../lib/lineSelection';
-import { formatHostedImpactKpc, libraryRayForCast, publishesGasCells } from '../lib/hostedVizCube';
+import {
+  fillInclinations,
+  formatHostedImpactKpc,
+  libraryRayForCast,
+  moveLibraryRay,
+  publishesGasCells,
+} from '../lib/hostedVizCube';
+import { moveRay, type RayAngles, type Vec3 } from '../lib/movedRay';
 import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
@@ -264,6 +274,7 @@ import {
   type CustomRayCells,
   type CustomRayResult,
   localSurveyOwnsImpact,
+  rememberCastLine,
   rememberCustomRay,
   type CustomRayRequest,
 } from '../lib/customRays';
@@ -570,6 +581,11 @@ const SIGHTLINE_FINDER_IONS: ReadonlyArray<{ id: SightlineFinderIon; label: stri
 const SIGHTLINE_FINDER_ION_LABEL = new Map<SightlineFinderIon, string>(
   SIGHTLINE_FINDER_IONS.map((item) => [item.id, item.label]),
 );
+
+/** As the store keeps a ray. */
+function clampRay(r: RayGeometry): RayGeometry {
+  return { impactB: r.impactB, azimuthDeg: wrapDeg360(r.azimuthDeg), inclinationDeg: Math.max(5, Math.min(175, r.inclinationDeg)) };
+}
 
 function wrapDeg360(deg: number): number {
   if (!Number.isFinite(deg)) return 0;
@@ -1513,6 +1529,19 @@ export class SpectraPane {
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' = 'hf-cloud';
   private serverWatchTimer: number | null = null;
+  /** The stored ray the sliders start from: a moved ray is this one displaced, and back at its values it is this one. */
+  private rayBase: {
+    objectId: string;
+    sid: string;
+    ray: RayGeometry;
+    p0: Vec3;
+    p1: Vec3;
+    /** End points in simulation-box axes (hosted library) rather than in those of the gas cells. */
+    boxFrame: boolean;
+    ionModel?: string;
+  } | null = null;
+  /** What the sliders read for the stored ray: they have coarser steps than its values. */
+  private rayRest: Record<keyof RayGeometry, string> | null = null;
   /** "Fitted components": Rust fits by cache key, the fits matching the shown spectra, and request state. */
   private fitCache = new Map<string, IonFit>();
   private fitShown = new Map<string, IonFit>();
@@ -3475,6 +3504,78 @@ export class SpectraPane {
     } else {
       store.updateRay({ ...rayPatch, custom: true });
     }
+  }
+
+  private slideRay(key: keyof RayGeometry, value: number, shown: string): void {
+    const base = this.rayBase?.objectId === store.get().activeObject.id ? this.rayBase : null;
+    if (!base) {
+      store.updateRay({ [key]: value, custom: true });
+      return;
+    }
+    const from = store.isCustomRayActive() && !store.getSelectedSightlineId() ? store.get().ray : base.ray;
+    const next = { ...from, [key]: shown === this.rayRest?.[key] ? base.ray[key] : value };
+    // The store wraps angles, which can move their last digit.
+    const home = (Object.keys(base.ray) as Array<keyof RayGeometry>).every((k) => Math.abs(next[k] - base.ray[k]) < 1e-9);
+    if (home) store.selectSightline(base.sid, base.ray);
+    else store.updateRay({ ...next, custom: true });
+  }
+
+  /** A moved library ray is a new cast, often with another ion table than the stored spectra: say so where its b is. */
+  private newRayText(st: StudioState): string {
+    const base = this.rayBase;
+    if (!base?.boxFrame || base.objectId !== st.activeObject.id || !store.isCustomRayActive()) return '';
+    const table = (name: string): string => /FG\d+|HM\d+/.exec(name)?.[0] ?? '';
+    const now = table(this.lastSource === 'rust-local' ? this.getShownIonModel() : '');
+    const then = table(base.ionModel ?? '');
+    return now && then && now !== then ? `New ray, ion table ${now} not ${then}, ` : 'New ray, ';
+  }
+
+  /** Remember the drawn stored ray as the start of slider moves. */
+  private setRayBase(st: StudioState, hosted: HostedSightlineMeta | null, library: boolean): void {
+    const entry = hosted?.entries?.find((e) => e.id === hosted.sid);
+    if (!hosted || !entry?.p0 || !entry.p1) return;
+    this.rayBase = {
+      objectId: st.activeObject.id,
+      sid: hosted.sid,
+      // The store clamps the inclination to its slider.
+      ray: clampRay(hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg)),
+      p0: entry.p0,
+      p1: entry.p1,
+      boxFrame: library,
+      ionModel: library ? hosted.ionModel : undefined,
+    };
+    this.rayRest = null;
+  }
+
+  /** End points of the ray the sliders ask for, or null when its angles are all there is (a local file without a survey). */
+  private async movedRayEnds(st: StudioState, signal: AbortSignal): Promise<{ p0: Vec3; p1: Vec3 } | null> {
+    const obj = st.activeObject;
+    const base = this.rayBase?.objectId === obj.id ? this.rayBase : null;
+    const bounds = getPhysicalRayBounds(obj);
+    const angles = (r: RayGeometry): RayAngles => ({
+      bKpc: r.impactB * bounds.halfBox * bounds.toKpc,
+      azimuthDeg: r.azimuthDeg,
+      inclinationDeg: r.inclinationDeg,
+    });
+    const to = angles(st.ray);
+    let cells: { p0: Vec3; p1: Vec3 };
+    let drawn: { p0: Vec3; p1: Vec3 };
+    if (base && !base.boxFrame) {
+      cells = moveRay(base.p0, base.p1, angles(base.ray), to);
+      drawn = cells;
+    } else if (resolveHostedLibraryBaseUrl(obj)) {
+      if (!publishesGasCells(obj)) {
+        throw new SpectraUnavailableError('No gas cells are published for this object, so only its stored rays have spectra', false, false);
+      }
+      const from = base && { p0: base.p0, p1: base.p1, from: angles(base.ray) };
+      const moved = await moveLibraryRay(obj, from, to, 0.5 * defaultRayLengthKpc(obj), signal);
+      cells = moved.cells;
+      drawn = moved.box;
+    } else {
+      return null;
+    }
+    if (!signal.aborted) rememberCastLine(obj.id, st.ray, { ...drawn, b_kpc: to.bKpc });
+    return cells;
   }
 
   stepSightline(delta: -1 | 1): void {
@@ -6387,13 +6488,13 @@ export class SpectraPane {
       const bounds = getPhysicalRayBounds(store.get().activeObject);
       const physB = Number(this.impactInput.value);
       const frac = Math.max(0, Math.min(0.92, physB / bounds.halfBox));
-      store.updateRay({ impactB: frac, custom: true });
+      this.slideRay('impactB', frac, this.impactInput.value);
     });
     this.azInput.addEventListener('input', () => {
-      store.updateRay({ azimuthDeg: Number(this.azInput.value), custom: true });
+      this.slideRay('azimuthDeg', Number(this.azInput.value), this.azInput.value);
     });
     this.incInput.addEventListener('input', () => {
-      store.updateRay({ inclinationDeg: Number(this.incInput.value), custom: true });
+      this.slideRay('inclinationDeg', Number(this.incInput.value), this.incInput.value);
     });
 
     this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', (e) => {
@@ -6581,7 +6682,9 @@ export class SpectraPane {
     });
     this.snapHostedBtn.addEventListener('click', () => {
       uisfx.play('select');
-      store.setCustomRayMode(false);
+      const base = this.rayBase;
+      if (base?.objectId === store.get().activeObject.id) store.selectSightline(base.sid, base.ray);
+      else store.setCustomRayMode(false);
     });
     this.comparePinBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -7947,7 +8050,7 @@ export class SpectraPane {
         this.sightlineNavEl.classList.remove('is-filtered');
         if (this.sightlineBSoloEl) {
           this.sightlineBSoloEl.hidden = false;
-          this.sightlineBSoloEl.textContent = `b = ${activeBText}`;
+          this.sightlineBSoloEl.textContent = `${this.newRayText(state)}b = ${activeBText}`;
         }
       }
     }
@@ -8037,6 +8140,15 @@ export class SpectraPane {
 
     this.azInput.value = String(Math.round(r.azimuthDeg));
     this.incInput.value = String(Math.round(r.inclinationDeg));
+    const base = this.rayBase;
+    if (
+      base &&
+      base.objectId === state.activeObject.id &&
+      base.sid === store.getSelectedSightlineId() &&
+      base.ray.impactB === r.impactB
+    ) {
+      this.rayRest = { impactB: this.impactInput.value, azimuthDeg: this.azInput.value, inclinationDeg: this.incInput.value };
+    }
 
     if (this.impactLabelEl) {
       this.impactLabelEl.textContent = `${labels.impact} (${bounds.unit})`;
@@ -8738,7 +8850,10 @@ export class SpectraPane {
         matchedLocalEntry.p0.length === 3 &&
         matchedLocalEntry.p1.length === 3
           ? { p0: matchedLocalEntry.p0, p1: matchedLocalEntry.p1 }
-          : null;
+          : !selectedSid && store.isCustomRayActive()
+            ? await this.movedRayEnds(st, ctrl.signal)
+            : null;
+      if (this.destroyed || ctrl.signal.aborted) return;
 
       const castArgs = {
         engineMode: st.engineMode,
@@ -8759,6 +8874,8 @@ export class SpectraPane {
       });
       if (this.destroyed || ctrl.signal.aborted) return;
       await this.generateLinesForCast(res, castArgs);
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (res.hosted) await this.readInclinations(st.activeObject, res.hosted, ctrl.signal);
       if (this.destroyed || ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
@@ -8798,6 +8915,7 @@ export class SpectraPane {
       } else {
         this.activeHosted = null;
       }
+      if (res.hosted || matchedLocalEntry) this.setRayBase(st, this.activeHosted, Boolean(res.hosted));
       if (res.hosted?.entries && res.hosted.entries.length > 0) {
         const objId = store.get().activeObject.id;
         if (this.finderCatalogObjectId !== objId || this.finderCatalogEntries.length !== res.hosted.entries.length) {
@@ -8860,6 +8978,18 @@ export class SpectraPane {
         this.abortCtrl = null;
       }
     }
+  }
+
+  /** Libraries that state no inclination have it in their end points. Without the disk frame the orientation's stands. */
+  private async readInclinations(obj: CosmicObject, hosted: HostedSightlineMeta, signal: AbortSignal): Promise<void> {
+    if (!hosted.entries) return;
+    try {
+      await fillInclinations(obj, hosted.entries, signal);
+    } catch {
+      return;
+    }
+    const entry = hosted.entries.find((e) => e.id === hosted.sid);
+    if (entry) hosted.inclinationDeg = hostedEntryInclinationDeg(entry);
   }
 
   /** A cast failed: the spectra of the previous ray must not stand under the new one's name, on screen or in a file. */

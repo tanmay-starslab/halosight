@@ -83,3 +83,76 @@ describe('server not reachable', () => {
     });
   });
 });
+
+describe('ray sliders on a stored ray', () => {
+  const FRAME = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]];
+  const P0 = [30.4, 20.2, -200];
+  const P1 = [-40.6, 60.8, 200];
+
+  it('one step and back is the stored ray again; the step casts on the displaced end points', async () => {
+    await withPane(async (pane, inner) => {
+      const casts: any[] = [];
+      globalThis.fetch = (async (u: unknown, init?: RequestInit) => {
+        const url = String(u);
+        if (url.includes('manifest_v2.json')) {
+          return Response.json({
+            schema: 'tng50-viz/2', order: 'x-fastest', encoding: { type: 'log10-u8', empty: 0, q_min: 1, q_max: 255 },
+            galaxy: { subhalo_id: 488530, redshift: 0, snapshot: 99 }, frame: { rows: FRAME },
+            levels: { L0: { half_kpc: 300, n: 4, voxel_kpc: 150 } }, gas: { levels: ['L0'], fields: {} },
+          });
+        }
+        if (url.endsWith('/api/hosted/raycast')) {
+          casts.push(JSON.parse(String(init?.body)));
+          return Response.json({
+            source: 'hosted_option_b', synthetic: false, provenance: { snapshot_format: 'ArepoTng' },
+            spectra: [{ name: 'HI', velocity_kms: [-100, 0, 100], flux_true: [1, 0.4, 1], flux_lsf: [1, 0.5, 1], flux_observed: [1, 0.5, 1], log10_n_cm2: 14 }],
+          });
+        }
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+      const entry = { id: 'rand_b030_a084', b_kpc: 49.522, azimuth_deg: 84.069, inclination_deg: 32.8, p0: P0, p1: P1 };
+      const p = pane as unknown as {
+        activeHosted: unknown; viewMode: string;
+        setRayBase(st: unknown, hosted: unknown, library: boolean): void;
+        rayBase: { ray: { impactB: number; azimuthDeg: number; inclinationDeg: number } };
+        syncControls(st: unknown): void;
+      };
+      const hosted = {
+        sid: entry.id, bKpc: entry.b_kpc, azimuthDeg: entry.azimuth_deg, inclinationDeg: entry.inclination_deg, orientation: 'random',
+        vSys: 0, totalComponents: 0, catalogSize: 1, sightlineIndex: 0, entryIds: [entry.id], entries: [entry],
+        provenanceLabel: 'Library', cacheStatus: 'HIT', componentsByIonId: {}, ionModel: 'CLOUDY FG11',
+      };
+      p.activeHosted = hosted;
+      p.setRayBase(store.get(), hosted, true);
+      store.selectSightline(entry.id, p.rayBase.ray);
+      p.syncControls(store.get());
+      const az = pane.el.querySelector<HTMLInputElement>('[data-slider="azimuth"]')!;
+      const slide = (v: string) => {
+        az.value = v;
+        az.dispatchEvent(new (az.ownerDocument.defaultView as any).Event('input'));
+      };
+      assert.equal(az.value, '84');
+
+      slide('85');
+      assert.equal(store.isCustomRayActive(), true);
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(casts.length, 1);
+      const disk = (q: number[]) => FRAME.map((r) => r[0] * q[0] + r[1] * q[1] + r[2] * q[2]);
+      const off = (a: number[], b: number[]) => Math.hypot(...a.map((x, i) => x - b[i]));
+      const moved = casts[0];
+      assert.ok(off(moved.p0, disk(P1)) > 0.1 && off(moved.p0, disk(P1)) < 5, 'a one degree step stays beside the stored ray');
+      assert.ok(off(moved.p1, disk(P0)) < 5, 'and keeps the library velocity sign');
+      assert.match(pane.el.querySelector('[data-slot="sightline-b-solo"]')!.textContent!, /New ray/);
+      assert.equal(inner.activeHosted, null);
+
+      slide('84');
+      assert.equal(store.getSelectedSightlineId(), entry.id, 'the stored ray itself, not a cast near it');
+      assert.equal(store.isCustomRayActive(), false);
+      assert.ok(Math.abs(store.get().ray.azimuthDeg - 84.069) < 1e-9);
+
+      slide('90');
+      pane.el.querySelector<HTMLButtonElement>('[data-action="snap-hosted"]')!.click();
+      assert.equal(store.getSelectedSightlineId(), entry.id, 'Catalog returns to the ray you left');
+    });
+  });
+});

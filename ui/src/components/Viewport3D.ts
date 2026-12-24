@@ -3,6 +3,7 @@ import {
   API_BASE,
   fetchHostedCatalog,
   isPreferLocalOfflinePacksEnabled,
+  resolveHostedLibraryBaseUrl,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
@@ -26,7 +27,7 @@ import {
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
-import { customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
+import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -1150,6 +1151,7 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
+    window.addEventListener(CAST_LINE_EVENT, this.onCastLine);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -2593,11 +2595,18 @@ export class Viewport3D {
     this.postSyncRayPayload(state, store.getSelectedSightlineId());
   }
 
+  private onCastLine = (): void => {
+    this.postSyncRayPayload(store.get(), store.getSelectedSightlineId());
+  };
+
   private postSyncRayPayload(state: StudioState, activeSid: string | null): void {
     const surveyMatch =
       activeSid && this.pendingLocalSurvey
         ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
         : null;
+    const line = activeSid ? null : castLineFor(state.activeObject.id, state.ray);
+    // A moved library ray is drawn once its cast knows the line; the angles alone would name another.
+    if (!line && !activeSid && store.isCustomRayActive() && resolveHostedLibraryBaseUrl(state.activeObject)) return;
     this.post({
       type: 'cgs-sync-ray',
       sid: activeSid ?? undefined,
@@ -2606,7 +2615,9 @@ export class Viewport3D {
       inclinationDeg: state.ray.inclinationDeg,
       ...(surveyMatch?.p0 && surveyMatch?.p1
         ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
-        : {}),
+        : line
+          ? { p0: line.p0, p1: line.p1, bKpc: line.b_kpc }
+          : {}),
     });
   }
 
@@ -4413,6 +4424,7 @@ export class Viewport3D {
     this.iframeReady = false;
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
+    window.removeEventListener(CAST_LINE_EVENT, this.onCastLine);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
     window.removeEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
     window.removeEventListener('cgs:set-projection', this.onProjectionEventBound);

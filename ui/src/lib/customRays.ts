@@ -7,7 +7,7 @@
  * here is worded from the response (`data_provenance`, `synthetic`, capsule), never from the object type.
  */
 import type { HostedSightlineEntry } from '../api/coreClient';
-import type { CosmicObject, SightlineProvenanceCapsule } from '../types';
+import type { CosmicObject, RayGeometry, SightlineProvenanceCapsule } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
 
 export type Vec3 = [number, number, number];
@@ -384,4 +384,25 @@ export function customRayFor(objectId: string, sid: string | null): HostedSightl
     return null;
   }
   return castRays.get(objectId)?.get(sid) ?? null;
+}
+
+/* The line a ray without an id was cast on, so 3D, the 2D map and Analysis draw that line and not one of their own. */
+export const CAST_LINE_EVENT = 'cgs:cast-line';
+export interface CastLine {
+  p0: Vec3;
+  p1: Vec3;
+  b_kpc: number;
+}
+let castLine: { objectId: string; ray: RayGeometry; line: CastLine } | null = null;
+export function rememberCastLine(objectId: string, ray: RayGeometry, line: CastLine): void {
+  castLine = { objectId, ray: { ...ray }, line };
+  window.dispatchEvent(new CustomEvent(CAST_LINE_EVENT));
+}
+/** The line cast for this object and these slider values; null when they have moved on. */
+export function castLineFor(objectId: string, ray: RayGeometry): CastLine | null {
+  const c = castLine;
+  if (!c || c.objectId !== objectId) return null;
+  const same =
+    c.ray.impactB === ray.impactB && c.ray.azimuthDeg === ray.azimuthDeg && c.ray.inclinationDeg === ray.inclinationDeg;
+  return same ? c.line : null;
 }
