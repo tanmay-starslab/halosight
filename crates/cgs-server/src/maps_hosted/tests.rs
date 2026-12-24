@@ -1936,3 +1936,41 @@ async fn r4_maps_hosted_preflight_evicts_corrupt_cached_bundle_and_blocks_symlin
         assert!(outside.exists());
     }
 }
+
+// Multi-Sim Compare: both sides are the hosted cells themselves, and no cells means no comparison
+#[tokio::test]
+async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
+    use cgs_core::multisim_compare::{compare_two_snapshots, meta_from_loaded_snapshot, MultiSimCompareRequest};
+    let mock = Mock::start().await;
+    let bytes = [mock.put("910071", bundle_bytes(5000, 910071)), mock.put("910072", bundle_bytes(3000, 910072))];
+    let app = crate::build_router(mock.state("compare-hosted"));
+    let body = |a: &str, b: &str, r200: f64| {
+        json!({ "sim_a": { "id": a, "name": "A", "suite": "TNG50-1", "r200c_kpc": r200 },
+                "sim_b": { "id": b, "name": "B", "suite": "SIMBA-100", "r200c_kpc": 200.0 },
+                "field": "T", "grid_size": 48 })
+    };
+    let ask = body("cgm-910071", "cgm-910072", 200.0);
+    let (status, got) = call_json(&app, "POST", "/api/compare/multisim", ask.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+
+    let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
+    let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
+    let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
+    let want = serde_json::to_value(compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();
+    for key in ["map_a", "map_b", "residual_map", "scorecard", "radial_profiles", "phase_diff"] {
+        assert_eq!(got[key], want[key], "{key} is not what the hosted cells give");
+    }
+    assert_eq!((got["sim_a"]["num_cells"].as_u64(), got["sim_b"]["num_cells"].as_u64()), (Some(5000), Some(3000)));
+    assert_eq!((got["sim_a"]["suite"].as_str(), got["sim_a"]["is_active_snapshot"].as_bool()), (Some("TNG50-1"), Some(false)));
+    let csv = got["csv_summary"].as_str().unwrap();
+    assert!(csv.contains("cgm-910071") && csv.contains("5000 real gas cells"), "{csv}");
+
+    for (a, r200, want_status, code) in [
+        ("cgm-910079", 200.0, StatusCode::NOT_FOUND, "bundle_not_found"),
+        ("cgm-910071", 330.0, StatusCode::UNPROCESSABLE_ENTITY, "out_of_region"),
+    ] {
+        let (status, j) = call_json(&app, "POST", "/api/compare/multisim", body(a, "cgm-910072", r200)).await;
+        assert_eq!((status, j["code"].as_str()), (want_status, Some(code)), "{j}");
+        assert!(j["map_a"].is_null());
+    }
+}

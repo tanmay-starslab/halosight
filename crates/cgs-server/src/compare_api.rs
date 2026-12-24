@@ -6,9 +6,12 @@
 //! - `POST /api/compare/dual-volume`: Lightweight locked-bounds dual-projection endpoint returning
 //!   the synchronized `A`, `B`, `Δ (A − B)`, and fractional residual grids.
 //!
+//! Both sides are real gas cells: the snapshot the user opened, or the hosted cells of the named
+//! object (the bundles behind `source = hosted_cells` of `/api/maps/*`). Anything else is an error.
+//!
 //! All compute runs non-blocking inside `tokio::task::spawn_blocking` + `rayon`.
 
-use crate::AppState;
+use crate::{maps_hosted, AppState, LoadedSnapshot};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -16,9 +19,10 @@ use axum::{
     Json,
 };
 use cgs_core::multisim_compare::{
-    compare_two_snapshots, meta_from_loaded_snapshot, synthesize_suite_snapshot,
-    MultiSimCompareRequest, MultiSimCompareResult, SimTargetSpec,
+    compare_two_snapshots, meta_from_loaded_snapshot, MultiSimCompareRequest, ResolvedSimMeta,
+    SimTargetSpec,
 };
+use std::sync::Arc;
 
 const MAX_COMPARE_ID_BYTES: usize = 256;
 const MAX_COMPARE_NAME_BYTES: usize = 512;
@@ -164,6 +168,52 @@ fn validate_compare_request(req: &MultiSimCompareRequest) -> Result<(), String> 
     Ok(())
 }
 
+/// The profiles and maps reach this many R_200c from the centre.
+const COMPARE_REACH_R200: f64 = 1.25;
+
+/// The real cells of one side, or the error that says why there are none.
+async fn load_side(
+    state: &AppState,
+    spec: &SimTargetSpec,
+) -> Result<(Arc<LoadedSnapshot>, ResolvedSimMeta), Box<Response>> {
+    if spec.use_active_snapshot || spec.id.eq_ignore_ascii_case("active") {
+        let Some(active) = state.loaded.read().ok().and_then(|g| g.clone()) else {
+            let body = serde_json::json!({ "error": "No snapshot is open", "code": "no_snapshot" });
+            return Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()));
+        };
+        let meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
+        return Ok((active, meta));
+    }
+    let req = crate::maps_api::MapRenderRequest {
+        source: Some("hosted_cells".into()),
+        object_id: Some(spec.id.clone()),
+        ..Default::default()
+    };
+    let sel = match maps_hosted::select(&req) {
+        Ok(Some(sel)) => sel,
+        Ok(None) => unreachable!("hosted_cells always selects"),
+        Err(e) => return Err(e.into_response()),
+    };
+    let bundle = maps_hosted::get_bundle(state, &sel, None, None)
+        .await
+        .map_err(|e| e.into_response())?;
+    let loaded = bundle.loaded;
+    let mut meta = meta_from_loaded_snapshot(&loaded.snapshot, &loaded.source, spec);
+    if COMPARE_REACH_R200 * meta.r200c_kpc > crate::maps_api::CUTOUT_RADIUS_KPC {
+        let e = maps_hosted::HostedErr::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "out_of_region",
+            format!("The hosted cells of {} end inside its halo", spec.id),
+            serde_json::json!({ "object_id": spec.id, "r200c_kpc": meta.r200c_kpc }),
+        );
+        return Err(e.into_response());
+    }
+    meta.suite = spec.suite.clone().unwrap_or_default();
+    meta.is_active_snapshot = false;
+    meta.physics_summary = format!("{} real gas cells within 400 kpc", meta.num_cells);
+    Ok((loaded, meta))
+}
+
 /// `POST /api/compare/multisim` & `POST /api/compare/multi-sim`
 pub async fn multisim_compare_handler(
     State(state): State<AppState>,
@@ -176,67 +226,18 @@ pub async fn multisim_compare_handler(
         )
             .into_response();
     }
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let res = tokio::task::spawn_blocking(move || -> Result<MultiSimCompareResult, String> {
-        let want_active_a =
-            req.sim_a.use_active_snapshot || req.sim_a.id.eq_ignore_ascii_case("active");
-        let want_active_b =
-            req.sim_b.use_active_snapshot || req.sim_b.id.eq_ignore_ascii_case("active");
-
-        let (snap_a_owned, meta_a) = if want_active_a {
-            if let Some(ref active) = loaded {
-                let meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, &req.sim_a);
-                (None, meta)
-            } else {
-                let (s, m) = synthesize_suite_snapshot(&req.sim_a);
-                (Some(s), m)
-            }
-        } else {
-            let (s, m) = synthesize_suite_snapshot(&req.sim_a);
-            (Some(s), m)
+    let ((snap_a, meta_a), (snap_b, meta_b)) =
+        match tokio::try_join!(load_side(&state, &req.sim_a), load_side(&state, &req.sim_b)) {
+            Ok(sides) => sides,
+            Err(resp) => return *resp,
         };
-
-        let (snap_b_owned, meta_b) = if want_active_b {
-            if let Some(ref active) = loaded {
-                let meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, &req.sim_b);
-                (None, meta)
-            } else {
-                let (s, m) = synthesize_suite_snapshot(&req.sim_b);
-                (Some(s), m)
-            }
-        } else {
-            let (s, m) = synthesize_suite_snapshot(&req.sim_b);
-            (Some(s), m)
-        };
-
-        let snap_a_ref = match (&snap_a_owned, &loaded) {
-            (Some(s), _) => s,
-            (None, Some(active)) => &active.snapshot,
-            (None, None) => return Err("Active snapshot unavailable for Sim A".to_string()),
-        };
-        let snap_b_ref = match (&snap_b_owned, &loaded) {
-            (Some(s), _) => s,
-            (None, Some(active)) => &active.snapshot,
-            (None, None) => return Err("Active snapshot unavailable for Sim B".to_string()),
-        };
-
-        Ok(compare_two_snapshots(
-            snap_a_ref,
-            meta_a,
-            snap_b_ref,
-            meta_b,
-            &req,
-        ))
+    let res = tokio::task::spawn_blocking(move || {
+        compare_two_snapshots(&snap_a.snapshot, meta_a, &snap_b.snapshot, meta_b, &req)
     })
     .await;
 
     match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
         Err(e) => {
             tracing::error!("Multi-sim comparison worker failed: {e}");
             (
@@ -267,79 +268,34 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    /// Nothing opened and nothing hosted: an error, never a made-up galaxy.
     #[tokio::test]
-    async fn api_compare_multisim_endpoint_works_for_presets_and_self_check() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cgs-compare-api-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&tmp);
-        let state = AppState::new(&tmp, &tmp);
+    async fn api_compare_refuses_a_side_without_real_cells() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-compare-no-cells");
+        let mut state = AppState::new(&tmp, &tmp)
+            .with_hosted_raycast_prefix("http://127.0.0.1:9/datasets/tanmay-starslab/");
+        state.hosted_http_client = reqwest::Client::new();
+        state.hosted_maps_http_client = reqwest::Client::new();
         let app = build_router(state);
-
-        // 1. TNG50-1 488530 vs FIRE-2 m12i
-        let resp1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/compare/multisim")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{
-                            "sim_a": {"id":"cgm-488530","name":"Subhalo 488530","suite":"TNG50-1","scale":"CGM","m200c_msun":1.595e12,"r200c_kpc":246.4},
-                            "sim_b": {"id":"cgm-m12i","name":"Halo m12i","suite":"FIRE-2","scale":"CGM","m200c_msun":7.83e11,"r200c_kpc":189.8},
-                            "field": "OVI",
-                            "scale_mode": "virial",
-                            "view": "face_on",
-                            "grid_size": 64
-                        }"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp1.status(), StatusCode::OK);
-        let j1: serde_json::Value =
-            serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(j1["grid_size"].as_u64().unwrap(), 64);
-        assert_eq!(j1["map_a"].as_array().unwrap().len(), 64 * 64);
-        assert_eq!(j1["map_b"].as_array().unwrap().len(), 64 * 64);
-        assert_eq!(j1["residual_map"].as_array().unwrap().len(), 64 * 64);
-        assert_eq!(j1["covering_fractions"].as_array().unwrap().len(), 4);
-        assert!(j1["scorecard"]["rmse_dex"].as_f64().unwrap() > 0.01);
-        assert!(j1["scorecard"]["emd_phase_w1"].as_f64().unwrap() > 0.01);
-
-        // 2. Identical self-check via hyphenated alias /api/compare/multi-sim -> exact 0 residual
-        let resp2 = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/compare/multi-sim")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{
-                            "sim_a": {"id":"cgm-488530","suite":"TNG50-1","scale":"CGM","m200c_msun":1.595e12,"r200c_kpc":246.4},
-                            "sim_b": {"id":"cgm-488530","suite":"TNG50-1","scale":"CGM","m200c_msun":1.595e12,"r200c_kpc":246.4},
-                            "field": "nH",
-                            "grid_size": 64
-                        }"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp2.status(), StatusCode::OK);
-        let j2: serde_json::Value =
-            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert!(j2["scorecard"]["rmse_dex"].as_f64().unwrap() < 1.0e-6);
-        assert!((j2["scorecard"]["pearson_r"].as_f64().unwrap() - 1.0).abs() < 1.0e-6);
-        assert!(j2["scorecard"]["emd_phase_w1"].as_f64().unwrap() < 1.0e-6);
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        for sim_a in [r#"{"id":"cgm-488530"}"#, r#"{"id":"active"}"#, r#"{"id":"x","use_active_snapshot":true}"#] {
+            let body = format!(r#"{{"sim_a":{sim_a},"sim_b":{sim_a}}}"#);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/compare/multisim")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(!resp.status().is_success(), "{sim_a} answered {}", resp.status());
+            let j: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert!(j["error"].is_string() && j["map_a"].is_null(), "{sim_a}: {j}");
+        }
     }
 
     #[test]

@@ -1058,8 +1058,8 @@ export class CommandPalette {
       items,
       'Actions',
       'Multi-Sim Comparison (Side-by-Side & Residual Δ)',
-      'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
-      'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
+      'Two hosted galaxies side by side: maps, difference, profiles and phase diagram',
+      'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
       31,
       () => this.extraActions.onOpenMultiSimCompare?.(),
     );
