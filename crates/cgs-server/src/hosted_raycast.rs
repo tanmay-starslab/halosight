@@ -3,8 +3,9 @@
 //! confined `DiskCache` + in-memory LRU caching and optional `CGS_ORACLE_RAYCAST_URL`
 //! upstream proxy support.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::{
@@ -1041,6 +1042,20 @@ pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64, kernel_
 const BIG_LOAD_BYTES: u64 = 1024 * MIB as u64;
 static BIG_LOAD_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Lock that lets one request at a time load a given cached bundle, so rays that arrive together
+/// share one parsed copy instead of each holding their own.
+fn bundle_load_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 async fn load_or_fetch_hosted_bundle(
     state: &AppState,
     candidates: &[String],
@@ -1157,6 +1172,15 @@ async fn load_or_fetch_hosted_bundle(
                 continue;
             }
         };
+
+        let load_lock = bundle_load_lock(&cache_path);
+        let _one_load = load_lock.lock().await;
+        if let Ok(mut guard) = state.object_cache.write() {
+            if let Some(loaded) = guard.get(&mem_key) {
+                state.inc_object_cache_hit();
+                return Ok((Arc::clone(loaded), url.clone(), cache_header));
+            }
+        }
 
         // Refuse before allocating: the header gives the cell count, so a bundle whose parsed
         // size would blow the memory budget is a clear 413, not an OOM kill.
@@ -1840,6 +1864,33 @@ mod tests {
         assert_eq!(body2["cache_status"], "MEMORY-HIT");
         assert_eq!(body2["source"], "hosted_option_b");
         assert_eq!(body2["synthetic"], false);
+    }
+
+    #[tokio::test]
+    async fn rays_that_arrive_together_load_the_bundle_once() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-one-load");
+        let cache_dir = tmp.join("cache");
+        let f = cache_dir.join("hf/tng50-sub488530-viz/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, make_real_arepo_cgs1_bytes()).unwrap();
+        let state = AppState::new(tmp.join("ui"), cache_dir);
+        let app = crate::build_router(state.clone());
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let app = app.clone();
+            set.spawn(async move {
+                let x = 20.0 + i as f64;
+                let ray = serde_json::json!({"object_id": "cgm-488530", "p0": [x, -150.0, 0.0], "p1": [x, 150.0, 0.0],
+                                             "scale": "CGM", "suite": "TNG50-1", "prefer_local": true});
+                post_json(&app, "/api/hosted/raycast", ray).await
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            let (status, body) = r.unwrap();
+            assert_eq!(status, StatusCode::OK, "body={body}");
+        }
+        assert_eq!(state.counters.object_cache_misses.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

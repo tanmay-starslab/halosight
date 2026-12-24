@@ -14,8 +14,8 @@ use cgs_core::{
     SynthesisConfig, VolumeField, VolumeRequest, ALL_IONS, ENGINE_VERSION,
 };
 use cgs_server::{
-    default_cache_dir, invoke_local_api_bytes, invoke_local_api_json, invoke_local_api_raw,
-    serve, toolkit_status_subpath, AppState, CANONICAL_TOOLKIT_SLUGS,
+    default_cache_dir, invoke_local_api_bytes, invoke_local_api_json, serve,
+    toolkit_status_subpath, AppState, LocalApi, CANONICAL_TOOLKIT_SLUGS,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::f64::consts::TAU;
@@ -2204,7 +2204,9 @@ fn resolve_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
 }
 
 fn local_app_state() -> AppState {
-    AppState::new("ui/dist".to_string(), resolve_cache_dir(None))
+    // The limiter protects the server from network peers. In-process calls have none and would all
+    // share the 127.0.0.1 bucket, so a fast batch run would start failing with 429.
+    AppState::new("ui/dist".to_string(), resolve_cache_dir(None)).without_http_rate_limit()
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -9315,12 +9317,10 @@ async fn execute_hosted_raycast_sweep(
         }
         Ok((entries, Some(endpoint)))
     } else {
-        let state = local_state.unwrap_or_else(local_app_state);
+        let api = LocalApi::new(local_state.unwrap_or_else(local_app_state));
         for (b_kpc, azimuth_deg, inclination_deg, req_body) in payloads {
             let (code, body) =
-                invoke_local_api_json(state.clone(), "POST", "/api/hosted/raycast", Some(req_body))
-                    .await
-                    .map_err(CliError::Runtime)?;
+                api.json("POST", "/api/hosted/raycast", Some(req_body)).await.map_err(CliError::Runtime)?;
             check_hosted_raycast_error_status(code, &body)?;
             entries.push(build_hosted_raycast_sweep_entry(
                 b_kpc,
@@ -9882,6 +9882,7 @@ async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
                     .unwrap_or(0);
                 format!("cli-{ms}-{}", std::process::id())
             });
+            let api = LocalApi::new(state);
             let mut input_map = serde_json::Map::new();
             for item in inputs {
                 let Some((slot, val)) = item.split_once('=') else {
@@ -9918,9 +9919,7 @@ async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
                         percent_encode_uri_component(fname),
                     );
                     let (ucode, _, ubytes) =
-                        invoke_local_api_raw(state.clone(), "POST", &uri, None, raw_bytes)
-                            .await
-                            .map_err(CliError::Runtime)?;
+                        api.raw("POST", &uri, None, raw_bytes).await.map_err(CliError::Runtime)?;
                     let ujson: serde_json::Value = serde_json::from_slice(&ubytes)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     check_local_api_status(ucode, &ujson, "lab input upload")?;
@@ -9964,9 +9963,7 @@ async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
                 run_body["timeout_s"] = serde_json::json!(ts);
             }
             let (code, start_body) =
-                invoke_local_api_json(state.clone(), "POST", "/api/labs/run", Some(run_body))
-                    .await
-                    .map_err(CliError::Runtime)?;
+                api.json("POST", "/api/labs/run", Some(run_body)).await.map_err(CliError::Runtime)?;
             check_local_api_status(code, &start_body, "labs run")?;
             let job_id = start_body
                 .get("job_id")
@@ -9984,14 +9981,10 @@ async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
             }
 
             let mut final_view = loop {
-                let (jcode, jbody) = invoke_local_api_json(
-                    state.clone(),
-                    "GET",
-                    &format!("/api/labs/jobs/{job_id}"),
-                    None,
-                )
-                .await
-                .map_err(CliError::Runtime)?;
+                let (jcode, jbody) = api
+                    .json("GET", &format!("/api/labs/jobs/{job_id}"), None)
+                    .await
+                    .map_err(CliError::Runtime)?;
                 check_local_api_status(jcode, &jbody, "labs job status")?;
                 let st = jbody["job"]["status"].as_str().unwrap_or("");
                 if matches!(st, "succeeded" | "failed" | "cancelled" | "interrupted") {
@@ -10001,14 +9994,10 @@ async fn run_labs_command(args: LabsArgs) -> Result<(), CliError> {
             };
 
             if let Some(zip_path) = export_zip.as_deref() {
-                let (zcode, _, zbytes) = invoke_local_api_bytes(
-                    state,
-                    "GET",
-                    &format!("/api/labs/jobs/{job_id}/export"),
-                    None,
-                )
-                .await
-                .map_err(CliError::Runtime)?;
+                let (zcode, _, zbytes) = api
+                    .bytes("GET", &format!("/api/labs/jobs/{job_id}/export"), None)
+                    .await
+                    .map_err(CliError::Runtime)?;
                 if zcode >= 400 {
                     return Err(CliError::Runtime(format!(
                         "Failed to export job '{job_id}' bundle (HTTP {zcode})"
