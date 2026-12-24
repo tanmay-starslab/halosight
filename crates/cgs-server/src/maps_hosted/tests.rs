@@ -1956,7 +1956,9 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
     let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
-    let want = serde_json::to_value(compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();
+    // through text, as the answer went
+    let want = serde_json::to_string(&compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();
+    let want: Value = serde_json::from_str(&want).unwrap();
     for key in ["map_a", "map_b", "residual_map", "scorecard", "radial_profiles", "phase_diff"] {
         assert_eq!(got[key], want[key], "{key} is not what the hosted cells give");
     }

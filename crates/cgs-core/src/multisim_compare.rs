@@ -2916,7 +2916,8 @@ mod tests {
         assert_eq!(res.grid_size, 64);
         assert_eq!(res.map_a.len(), 64 * 64);
         assert_eq!(res.residual_map.len(), 64 * 64);
-        assert!(res.residual_map.iter().all(|&d| d.abs() < 1.0e-6));
+        // NaN: no gas in that pixel on either side
+        assert!(res.residual_map.iter().all(|&d| d.is_nan() || d.abs() < 1.0e-6));
         assert!((res.scorecard.pearson_r - 1.0).abs() < 1.0e-9);
         assert!((res.scorecard.ssim - 1.0).abs() < 1.0e-9);
         assert!(res.scorecard.rmse_dex < 1.0e-9);
