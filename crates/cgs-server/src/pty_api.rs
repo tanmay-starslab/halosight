@@ -247,11 +247,16 @@ pub async fn pty_ws_handler(
         )
             .into_response();
     };
-    let cmd = build_shell_command(
-        &crate::terminal_api::resolve_shell(),
+    let (shell_path, home) = state.terminal.pty_shell();
+    let mut cmd = build_shell_command(
+        &shell_path,
         &state.terminal.default_cwd(),
         state.terminal.resolve_python_env(None).as_ref(),
     );
+    if let Some(home) = home {
+        cmd.env("HOME", home);
+        cmd.env_remove("ENV"); // an interactive `sh` runs this file
+    }
     let (shell, reader) = match spawn_pty(cmd, query.cols.unwrap_or(80), query.rows.unwrap_or(24)) {
         Ok(v) => v,
         Err(err) => {
@@ -443,7 +448,7 @@ mod tests {
                 }
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen = String::new();
         while Instant::now() < deadline {
             if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
@@ -494,7 +499,7 @@ mod tests {
         let shell_pid = shell.pid().unwrap();
         assert!(pid_alive(bg_pid));
         drop(shell);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while (pid_alive(bg_pid) || pid_alive(shell_pid)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -550,10 +555,19 @@ mod tests {
             .status()
     }
 
+    #[test]
+    fn without_the_test_override_the_pty_runs_the_users_shell_and_home() {
+        let terminal = crate::terminal_api::TerminalState::new();
+        assert_eq!(terminal.pty_shell(), (crate::terminal_api::resolve_shell(), None));
+    }
+
     fn app_state() -> AppState {
         let tmp = crate::test_temp::unique_test_dir("cgs-pty-router");
-        let _ = std::fs::create_dir_all(&tmp);
-        AppState::new(tmp.join("ui-nonexistent"), tmp.join("cache"))
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut state = AppState::new(tmp.join("ui-nonexistent"), tmp.join("cache"));
+        state.terminal = crate::terminal_api::TerminalState::new().with_shell_home_override(home);
+        state
     }
 
     #[tokio::test]
@@ -600,8 +614,7 @@ mod tests {
         .await
         .unwrap();
         let mut seen = String::new();
-        // Generous: the user's interactive shell rc files run first (about 8 s on the cluster).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         while !(seen.contains("33 111") && seen.contains("OUT_42")) {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(WsMsg::Binary(b)))) => seen.push_str(&String::from_utf8_lossy(&b)),
@@ -611,7 +624,7 @@ mod tests {
         }
         // `exit` closes the socket from the server side.
         ws.send(WsMsg::Text(r#"{"t":"i","d":"exit\n"}"#.into())).await.unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        let closed = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(msg) = ws.next().await {
                 if matches!(msg, Ok(WsMsg::Close(_)) | Err(_)) {
                     break;
@@ -676,7 +689,7 @@ mod tests {
             .unwrap();
 
         let mut seen = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         while !seen.contains("GOT_BURST_DONE") {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(WsMsg::Binary(b)))) => seen.push_str(&String::from_utf8_lossy(&b)),

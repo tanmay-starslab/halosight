@@ -359,6 +359,7 @@ async fn invoke_worker(
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
+    let limit = crate::toolkit_guard::worker_timeout(timeout_secs);
     let _permit = if mode == "run" {
         Some(
             sed_run_semaphore()
@@ -452,7 +453,7 @@ async fn invoke_worker(
     };
 
     let (w_res, o_res, out_truncated, status_res, err_buf) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
+        match tokio::time::timeout(limit, io_fut).await {
             Ok(tuple) => {
                 pg_guard.disarm();
                 tuple
@@ -464,7 +465,7 @@ async fn invoke_worker(
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("Upstream SED worker timed out after {timeout_secs}s"),
+                    format!("Upstream SED worker timed out after {}s", limit.as_secs()),
                 ));
             }
         };

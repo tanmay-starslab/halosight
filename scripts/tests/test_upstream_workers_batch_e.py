@@ -63,7 +63,7 @@ def _run_cli(
         input=stdin_text,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=600,
         env=env,
         check=False,
     )

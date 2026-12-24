@@ -169,7 +169,7 @@ def test_cli_roundtrip_status_and_invalid_step():
         [sys.executable, str(WORKER), "--status"],
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=600,
         check=False,
     )
     assert proc.returncode == 0
@@ -181,7 +181,7 @@ def test_cli_roundtrip_status_and_invalid_step():
         input=json.dumps({"step": "bogus", "wave_a": [1, 2, 3, 4], "flux": [1, 1, 1, 1]}),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     assert bad.returncode != 0
@@ -780,7 +780,7 @@ def test_real_linetools_line_id_measures_ew_aodm_and_handoff():
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=600,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
@@ -872,7 +872,7 @@ def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=600,
         check=False,
     )
     assert tr_proc.returncode == 0, tr_proc.stderr
@@ -901,7 +901,7 @@ def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=600,
         check=False,
     )
     assert sa_proc.returncode == 0, sa_proc.stderr

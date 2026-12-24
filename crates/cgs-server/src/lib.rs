@@ -815,7 +815,8 @@ impl AppState {
             .map(|raw| parse_trusted_proxies_env(&raw))
             .unwrap_or_default();
         let allow_localhost_cors_remote = env_flag_truthy("CGS_CORS_ALLOW_LOCALHOST");
-        let http_request_timeout = parse_http_request_timeout_env();
+        // Unit tests start real workers on hosts of any load; those of this limit set their own.
+        let http_request_timeout = if cfg!(test) { None } else { parse_http_request_timeout_env() };
         let http_rate_limit = parse_http_rate_limit_env().map(Arc::new);
         let pack_dir = std::env::var("CGS_PACK_DIR")
             .ok()

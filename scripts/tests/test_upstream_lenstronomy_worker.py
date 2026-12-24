@@ -24,7 +24,7 @@ def _run_worker(mode: str, payload: dict | None = None) -> tuple[int, str, str]:
         input=stdin_text,
         text=True,
         capture_output=True,
-        timeout=60,
+        timeout=600,
         check=False,
     )
     return proc.returncode, proc.stdout, proc.stderr

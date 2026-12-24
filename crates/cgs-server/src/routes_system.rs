@@ -947,6 +947,7 @@ async fn handle_ws_telemetry_with_timeouts(
     let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_activity = tokio::time::Instant::now();
+    let mut last_ping: Option<tokio::time::Instant> = None;
     let mut ping_interval = tokio::time::interval_at(
         tokio::time::Instant::now() + ping_interval_dur,
         ping_interval_dur,
@@ -965,9 +966,13 @@ async fn handle_ws_telemetry_with_timeouts(
                 break;
             }
             _ = ping_interval.tick() => {
-                if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
+                let now = tokio::time::Instant::now();
+                // A tick delayed past the limit asks the client once more before giving up on it.
+                let asked = last_ping.is_some_and(|t| t >= last_activity);
+                if asked && now.saturating_duration_since(last_activity) >= idle_timeout {
                     break;
                 }
+                last_ping = Some(now);
                 if !send_telemetry_ws_message(
                     &mut socket,
                     Message::Ping(bytes::Bytes::from_static(b"cgs-tel-hb")),
@@ -2033,6 +2038,14 @@ mod bounded_http_tests {
 
     #[tokio::test]
     async fn ws_telemetry_idle_client_receives_ping_and_releases_slot() {
+        // Every tick is past a zero limit, as on a stalled host: still ping, then close (#2776).
+        close_idle_telemetry_client(Duration::ZERO).await;
+        let limit = Duration::from_millis(600);
+        assert!(close_idle_telemetry_client(limit).await >= limit, "closed before the idle limit");
+    }
+
+    /// Connect a client that never answers, check it is pinged and closed, and return how long that took.
+    async fn close_idle_telemetry_client(idle_timeout: Duration) -> Duration {
         use axum::{routing::get, Router};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2073,9 +2086,7 @@ mod bounded_http_tests {
                                 guard,
                                 Duration::from_millis(120),
                                 Duration::from_millis(40),
-                                // idle window well above the first telemetry collection, which can take
-                                // hundreds of ms on a loaded host and would close before any ping (#2776)
-                                Duration::from_secs(2),
+                                idle_timeout,
                                 Duration::from_millis(500),
                             )
                             .await;
@@ -2091,6 +2102,7 @@ mod bounded_http_tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let started = std::time::Instant::now();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let upgrade_req = format!(
             "GET /ws/telemetry-test HTTP/1.1\r\n\
@@ -2104,7 +2116,7 @@ mod bounded_http_tests {
 
         let mut received = Vec::new();
         let mut buf = [0u8; 4096];
-        let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        let read_res = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) => break,
@@ -2114,6 +2126,7 @@ mod bounded_http_tests {
             }
         })
         .await;
+        let took = started.elapsed();
         assert!(
             read_res.is_ok(),
             "server must close unresponsive /ws/telemetry client on idle timeout"
@@ -2123,7 +2136,7 @@ mod bounded_http_tests {
             "expected server Ping heartbeat payload 'cgs-tel-hb'"
         );
 
-        tokio::time::timeout(Duration::from_secs(2), handler_done.notified())
+        tokio::time::timeout(Duration::from_secs(30), handler_done.notified())
             .await
             .expect("telemetry WS handler must complete and drop guard");
         assert_eq!(
@@ -2134,6 +2147,7 @@ mod bounded_http_tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        took
     }
 
     #[test]

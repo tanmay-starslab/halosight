@@ -87,7 +87,7 @@ def test_worker_cli_subprocess_handles_empty_stdin() -> None:
         input="{}",
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=600,  # hang guard: the imports took 21 s with 4 busy processes per core
         check=True,
     )
     out = json.loads(proc.stdout)

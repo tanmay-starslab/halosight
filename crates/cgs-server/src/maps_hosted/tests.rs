@@ -65,8 +65,10 @@ enum Mode {
     Slow(u64),
     /// Stream in `chunks` equal slices, sleeping `gap_ms` before each chunk.
     Trickle { chunks: usize, gap_ms: u64 },
-    /// Send `cut_num / cut_den` of the bytes immediately, sleep `stall_ms`, then send the rest.
-    StallAfter { cut_num: usize, cut_den: usize, stall_ms: u64 },
+    /// Send nothing until `Mock::release`.
+    Held,
+    /// Send the first half of the bytes, then nothing until `Mock::release`.
+    HeldAtHalf,
 }
 
 type Files = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
@@ -78,6 +80,8 @@ struct RangeLog {
     reqs: AtomicUsize,
     /// false: answer a range request with the whole file and 200 (a host that ignores `Range`)
     ignore: std::sync::atomic::AtomicBool,
+    /// true once the held modes may send
+    released: tokio::sync::watch::Sender<bool>,
 }
 
 type PathModes = Arc<Mutex<HashMap<String, Mode>>>;
@@ -148,6 +152,10 @@ impl Mock {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     (*bytes).clone().into_response()
                 }
+                Mode::Held => {
+                    let _ = s.4.released.subscribe().wait_for(|open| *open).await;
+                    (*bytes).clone().into_response()
+                }
                 Mode::Trickle { chunks, gap_ms } => {
                     let len = bytes.len();
                     let step = len.div_ceil(chunks.max(1)).max(1);
@@ -165,19 +173,21 @@ impl Mock {
                     r.headers_mut().insert("content-length", len.to_string().parse().unwrap());
                     r
                 }
-                Mode::StallAfter { cut_num, cut_den, stall_ms } => {
+                Mode::HeldAtHalf => {
                     let len = bytes.len();
-                    let cut = (len * cut_num / cut_den.max(1)).clamp(1, len);
+                    let cut = len / 2;
+                    let log = s.4.clone();
                     let etag = format!("\"{}\"", cgs_core::derived_cache::sha256_hex(&bytes));
-                    let stream = futures_util::stream::unfold((0u8, bytes.clone()), move |(step, data)| async move {
-                        match step {
+                    let stream = futures_util::stream::unfold((0u8, bytes.clone()), move |(step, data)| {
+                        let log = log.clone();
+                        async move { match step {
                             0 => Some((Ok::<_, std::io::Error>(data[..cut].to_vec()), (1, data))),
                             1 => {
-                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                                let _ = log.released.subscribe().wait_for(|open| *open).await;
                                 Some((Ok::<_, std::io::Error>(data[cut..].to_vec()), (2, data)))
                             }
                             _ => None,
-                        }
+                        } }
                     });
                     let mut r = Body::from_stream(stream).into_response();
                     r.headers_mut().insert("content-length", len.to_string().parse().unwrap());
@@ -194,6 +204,29 @@ impl Mock {
             let _ = axum::serve(listener, app).await;
         });
         Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, path_modes, files, ranges }
+    }
+    fn release(&self) {
+        self.ranges.released.send_replace(true);
+    }
+    /// Start the load of `sel` and return once it is stuck: `gets` GETs sent, the size known and
+    /// `bytes_done` bytes received. No caller is waiting for it then.
+    async fn load_until_held(&self, state: &AppState, sel: &Selection, gets: usize, bytes_done: u64) {
+        let (st, se) = (state.clone(), sel.clone());
+        let first = tokio::spawn(async move { get_bundle_within(&st, &se, None, None, Duration::from_secs(600)).await.map(|_| ()) });
+        let key = format!("{}\0{}", hosted_raycast::allowed_hf_prefix(state), sel.raw_id);
+        let started = Instant::now();
+        loop {
+            let prog = lock(flights()).get(&key).map(|f| f.prog.snapshot());
+            if let Some((phase, done, total, ..)) = prog {
+                if self.gets.load(SeqCst) == gets && phase == PH_DOWNLOAD && total > 0 && done == bytes_done {
+                    break;
+                }
+            }
+            assert!(!first.is_finished(), "the load ended before it was held");
+            assert!(started.elapsed() < Duration::from_secs(300), "the load was never held");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        first.abort();
     }
     fn put(&self, raw_id: &str, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         self.put_shard(SHARD, raw_id, bytes)
@@ -688,14 +721,16 @@ async fn cached_bytes_that_changed_on_disk_are_refused() {
 async fn a_slow_download_times_out_but_keeps_going_for_the_next_request() {
     let mock = Mock::start().await;
     mock.put("910010", bundle_bytes(3000, 910010));
-    *mock.mode.lock().unwrap() = Mode::Slow(1500);
+    *mock.mode.lock().unwrap() = Mode::Held;
     let state = mock.state("maps-hosted-timeout");
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910010" }))).unwrap().unwrap();
+    mock.load_until_held(&state, &sel, 1, 0).await;
     let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(300)).await.err().unwrap();
     assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"));
     assert!(e.detail["bytes_total"].as_u64().unwrap() > 0 && e.retry_after_s == Some(5));
     // the same load finishes; the next request gets it without a second download
-    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(20)).await.unwrap();
+    mock.release();
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.unwrap();
     assert_eq!(b.info.n_cells, 3000);
     assert_eq!(mock.gets.load(SeqCst), 1);
 }
@@ -704,12 +739,12 @@ async fn a_slow_download_times_out_but_keeps_going_for_the_next_request() {
 async fn slow_trickle_making_steady_progress_exceeding_idle_timeout_succeeds() {
     let mock = Mock::start().await;
     let bytes = mock.put("910020", bundle_bytes(3000, 910020));
-    // 12 chunks * 150 ms = ~1800 ms total (> 800 ms idle timeout), while each chunk gap (150 ms) leaves ample margin under parallel load.
-    *mock.mode.lock().unwrap() = Mode::Trickle { chunks: 12, gap_ms: 150 };
+    // 60 gaps of 200 ms are 12 s in total, over the 10 s idle limit, while one gap is 50 times below it.
+    *mock.mode.lock().unwrap() = Mode::Trickle { chunks: 60, gap_ms: 200 };
     let state = mock.state("maps-hosted-trickle");
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910020" }))).unwrap().unwrap();
     let stages = Stages::new(0.2, 0.2);
-    let b = get_bundle_within(&state, &sel, Some(&stages), None, Duration::from_millis(800))
+    let b = get_bundle_within(&state, &sel, Some(&stages), None, Duration::from_secs(10))
         .await
         .expect("steady progress > idle timeout must succeed");
     assert_eq!(b.info.n_cells, 3000);
@@ -724,10 +759,10 @@ async fn slow_trickle_making_steady_progress_exceeding_idle_timeout_succeeds() {
 async fn stalled_download_after_partial_progress_times_out_and_keeps_going() {
     let mock = Mock::start().await;
     let bytes = mock.put("910021", bundle_bytes(3000, 910021));
-    // Delivers half immediately, then stalls for 2200 ms (> 800 ms idle timeout).
-    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 2200 };
+    *mock.mode.lock().unwrap() = Mode::HeldAtHalf;
     let state = mock.state("maps-hosted-stall-after");
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910021" }))).unwrap().unwrap();
+    mock.load_until_held(&state, &sel, 1, bytes.len() as u64 / 2).await;
     let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(800)).await.err().unwrap();
     assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"));
     let done = e.detail["bytes_done"].as_u64().unwrap();
@@ -735,7 +770,8 @@ async fn stalled_download_after_partial_progress_times_out_and_keeps_going() {
     assert_eq!(e.detail["bytes_total"].as_u64(), Some(bytes.len() as u64));
     assert_eq!(e.retry_after_s, Some(5));
     // Background transfer completes once the stall clears; next caller gets the bundle without a second GET.
-    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    mock.release();
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.unwrap();
     assert_eq!(b.info.n_cells, 3000);
     assert_eq!(mock.gets.load(SeqCst), 1);
 }
@@ -744,13 +780,13 @@ async fn stalled_download_after_partial_progress_times_out_and_keeps_going() {
 async fn stalled_transfer_with_client_read_timeout_resumes_from_part_file() {
     let mock = Mock::start().await;
     let bytes = mock.put("910022", bundle_bytes(3000, 910022));
-    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 2000 };
+    *mock.mode.lock().unwrap() = Mode::HeldAtHalf;
     let mut state = mock.state("maps-hosted-resume-part");
-    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_millis(600));
+    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_secs(5));
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910022" }))).unwrap().unwrap();
 
     // First attempt hits per-chunk read_timeout after receiving the first half; .part stays on disk.
-    let e = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.err().unwrap();
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.err().unwrap();
     assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "bundle_download_failed"), "{e:?}");
     let url = &candidate_urls(&state, &sel.object_id, &sel.raw_id).unwrap()[0];
     let cache_path = cache_path_for(&state, url).unwrap();
@@ -761,7 +797,7 @@ async fn stalled_transfer_with_client_read_timeout_resumes_from_part_file() {
 
     // Once the host recovers, the retry resumes from the .part offset via Range/206.
     *mock.mode.lock().unwrap() = Mode::Ok;
-    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.unwrap();
     assert_eq!(b.info.n_cells, 3000);
     assert_eq!(mock.ranges.reqs.load(SeqCst), 1);
     assert_eq!(mock.ranges.bytes.load(SeqCst), bytes.len() - expected_cut);
@@ -777,19 +813,21 @@ async fn client_read_timeout_exceeds_download_timeout_so_stalls_return_504_and_c
 
     let mock = Mock::start().await;
     let bytes = mock.put("910024", bundle_bytes(3000, 910024));
-    // Client read_timeout (2200 ms) exceeds idle_timeout (500 ms), so a 1300 ms stall answers 504
+    // Client read_timeout (120 s) exceeds idle_timeout (500 ms), so a stall answers 504
     // while keeping the transfer alive to finish in the background.
-    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 1300 };
+    *mock.mode.lock().unwrap() = Mode::HeldAtHalf;
     let mut state = mock.state("maps-hosted-504-continues");
-    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_millis(2200));
+    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_secs(120));
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910024" }))).unwrap().unwrap();
 
+    mock.load_until_held(&state, &sel, 1, bytes.len() as u64 / 2).await;
     let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(500)).await.err().unwrap();
     assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"), "{e:?}");
     let done = e.detail["bytes_done"].as_u64().unwrap();
     assert!(done > 0 && done < bytes.len() as u64, "expected partial progress in detail, got {}", e.detail);
 
-    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    mock.release();
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.unwrap();
     assert_eq!(b.info.n_cells, 3000);
     assert_eq!(mock.gets.load(SeqCst), 1);
 }
@@ -801,7 +839,7 @@ async fn candidate_url_failover_resets_phase_and_keeps_idle_timeout_active() {
     mock.put_shard(corrupt_shard, "910025", b"not a valid cgs1 bundle".to_vec());
     mock.set_shard_mode(corrupt_shard, "910025", Mode::Ok);
     mock.put_shard(SHARD, "910025", bundle_bytes(3000, 910025));
-    mock.set_shard_mode(SHARD, "910025", Mode::Slow(1800));
+    mock.set_shard_mode(SHARD, "910025", Mode::Held);
 
     let mut state = mock.state("maps-hosted-failover");
     let mut reg = (*state.registry).clone();
@@ -814,11 +852,13 @@ async fn candidate_url_failover_resets_phase_and_keeps_idle_timeout_active() {
     let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910025" }))).unwrap().unwrap();
 
     // Candidate 1 reaches PH_PARSE and fails corrupt_bundle; candidate 2 must reset to PH_DOWNLOAD
-    // so the 500 ms idle timeout still triggers 504 on candidate 2's 1800 ms stall.
+    // so the 500 ms idle timeout still triggers 504 while candidate 2 stalls.
+    mock.load_until_held(&state, &sel, 2, 0).await;
     let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(500)).await.err().unwrap();
     assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"), "{e:?}");
 
-    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    mock.release();
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(60)).await.unwrap();
     assert_eq!(b.info.n_cells, 3000);
 }
 

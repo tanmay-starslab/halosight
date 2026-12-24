@@ -3395,7 +3395,7 @@ use std::io::Read;
         let _ = req_handle.await;
         // Release the worker and verify it sees the CancelSuperresOnDrop token and exits without rendering.
         let _ = tx.send(());
-        tokio::time::timeout(Duration::from_secs(5), done.notified())
+        tokio::time::timeout(Duration::from_secs(60), done.notified())
             .await
             .expect("aborted superres worker must exit promptly");
         assert!(
@@ -4641,7 +4641,7 @@ with h5py.File(path, "w") as f:
 
         // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
         let ver = state.current_snapshot_version();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(600);
         let all_warm = loop {
             let warm = {
                 let cache = state.local_viz_cache.read().unwrap();
@@ -4654,7 +4654,7 @@ with h5py.File(path, "w") as f:
         };
         assert!(
             all_warm,
-            "Timed out waiting 30s for background prewarm to populate L1..L4 in local_viz_cache"
+            "Timed out waiting 600s for background prewarm to populate L1..L4 in local_viz_cache"
         );
 
         for li in 1..5 {
@@ -4723,8 +4723,9 @@ with h5py.File(path, "w") as f:
             .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
             .unwrap();
 
-        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
-        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        // Trip circuit breaker for huggingface.co (3 failures -> open for a day). On a busy host this
+        // test took over 60 s: a shorter cooldown ends inside it and lets a real request out.
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(86_400));
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");

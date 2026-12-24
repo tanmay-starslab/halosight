@@ -1266,6 +1266,14 @@ pub mod status_cache {
             }
         }
 
+        /// Make every entry `by` older, so TTL tests do not depend on how fast the host runs.
+        #[cfg(test)]
+        fn age_entries(&self, by: Duration) {
+            for entry in self.inner.write().unwrap().entries.values_mut() {
+                entry.captured_at = entry.captured_at.checked_sub(by).expect("host up longer than the TTL");
+            }
+        }
+
         /// Current number of stored entries (including any not yet pruned).
         pub fn len(&self) -> usize {
             self.inner.read().map(|g| g.entries.len()).unwrap_or(0)
@@ -1616,7 +1624,8 @@ pub mod status_cache {
 
         #[test]
         fn unit_cache_ttl_expiry() {
-            let cache = StatusProbeCache::with_ttl(Duration::from_millis(25));
+            let ttl = Duration::from_secs(60);
+            let cache = StatusProbeCache::with_ttl(ttl);
             let fp = sample_fingerprint(0);
             cache.insert(
                 "/api/toolkits/a/status".into(),
@@ -1625,7 +1634,9 @@ pub mod status_cache {
                 fp.clone(),
             );
             assert!(cache.get("/api/toolkits/a/status", &fp).is_some());
-            std::thread::sleep(Duration::from_millis(40));
+            cache.age_entries(ttl / 2);
+            assert!(cache.get("/api/toolkits/a/status", &fp).is_some());
+            cache.age_entries(ttl / 2);
             assert!(cache.get("/api/toolkits/a/status", &fp).is_none());
         }
 
@@ -1698,7 +1709,9 @@ pub mod status_cache {
         async fn middleware_ttl_expiry_triggers_fresh_probe() {
             let tmp = crate::test_temp::unique_test_dir("status_cache_ttl");
             let mut state = AppState::new(tmp.join("ui"), tmp.join("cache"));
-            state.status_probe_cache = Arc::new(StatusProbeCache::with_ttl(Duration::from_millis(35)));
+            let ttl = Duration::from_secs(60);
+            let cache = Arc::new(StatusProbeCache::with_ttl(ttl));
+            state.status_probe_cache = Arc::clone(&cache);
             let counter = Arc::new(AtomicUsize::new(0));
             let app = build_mock_status_router(state, Arc::clone(&counter));
 
@@ -1730,8 +1743,8 @@ pub mod status_cache {
             assert_eq!(r2.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "HIT");
             assert_eq!(counter.load(Ordering::SeqCst), 1);
 
-            // Wait for TTL expiry -> 3rd call: MISS -> probe_run = 2
-            tokio::time::sleep(Duration::from_millis(55)).await;
+            // TTL expiry -> 3rd call: MISS -> probe_run = 2
+            cache.age_entries(ttl);
             let r3 = app
                 .oneshot(
                     Request::builder()

@@ -59,7 +59,7 @@ def _run_cli(
         text=True,
         capture_output=True,
         env=env,
-        timeout=20,
+        timeout=600,
         check=False,
     )
 

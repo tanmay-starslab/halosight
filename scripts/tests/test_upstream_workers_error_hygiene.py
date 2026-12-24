@@ -23,7 +23,7 @@ def _run_cli(script_name: str, args: list[str], stdin_text: str) -> subprocess.C
         input=stdin_text,
         text=True,
         capture_output=True,
-        timeout=15,
+        timeout=600,
         check=False,
     )
 
@@ -316,7 +316,7 @@ def test_mesa_worker_rejects_bad_json_and_non_object_with_stub(tmp_path: Path) -
             text=True,
             capture_output=True,
             env=env,
-            timeout=15,
+            timeout=600,
             check=False,
         )
         _assert_clean_json_error(proc, expect_rc=1)

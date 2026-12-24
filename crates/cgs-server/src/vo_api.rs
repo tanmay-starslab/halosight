@@ -92,15 +92,6 @@ impl Default for VoStagedStore {
 }
 
 impl VoStagedStore {
-    #[cfg(test)]
-    fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            items: VecDeque::new(),
-            total_bytes: 0,
-            ttl,
-        }
-    }
-
     fn evict_expired(&mut self) {
         let ttl = self.ttl;
         while let Some(front) = self.items.front() {
@@ -2575,7 +2566,7 @@ mod tests {
 
     #[test]
     fn vo_staged_store_enforces_byte_caps_ttl_and_zero_copy_clone() {
-        let mut store = VoStagedStore::with_ttl(Duration::from_millis(40));
+        let mut store = VoStagedStore::default();
 
         // 1. Rejects single asset > MAX_STAGED_ASSET_BYTES
         let too_big = vec![0u8; MAX_STAGED_ASSET_BYTES + 1];
@@ -2590,7 +2581,7 @@ mod tests {
         assert_eq!(a1.bytes.as_ptr(), a2.bytes.as_ptr());
 
         // 3. TTL expiry drops stale entry deterministically without wall-clock sleep
-        store.items.front_mut().expect("entry present").created_at -= Duration::from_secs(1);
+        store.items.front_mut().expect("entry present").created_at -= STAGED_ASSET_TTL;
         assert!(store.get(&id_ok).is_none());
 
         // 4. Total byte budget evicts oldest entries so total_bytes <= MAX_STAGED_TOTAL_BYTES
