@@ -285,14 +285,15 @@ Cell sets on TNG50-4 snapshot 91 with its group catalogue (`benchmarks/results/m
 |---|---|---|---|---|---|---|---|---|
 | FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
 | Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
-| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0075 | 0.088 | 0 |
-| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.088 | 0 |
-| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 | 0.078 | 6.042 | 22 |
-| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 6.042 | 22 |
+| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0076 | 0.094 | 0 |
+| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.095 | 0 |
+| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0062 | 0.078 | 3.378 | 24 |
+| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 3.378 | 24 |
 
 The last halo ends inside the map. At its rim only the edge of one kernel is left, where temet samples the pixel centre of an
-unprojected spline: 945 of 65,421 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
-kernel gives the same picture (958 pixels, 14 filled only by HaloSight), so this is the kernel, not the choice of cells.
+unprojected spline: 944 of 65,419 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
+kernel gives the same picture (953 pixels, 15 filled only by HaloSight), so this is the kernel, not the choice of cells.
+Near the centre one pixel differs by 0.052 dex (three with the exact kernel, up to 0.064 dex).
 
 ## Wide cells
 
