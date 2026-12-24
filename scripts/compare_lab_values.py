@@ -104,6 +104,9 @@ def halox(a: dict[str, Any]) -> Iterator[Row]:
     yield "dn/dlnM Tinker08", p["dn_dlnm_tinker08"], hmf(cosmo), 3e-3
     yield "bias", p["bias_tinker10"], float(np.ravel(halox.bias.tinker10_bias(m, z, cosmo, delta_c=delta))[0]), 3e-3
     yield "sigma(M)", p["sigma_m"], float(np.ravel(halox.lss.sigma_M(m, z, cosmo))[0]), 1e-3
+    s = a["summary"]
+    yield "growth factor", s["growth_factor_d"], float(np.ravel(jc.background.growth_factor(cosmo, np.array([1 / (1 + z)])))[0]), 1e-6
+    yield "Delta_m", s["delta_m_effective"], float(np.ravel(halox.lss.overdensity_c_to_m(delta, z, cosmo))[0]), 1e-6
     if r["hmf_model"] == "tinker08":
         d = 1e-3
         yield "dln n/dsigma8", p["dln_hmf_dsigma8"], (math.log(hmf(make(r["sigma8"] + d))) - math.log(hmf(make(r["sigma8"] - d)))) / (2 * d), 0.01
@@ -403,6 +406,10 @@ def ppxf(a: dict[str, Any]) -> Iterator[Row]:
     yield "stellar velocity (sigma)", 1 + (s["v_kms"] - t["v_kms"]) / max(s["v_err_kms"], 5.0), 1.0, 4.0
     yield "stellar dispersion", s["sigma_kms"], t["sigma_kms"], 0.25
     yield "gas dispersion", g["sigma_kms"], t["gas_sigma_kms"], 0.35
+    line = next(x for x in a["emission_lines"] if round(x["rest_wavelength_a"]) == 6563)
+    amp = t["gas_amplitudes"][3]
+    yield "H-alpha amplitude", line["amplitude"], amp, 0.15
+    yield "H-alpha flux", line["integrated_flux"], amp * math.sqrt(2 * math.pi) * 6562.8 * t["gas_sigma_kms"] / 299792.458, 0.15
 
 
 def radex(a: dict[str, Any]) -> Iterator[Row]:
@@ -449,10 +456,10 @@ LABS: dict[str, Callable[[dict[str, Any]], Iterator[Row]]] = {
 # Inputs echoed in the answer, timings, axes, and conserved quantities both engines take from the same input.
 ECHO = re.compile(
     r"^(request|params|potential|initial|sim_meta|instrument_spec|presets|engine_provenance|run_|bibtex|clamped|n_steps|t_total_gyr|redshift|z_sys|resolving_power|halo_id)"
-    r"|(_ms|_grid|\.align_radius_kpc|\.l_z_kpc_kms|\.lz_initial_kpc_kms|\.lambda_rest_a|\.lambda_eff_um|\.bandwidth_um|\.log10_k|\.k_h_mpc|\.log10_mass|\.log10_mass_formed_msun)$"
+    r"|(_ms|_grid|\.align_radius_kpc|\.l_z_kpc_kms|\.lz_initial_kpc_kms|\.lambda_rest_a|\.lambda_eff_um|\.lambda_obs_um|\.bandwidth_um|\.log10_k|\.k_h_mpc|\.log10_mass|\.log10_mass_formed_msun)$"
     r"|^(impact_param_kpc|b_over_r200|ray_length_\w+|delta_vir|rho_crit_msun_kpc3|total_particles|supported_lines|upstream_\w+)"
     r"|^spectrum\.(velocity_kms|wavelength_angstrom|lsf_fwhm_kms|obs_wave_angstrom|rest_wave_angstrom|snr)|^ion_summaries\.(rest|obs)_wave|^preview_map\.(nx|ny|[xy]_m)"
-    r"|^sextractor\.(image|width|height|mesh_n|n_detected|n_deblended|sources\.(id|flags|iso_area_px))|^summary\.(e_z|omega_m_z|s8_parameter|rho_m0_h2_msun_mpc3|delta_v90_kms|n_free_params)|^lines\.(vel_kms|obs_flux|err_flux|f_osc|gamma_s)"
+    r"|^sextractor\.(image|width|height|mesh_n|n_detected|n_deblended|sources\.(id|flags|iso_area_px))|^summary\.(e_z|omega_m_z|s8_parameter|growth_factor_d|delta_m_effective|rho_m0_h2_msun_mpc3|delta_v90_kms|n_free_params)|^lines\.(vel_kms|obs_flux|err_flux|f_osc|gamma_s)"
     r"|^components\.(index|log_t_k|log_t_err_k)|^components\.ions\.|^(orbit|gradients)\.t_gyr|\.r_kpc$"
 )
 

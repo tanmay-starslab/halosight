@@ -476,14 +476,14 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     if has_gas_templates:
         gas_flux_arr = np.asarray(getattr(pp, "gas_flux", np.zeros(len(gas_names))), dtype=float)
         gas_flux_err_arr = np.asarray(getattr(pp, "gas_flux_error", np.zeros(len(gas_names))), dtype=float) * err_scale
-        gas_weights = np.asarray(pp.weights[n_stars:], dtype=float)
+        dlam = np.gradient(wave)  # gas_flux is a sum over pixels: times the pixel size in Angstrom it is a line flux
         for idx, name in enumerate(gas_names):
             lam0 = _finite_float(line_waves[idx], 5000.0) if idx < len(line_waves) else 5000.0
             integ_norm = _finite_float(gas_flux_arr[idx], 0.0) if idx < len(gas_flux_arr) else 0.0
             integ_err_norm = _finite_float(gas_flux_err_arr[idx], 0.0) if idx < len(gas_flux_err_arr) else 0.0
-            amp_norm = _finite_float(gas_weights[idx], 0.0) if idx < len(gas_weights) else 0.0
-
             nearest_idx = int(np.argmin(np.abs(wave - lam0)))
+            integ_norm, integ_err_norm = integ_norm * float(dlam[nearest_idx]), integ_err_norm * float(dlam[nearest_idx])
+            amp_norm = integ_norm / max(math.sqrt(2 * math.pi) * gs_fit * lam0 / 299792.458, 1e-6)
             local_cont_norm = max(abs(_finite_float(stellar_norm[nearest_idx], 1.0)), 1e-6)
             ew_a = _finite_float(integ_norm / local_cont_norm, 0.0)
 

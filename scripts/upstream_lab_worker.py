@@ -655,10 +655,12 @@ def _lab_trident(inp: dict[str, Any]) -> dict[str, Any]:
             ldb.lines_subset = []  # parse_subset adds to what it found before
             rest = float(ldb.parse_subset([ion["line"]])[0].wavelength)  # Trident's: a few km/s from the built-in table's
             obs = rest * (1.0 + z)
-            step = obs * (vel[1] - vel[0]) / c_kms
+            # Trident samples broad lines at the left edge of a bin and averages narrow ones over it: with bins of a tenth
+            # of a pixel the two agree to 0.1 km/s.
+            step = 0.1 * obs * (vel[1] - vel[0]) / c_kms
             sg = trident.SpectrumGenerator(lambda_min=obs * (1 + vel[0] / c_kms), lambda_max=obs * (1 + vel[-1] / c_kms), dlambda=step, line_database=ldb)
             sg.make_spectrum(ray, lines=[ion["line"]], ly_continuum=False)
-            v = c_kms * ((np.asarray(sg.lambda_field, float) + 0.5 * step) / obs - 1.0)  # lambda_field holds left bin edges
+            v = c_kms * ((np.asarray(sg.lambda_field, float) + 0.5 * step) / obs - 1.0)
             tau = np.interp(vel, v, np.asarray(sg.tau_field, float))
             flux = np.exp(-tau)
             col = float((cells[("grid", ion["field"])].to("cm**-3") * cells[("grid", "dl")].to("cm")).sum())

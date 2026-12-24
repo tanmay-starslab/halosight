@@ -1522,10 +1522,8 @@ pub mod toolkit_guard {
     /// The engine block for one toolkit, from a probe of the env its `Run` uses.
     pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
         let (slug, module, default_upstream) = policy_for(slug)?;
-        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), and enzo-grackle
-        // supports legacy pygrackle fallback alongside primary gracklepy.
+        // enzo-grackle supports legacy pygrackle fallback alongside primary gracklepy.
         let modules: &[&str] = match slug {
-            "trident-yt" => &[module, "yt"],
             "enzo-grackle" => &[module, "pygrackle"],
             _ => &[module],
         };

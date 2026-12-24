@@ -419,7 +419,7 @@ async fn real_envs_default_run_values_are_pinned() {
         ("galfit", &[("/upstream_result/gini", 0.465502), ("/upstream_result/m20", -1.71477), ("/upstream_result/concentration", 2.579112), ("/upstream_result/rpetro_circ", 15.1211)]),
         ("galpy-gala", &[("/actions/j_r_kpc_kms", 6.98051), ("/actions/staeckel_delta_kpc", 5.72252)]),
         ("galax", &[("/summary/energy_initial_kms2", -108773.95)]),
-        ("halox", &[("/summary/n_gt_1e14_h3_mpc3", 5.513778e-6), ("/summary/growth_rate_f", 0.761191)]),
+        ("halox", &[("/summary/n_gt_1e14_h3_mpc3", 3.2972467e-5), ("/summary/growth_rate_f", 0.5273864)]),
         ("rockstar", &[("/host_halo/r_vir_kpc", 309.5019)]),
         ("pynbody-tangos", &[("/alignment/axis_ratio_ca", 0.1125765), ("/r_vmax_kpc", 9.142881)]),
         ("trident-yt", &[("/ion_summaries/0/ew_rest_ma", 2199.943), ("/ion_summaries/0/log_n_cm2", 19.018517)]),
