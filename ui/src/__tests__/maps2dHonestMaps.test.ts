@@ -21,6 +21,10 @@ afterEach(() => {
 const LIMITS = {
   min_pix: 16, max_pix: 2048, methods: ['column', 'weighted', 'slice'], depositions: ['fast'], projections: ['ortho'],
   fov_units: ['rvir', 'kpc', 'pc', 'arcsec', 'arcmin'], export_formats: ['png', 'fits'], ranges: { inclination_deg: [-360, 360] },
+  particle_types: [
+    { id: 'gas', label: 'Gas', available: true, count: 9, fields: [] },
+    { id: 'star', label: 'Stars', available: true, count: 9, fields: ['mass'] },
+  ],
   capabilities: { fov_units: true, depth: true, center_shift: true, inclination_azimuth: true, export: true },
 };
 
@@ -48,7 +52,7 @@ class Server {
       const half = body.fov_unit === 'kpc' ? body.fov_width / 2 : (body.width_rvir ?? 2) * 60;
       return json({
         width: n, height: n, values: Array.from({ length: n * n }, (_, i) => 18 + (i % 7) / 7), unit: this.unit, log: true,
-        snapshot_name: store.get().activeObject.name, half_extent_kpc: half, rvir_kpc: 120, depth_kpc: 20, projection: 'ortho', simcode: 'GIZMO/FIRE',
+        snapshot_name: store.get().activeObject.name, half_extent_kpc: half, rvir_kpc: 120, depth_kpc: 20, model: 'c23-fg20', projection: 'ortho', simcode: 'GIZMO/FIRE',
       });
     }) as typeof fetch;
   }
@@ -229,6 +233,20 @@ describe('2D Maps: names, units and numbers', () => {
     });
   });
 
+  it('a star map names no ionisation table, whatever ion the toolbar was on', async () => {
+    await mount(async (fw) => {
+      await until(() => shown(fw)?.fieldName === 'Stellar mass');
+      const m = shown(fw)!;
+      assert.doesNotMatch(`${m.settings!.join(' ')} ${m.volumeProvenance ?? ''}`, /CLOUDY/);
+      await change(q<HTMLSelectElement>(fw, 'particle-select'), 'gas');
+      await until(() => shown(fw)?.fieldName !== 'Stellar mass');
+      assert.match(shown(fw)!.settings!.join(' '), /CLOUDY/);
+    }, () => {
+      store.patch({ activeField: 'OVI' });
+      localStorage.setItem('cgs.maps2d.v1', JSON.stringify({ particle: 'star', particleField: 'mass' }));
+    });
+  });
+
   it('a simulated map has no sky position: no RA and Dec, and the sky grid is off', async () => {
     await mount(async (fw) => {
       await until(() => shown(fw) !== null);
@@ -355,6 +373,7 @@ describe('2D Maps: typed values', () => {
       const unit = q<HTMLSelectElement>(fw, 'unit-select');
       const w = q<HTMLInputElement>(fw, 'width-input');
       assert.equal(unit.querySelector<HTMLOptionElement>('option[value="arcsec"]')!.disabled, true, 'no angle at redshift 0');
+      w.focus();
       await change(unit, 'kpc');
       assert.equal(w.value, '240');
       await until(() => s.renders.at(-1)!.fov_unit === 'kpc');

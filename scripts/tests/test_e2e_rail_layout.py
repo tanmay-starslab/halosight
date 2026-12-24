@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from e2e_rail_layout import find_problems  # noqa: E402
+from e2e_rail_layout import find_map_problems, find_problems  # noqa: E402
 
 OK_CHIP = {"h": 24, "hitTop": True, "hitBot": True}
 
@@ -26,3 +26,9 @@ def test_rail_jump():
 
 def test_small_chip():
     assert find_problems({1280: case(chip={"h": 15, "hitTop": False, "hitBot": False})})
+
+
+def test_map_squeezed_below_the_page():
+    assert find_map_problems({(1024, 768): {"w": 540, "h": 515, "below": -60}}) == []
+    probs = find_map_problems({(819, 614): {"w": 763, "h": 2, "below": 632}})
+    assert len(probs) == 2 and "763 by 2px" in probs[0] and "below the page" in probs[1]

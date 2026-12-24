@@ -665,7 +665,7 @@ const sig4 = (n: number): string => String(Number(n.toPrecision(4)));
 const isNoAnswer = (err: unknown): boolean => err instanceof TypeError || err instanceof SyntaxError;
 
 /** Settings a server map was made with, in words, for its PNG and FITS. */
-function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method: string, half: number, source: string): string[] {
+function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method: string, half: number, source: string[]): string[] {
   return [
     `Method ${method}`,
     b.method === 'weighted' || b.method === 'slice' ? `Weight ${b.weight}` : '',
@@ -676,7 +676,7 @@ function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method:
     b.smooth_fwhm_kpc ? `Smoothed ${sig4(b.smooth_fwhm_kpc)} kpc FWHM` : '',
     b.inclination_deg || b.azimuth_deg ? `Tilt ${b.inclination_deg ?? 0} turn ${b.azimuth_deg ?? 0} deg` : '',
     b.center_shift_kpc ? `Centre moved ${b.center_shift_kpc.join(' ')} kpc` : '',
-    source,
+    ...source,
   ].filter(Boolean);
 }
 
@@ -927,8 +927,8 @@ export function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
     .cgs-fits-chip:disabled { opacity: 0.4; cursor: not-allowed; }
-    .cgs-fits-set-note[data-slot="est-note"] { min-height: 3.9em; }
-    .cgs-fits-set-note { margin: 0; min-height: 1.3em; font-size: 11px; opacity: 0.75; }
+    .cgs-fits-set-note[data-slot="est-note"] { min-height: 2.6em; }
+    .cgs-fits-set-note { margin: 0; min-height: 1.3em; line-height: 1.3; font-size: 11px; opacity: 0.75; }
     .cgs-fits-check { display: flex; align-items: center; gap: 6px; }
     .cgs-fits-hist { width: 100%; height: 64px; display: block; }
     .cgs-fits-settings [disabled] { opacity: 0.5; }
@@ -990,7 +990,7 @@ export function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-canvas-stage.has-cell-note .cgs-fits-canvas { height: auto; flex: 1 1 0; min-height: 0; }
     .cgs-fits-cell-note { display: none; flex: 0 0 auto; margin: 0; width: 100%; min-height: 2.6em; font-size: 11px; line-height: 1.3; color: var(--text-muted, inherit); overflow-wrap: anywhere; }
     .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note { display: block; }
-    .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note[hidden] { visibility: hidden; }
+    .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note[hidden] { display: block !important; visibility: hidden; }
     .cgs-fits-cell-warn { color: var(--accent-warn, #e8a33d); }
     [data-theme='light'] .cgs-fits-cell-warn, [data-theme='light'] .cgs-fits-set-note.is-error { color: #8a5300; }
     .cgs-fits-values-body { display: flex; flex-direction: column; gap: 8px; padding: 6px; min-width: 0; }
@@ -1526,6 +1526,9 @@ export function ensureFitsWorkspaceStyles(): void {
         border-left: none;
         border-right: 1px solid var(--border-subtle);
         border-top: 1px solid var(--border-subtle);
+      }
+      .cgs-fits-body > .obs2d-drawer > [data-obs2d-stats-card] {
+        order: -1;
       }
       .cgs-fits-body:has(> .obs2d-pv-panel.visible) > .cgs-fits-canvas-stage {
         grid-row: 1;
@@ -2613,11 +2616,11 @@ export class FitsWorkspace {
       // The first request waits for the server's limits, so it already carries every option.
       const wantsRefresh = (): boolean => {
         const objId = store.get().activeObject.id;
-        const hasHostedHold = (Boolean(this.mapError) && !this.offline) || this.hostedAsk?.objId === objId;
+        const hasHostedHold = Boolean(this.mapError) || this.hostedAsk?.objId === objId;
         return (
+          this.offline ||
           (this.syncCtrl.isLiveSynced() &&
             (this.needsRefresh ||
-              this.offline ||
               (!this.currentMap && !hasHostedHold) ||
               (this.hostedCellsOn() && this.cellMap?.objId !== objId && !hasHostedHold))) ||
           (!this.currentMap && !this.loadedFits && !hasHostedHold)
@@ -4147,7 +4150,7 @@ export class FitsWorkspace {
       objectName: obj.name,
       fieldName,
       simcode: obj.suite,
-      settings: [`Method ${modeTag}`, `Width ${sig4(boxKpc)} kpc`, `Depth ${sig4(mode === 'slice' ? voxelKpc : boxKpc)} kpc`, `Pixels ${res.width} by ${res.height}`, provenance],
+      settings: [`Method ${modeTag}`, `Width ${sig4(boxKpc)} kpc`, `Depth ${sig4(mode === 'slice' ? voxelKpc : boxKpc)} kpc`, `Pixels ${res.width} by ${res.height}`, baseProvenance, ionTag].filter(Boolean),
       halfExtentKpc,
       redshift: obj.redshift,
       diverging: meta.signed,
@@ -4367,7 +4370,7 @@ export class FitsWorkspace {
       }
       const backendModeTag = METHOD_TAGS[reqBody.method] ?? 'Column';
 
-      const ionTag = formatIon2DProvenanceTag(
+      const ionTag = starMap ? '' : formatIon2DProvenanceTag(
         field,
         resp.model ?? st.cloudyModel,
         resp.hi_source,
@@ -4398,7 +4401,9 @@ export class FitsWorkspace {
         objectName: identity.displayObjectName,
         fieldName,
         simcode: hostedProv ? obj.suite : resp.simcode,
-        settings: serverMapSettings(reqBody, resp, backendModeTag, halfExtent, backendProvenance ?? baseBadge),
+        settings: serverMapSettings(reqBody, resp, backendModeTag, halfExtent, [
+          ...tags, hostedProv ? 'Real cells' : identity.dataSource === 'backend-demo' ? 'Demo snapshot' : '', ionTag,
+        ]),
         centerKpc: [reqBody.center_shift_kpc?.[0] ?? 0, reqBody.center_shift_kpc?.[1] ?? 0],
         halfExtentKpc: halfExtent,
         redshift: obj.redshift,
@@ -5693,8 +5698,12 @@ export class FitsWorkspace {
       const from = this.kpcPer(this.prefs.fovUnit);
       const to = this.kpcPer(unit);
       const width = from && to ? parseFovWidth(((this.prefs.fovWidth * from) / to).toPrecision(6), unit) : null;
-      if (width === null) this.syncSettingsColumn();
-      else this.commitPrefs({ fovUnit: unit, fovWidth: width }, true);
+      if (width === null) {
+        this.syncSettingsColumn();
+        return;
+      }
+      this.commitPrefs({ fovUnit: unit, fovWidth: width }, true);
+      q<HTMLInputElement>('width-input').value = String(width);
     }, { signal: sig });
     numberInput('shift-x-input', parseShift, 'shiftX', 0);
     numberInput('shift-y-input', parseShift, 'shiftY', 0);
