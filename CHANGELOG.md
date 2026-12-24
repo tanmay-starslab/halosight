@@ -9,16 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
-- Results differ from 0.9.4: new default ion table, thermal line widths, corrected columns. The change list gives sizes.
+- Results differ from 0.9.4: new default ion table, thermal line widths, corrected columns. The full changelog gives sizes.
 - Generate any of 272 absorption lines on a sightline through real gas cells, and choose which lines are shown.
-- Sightlines through FIRE-2, SIMBA and other particle codes use the smoothing kernel, so columns are no longer too high.
+- Sightlines through FIRE-2, SIMBA and other particle codes use the smoothing kernel; hydrogen columns were too high.
 - Local snapshots open centered on the gas, and thinned ones keep their full mass in 2D maps.
 - Voigt fits say when a line gives only a lower limit on the column.
 - The catalog has 945 objects, now with DREAMS halos, 38 real ISM volumes and gas cells for 362 clusters.
 
 ### Added
 
-- **Lines on the current ray**: 272 of the 320 lines of the cited `halosight-v1` list can be generated on any ray through real gas cells. Each spectrum names its ion model, atomic data source and abundance source. Use the line picker, `lines` in a request, `GET /api/lines`, `cgs raycast --lines` or `CgsClient.lines()`. Nine elements are scaled from solar ratios, without dust depletion. Ni II is refused because its ion fraction rests on one uncertain rate. Under c17.03 / FG11, 114 lines are available ([#3271](https://github.com/tanmay-starslab/halosight/pull/3271), [#3282](https://github.com/tanmay-starslab/halosight/pull/3282), [#3285](https://github.com/tanmay-starslab/halosight/pull/3285), [#3295](https://github.com/tanmay-starslab/halosight/pull/3295)).
+- **Lines on the current ray**: 272 of the 320 lines of the cited `halosight-v1` list can be generated on any ray through real gas cells. Each spectrum names its ion model, atomic data source and abundance source. Use the line picker, `lines` in a request, `GET /api/lines`, `cgs raycast --lines` or `CgsClient.lines()`. Sulfur and nine rarer elements are scaled from solar ratios, without dust depletion. Ni II is refused because its ion fraction rests on one uncertain rate. Under c17.03 / FG11, 114 lines are available ([#3271](https://github.com/tanmay-starslab/halosight/pull/3271), [#3282](https://github.com/tanmay-starslab/halosight/pull/3282), [#3285](https://github.com/tanmay-starslab/halosight/pull/3285), [#3295](https://github.com/tanmay-starslab/halosight/pull/3295)).
 - **Line picker**: choose which lines the Spectra tab shows, with search, grouping, presets that follow the redshift, and favorites ([#3272](https://github.com/tanmay-starslab/halosight/pull/3272)).
 - **All-stage ion table**: CLOUDY c23.01 / FG20 fractions for all 30 elements from H to Zn, 495 stages and H2. The table takes about 55 MB of memory after first use ([#3273](https://github.com/tanmay-starslab/halosight/pull/3273), [#3290](https://github.com/tanmay-starslab/halosight/pull/3290)).
 - **2D map options**: gas mass surface density, FoF halo and subhalo cell sets for local snapshots, temet smoothing, and nearest bin maximum and minimum ([#3291](https://github.com/tanmay-starslab/halosight/pull/3291)).
