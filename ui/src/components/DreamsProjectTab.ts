@@ -249,8 +249,7 @@ export class DreamsProjectTab {
           </div>
         </div>
         <div class="dreams-access-notice" data-slot="dreams-access-notice">
-          Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies, not the snapshots.
-          <button type="button" class="mini-pill-btn" data-action="dreams-show-hosted">Show the 12 galaxies</button>
+          Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies in the CGM tab, not the snapshots.
         </div>
         <div class="dreams-local-row">
           <button
@@ -259,6 +258,7 @@ export class DreamsProjectTab {
             data-action="dreams-open-local-folder"
             data-tooltip="Switch to Local Files to open downloaded DREAMS HDF5 snapshots (snap_*.hdf5, .cgs1) or RAMSES outputs (output_*/info_*.txt)"
           >${iconSvg('folder', 13)} <span>Open Local DREAMS Folder</span></button>
+          <button type="button" class="mini-pill-btn" data-action="dreams-show-hosted" data-tooltip="Lists the hosted DREAMS galaxies in the CGM tab">Show the 12 galaxies</button>
           <span class="dreams-local-hint mono">Local Files: snap_*.hdf5, .cgs1, RAMSES output_*/info_*.txt</span>
         </div>
       </div>
