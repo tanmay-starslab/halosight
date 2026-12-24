@@ -1334,6 +1334,12 @@ impl ComponentLine {
 /// 0.1 ms of work. Each thread writes its own arrays and sums keep their order, so the result has the same bits.
 const MIN_PARALLEL_POINTS: usize = 8192;
 
+/// Whether to share an evaluation of `points`. Only a thread of the pool does: a caller outside it would wait at every
+/// evaluation for whatever fills the pool (a direct fit took 5 s instead of 0.1 s while maps rendered).
+fn shares(points: usize) -> bool {
+    points >= MIN_PARALLEL_POINTS && rayon::current_thread_index().is_some()
+}
+
 /// Work arrays of one thread, each as long as the largest model grid it has seen.
 #[derive(Default)]
 struct Scratch {
@@ -1390,7 +1396,7 @@ impl TauState {
             }
         };
         let len = self.total.len();
-        if len * comps.len() >= MIN_PARALLEL_POINTS {
+        if shares(len * comps.len()) {
             let lines = comps.par_iter().zip(&mut self.comp).zip(&mut self.win);
             lines.for_each(|line| with_scratch(len, |s| one(line, s)));
         } else {
@@ -2364,7 +2370,7 @@ fn fit_voigt_lm_on_grid(
     let model_points: usize = transitions.iter().map(|t| t.vel_model.len()).sum();
     // The same derivatives with one row per data point, the order the normal matrix is summed in.
     let compute_jacobian_into = |c_state: &[CompState], states: &[TauState], cols: &mut [f64], jac: &mut [f64]| {
-        if model_points * n_params >= MIN_PARALLEL_POINTS {
+        if shares(model_points * n_params) {
             slots.par_iter().zip(cols.par_chunks_mut(n_data)).for_each(|(&slot, col)| {
                 with_scratch(max_pix, |s| jacobian_column(c_state, states, slot, col, s));
             });
