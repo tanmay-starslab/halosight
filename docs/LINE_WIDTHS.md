@@ -236,7 +236,7 @@ used to choose the rule, set 3 was not. All sets together:
 ### Two fitters, one verdict
 
 The Spectra pane adds components one by one (`auto_deblend_voigt`). A ray request starts from the peaks of the apparent
-optical depth (`fit_voigt_components_with_lsf_at_z`), which is up to 3 times faster. They share the verdict, the test for "no absorption" and
+optical depth (`fit_voigt_components_with_lsf_at_z`), which is up to 4 times faster. They share the verdict, the test for "no absorption" and
 the damped search, and the ray request hands a spectrum to the pane's search when its own fit misses absorption. Given the same
 spectra they almost always reach the same verdict:
 
