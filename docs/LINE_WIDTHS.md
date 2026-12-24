@@ -170,9 +170,9 @@ for the app's fitter, which marked saturated components but judged no total. A f
 
 | Rays | b_turb [km/s] | fits | off by > 0.3 dex | flagged before, now | off by > 1 dex | flagged before, now | false alarms before, now |
 |:--|--:|--:|--:|--:|--:|--:|--:|
-| ray request, set 1 | 0 | 671 | 321 | 193, 318 | 179 | 81, 179 | 163, 214 of 350 |
+| ray request, set 1 | 0 | 671 | 321 | 193, 318 | 179 | 81, 179 | 163, 216 of 350 |
 | ray request, set 1 | 5 | 448 | 194 | 124, 191 | 80 | 38, 80 | 109, 157 of 254 |
-| ray request, set 2 | 0 | 699 | 333 | 191, 332 | 136 | 54, 136 | 187, 246 of 366 |
+| ray request, set 2 | 0 | 699 | 333 | 191, 332 | 136 | 54, 136 | 187, 248 of 366 |
 | ray request, set 2 | 5 | 468 | 193 | 125, 192 | 70 | 32, 70 | 128, 182 of 275 |
 | ray request, set 3 | 0 | 709 | 315 | 170, 311 | 142 | 55, 142 | 177, 231 of 394 |
 | ray request, set 3 | 5 | 473 | 180 | 105, 177 | 75 | 34, 75 | 127, 180 of 293 |
@@ -180,25 +180,40 @@ for the app's fitter, which marked saturated components but judged no total. A f
 | app, weaker lines shown, set 1 | 5 | 221 | 84 | 83 | 45 | 45 | 73 of 137 |
 | app, weaker lines shown, set 2 | 0 | 233 | 108 | 108 | 51 | 51 | 71 of 125 |
 | app, weaker lines shown, set 2 | 5 | 233 | 97 | 97 | 48 | 48 | 75 of 136 |
-| app, weaker lines shown, set 3 | 0 | 234 | 93 | 93 | 43 | 43 | 69 of 141 |
-| app, weaker lines shown, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 69 of 146 |
+| app, weaker lines shown, set 3 | 0 | 234 | 93 | 93 | 43 | 43 | 70 of 141 |
+| app, weaker lines shown, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 70 of 146 |
 | app, strong line only, set 1 | 0 | 221 | 100 | 99 | 64 | 64 | 73 of 121 |
 | app, strong line only, set 1 | 5 | 221 | 84 | 83 | 45 | 45 | 89 of 137 |
 | app, strong line only, set 2 | 0 | 233 | 108 | 107 | 51 | 51 | 86 of 125 |
 | app, strong line only, set 2 | 5 | 233 | 97 | 97 | 48 | 48 | 95 of 136 |
-| app, strong line only, set 3 | 0 | 234 | 93 | 92 | 43 | 43 | 85 of 141 |
-| app, strong line only, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 88 of 146 |
+| app, strong line only, set 3 | 0 | 234 | 93 | 92 | 43 | 43 | 86 of 141 |
+| app, strong line only, set 3 | 5 | 234 | 88 | 88 | 40 | 40 | 89 of 146 |
 
 - **Reach.** All 682 ray-request fits that are more than 1 dex off are flagged (294 before), and 1,521 of the 1,536
   beyond 0.3 dex (908 before). So the spectra alone do not catch every fit beyond 0.3 dex.
 - **What is missed.** 15 fits, all too low, by 0.30 to 0.69 dex. In 13 of them the gas column is below 10¹⁴ cm⁻². The
   comparison with the gas flags them, as it flags every fit beyond 0.3 dex by definition.
 - **False alarms.** 63% of the fits within 0.3 dex are flagged (46% with the old warnings), and 79% of all fits. These
-  fits are not safe: 1,011 of the 1,210 are saturated lines, and of the 221 at 0 km/s, seed 1, 106 come out more than
+  fits are not safe: 1,015 of the 1,214 are saturated lines, and of the 222 at 0 km/s, seed 1, 106 come out more than
   0.3 dex off with another noise seed. Their median spread over three seeds is 0.30 dex, against 0.07 dex for fits
-  without a flag. An unflagged fit can still be unlucky: 38 of 146 are more than 0.3 dex off with another seed.
-- **Limits.** Of 2,556 lower limits one lies above the gas column, by 0.01 dex. They are weak: the median lies 0.77 dex
+  without a flag. An unflagged fit can still be unlucky: 38 of 145 are more than 0.3 dex off with another seed.
+- **Limits.** Of 2,560 lower limits one lies above the gas column, by 0.01 dex. They are weak: the median lies 0.77 dex
   below the gas.
+- **Other data.** The rates above hold for R = 20,000 and S/N 30. 40 random oblique rays through ten objects, six of them
+  from suites not used above, give (one noise seed, 0 km/s, except the first row: two seeds, and one at 5 km/s):
+
+  | R, S/N | fits | off by > 0.3 dex, flagged | off by > 1 dex, flagged | false alarms |
+  |:--|--:|--:|--:|--:|
+  | 20,000, 30 | 1,022 | 433, 427 | 200, 200 | 309 of 589 |
+  | 20,000, 10 | 324 | 173, 172 | 77, 77 | 109 of 151 |
+  | 20,000, 100 | 349 | 126, 126 | 56, 56 | 114 of 223 |
+  | 45,000, 30 | 346 | 131, 127 | 61, 61 | 107 of 215 |
+  | 5,000, 30 | 322 | 200, 192 | 85, 83 | 93 of 122 |
+
+  **At R = 5,000 two fits more than 1 dex low pass as measurements**: Si III, which has no weaker line, by 1.0 dex, and
+  Fe II in a STARFORGE cloud by 3.3 dex, where narrow lines keep the ratios of one broad line. The χ² condition on damped
+  lines was added after this run showed three fits at S/N 10 that were 0.9 to 1.9 dex too high and passed. Of 1,662
+  lower limits three lie above the gas, by up to 0.06 dex.
 - **Independence.** The thresholds are conventional values, but the rules were adjusted after runs on set 1 and again
   after set 2. Set 3 was first used with the rules as they are now. A higher significance for several weaker lines was
   tried after that and dropped, because a fit 2.4 dex low in set 2 then passed.
