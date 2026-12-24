@@ -2344,8 +2344,9 @@ export class SpectraUnavailableError extends Error {
 }
 
 /** The user opened a demo snapshot: only then may procedural gas be shown, labelled as such. */
-export function isDemoObject(object: Pick<CosmicObject, 'suite'>): boolean {
-  return /synthetic|demo|preset/i.test(object.suite ?? '');
+export function isDemoObject(object: Pick<CosmicObject, 'suite' | 'hdf5Path'>): boolean {
+  // The built-in presets are opened by name (`GasSnapshot::load_preset`), a file by its path.
+  return /^(demo-)?(cgm|icm|ism|igm)$/i.test(object.hdf5Path?.trim() ?? '') || /synthetic|demo|preset/i.test(object.suite ?? '');
 }
 
 interface AtomicLineData {

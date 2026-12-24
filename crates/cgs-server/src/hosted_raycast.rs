@@ -2108,7 +2108,7 @@ mod tests {
         assert_eq!(status3, StatusCode::NOT_FOUND, "body={body3}");
         assert_eq!(body3["available"], false);
         assert_eq!(body3["source"], "hosted_option_b_unavailable");
-        assert!(body3["fallback_reason"].as_str().unwrap().contains("No Option B"));
+        assert!(body3["fallback_reason"].as_str().unwrap().contains("No gas cells are published"));
         assert!(!body3["checked_urls"].as_array().unwrap().is_empty());
 
         srv.abort();

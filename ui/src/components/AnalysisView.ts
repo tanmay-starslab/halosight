@@ -1778,17 +1778,10 @@ export class AnalysisView {
       this.externalLosRaySig = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : null;
       this.losSamples = normalized;
       this.losFromSalsa = true;
-      // A hosted cast sends its gas only as this profile; a local file's cells replace it when they arrive.
-      this.phaseParcels = parseRustRayThermodynamicSamples(normalized, 0, undefined).phaseParcels;
-      this.phaseFromRustSamples = true;
-      this.phaseFromLos = true;
+      this.takePhaseFromLos();
     } else {
-      if (this.phaseFromLos) {
-        this.phaseParcels = [];
-        this.phaseFromRustSamples = false;
-        this.phaseFromLos = false;
-      }
       this.externalLosSamples = null;
+      this.takePhaseFromLos();
       this.externalLosRaySig = null;
       this.losFromSalsa = false;
       this.rebuildLosProfile();
@@ -3398,7 +3391,7 @@ export class AnalysisView {
       u.state.engineMode === 'rust-local' ||
       Boolean(obj.hdf5Path) ||
       obj.id.startsWith('native-');
-    if (isLocal && (rayChanged || !this.phaseFromRustSamples || (!this.losFromSalsa && !this.externalLosSamples))) {
+    if (isLocal && (rayChanged || !this.phaseFromRustSamples || this.phaseFromLos || (!this.losFromSalsa && !this.externalLosSamples))) {
       void this.fetchRustRaySamples(u);
     } else if (!isLocal) {
       this.phaseFromRustSamples = false;
@@ -3550,9 +3543,17 @@ export class AnalysisView {
     }
   }
 
+  /** A hosted cast sends its gas only as the profile; a local file's cells replace it when they arrive. */
+  private takePhaseFromLos(): void {
+    if (this.phaseFromRustSamples && !this.phaseFromLos) return;
+    this.phaseParcels = parseRustRayThermodynamicSamples(this.externalLosSamples ?? [], 0, undefined).phaseParcels;
+    this.phaseFromLos = this.phaseParcels.length > 0;
+    this.phaseFromRustSamples = this.phaseFromLos;
+  }
+
   private rebuildPlotsData(): void {
     this.rebuildRadialPoints();
-    if (!this.phaseFromRustSamples) this.phaseParcels = [];
+    this.takePhaseFromLos();
     this.rebuildLosProfile();
     this.syncLosToolbarMeta();
   }

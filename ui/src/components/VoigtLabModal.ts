@@ -2254,7 +2254,8 @@ export class VoigtLabModal {
   }
 
   private exportCsv(): void {
-    const csv =
+    const problem = this.fitProblem();
+    const table =
       this.fitResult?.csv ??
       [
         'component,v_center_kms,log10_n_cm2,b_kms',
@@ -2263,6 +2264,7 @@ export class VoigtLabModal {
             `${i + 1},${finiteOr(c.v_center_kms, 0).toFixed(3)},${finiteOr(c.log10_n_cm2, 14).toFixed(3)},${finiteOr(c.b_kms, 18).toFixed(3)}`,
         ),
       ].join('\n');
+    const csv = problem ? `# Not a result. ${problem}\n${table}` : table;
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const rawId = (this.spectrum?.line_id ?? 'spectrum').toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
     const filename = sanitizeExportFilename(`voigt_fit_${this.isDemo ? 'demo_' : ''}${rawId || 'spectrum'}.csv`, 'voigt_fit.csv');

@@ -118,7 +118,8 @@ describe('no spectrum is ever invented', () => {
 
   it('a demo the user opened is still drawn, and labelled', async () => {
     stubFetch(200, procedural);
-    const res = await cast({ ...object, suite: 'Synthetic Demo' });
+    // as opened by name in Open Simulation, whatever its label
+    const res = await cast({ ...object, suite: 'Local HDF5', hdf5Path: 'demo-cgm' });
     assert.equal(res.serverSynthetic, true);
     assert.match(res.provenance, /not simulation data/);
   });

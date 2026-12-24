@@ -289,6 +289,12 @@ describe('Voigt Lab on the line picked in Spectra (UI log rows 11, 26, 28, 29, 3
       m.el.querySelector<HTMLButtonElement>('[data-vl-copy-latex]')!.click();
       await wait();
       assert.match(text(m), /LaTeX not copied/);
+      let csv: Blob | null = null;
+      const create = URL.createObjectURL;
+      URL.createObjectURL = ((b: Blob) => ((csv = b), 'blob:x')) as typeof URL.createObjectURL;
+      m.el.querySelector<HTMLButtonElement>('[data-vl-export-csv]')!.click();
+      URL.createObjectURL = create;
+      assert.match(await csv!.text(), /^# Not a result\. Not constrained by the data: C1/);
     });
   });
 
