@@ -1,6 +1,6 @@
 //! A fitted column is reported as a measurement only where the spectra support one
 //! (`cgs_core::voigt_fit::fit_check`, `docs/LINE_WIDTHS.md`).
-use cgs_core::voigt_fit::fit_check::{check_column, weaker_lines, ColumnStatus};
+use cgs_core::voigt_fit::fit_check::{check_column, weaker_lines, ColumnCheck, ColumnStatus};
 use cgs_core::voigt::{synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, AMU_G};
 use cgs_core::voigt_fit::{evaluate_voigt_transition_flux_with_lsf_at_z, TransitionSpectrumInput, MASKED_FLUX_ERR};
 use cgs_core::{IonId, RayCellSample};
@@ -111,14 +111,18 @@ fn a_damped_fit_that_misses_the_noise_is_tested_with_the_weaker_line() {
         lsf: None,
         redshift: None,
     };
-    let status = |misfit: f64| {
+    let check = |misfit: f64| {
         let mut flux = evaluate_voigt_transition_flux_with_lsf_at_z(1215.6701, 0.4164, 6.265e8, &vel, &comp, r, None, 0.0);
         flux.iter_mut().enumerate().for_each(|(i, f)| *f += misfit * err * if i % 2 == 0 { 1.0 } else { -1.0 });
         let no_lyman_beta = line(1025.7223, 0.0791, 1.897e8, vec![1.0; 601]);
-        check_column(&line(1215.6701, 0.4164, 6.265e8, flux), &comp, [no_lyman_beta]).status
+        check_column(&line(1215.6701, 0.4164, 6.265e8, flux), &comp, [no_lyman_beta])
     };
-    assert_eq!(status(1.0), ColumnStatus::Measured); // reduced chi^2 of 1
-    assert_eq!(status(1.12), ColumnStatus::LowerLimit); // 1.25: 4 sigma above the noise
+    // reduced chi^2 of 1, 1.25 (4 sigma above the noise) and 2.25
+    let (fits, misses, poor) = (check(1.0), check(1.12), check(1.5));
+    assert_eq!(fits.status, ColumnStatus::Measured, "{fits:?}");
+    assert_eq!(misses.status, ColumnStatus::LowerLimit, "{misses:?}");
+    let undescribed = |c: &ColumnCheck| c.reasons.iter().any(|r| r.contains("does not describe the spectrum"));
+    assert!(!undescribed(&misses) && undescribed(&poor), "{misses:?} {poor:?}");
 }
 
 /// Si III has no weaker line in the list, so a deep line cannot be tested for hidden saturation.

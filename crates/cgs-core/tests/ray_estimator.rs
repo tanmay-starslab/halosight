@@ -499,10 +499,11 @@ fn mesh_maps_use_the_stored_hydrogen_fraction() {
         model: Default::default(),
     };
     let (nh, gas) = (field(MapField::Cell(VolumeField::NH)), field(MapField::GasMass { cgs: false }));
+    let rho = field(MapField::Cell(VolumeField::Rho));
     let total = |s: &GasSnapshot, req: &MapRequest| -> f64 {
         render_field_map(s, req).unwrap().values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64)).sum()
     };
-    let (nh_076, gas_076) = (total(&s, &nh), total(&s, &gas));
+    let (nh_076, gas_076, rho_076) = (total(&s, &nh), total(&s, &gas), total(&s, &rho));
     let none = vec![0.0; s.len()];
     s.element_abundances = Some(ElementAbundances {
         c_frac: none.clone(), n_frac: none.clone(), o_frac: none.clone(), ne_frac: none.clone(),
@@ -510,6 +511,7 @@ fn mesh_maps_use_the_stored_hydrogen_fraction() {
     });
     assert!(rel(total(&s, &nh) / nh_076, 0.75) < 1e-4, "hydrogen follows X_H");
     assert!(rel(total(&s, &gas), gas_076) < 1e-4, "gas mass is the cell mass whatever X_H is");
+    assert!(rel(total(&s, &rho), rho_076) < 1e-4, "density times volume is the cell mass as well");
 }
 
 /// Stored radius without X_H, volume-equivalent radius and a strided load give one physical answer.
