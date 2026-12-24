@@ -58,6 +58,9 @@ pub(crate) struct Frame {
     pub with_blocks: bool,
 }
 
+/// Rows of a tilted cell longer than this are filled from edge to edge, not pixel by pixel.
+const LONG_ROW: usize = 64;
+
 /// Side of a pixel block.
 const BLOCK: usize = 8;
 
@@ -349,7 +352,9 @@ impl GridDeposit {
                 }
                 let mut k = (x - left) as usize;
                 while k < n {
-                    s.touched.push(k);
+                    if n > LONG_ROW {
+                        s.touched.push(k);
+                    }
                     let end = left + (k + 1) as f64;
                     let last = q.0 <= end;
                     let (x2, y2) = if last { q } else { (end, y_at(end)) };
@@ -365,26 +370,27 @@ impl GridDeposit {
                     (x, y, k) = (x2, y2, k + 1);
                 }
             }
-            // Between two edges the depth is one linear function of the pixel.
-            s.touched.push(n);
-            s.touched.sort_unstable();
-            let (mut a, mut b, mut from) = (0.0, 0.0, 0);
+            let (mut a, mut b) = (0.0, 0.0);
             s.row.clear();
-            for i in 0..s.touched.len() {
-                // the run an edge starts lies one pixel on
-                for k in [s.touched[i], s.touched[i] + 1] {
-                    if k < from || k > n {
-                        continue;
-                    }
-                    s.row.extend((from..k).map(|p| a + b * (left + p as f64 + 0.5)));
-                    from = k;
-                    if k < n {
+            if n <= LONG_ROW {
+                s.row.extend(s.parts[..n].iter().enumerate().map(|(k, r)| {
+                    (a, b) = (a + r[1], b + r[2]);
+                    r[0] + a + b * (left + k as f64 + 0.5)
+                }));
+                s.parts[..n].fill([0.0; 3]);
+            } else {
+                // Between two edges the depth is one linear function of the pixel. The run an edge
+                // starts lies one pixel on.
+                s.touched.sort_unstable();
+                for k in s.touched.iter().flat_map(|&k| [k, k + 1]).filter(|&k| k < n) {
+                    if k >= s.row.len() {
+                        s.row.extend((s.row.len()..k).map(|p| a + b * (left + p as f64 + 0.5)));
                         let r = std::mem::take(&mut s.parts[k]);
                         (a, b) = (a + r[1], b + r[2]);
                         s.row.push(r[0] + a + b * (left + k as f64 + 0.5));
-                        from = k + 1;
                     }
                 }
+                s.row.extend((s.row.len()..n).map(|p| a + b * (left + p as f64 + 0.5)));
             }
             s.touched.clear();
             s.parts[n] = [0.0; 3];
