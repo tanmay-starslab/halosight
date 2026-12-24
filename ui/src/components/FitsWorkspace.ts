@@ -5778,7 +5778,7 @@ export class FitsWorkspace {
         if (r) el.removeAttribute('aria-invalid');
         else el.setAttribute('aria-invalid', 'true');
       }
-      q('range-note').textContent = r ? '' : 'vmin must be a number below vmax';
+      q('range-note').textContent = r ? '' : 'vmin must be below vmax';
       if (r) this.setVminVmax(r[0], r[1]);
     };
     for (const el of [lo, hi]) {
