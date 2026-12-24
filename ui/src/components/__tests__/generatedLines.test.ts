@@ -83,15 +83,16 @@ describe('line catalog', () => {
     const row = (id: string, rs = rows) => rs.find((r) => r.id === id)!;
     assert.deepEqual([row('OVI_1032').availability, row('OVI_1032').tag], ['available', 'library']);
     assert.deepEqual([row('NII_1083').availability, row('NII_1083').tag], ['on-the-fly', 'on the fly']);
-    assert.equal(row('AlII_1670').availability, 'unavailable');
-    assert.match(row('AlII_1670').reason!, /no solar abundance on file/);
+    assert.equal(row('AlII_1670').availability, 'on-the-fly');
+    assert.equal(row('CII_1335.66').availability, 'unavailable');
+    assert.match(row('CII_1335.66').reason!, /excited level/);
     const c17 = buildPickerLines(base, SPECTRA_LINE_CATALOG, { ...opts, model: 'c17-fg11' });
     assert.deepEqual([row('NII_1083', c17).availability, row('NII_1083', c17).tag], ['unavailable', 'not in this model']);
     assert.equal(row('OVI_1037', c17).availability, 'on-the-fly');
     const blocked = buildPickerLines(base, SPECTRA_LINE_CATALOG, { ...opts, blocked: 'no cells' });
     assert.ok(blocked.every((r) => r.availability !== 'on-the-fly'));
     assert.deepEqual(presetLineIds('cos-fuv', rows, 0), ['HI_1216']);
-    assert.deepEqual(presetLineIds('favorites', rows, 0, ['NII_1083', 'AlII_1670']), ['NII_1083']);
+    assert.deepEqual(presetLineIds('favorites', rows, 0, ['NII_1083', 'CII_1335.66']), ['NII_1083']);
   });
 
   it('says where a line comes from in plain words', () => {

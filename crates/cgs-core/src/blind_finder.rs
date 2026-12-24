@@ -1314,7 +1314,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Ca II",
         short_id: "CaII_3935",
         long_id: "CaII_3970",
-        thin_ratio_strong_over_weak: 1.9761,
+        thin_ratio_strong_over_weak: 1.9834,
         short_is_strong: true,
         is_canonical_2to1: true,
     },

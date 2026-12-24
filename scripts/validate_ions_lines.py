@@ -29,6 +29,7 @@ Needs the `trident` conda environment (yt, trident, h5py, matplotlib). Example:
     cgs serve --port 8842 --snapshot cutout_slim_R400_sub488530.hdf5 &
     python scripts/validate_ions_lines.py --url http://127.0.0.1:8842 \
         --snapshot cutout_slim_R400_sub488530.hdf5 --trident-table ~/.trident/hm2012_ss_hr.h5
+    ... the same with --solar-scaled for the lines of the ten elements scaled from the solar ratio
 """
 
 from __future__ import annotations
@@ -60,6 +61,14 @@ LINES = [
     "OIV_787", "OVI_1031", "NeVII_465", "NeVIII_770", "MgII_2796", "MgX_609", "SiII_1260",
     "SiIII_1206", "SiIV_1402", "SII_1259", "SVI_933", "FeII_1608",
 ]
+# The second set (`--solar-scaled`): one or two lines of each element scaled from the solar ratio,
+# but nickel (Ni II is refused, `scripts/trace_ni2_ion_balance.py`).
+# P II has no line in halosight-v1, so P V stands for phosphorus.
+SOLAR_SCALED_LINES = [
+    "NaI_5891", "AlII_1670", "AlIII_1854", "PV_1117", "ArI_1048", "CaII_3934", "CaII_3969",
+    "TiII_3384", "CrII_2056", "MnII_2576", "ZnII_2026",
+]
+SOLAR_SCALED_STEM = "ions_lines_solar_scaled"
 IMPACTS_KPC = (20.0, 100.0, 150.0)
 RAY_LENGTH_KPC = 600.0
 V_MAX_KMS = 600.0
@@ -84,11 +93,14 @@ KPC_CM = 3.085677581491367e21
 C_KMS = 299_792.458
 M_H_AMU = 1.00794  # cgs_core::ionization::tracked_number_ratio
 X_H_DEFAULT = 0.76
-# log10 (S/H), GASS10: cgs_core::voigt::LOG_ABUND_GASS10_NO_ENGINE_ION. The closure check
-# fails if this drifts from the engine.
-LOG_ABUND_NO_ENGINE_ION = {"S": -4.88}
 # Column of each tracked element in TNG's GFM_Metals (H, He, C, N, O, Ne, Mg, Si, Fe, other).
 TNG_METAL_COLUMN = {"C": 2, "N": 3, "O": 4, "Ne": 5, "Mg": 6, "Si": 7, "Fe": 8}
+# log10 (n_X / n_H), GASS10, of the metals without an engine ion: the table the engine reads.
+LOG_ABUND_NO_ENGINE_ION = {
+    el: float(log_a) for el, log_a, *_ in (
+        row.split("\t") for row in (DATA / "solar_abundances_gass10.tsv").read_text().splitlines()
+        if not row.startswith(("#", "element")))
+    if el not in TNG_METAL_COLUMN}
 
 
 class StageTable:
@@ -352,7 +364,7 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
             origin_kpc=origin, direction=[0.0, 0.0, 1.0], length_kpc=RAY_LENGTH_KPC,
             redshift=args.redshift, resolving_power=None, snr=None, b_turb_kms=0.0,
             v_min_kms=-V_MAX_KMS, v_max_kms=V_MAX_KMS, num_pixels=PIXELS,
-            **{"model": "c23-fg20", "lines": LINES, "include_samples": True, **more})
+            **{"model": "c23-fg20", "lines": args.lines, "include_samples": True, **more})
 
     # Loaders either recentre the cells on the halo or keep box coordinates.
     centre = client._request_json("GET", "/api/catalogs")["active_snapshot"]["center_kpc"]
@@ -409,21 +421,34 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
             theirs = float(trident.ion_balance.solar_abundance[el]) * cells["z"]
             on = column > 0
             r["dlogN_abundance"] = abundance_offset(column[on], ours[on], theirs[on])
-        a = trident_ew_ma(ray_a, r["element"], r["stage"], r["lambda_a"], "lines.txt")
-        if a:
-            r.update(ew_mA_trident_hm2012=a["ew_mA"], f_trident=a["f"],
-                     gamma_trident=a["gamma"], lambda_trident=a["lambda_a"])
-        if field in own:
-            # Trident finds a custom list by its bare name in the working directory.
-            cwd = os.getcwd()
-            os.chdir(workdir)
-            try:
-                b = trident_ew_ma(ray_b, r["element"], r["stage"], r["lambda_a"], lines_b.name)
-            finally:
-                os.chdir(cwd)
+        # Trident finds a custom list by its bare name in the working directory.
+        cwd = os.getcwd()
+        os.chdir(workdir)
+        try:
+            b = (trident_ew_ma(ray_b, r["element"], r["stage"], r["lambda_a"], lines_b.name)
+                 if field in own else None)
+            a = trident_ew_ma(ray_a, r["element"], r["stage"], r["lambda_a"], "lines.txt")
+            if not a:  # not in Trident's list: its densities with HaloSight's atomic data
+                a = trident_ew_ma(ray_a, r["element"], r["stage"], r["lambda_a"], lines_b.name)
+                r["trident_line_missing"] = True
+        finally:
+            os.chdir(cwd)
+        r["ew_mA_trident_hm2012"] = a["ew_mA"]
+        if not r.get("trident_line_missing"):
+            r.update(f_trident=a["f"], gamma_trident=a["gamma"], lambda_trident=a["lambda_a"])
+        if b:
             r["ew_mA_trident_synthesis"] = b["ew_mA"]
             if b["ew_mA"] > 0:
                 r["ew_synthesis_ratio"] = r["ew_mA_halosight"] / b["ew_mA"]
+    result = {
+        "impact_kpc": impact, "origin_kpc": origin, "direction": [0.0, 0.0, 1.0],
+        "length_kpc": RAY_LENGTH_KPC, "num_cells": len(s),
+        "log_total_nh": log10(resp["total_nh_cm2"]), "model": resp["model"],
+        "hi_source": resp.get("hi_source"), "abundance_source": resp.get("abundance_source"),
+        "rows": rows,
+    }
+    if "HI_1215" not in args.lines:
+        return result
     # The same cells under the other selectable model, for the lines it can provide.
     old = cast(origin, model="c17-fg11", include_samples=False,
                lines=[r["line_id"] for r in rows if r["density_source"] == "engine_ion"])
@@ -438,11 +463,7 @@ def run_ray(client, args, impact, catalog, engine, table, masses, workdir: Path)
         "logN_hi_halosight_table": table_hi["line_spectra"][0]["log10_n_cm2"],
         "logN_hi_halosight_snapshot": next(r for r in rows if r["line_id"] == "HI_1215")["logN_halosight"],
         "logN_hi_trident_hm2012": next(r for r in rows if r["line_id"] == "HI_1215")["logN_trident_hm2012"],
-        "impact_kpc": impact, "origin_kpc": origin, "direction": [0.0, 0.0, 1.0],
-        "length_kpc": RAY_LENGTH_KPC, "num_cells": len(s),
-        "log_total_nh": log10(resp["total_nh_cm2"]), "model": resp["model"],
-        "hi_source": resp.get("hi_source"), "abundance_source": resp.get("abundance_source"),
-        "rows": rows,
+        **result,
     }
 
 
@@ -467,8 +488,8 @@ def summarize(rays: list[dict]) -> dict:
     c17 = np.array([abs(r["logN_halosight"] - r["logN_halosight_c17_fg11"]) for r in metal
                     if "logN_halosight_c17_fg11" in r])
     worst = max(synth, key=lambda r: abs(r["ew_synthesis_ratio"] - 1))
-    return {
-        "lines": len(LINES), "elements": len({r["element"] for r in rows}), "rays": len(rays),
+    summary = {
+        "lines": len({r["line_id"] for r in rows}), "elements": len({r["element"] for r in rows}), "rays": len(rays),
         "comparisons": len(rows),
         "arm_a_metal_comparisons": len(metal),
         "arm_a_median_abs_dlogN": float(np.median(np.abs(d))),
@@ -484,12 +505,13 @@ def summarize(rays: list[dict]) -> dict:
         "arm_b_window_filled": [f"{r['line_id']} at {ray['impact_kpc']:g} kpc" for ray in rays
                                 for r in ray["rows"]
                                 if r["ew_mA_halosight"] >= WINDOW_FILL_MAX * window_ma(r["lambda_a"])],
-        "c17_comparisons": len(c17),
-        "c17_median_abs_dlogN": float(np.median(c17)),
-        "c17_max_abs_dlogN": float(np.max(c17)),
         "arm_b_not_feasible": sorted({r["line_id"] for r in rows
                                       if "ew_mA_trident_synthesis" not in r}),
     }
+    if len(c17):
+        summary.update(c17_comparisons=len(c17), c17_median_abs_dlogN=float(np.median(c17)),
+                       c17_max_abs_dlogN=float(np.max(c17)))
+    return summary
 
 
 def label(r: dict) -> str:
@@ -502,13 +524,15 @@ def fmt(r: dict, key: str, spec: str) -> str:
 
 def write_outputs(report: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"{STEM}.json").write_text(json.dumps(report, indent=1) + "\n")
+    stem = report["provenance"].get("stem", STEM)
+    (out / f"{stem}.json").write_text(json.dumps(report, indent=1) + "\n")
     cols = ["impact_kpc", "line_id", "density_source", "abundance_source", "logN_halosight",
             "logN_trident_hm2012", "dlogN", "ew_mA_halosight", "ew_mA_trident_hm2012", "f",
             "f_trident", "closure_dex", "ew_mA_trident_synthesis", "ew_synthesis_ratio",
             "logN_halosight_c17_fg11"]
     tsv = ["\t".join(cols)]
     s, p = report["summary"], report["provenance"]
+    solar_scaled = stem == SOLAR_SCALED_STEM
     md = [
         "# Ions and lines: HaloSight against yt/Trident on the same cells", "",
         f"Written by `scripts/validate_ions_lines.py` at commit `{p['commit'][:9]}`. "
@@ -519,9 +543,13 @@ def write_outputs(report: dict, out: Path) -> None:
         "difference, reported. Arm B is Trident's synthesis fed HaloSight's densities and atomic "
         f"data: asserted to {100 * SYNTH_TOL:g}% in equivalent width above {EW_FLOOR_MA:g} mA. "
         "Closure is this script's own sum of HaloSight's per-cell density against the server's "
-        "column. H I follows the snapshot's neutral fraction in HaloSight and the table in "
+        "column. " + (
+            "Every line is scaled from the GASS10 solar ratio with the cell's metallicity, with no "
+            "dust depletion. A line without `f Trident` is not in Trident's list: its arm A "
+            "equivalent width uses Trident's densities with HaloSight's atomic data."
+            if solar_scaled else "H I follows the snapshot's neutral fraction in HaloSight and the table in "
         "Trident, so its arm A rows compare two H I sources (open markers in the figure; "
-        "the table-to-table H I columns are listed below). A line that is black across the whole "
+        "the table-to-table H I columns are listed below).") + " A line that is black across the whole "
         "velocity window has no arm B entry: its equivalent width is the window's in any code.", "",
     ]
     for ray in report["rays"]:
@@ -553,31 +581,35 @@ def write_outputs(report: dict, out: Path) -> None:
         f"- Arm A, metal lines with log N above 11 ({s['arm_a_metal_comparisons']} comparisons): "
         f"median |difference| {s['arm_a_median_abs_dlogN']:.2f} dex, largest "
         f"{s['arm_a_max_abs_dlogN']:.2f} dex, {s['arm_a_within_0p3_dex']} within 0.3 dex.",
-        f"- The same columns under `c17-fg11` ({s['c17_comparisons']} comparisons, lines of the 16 "
-        f"engine ions): median |difference| {s['c17_median_abs_dlogN']:.2f} dex, largest "
-        f"{s['c17_max_abs_dlogN']:.2f} dex.",
+        *([] if solar_scaled else [
+            f"- The same columns under `c17-fg11` ({s['c17_comparisons']} comparisons, lines of the 16 "
+            f"engine ions): median |difference| {s['c17_median_abs_dlogN']:.2f} dex, largest "
+            f"{s['c17_max_abs_dlogN']:.2f} dex."]),
         f"- Arm B ({s['arm_b_comparisons']} comparisons above {EW_FLOOR_MA:g} mA): median "
         f"|EW difference| {100 * s['arm_b_median_abs_ew_diff']:.2f}%, largest "
         f"{100 * s['arm_b_max_abs_ew_diff']:.2f}% ({s['arm_b_worst_line']}).",
-        f"- Closure of the six stage-table lines ({s['closure_stage_table_comparisons']} "
+        f"- Closure of the {'eleven' if solar_scaled else 'six'} stage-table lines ({s['closure_stage_table_comparisons']} "
         f"comparisons): largest |difference| {s['closure_stage_table_max_abs_dex']:.4f} dex.",
-        "", "## H I column by source", "",
-        "| b [kpc] | HaloSight, snapshot neutral fraction | HaloSight, FG20 table | "
-        "Trident, HM2012 table |",
-        "| --: | --: | --: | --: |",
-        *[f"| {ray['impact_kpc']:g} | {ray['logN_hi_halosight_snapshot']:.2f} | "
-          f"{ray['logN_hi_halosight_table']:.2f} | {ray['logN_hi_trident_hm2012']:.2f} |"
-          for ray in report["rays"]],
-        "", "## Interpolation error of the shipped table", "",
-        "Each interior node predicted from its two neighbours along one axis, every atomic stage, "
-        "where the stage holds more than 0.1% of its element. The neighbours are two intervals "
-        "apart, so this bounds the error inside one shipped interval from above.", "",
-        "| Axis | Nodes | Values | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |",
-        "| :-- | --: | --: | --: | --: | --: | --: |",
     ]
-    md += [f"| {g['axis']} | {g['nodes']} | {g['values']} | {g['median_dex']:.3f} | "
-           f"{g['p95_dex']:.3f} | {g['p99_dex']:.3f} | {g['max_dex']:.3f} |"
-           for g in report["grid_interpolation"]]
+    if not solar_scaled:  # the table itself is reported once, with the first set
+        md += [
+            "", "## H I column by source", "",
+            "| b [kpc] | HaloSight, snapshot neutral fraction | HaloSight, FG20 table | "
+            "Trident, HM2012 table |",
+            "| --: | --: | --: | --: |",
+            *[f"| {ray['impact_kpc']:g} | {ray['logN_hi_halosight_snapshot']:.2f} | "
+              f"{ray['logN_hi_halosight_table']:.2f} | {ray['logN_hi_trident_hm2012']:.2f} |"
+              for ray in report["rays"]],
+            "", "## Interpolation error of the shipped table", "",
+            "Each interior node predicted from its two neighbours along one axis, every atomic stage, "
+            "where the stage holds more than 0.1% of its element. The neighbours are two intervals "
+            "apart, so this bounds the error inside one shipped interval from above.", "",
+            "| Axis | Nodes | Values | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |",
+            "| :-- | --: | --: | --: | --: | --: | --: |",
+            *[f"| {g['axis']} | {g['nodes']} | {g['values']} | {g['median_dex']:.3f} | "
+              f"{g['p95_dex']:.3f} | {g['p99_dex']:.3f} | {g['max_dex']:.3f} |"
+              for g in report["grid_interpolation"]],
+        ]
     mid = report.get("grid_midpoints")
     if mid:
         md += [
@@ -592,14 +624,16 @@ def write_outputs(report: dict, out: Path) -> None:
             g = mid["summary"][key]
             md.append(f"| {g['models']} at {name} | {g['values']} | {g['median_dex']:.3f} | "
                       f"{g['p95_dex']:.3f} | {g['max_dex']:.3f} |")
-    (out / f"{STEM}.md").write_text("\n".join(md) + "\n")
-    (out / f"{STEM}.tsv").write_text("\n".join(tsv) + "\n")
+    (out / f"{stem}.md").write_text("\n".join(md) + "\n")
+    (out / f"{stem}.tsv").write_text("\n".join(tsv) + "\n")
     figure(report, out)
 
 
 def figure(report: dict, out: Path) -> None:
     """Full-width (7.1 in) figure, PDF and 400 dpi PNG. Top: arm A. Bottom: arm B."""
     import shutil
+
+    stem = report["provenance"].get("stem", STEM)
 
     import matplotlib
 
@@ -643,8 +677,8 @@ def figure(report: dict, out: Path) -> None:
         low.set_xticks(range(len(names)))
         low.set_xticklabels(names, rotation=60, ha="right", rotation_mode="anchor")
         top.legend(frameon=False, ncol=3, loc="upper right", handletextpad=0.2, columnspacing=1.0)
-        fig.savefig(out / f"{STEM}.png", dpi=400, metadata={"Software": None})
-        fig.savefig(out / f"{STEM}.pdf", metadata={"CreationDate": None})
+        fig.savefig(out / f"{stem}.png", dpi=400, metadata={"Software": None})
+        fig.savefig(out / f"{stem}.pdf", metadata={"CreationDate": None})
         plt.close(fig)
 
     with plt.rc_context():
@@ -670,7 +704,10 @@ def main() -> int:
     ap.add_argument("--cloudy-midpoints", action="store_true",
                     help="run CLOUDY c23.01 between grid nodes and save the comparison, no server")
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--solar-scaled", action="store_true",
+                    help="the lines of the ten elements scaled from the solar ratio, saved on their own")
     args = ap.parse_args()
+    args.lines, stem = (SOLAR_SCALED_LINES, SOLAR_SCALED_STEM) if args.solar_scaled else (LINES, STEM)
     mid_file = args.out / f"{STEM}_grid_midpoints.json"
     if args.cloudy_midpoints:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -679,8 +716,8 @@ def main() -> int:
         print(json.dumps(mid["summary"], indent=1))
         return 0
     if args.replot:
-        report = json.loads((args.out / f"{STEM}.json").read_text())
-        if mid_file.exists():
+        report = json.loads((args.out / f"{stem}.json").read_text())
+        if mid_file.exists() and not args.solar_scaled:
             report["grid_midpoints"] = json.loads(mid_file.read_text())
             report["grid_midpoints"].pop("rows")
         write_outputs(report, args.out)
@@ -697,7 +734,7 @@ def main() -> int:
 
     client = CgsClient(args.url)
     catalog = {l["id"]: l for l in client.lines()["lines"]}
-    missing = [i for i in LINES if i not in catalog]
+    missing = [i for i in args.lines if i not in catalog]
     if missing:
         raise SystemExit(f"not in the server's line list: {missing}")
     table = StageTable()
@@ -707,6 +744,7 @@ def main() -> int:
         engine[ion["name"]] = {"index": i, "element": element,
                                "solar_abundance": ion["solar_abundance"]}
         masses[element] = ion["mass_amu"]
+    scaled = sorted({catalog[i]["element"] for i in args.lines} & set(LOG_ABUND_NO_ENGINE_ION))
 
     with tempfile.TemporaryDirectory(prefix="validate_ions_lines_") as tmp:
         rays = [run_ray(client, args, b, catalog, engine, table, masses, Path(tmp))
@@ -721,7 +759,7 @@ def main() -> int:
             "trident_table_sha256": sha256(args.trident_table),
             "stage_table_raw_sha256": table.meta["raw_sha256"],
             "trident_solar_abundance": {k: float(trident.ion_balance.solar_abundance[k])
-                                        for k in ("N", "Ne", "S")},
+                                        for k in dict.fromkeys(["N", "Ne", *scaled])},
             "trident": trident.__version__, "yt": yt.__version__, "numpy": np.__version__,
             "python": sys.version.split()[0],
             "settings": {"model": "c23-fg20", "b_turb_kms": 0.0, "resolving_power": None,
@@ -730,15 +768,18 @@ def main() -> int:
                          "ew_floor_mA": EW_FLOOR_MA, "window_fill_max": WINDOW_FILL_MAX},
         },
         "rays": rays,
-        "grid_interpolation": grid_interpolation_error(table),
     }
+    if args.solar_scaled:
+        report["provenance"]["stem"] = stem
+    else:
+        report["grid_interpolation"] = grid_interpolation_error(table)
     report["summary"] = summarize(rays)
-    if mid_file.exists():  # the per-stage rows stay in their own file
+    if mid_file.exists() and not args.solar_scaled:  # the per-stage rows stay in their own file
         report["grid_midpoints"] = json.loads(mid_file.read_text())
         report["grid_midpoints"].pop("rows")
     write_outputs(report, args.out)
     s = report["summary"]
-    print((args.out / f"{STEM}.md").read_text())
+    print((args.out / f"{stem}.md").read_text())
     if s["arm_b_max_abs_ew_diff"] > SYNTH_TOL:
         print(f"FAIL: arm B differs by {100 * s['arm_b_max_abs_ew_diff']:.2f}% "
               f"({s['arm_b_worst_line']}), tolerance {100 * SYNTH_TOL:g}%", file=sys.stderr)
