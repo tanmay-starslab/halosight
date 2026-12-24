@@ -206,6 +206,17 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(scheduled.length, 0, 'reconnect loop must stop after consecutive handshake failures');
     assert.ok(dispatchedEvents.includes('cgs:live-auth-failed'));
     client.disconnect();
+
+    // One that has worked keeps trying: the server may be restarting for longer than five attempts take.
+    const lived = new LiveRpcClient();
+    lived.connect('tok-v2');
+    instances[instances.length - 1].emit('open');
+    for (let i = 0; i < 12; i++) {
+      instances[instances.length - 1].emit('close');
+      assert.equal(scheduled.length, 1, `attempt ${i + 1}`);
+      scheduled.shift()!();
+    }
+    lived.disconnect();
   });
 
   it('skips WebSocket connection and ws://localhost fallback when desktop backend startup fails', async () => {

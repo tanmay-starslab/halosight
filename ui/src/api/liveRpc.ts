@@ -465,7 +465,8 @@ export class LiveRpcClient {
         if (getDesktopAuthToken() || this.consecutiveHandshakeFailures >= 1) {
           this.token = undefined;
         }
-        if (this.consecutiveHandshakeFailures >= MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
+        // A server that answered before may only be restarting: keep trying, at the longest delay.
+        if (!this.wasConnected && this.consecutiveHandshakeFailures >= MAX_CONSECUTIVE_HANDSHAKE_FAILURES) {
           this.stopped = true;
           this.dispatchAuthFailed();
           return;
