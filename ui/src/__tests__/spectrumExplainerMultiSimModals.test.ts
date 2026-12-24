@@ -573,6 +573,17 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
         assert.doesNotMatch(slot('ms-scorecard').textContent ?? '', /\d dex/);
         assert.deepEqual(compared, []);
 
+        // a second try asks like the first one
+        hosted = () => makeJsonResponse({ error: 'busy' }, false, 503);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
+        await flushAsync(20);
+        assert.equal(button.textContent, 'Try Again');
+        hosted = (id) => makeJsonResponse({ available: true, object_id: id, bytes: 60e6, cached: false, n_cells: 9, route: 'cells' });
+        button.click();
+        await flushAsync(20);
+        assert.equal(button.textContent, 'Download');
+        assert.deepEqual(compared, []);
+
         hosted = (id) => makeJsonResponse({ available: true, object_id: id, bytes: 60e6, cached: false, n_cells: 9, route: 'cells' });
         modal.el.querySelector<HTMLButtonElement>('[data-action="swap-sims"]')!.click();
         await flushAsync(20);

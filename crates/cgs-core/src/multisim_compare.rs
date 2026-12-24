@@ -2970,6 +2970,12 @@ mod tests {
         let inner = &res.radial_profiles[0];
         assert!(inner.log_ne_a.is_nan() && inner.log_t_b.is_nan() && inner.delta_log_k.is_nan());
         assert!(!res.csv_summary.contains("Pearson_r=1"), "{}", res.csv_summary);
+
+        // cold dense gas lies below 0.1 keV cm2: its entropy is reported, not cut there
+        let (mut cold, meta) = synthesize_suite_snapshot(&SimTargetSpec::preset_tng50_488530());
+        cold.temp_k.fill(1.0e4);
+        let res = compare_two_snapshots(&cold, meta.clone(), &full, meta, &req);
+        assert!(res.radial_profiles[0].log_k_a < -1.0, "{}", res.radial_profiles[0].log_k_a);
     }
 
     #[test]

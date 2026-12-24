@@ -22,6 +22,7 @@ use cgs_core::multisim_compare::{
     compare_two_snapshots, meta_from_loaded_snapshot, CompareScaleMode, MultiSimCompareRequest,
     ResolvedSimMeta, SimTargetSpec,
 };
+use cgs_core::SimFormat;
 use std::sync::Arc;
 
 const MAX_COMPARE_ID_BYTES: usize = 256;
@@ -195,8 +196,10 @@ async fn load_side(
         let mut meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
         // what this server holds, not what the page thinks is open
         meta.name = active_name(&active);
-        meta.suite = "Opened File".into();
-        meta.physics_summary = format!("{} gas cells from the opened file", meta.num_cells);
+        let demo = active.snapshot.meta.format == SimFormat::Synthetic;
+        let (suite, cells) = if demo { ("Demo", "made-up cells of a demo") } else { ("Opened File", "gas cells from the opened file") };
+        meta.suite = suite.into();
+        meta.physics_summary = format!("{} {cells}", meta.num_cells);
         return Ok((active, meta));
     }
     let req = crate::maps_api::MapRenderRequest {

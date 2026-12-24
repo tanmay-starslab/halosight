@@ -606,7 +606,7 @@ async fn dm_fit_profiles_and_compare_dual_volume_contract() {
     assert_eq!(cmp_body["map_a"], cmp_body["map_b"]);
     assert_eq!(cmp_body["sim_a"]["num_cells"], 2048);
     assert_eq!(cmp_body["sim_a"]["name"], "demo-cgm", "the name of what is loaded, not the one in the request");
-    assert_eq!(cmp_body["sim_a"]["physics_summary"], "2048 gas cells from the opened file", "no folder path in a picture or file");
+    assert_eq!(cmp_body["sim_a"]["physics_summary"], "2048 made-up cells of a demo", "a demo says so in the picture and the files");
     assert!(cmp_body["covering_fractions"].is_array());
     assert!(cmp_body["scorecard"].is_object());
 

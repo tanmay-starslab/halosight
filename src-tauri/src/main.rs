@@ -1596,7 +1596,7 @@ fn main() {
             if let Err(err) = std::thread::Builder::new()
                 .name("halosight-embedded-server-init".to_string())
                 .spawn(move || {
-                    match start_embedded_server(portals_dir, docs_dir, readiness, Some(100_000)) {
+                    match start_embedded_server(portals_dir, docs_dir, readiness, None) {
                         Ok(handle) => {
                             let config = handle.config.clone();
                             let mut shutdown_after_unlock = false;
