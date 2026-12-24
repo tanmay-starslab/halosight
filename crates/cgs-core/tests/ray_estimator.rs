@@ -2,7 +2,10 @@
 //! codes integrate the smoothing kernel (`docs/SIGHTLINE_ESTIMATORS.md`).
 
 use cgs_core::kernel_ray::{EstimatorRecord, GasKernel, KernelRadius, RayEstimator, SmoothingKernel};
-use cgs_core::maps::{render_field_map, render_field_map_opts, MapField, MapMethod, MapOpts, MapRequest, MapWeight};
+use cgs_core::maps::{
+    render_field_map, render_field_map_opts, render_panel_grid, MapField, MapMethod, MapOpts, MapRequest, MapWeight,
+    PanelGridItem, PanelGridRequest, PanelKind,
+};
 use cgs_core::maps_support::SupportRule;
 use cgs_core::projections::ProjectionCamera;
 use cgs_core::raycast::{cast_compound_periodic_ray, RayCastResult, RaySpec};
@@ -471,7 +474,17 @@ fn a_map_pixel_and_a_ray_agree_to_a_hundredth_of_a_dex_on_particle_data() {
             assert!(d.abs() < 0.01, "{kernel:?} {n_ngb}: map minus ray {d} dex at ({y}, {z})");
             worst_cell_rule = worst_cell_rule.max((pixel(SupportRule::Cell) - ray).abs());
         }
-        let map = render_field_map(&s, &request(90.0, 256)).unwrap();
+        let req = request(90.0, 256);
+        let map = render_field_map(&s, &req).unwrap();
+        let panel = PanelGridRequest {
+            panels: vec![PanelKind::Field { field: req.field, weight: req.weight, method: req.method }],
+            camera, half_extent_kpc: 90.0, box_rvir: None, depth_kpc: None, resolution: 256,
+            deposition: req.deposition, model: req.model,
+        };
+        let grid = render_panel_grid(&s, &panel).unwrap();
+        let PanelGridItem::Field(panel) = &grid.panels[0] else { panic!("a field panel") };
+        let apart = map.values.iter().zip(&panel.values).filter(|(a, _)| a.is_finite()).map(|(a, b)| (a - b).abs());
+        assert!(apart.fold(0.0, f32::max) < 1e-3, "{kernel:?}: the panel grid uses the kernel of the map");
         let area = (180.0 * KPC_CM / 256.0).powi(2);
         let mapped: f64 = map.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * area).sum();
         let gas: f64 = (0..s.len())
