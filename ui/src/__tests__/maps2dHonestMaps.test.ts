@@ -44,6 +44,7 @@ class Server {
       const body = init?.body ? JSON.parse(init.body) : null;
       if (body) this.posts.push({ url, body });
       if (url.endsWith('/api/maps/limits')) return json(LIMITS);
+      if (url.endsWith('/api/health')) return json({ status: 'ok' });
       if (!url.endsWith('/api/maps/render')) return url.endsWith('fits-2d') ? new Response('SIMPLE') : json({}, 404);
       if (this.hold) await this.hold;
       if (this.refuse) return json({ error: 'field of view refused' }, this.refuse);
@@ -189,6 +190,31 @@ describe('2D Maps: the map on screen belongs to the object on screen', () => {
       await until(() => !q(fw, 'fits-empty-state').hidden);
       assert.equal(shown(fw), null);
       assert.match(text(fw, 'fits-empty-title'), /^No Temperature map for Alpha$/);
+    });
+  });
+
+  it('pausing 3D Sync before the first map does not leave "Loading" up', async () => {
+    await mount(async (fw) => {
+      await tick(80);
+      fw.toggleLiveSync();
+      assert.equal(q(fw, 'fits-empty-state').hidden, false);
+      assert.match(text(fw, 'fits-empty-desc'), /^Stopped\./);
+    }, (s) => { s.hold = new Promise(() => {}); });
+  });
+
+  it('a local FITS file that states no scale gets none, and can still be saved', async () => {
+    await mount(async (fw, s) => {
+      await until(() => shown(fw) !== null);
+      const card = (t: string) => t.padEnd(80);
+      const head = ['SIMPLE  =                    T', 'BITPIX  =                  -32', 'NAXIS   =                    2', 'NAXIS1  =                   16', 'NAXIS2  =                   16', "BUNIT   = 'Jy/beam '", 'END'].map(card).join('').padEnd(2880);
+      const buf = new Uint8Array(2880 * 2);
+      buf.set(new TextEncoder().encode(head));
+      new DataView(buf.buffer).setFloat32(2880, 3);
+      assert.equal(await fw.loadFitsFile(new File([buf], 'plain.fits')), true);
+      assert.equal(shown(fw)!.halfExtentKpc, 0);
+      btn(fw, 'export-fits').click();
+      await until(() => s.posts.some((p) => p.url.endsWith('fits-2d')));
+      assert.equal('half_extent_kpc' in s.posts.find((p) => p.url.endsWith('fits-2d'))!.body, false, 'the server refuses 0');
     });
   });
 

@@ -3947,7 +3947,7 @@ export class Observatory2DInspector {
           ...directFitsSkyFields(map),
           nx: map.width,
           ny: map.height,
-          half_extent_kpc: Number.isFinite(map.halfExtentKpc) ? map.halfExtentKpc : undefined,
+          half_extent_kpc: Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0 ? map.halfExtentKpc : undefined,
           redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
           distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
           values: payloadVals,

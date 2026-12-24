@@ -600,6 +600,19 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       },
       { width: 1440, height: 900 },
     );
+
+    // Under 1280px opening the inspector must not take width from the map: it shares the settings column.
+    for (const [width, column] of [[819, '1'], [1024, '1'], [1279, '1'], [1280, '3'], [1440, '3']] as const) {
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', 'observatory-2d-inspector.css']);
+          ensureFitsWorkspaceStyles();
+          assert.equal(getComputedStyle(nest(document, '.cgs-fits-body', '.obs2d-drawer')).gridColumn, column, `drawer at ${width}`);
+          assert.equal(getComputedStyle(nest(document, '.cgs-fits-body', '.cgs-fits-canvas-stage')).gridColumn, '2', `map at ${width}`);
+        },
+        { width, height: 768 },
+      );
+    }
   });
 
   it('wraps Spectra primary toolbar cleanly and activates compact 1360px rules above 1180px', async () => {

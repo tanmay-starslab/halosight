@@ -2410,6 +2410,7 @@ export class FitsWorkspace {
       this.fetchAbort = null;
       ++this.fetchGen;
       this.stopLoading();
+      if (!this.currentMap && !this.loadedFits && this.emptyStateEl.hidden) this.showStopped();
       if (this.active) {
         this.updateHeaderMeta();
         this.redrawCanvas();
@@ -3836,8 +3837,12 @@ export class FitsWorkspace {
     this.mapError = 'Stopped';
     // A stopped real-cell download keeps its part on the server; one click picks it up again.
     if (hosted) this.hostedAct = { label: 'Retry', run: () => this.refreshFromActiveObject() };
-    if (!this.currentMap) this.showNoMap(store.get().activeObject, this.shownFieldMeta(this.syncCtrl.getSnapshot().field).label, 'Stopped');
+    if (!this.currentMap) this.showStopped();
     this.syncSettingsColumn();
+  }
+
+  private showStopped(): void {
+    this.showNoMap(store.get().activeObject, this.shownFieldMeta(this.syncCtrl.getSnapshot().field).label, 'Stopped');
   }
 
   private setLoading(next: boolean): void {
@@ -4637,8 +4642,10 @@ export class FitsWorkspace {
     this.serverTimer = setTimeout(() => {
       this.serverTimer = null;
       if (this.destroyed || !this.active || !this.offline || this.loadedFits) return;
-      void fetch(`${API_BASE}/api/maps/limits`)
-        .then(() => true, () => false)
+      // JSON, so a static host that answers every path with a page does not count
+      void fetch(`${API_BASE}/api/health`)
+        .then(async (r) => r.ok && Boolean(await r.json()))
+        .catch(() => false)
         .then((up) => {
           if (this.destroyed || !this.active || !this.offline || this.loadedFits) return;
           if (!up) this.watchServer();
@@ -7169,6 +7176,7 @@ export class FitsWorkspace {
       this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
       const mapTitle = String(desc.label ?? '').replace('\u2003', ' ');
       const names = desc.objectName ? [mapTitle, `${desc.objectName} ${desc.fieldName ?? ''}`.trim(), desc.objectName] : [mapTitle];
+      if (this.syncCtrl?.getSnapshot().dataSource === 'backend-demo') names.push('Demo halo');
       this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight, names.filter(Boolean));
     } finally {
       ctx.restore();
