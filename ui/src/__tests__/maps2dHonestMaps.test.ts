@@ -258,6 +258,10 @@ describe('2D Maps: the map on screen belongs to the object on screen', () => {
         btn(fw, 'export-png').click();
         assert.ok(words.some((w) => /Alpha.*Column/.test(w)), words.join(' / '));
         assert.ok(words.some((w) => /^Method Column, Width 240 kpc, Depth 20 kpc, Pixels 256 by 256/.test(w)), words.join(' / '));
+        shown(fw)!.projectionAxis = 'xz';
+        words.length = 0;
+        btn(fw, 'export-png').click();
+        assert.deepEqual(words.filter((w) => /^[XYZ] \(/.test(w)), ['X (kpc)', 'Z (kpc)']);
       } finally {
         proto.getContext = stub;
       }
@@ -280,6 +284,18 @@ describe('2D Maps: the map on screen belongs to the object on screen', () => {
       priv(fw).inspector.isBlinking = () => true;
       p.blinkFrameIdx = 1;
       assert.equal(strokes(), 0);
+    });
+  });
+
+  it('Blink on while another object loads: neither frame shows an old map', async () => {
+    await mount(async (fw, s) => {
+      await until(() => shown(fw) !== null);
+      priv(fw).inspector.isBlinking = () => true;
+      const p = fw as unknown as { blinkFrameIdx: number; getDisplayMap: () => Map2DDescriptor | null };
+      p.blinkFrameIdx = 1;
+      s.hold = new Promise(() => {});
+      pickObject('Beta');
+      assert.equal(p.getDisplayMap(), null);
     });
   });
 

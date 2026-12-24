@@ -2834,18 +2834,19 @@ export class FitsWorkspace {
         ctx.fillText(Math.abs(yv) >= 10 ? yv.toFixed(0) : yv.toFixed(1), mapRect.x - 8, ty);
       }
 
-      // Axis titles
+      // Axis titles: an XZ map has Z up, not Y. Pixels have no simulation axis.
+      const [across, up] = coordUnit !== 'px' && desc.projectionAxis ? desc.projectionAxis.toUpperCase() : 'XY';
       ctx.fillStyle = ink;
       ctx.font = '600 12px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`X (${coordUnit})`, mapRect.x + mapRect.w * 0.5, mapRect.y + mapRect.h + 28);
+      ctx.fillText(`${across} (${coordUnit})`, mapRect.x + mapRect.w * 0.5, mapRect.y + mapRect.h + 28);
       ctx.save();
       ctx.translate(22, mapRect.y + mapRect.h * 0.5);
       ctx.rotate(-Math.PI / 2);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`Y (${coordUnit})`, 0, 0);
+      ctx.fillText(`${up} (${coordUnit})`, 0, 0);
       ctx.restore();
 
       // Quantitative colorbar with active colormap + min/max ticks + physical units
