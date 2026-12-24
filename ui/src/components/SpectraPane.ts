@@ -1428,7 +1428,7 @@ function fitColumnRow(fit: IonFit | undefined): string {
           ${part('fit-total', t.total, 'color:var(--text-primary);font-weight:600;')}
           ${part('fit-gas', t.gas, '')}
           ${part('fit-apart', t.apart, 'color:var(--accent-warn, #e8a33d);font-weight:600;')}
-          ${t.notes ? `<span data-slot="fit-notes" style="min-width:0;overflow:hidden;text-overflow:ellipsis;" data-tip-title="Fit" data-tip="${escapeHtml(t.notes)}">${escapeHtml(t.notes)}</span>` : ''}
+          ${t.notes ? `<span data-slot="fit-notes" style="min-width:0;overflow:hidden;text-overflow:ellipsis;" data-tooltip="${escapeHtml(t.notes)}">${escapeHtml(t.notes)}</span>` : ''}
         </div>`;
 }
 
