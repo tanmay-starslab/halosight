@@ -640,7 +640,7 @@ class CompareRefusal extends Error {
     const raw = body && typeof body === 'object' ? (body as { error?: unknown }).error : body;
     const text = info?.text ?? (typeof raw === 'string' && raw ? raw : `HTTP ${status}`);
     super(who ? `${who}: ${text}` : text);
-    this.retry = info ? info.action === 'retry' : status >= 500;
+    this.retry = info ? info.action === 'retry' : status >= 500 || status === 408;
   }
 }
 
@@ -1194,9 +1194,12 @@ export class MultiSimCompareModal {
   private refreshPickerOptions(): void {
     const next = buildCuratedPickerObjects();
     const have = new Set(next.map((o) => o.id));
-    if (!have.has(this.simA.id)) next.push(this.simA);
-    if (!have.has(this.simB.id)) next.push(this.simB);
+    for (const sim of [this.simA, this.simB]) if (!sim.use_active_snapshot && !have.has(sim.id)) next.push(sim);
     this.pickerObjects = next;
+    // another file may be open by now, or none
+    const opened = next.find((o) => o.use_active_snapshot);
+    if (this.simA.use_active_snapshot) this.simA = { ...(opened ?? MASS_MATCHED_PRESETS[0].simA) };
+    if (this.simB.use_active_snapshot) this.simB = { ...(opened ?? MASS_MATCHED_PRESETS[0].simB) };
     if (this.simASelectEl) this.simASelectEl.innerHTML = this.buildObjectOptionsHtml(this.simA.id);
     if (this.simBSelectEl) this.simBSelectEl.innerHTML = this.buildObjectOptionsHtml(this.simB.id);
   }
@@ -1309,9 +1312,8 @@ export class MultiSimCompareModal {
     }
     this.cancelScheduledFrames();
     this.openState = true;
-    // the opened file may have changed since the last visit
+    if ([this.simA, this.simB].some((sim) => sim.use_active_snapshot)) this.data = null;
     this.refreshPickerOptions();
-    if (this.data && [this.simA, this.simB].some((sim) => sim.use_active_snapshot)) this.data = null;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate({

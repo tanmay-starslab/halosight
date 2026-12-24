@@ -591,7 +591,7 @@ async fn dm_fit_profiles_and_compare_dual_volume_contract() {
     assert!(bad_dm_body["error"].is_string());
 
     // 13. POST /api/compare/dual-volume — the opened snapshot against itself
-    let active = json!({ "id": "active", "name": "Opened", "r200c_kpc": 200.0 });
+    let active = json!({ "id": "active", "name": "Another File", "r200c_kpc": 200.0 });
     let (cmp_status, cmp_body) = send_json(
         &app,
         Method::POST,
@@ -605,6 +605,7 @@ async fn dm_fit_profiles_and_compare_dual_volume_contract() {
     assert_eq!(cmp_body["map_a"].as_array().map(Vec::len), Some(32 * 32));
     assert_eq!(cmp_body["map_a"], cmp_body["map_b"]);
     assert_eq!(cmp_body["sim_a"]["num_cells"], 2048);
+    assert_eq!(cmp_body["sim_a"]["name"], "demo-cgm", "the name of what is loaded, not the one in the request");
     assert!(cmp_body["covering_fractions"].is_array());
     assert!(cmp_body["scorecard"].is_object());
 

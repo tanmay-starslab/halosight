@@ -601,6 +601,46 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
     });
   });
 
+  it('compares the file that is open now, not the one picked on the last visit', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasPrototypes(window);
+      const origFetch = globalThis.fetch;
+      const before = store.get().activeObject;
+      const sent: Array<{ sim_a: { id: string; name: string } }> = [];
+      globalThis.fetch = withCachedCells(async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return makeJsonResponse(makeComparePayload());
+      });
+      const open = (name: string, hdf5Path?: string) => store.patch({ activeObject: { ...before, id: `native-${name}`, name, hdf5Path } });
+      open('X', '/data/x.hdf5');
+      const modal = new MultiSimCompareModal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open();
+        const pick = modal.el.querySelector<HTMLSelectElement>('[data-slot="ms-sim-a"]')!;
+        pick.value = 'active';
+        pick.dispatchEvent(new window.Event('change') as unknown as Event);
+        await flushAsync(20);
+        assert.equal(sent.at(-1)!.sim_a.name, 'X');
+        modal.close();
+        open('Y', '/data/y.hdf5');
+        modal.open();
+        await flushAsync(20);
+        assert.equal(sent.at(-1)!.sim_a.name, 'Y');
+        modal.close();
+        open('Z');
+        modal.open();
+        await flushAsync(20);
+        assert.notEqual(sent.at(-1)!.sim_a.id, 'active', 'no file is open any more');
+      } finally {
+        modal.destroy();
+        store.patch({ activeObject: before });
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
   it('offers only galaxies whose hosted cells can be compared, and the opened file only when one is open', () => {
     const cgm = (id: string, suite: string, r200c?: number) => hasComparableCells({ id, suite, r200c, scale: 'CGM' });
     assert.ok(cgm('cgm-488530', 'TNG50-1', 246.4) && cgm('cgm-m11b', 'FIRE-2', 68.2));

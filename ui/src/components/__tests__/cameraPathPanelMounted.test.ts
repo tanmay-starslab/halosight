@@ -112,6 +112,45 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
     });
   });
 
+  it('keeps a finished render on the server when only its download failed, with a link to it', async () => {
+    await withDom(async ({ document }) => {
+      const host: RenderStudioHost = {
+        applyRenderStudio() {}, applyStudioCamera() {}, applyStudioPostFx() {}, applyStudioClip() {},
+        async requestViewer(type) {
+          if (type === 'cgs:camera-pose') return { pose: pose(1) };
+          if (type === 'cgs:movie-frame') return { png: new ArrayBuffer(8) };
+          return {};
+        },
+      };
+      const calls: string[] = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? 'GET'} ${url.replace(/^https?:\/\/[^/]+/, '').split('?')[0]}`);
+        if (url.includes('/api/movie/finish')) {
+          return new Response(JSON.stringify({ frames: calls.filter((c) => c === 'POST /api/movie/frame').length, ffmpeg: false, mp4: false }));
+        }
+        if (url.includes('/api/movie/frames')) throw new TypeError('Failed to fetch');
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch;
+      const panel = new RenderStudioPanel(host);
+      document.body.appendChild(panel.el);
+      try {
+        const add = panel.el.querySelector<HTMLButtonElement>('[data-rs-campath-add]')!;
+        add.click();
+        add.click();
+        await until(() => panel.el.querySelectorAll('[data-rs-campath-key]').length === 2, 'two key rows');
+        panel.el.querySelector<HTMLButtonElement>('[data-rs-movie-render]')!.click();
+        await until(() => /The download failed/.test(panel.el.textContent ?? ''), 'failed download');
+        assert.match(panel.el.querySelector<HTMLAnchorElement>('[data-rs-export-status] a')?.href ?? '', /\/api\/movie\/frames\?job=movie-/);
+        assert.ok(!calls.some((c) => c.startsWith('DELETE')), calls.join(' '));
+      } finally {
+        globalThis.fetch = origFetch;
+        panel.dispose();
+      }
+    });
+  });
+
   it('downloads the MP4 from /api/movie/mp4 when the server reports one', async () => {
     await withDom(async ({ document }) => {
       const host: RenderStudioHost = {

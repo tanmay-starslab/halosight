@@ -1478,7 +1478,8 @@ fn project_snapshot_matched(
     ];
 
     // Parallel chunk reduction to avoid atomic contention while staying fast & deterministic
-    let chunk_size = (n_cells / rayon::current_num_threads().max(1)).clamp(512, 8192);
+    // (about one set of maps per thread: a hosted galaxy has millions of cells)
+    let chunk_size = (n_cells / rayon::current_num_threads().max(1)).max(512);
     let chunk_starts: Vec<usize> = (0..n_cells).step_by(chunk_size).collect();
 
     struct Accum {

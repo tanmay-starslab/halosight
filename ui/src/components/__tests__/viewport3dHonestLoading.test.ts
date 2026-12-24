@@ -94,10 +94,12 @@ describe('3D view: the picture always belongs to the name beside it', () => {
       const loadId = () => new URL(frame.src, 'http://localhost').searchParams.get('load_id');
       fail();
       assert.equal(vp.getEmptyState(), 'no-server');
+      assert.equal(frame.style.opacity, '0', "the browser's error page is not shown behind the message");
       assert.equal(vp.el.querySelector<HTMLElement>('[data-v3d-loading-chip]')?.hidden, true);
 
       let last = loadId();
       vp.el.querySelector<HTMLButtonElement>('[data-action="empty-retry"]')!.click();
+      assert.equal(frame.style.opacity, '0');
       await settle();
       assert.equal(vp.getEmptyState(), null);
       assert.notEqual(loadId(), last);

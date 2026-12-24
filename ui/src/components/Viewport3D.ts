@@ -2290,6 +2290,9 @@ export class Viewport3D {
     if (this.resolveIframeTargetOrigin() !== window.location.origin || this.iframe.contentDocument) return;
     this.resolveReadyWaiters(false);
     this.clearStaleLoadingState();
+    // the browser's page stays hidden, also while trying again
+    this.iframe.style.opacity = '0';
+    this.pictureObjectId = '';
     this.setEmptyState('no-server');
   }
 

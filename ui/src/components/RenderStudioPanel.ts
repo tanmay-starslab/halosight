@@ -3384,6 +3384,7 @@ export class RenderStudioPanel {
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const safeJob = encodeURIComponent(job);
     let jobUploaded = false;
+    let renderedUrl = '';
     let apiBase = '';
     const errorOf = async (res: Response) => {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -3443,7 +3444,9 @@ export class RenderStudioPanel {
       }
       if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
       const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
-      const file = await fetch(`${API_BASE}/api/movie/${out.mp4 ? 'mp4' : 'frames'}?job=${safeJob}`, { signal: abort.signal });
+      const fileUrl = `${API_BASE}/api/movie/${out.mp4 ? 'mp4' : 'frames'}?job=${safeJob}`;
+      renderedUrl = fileUrl;
+      const file = await fetch(fileUrl, { signal: abort.signal });
       if (this.movieCancel || this.disposed) throw new Error('cancelled');
       if (!file.ok) throw new Error(await errorOf(file));
       triggerBlobDownload(await file.blob(), `halosight-${job}.${out.mp4 ? 'mp4' : 'zip'}`, 5000);
@@ -3454,12 +3457,20 @@ export class RenderStudioPanel {
         else this.setExportStatus(status, `${saved}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
       }
     } catch (err) {
-      await cleanupServerJob();
+      // a finished render is kept when only its download failed
+      const keep = renderedUrl !== '' && !this.movieCancel;
+      if (!keep) await cleanupServerJob();
       if (!this.disposed) {
         const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
           ? 'cancelled'
           : (err instanceof Error ? err.message : String(err));
-        this.setExportStatus(status, `Movie stopped: ${msg}`, 'error');
+        this.setExportStatus(status, keep ? `The download failed: ${msg}. ` : `Movie stopped: ${msg}`, 'error');
+        if (keep) {
+          const link = document.createElement('a');
+          link.href = renderedUrl;
+          link.textContent = 'Download again';
+          status.append(link);
+        }
       }
     } finally {
       if (this.movieAbort === abort) {

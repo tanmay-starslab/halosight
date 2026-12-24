@@ -171,6 +171,11 @@ fn validate_compare_request(req: &MultiSimCompareRequest) -> Result<(), String> 
 /// The profiles and maps reach this many R_200c from the centre.
 const COMPARE_REACH_R200: f64 = 1.25;
 
+fn active_name(active: &LoadedSnapshot) -> String {
+    let file = std::path::Path::new(&active.source).file_name().and_then(|f| f.to_str());
+    file.filter(|f| !f.is_empty()).unwrap_or(&active.snapshot.meta.name).to_string()
+}
+
 /// The real cells of one side, or the error that says why there are none.
 async fn load_side(
     state: &AppState,
@@ -181,7 +186,9 @@ async fn load_side(
             let body = serde_json::json!({ "error": "No snapshot is open", "code": "no_snapshot" });
             return Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()));
         };
-        let meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
+        let mut meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
+        // what this server holds, not what the page thinks is open
+        meta.name = active_name(&active);
         return Ok((active, meta));
     }
     let req = crate::maps_api::MapRenderRequest {

@@ -367,16 +367,6 @@
     text-overflow: ellipsis;
   }
   /* The star line is a short "Stars g r i" swatch; the full asinh stretch is in its tip, so it stays on one line. */
-  /* A wide stage is a projector or a large screen: read from across a room, not from the desk. The scale bar grows by
-     its text only, since its length is a distance. */
-  @media (min-width: 1500px) {
-    #v3d-stage .v3d-leg {
-      zoom: 1.35;
-    }
-    #v3d-stage .v3d-scale {
-      font-size: 17px !important;
-    }
-  }
   #v3d-stage .v3d-leg .v3d-tag {
     font-family: var(--sans) !important;
     font-size: 12.5px !important;
@@ -442,6 +432,17 @@
   }
   [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #c8550e;
+  }
+  /* A wide stage is a projector or a large screen: read from across a room, not from the desk. The scale bar grows by
+     its text only, since its length is a distance. */
+  @media (min-width: 1500px) {
+    #v3d-stage .v3d-leg,
+    #v3d-stage .v3d-doppler-leg {
+      zoom: 1.35;
+    }
+    #v3d-stage .v3d-scale {
+      font-size: 17px !important;
+    }
   }
   /* Fade right-edge legends gracefully when stage width < 560px and left drawer is open */
   @media (min-width: 560px) and (max-width: 700px) {
