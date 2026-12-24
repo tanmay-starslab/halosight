@@ -237,7 +237,7 @@ describe('camera path wiring', () => {
     }
     assert.match(read('src/components/Viewport3D.ts'), /requestViewer\(type: string/);
     // the panel controls and the movie request flow are mounted in cameraPathPanelMounted
-    for (const r of ['/api/movie/frame', '/api/movie/finish', '/api/movie/mp4']) {
+    for (const r of ['/api/movie/frame', '/api/movie/finish', '/api/movie/mp4', '/api/movie/frames', '/api/movie/encoder']) {
       assert.ok(read('../crates/cgs-server/src/routes_labs.rs').includes(`"${r}"`), r);
     }
   });

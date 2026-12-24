@@ -8527,7 +8527,7 @@ export class SpectraPane {
       );
     }
     for (const a of anomalies) {
-      tipLines.push(`[${a.kind}] ${a.summary}`);
+      tipLines.push(a.summary);
     }
     this.anomalyChipEl.setAttribute(
       'data-tip-title',

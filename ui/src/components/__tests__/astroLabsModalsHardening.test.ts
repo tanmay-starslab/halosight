@@ -467,9 +467,9 @@ describe('Astrophysics labs UI modals hardening (XSS, AbortController, races, le
         const msc = new MultiSimCompareModal({ onNotify: (msg) => compareNotices.push(msg) });
         document.body.appendChild(msc.el);
         msc.open();
-        assert.equal(recordedSignals.length, 1);
+        assert.equal(recordedSignals.length, 2, 'one size request per side');
         msc.close({ silent: true });
-        assert.equal(recordedSignals[0].aborted, true, 'MultiSimCompareModal.close() must abort comparison fetch');
+        assert.ok(recordedSignals.every((sig) => sig.aborted), 'MultiSimCompareModal.close() must abort comparison fetch');
         for (const rej of pendingRejects) rej(new Error('late compare failure'));
         await new Promise((r) => setTimeout(r, 15));
         assert.deepEqual(compareNotices, [], 'MultiSimCompareModal must not toast after close()');

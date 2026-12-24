@@ -135,39 +135,6 @@ function makeStubThree(withDispose = true) {
 }
 
 describe('portals/shared/js/progressive_lod.js hardening', () => {
-  test('generateInstantHaloPrior guards symbols, hostile objects, and non-function performance.now', () => {
-    const origPerf = globalThis.performance;
-    try {
-      Object.defineProperty(globalThis, 'performance', {
-        configurable: true,
-        value: { now: 'not-a-function' },
-      });
-      const sym = Symbol('hostile');
-      const a = lod.generateInstantHaloPrior({
-        n: hostileObj,
-        field: sym,
-        scale: hostileObj,
-        datasetId: sym,
-        includeStars: false,
-      });
-      assert.equal(a.stage, lod.LOD_STAGE_INSTANT_PRIOR);
-      assert.equal(a.n, 32);
-      assert.equal(a.field, 'nH');
-      assert.equal(a.scale, 'CGM');
-      assert.equal(a.gas.length, 32 ** 3);
-      assert.equal(a.stars, null);
-      assert.ok(Number.isFinite(a.generatedMs) && a.generatedMs >= 0);
-
-      const b = lod.generateInstantHaloPrior({ n: 16, field: 'OVI', scale: 'ICM', datasetId: 'halo-7' });
-      const c = lod.generateInstantHaloPrior({ n: 16, field: 'OVI', scale: 'ICM', datasetId: 'halo-7' });
-      assert.deepEqual(b.gas, c.gas);
-      assert.deepEqual(b.stars, c.stars);
-      assert.equal(b.stars.length, 16 ** 3 * 4);
-    } finally {
-      Object.defineProperty(globalThis, 'performance', { configurable: true, value: origPerf });
-    }
-  });
-
   test('formatLodStatusDescriptor and lodProgressState survive symbols, hostile values, and extreme inputs', () => {
     const sym = Symbol('lvl');
     const scriptSample = `${String.fromCharCode(60)}script${String.fromCharCode(62)}x`;

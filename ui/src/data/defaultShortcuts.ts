@@ -175,7 +175,7 @@ export const DEFAULT_SHORTCUT_ENTRIES: readonly LabHubEntry[] = Object.freeze([
     id: 'multisim-compare',
     actionKey: 'onOpenMultiSimCompare',
     title: 'Multi-Sim Compare',
-    description: 'Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles.',
+    description: 'Compare the gas of two hosted galaxies: maps, profiles and phase diagrams.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: Object.freeze(['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark']),

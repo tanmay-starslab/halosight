@@ -45,6 +45,10 @@
 .cgs-tooltip-card.visible {
   opacity: 1;
   transform: translateY(0) scale(1);
+}
+
+/* Text long enough to read or select stays open under the pointer (WCAG 1.4.13). */
+.cgs-tooltip-card.visible.has-text {
   pointer-events: auto;
 }
 
