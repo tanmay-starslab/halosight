@@ -4204,6 +4204,7 @@ function bootstrap(): () => void {
         null;
       if (targetObj && targetObj.id !== st.activeObject.id) {
         store.selectObject(targetObj);
+        await store.objectReady();
       } else if (entry.scale !== st.activeScale) {
         jumpToScale(entry.scale);
       }
@@ -4278,6 +4279,7 @@ function bootstrap(): () => void {
           null;
         if (targetObj && targetObj.id !== st.activeObject.id) {
           store.selectObject(targetObj);
+          await store.objectReady();
         } else if (snap.scale !== st.activeScale) {
           jumpToScale(snap.scale);
         }

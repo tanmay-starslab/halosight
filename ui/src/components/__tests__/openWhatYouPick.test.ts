@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_GALAXY, takeRetiredPresetNote } from '../../data/catalog';
 import { createAskAgentHandlers } from '../../lib/askAgentDispatcher';
@@ -11,6 +13,7 @@ import { AskChatDrawer } from '../AskChatDrawer';
 import { ProjectBundleModal } from '../ProjectBundleModal';
 import { RailSections } from '../RailSections';
 import { ScaleRail } from '../ScaleRail';
+import { SpectraPane } from '../SpectraPane';
 
 const OTHER = CATALOG_OBJECTS.find((o) => o.scale === 'CGM' && o.id !== NATIVE_BENCHMARK_GALAXY.id && o.rawId)!;
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -137,4 +140,34 @@ describe('controls open what they name', () => {
       assert.equal(btn.style.display, 'none');
       modal.close();
     }));
+
+  it('a sightline that is not in the library is named as such; a newer pick is left alone', () => {
+    const adopt = (hosted: { sid: string; entryIds: string[] }) =>
+      (
+        SpectraPane.prototype as unknown as { adoptHostedAsSelection: (h: unknown, id: string) => void }
+      ).adoptHostedAsSelection.call({}, { bKpc: 50, azimuthDeg: 0, inclinationDeg: 90, ...hosted }, store.get().activeObject.id);
+    try {
+      store.selectObject(NATIVE_BENCHMARK_GALAXY);
+      takeRetiredPresetNote();
+      store.selectSightline('ray_2');
+      adopt({ sid: 'ray_1', entryIds: ['ray_1', 'ray_2'] });
+      assert.equal(store.getSelectedSightlineId(), 'ray_2', 'the cast of an earlier pick must not undo a newer one');
+      assert.equal(takeRetiredPresetNote(), null);
+      store.selectSightline('gone');
+      adopt({ sid: 'ray_1', entryIds: ['ray_1', 'ray_2'] });
+      assert.equal(store.getSelectedSightlineId(), 'ray_1');
+      assert.match(takeRetiredPresetNote() ?? '', /not in this library/);
+    } finally {
+      store.selectSightline(null);
+    }
+  });
+
+  it('main.ts wires the first card, the offline message, 2D Maps and the session window', () => {
+    const main = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    assert.match(main, /onLoadFile: \(\) => void hdf5Modal\.open\(\)/, 'Load a file opens Open Simulation');
+    assert.match(main, /const toastCss = import\('\.\/styles\/cgs-toast\.css'\)/, 'message styles are read at start');
+    assert.match(main, /showFitsLoadError\(\);\s+throw err;/, '2D Maps says in its place that it could not load');
+    assert.match(main, /listenWindow\('online'[\s\S]{0,120}activateWorkspace\('fits'/, 'and loads when the network is back');
+    assert.match(main, /setTimeout\(\(\) => \{\s+void Promise\.all\(\[import\('\.\/components\/ExportModal'\)/, 'Ctrl+S needs no server');
+  });
 });
