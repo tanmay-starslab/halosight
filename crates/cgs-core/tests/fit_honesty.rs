@@ -202,6 +202,17 @@ fn a_weaker_line_sent_by_name_uses_its_own_atomic_data() {
     assert_eq!(unknown, check_column(&ovi(0, comp, 0.02), &[comp], None));
 }
 
+/// A weaker line that agrees fixes the column only while it is thin itself; else a saturated or unresolved
+/// line stays a lower limit.
+#[test]
+fn a_thick_weaker_line_does_not_fix_the_column() {
+    for (comp, why) in [((0.0, 15.3, 20.0), "The line is saturated."), ((0.0, 13.9, 3.0), "The line is narrower than the instrument profile.")] {
+        let c = check_column(&ovi(0, comp, 0.02), &[comp], [ovi(1, comp, 0.02)]);
+        assert_eq!((c.status, c.weaker_line.as_deref()), (ColumnStatus::LowerLimit, Some("OVI_1037")), "{c:?}");
+        assert_eq!(c.reasons, [why]);
+    }
+}
+
 /// A weaker line with no usable pixel under the absorption is no evidence.
 #[test]
 fn a_masked_weaker_line_tests_nothing() {
