@@ -86,6 +86,70 @@ the c17.03 / FG11 table, so the two tables differ by CLOUDY version and backgrou
   rays the two differ by 0.07, 0.85 and 0.38 dex in log N(H I) (measured, section 7), so the
   response always names its `hi_source`.
 
+### Star-forming gas
+
+IllustrisTNG, Illustris, Auriga, Astrid, EAGLE and SIMBA do not follow the cold gas of the interstellar medium. They put dense
+gas on an effective equation of state, and its stored temperature stands for the pressure of an unresolved mix, not for the
+temperature of the neutral gas. Used as it is, it ionises gas that is mostly neutral. HaloSight therefore gives those cells
+the temperature of the cold phase before the ion tables and the thermal line widths, and takes their H I from the table, not
+from the recorded fraction (computed by the run at the effective temperature).
+
+- **Which cells.** Where the data record a star formation rate, the cells with SFR > 0. Otherwise the suite's stated
+  threshold, n_H >= 0.10 cm^-3 unless the record says another, and T <= 5 x 10^5 K. In two TNG50 cutouts that record the
+  rate, the density cut alone takes 0.1 and 1.5 percent too little and 3.7 and 1.5 percent too much of the star-forming gas
+  mass. The gas it takes wrongly is at 10^4 K just above the threshold.
+- **Why the temperature limit.** Cores of clusters hold gas above 0.10 cm^-3 at 10^6 to 10^8 K. In 11 TNG-Cluster objects that
+  is 93 percent of all cells above the threshold. In one TNG50 and one TNG300 cutout that record the rate, none of the 305 cells
+  above 0.11 cm^-3 and hotter than 10^5.7 K forms stars, and the equation of state itself stays below 10^5.7 K.
+- **Which suites.** The dataset's own statement decides (`sf_gas` in `data/dataset_registry.json`, each with its reference).
+  The format number inside a bundle does not: AGORA, CROCODILE and GZ28 bundles all carry the number of TNG. Codes that follow
+  cold gas explicitly are left as they are. GZ28 has an effective equation of state whose threshold varies from zoom to zoom
+  and is not in its bundles, so nothing is cooled there and the reply and the page say so.
+- **Where.** In the CGS1 loader and in the assembly of bricked packs, so hosted rays, hosted maps, local files, surveys and
+  exports share it (`snapshot.rs::every_cgs1_reader_gives_the_same_gas_state`,
+  `maps_hosted/tests.rs::hosted_cells_follow_the_cold_phase_rule_of_their_suite`). None of the
+  hosted bundles and packs read had the rule in it already. Every reply names the rule in `cold_phase`.
+- **Before.** Up to 0.9.4 hosted objects skipped the rule. The table gives H I and Mg II of the objects read as hosted then,
+  over what they are now, summed over all cells (`scripts/cold_phase_by_suite.py`,
+  [saved results](../benchmarks/results/cold_phase_by_suite.json)).
+- **Not covered.** The pre-computed 3D ion cubes and the library spectra of the Trident objects were made without the rule.
+  A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files follow
+  the TNG rule there.
+
+| Suite | Rule, cold temperature | Cells (n_H in cm^-3) | Objects read | Cells cooled (%) | H I in them (%) | H I before / after | Mg II before / after |
+| :-- | :-- | :-- | --: | --: | --: | --: | --: |
+| CGM AGORA-AREPO | none | - | 1 | 0.000 | 0.0 | 1.003 | 1.000 |
+| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.211 | 21.7 | 0.818 | 0.708 |
+| CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.640 | 0.609 |
+| CGM CAMELS-CROCODILE | none | - | 4 | 0.000 | 0.0 | 1.071 | 1.000 |
+| CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.968 | 1.000 |
+| CGM CAMELS-IllustrisTNG | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 0.435 | 6.4 | 0.949 | 0.889 |
+| CGM CAMELS-SIMBA | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 4 | 4.353 | 30.4 | 0.887 | 0.929 |
+| CGM CAMELS-Swift-EAGLE | `eagle_polytrope`, 1000 K | n_H >= 0.10 | 4 | 0.837 | 65.8 | 0.631 | 0.727 |
+| CGM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | 1.000 |
+| CGM Illustris-1 | `sh03_eeos`, 1000 K | n_H >= 0.13 | 3 | 17.549 | 30.9 | 0.707 | 0.465 |
+| CGM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 11.777 | 71.7 | 0.584 | 0.594 |
+| CGM SIMBA-25 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 9.097 | 76.1 | 0.518 | 0.612 |
+| CGM TNG100-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 4.783 | 18.6 | 0.869 | 0.790 |
+| CGM TNG50-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 5.255 | 41.3 | 0.667 | 0.554 |
+| ICM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 10 | 0.019 | 63.5 | 0.436 | 0.546 |
+| ICM TNG-Cluster | `sh03_eeos`, 1000 K | n_H >= 0.10 | 11 | 0.043 | 89.9 | 0.118 | 0.113 |
+| ICM TNG300-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 0.067 | 1.9 | 0.987 | 0.979 |
+| ISM CosmicGrainII-GADGET4-CG10 | `sh03_eeos`, 1000 K | SFR > 0 | 1 | 30.752 | 42.6 | 0.713 | 0.440 |
+| ISM Dhandha2024-AREPO-M57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
+| ISM Dhandha2024-AREPO-S57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
+| ISM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | - |
+| ISM SILCC | none | - | 8 | 0.000 | 0.0 | 1.000 | - |
+| ISM STARFORGE | none | - | 7 | 0.000 | 0.0 | 1.000 | - |
+| ISM TIGRESS-R8 | none | - | 6 | 0.000 | 0.0 | 1.000 | - |
+| ISM TheWell-supernova_explosion_64 | none | - | 2 | 0.000 | 0.0 | 1.000 | - |
+| ISM TheWell-turbulence_gravity_cooling | none | - | 3 | 0.000 | 0.0 | 1.000 | - |
+| ISM WibkingKrumholz2023-GIZMO-HYDRO | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
+| ISM WibkingKrumholz2023-GIZMO-MHD | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
+
+TNG300-1 lists the same objects for the CGM and the ICM. The DREAMS halos and the IGM boxes have no hosted cells. Bundles
+above 1.5 GB were not read.
+
 ## 4. The grid and its interpolation error
 
 Axes: z = 0, 0.5, 1, 2, 3; log nH from -7 to 4 in steps of 0.2 (56); [Z/Zsun] from -3 to 1 in
