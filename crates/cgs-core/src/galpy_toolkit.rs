@@ -2298,12 +2298,14 @@ mod tests {
             "potential": {"bulge_mass_1e10": 0.5, "bulge_a_kpc": 0.6, "disk_mass_1e10": 6.8, "disk_a_kpc": 3.0, "disk_b_kpc": 0.28,
                           "halo_mass_1e10": 44.14, "halo_rs_kpc": 16.0, "halo_qy": 1.0, "halo_qz": 1.0, "include_bar": false},
             "initial": {"x_kpc": -12.4, "y_kpc": 0.8, "z_kpc": 6.5, "vx_kms": -65.0, "vy_kms": -205.0, "vz_kms": -95.0},
+            "t_total_gyr": 2.5, "n_steps": 1500,
+            "stream": {"enabled": true, "progenitor_mass_msun": 20000.0, "n_particles": 140, "seed": 101},
         }))
         .unwrap();
         let gd1 = run_galpy_toolkit(&gd1).unwrap();
         near(gd1.actions.omega_r_gyr_inv, 15.796);
         let last = gd1.stream_particles.iter().map(|p| p.release_t_gyr).fold(0.0, f64::max);
-        assert!(gd1.stream_particles.is_empty() || last > 0.9 * gd1.t_total_gyr, "stars leave over the whole run, last at {last} Gyr");
+        assert!(last > 0.9 * gd1.t_total_gyr, "stars leave over the whole run, last at {last} Gyr");
     }
 
 
