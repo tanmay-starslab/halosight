@@ -25,7 +25,7 @@ pub const DEPOSIT_SKY: &str = "grid_cells_sky";
 /// Tilted cells narrower than this many pixels are clipped to the pixels they touch.
 const NARROW_PIX: f64 = 0.1;
 /// Rays per cell side, at least, on sky maps; a pixel gets at least two by two.
-const SKY_RAYS_PER_SIDE: f64 = 8.0;
+const SKY_RAYS_PER_SIDE: f64 = 4.0;
 /// Half thickness, in cell sides, that stands for a depth window of none.
 const THIN: f64 = 1e-6;
 
@@ -76,9 +76,13 @@ pub(crate) struct GridDeposit {
 pub(crate) struct Scratch {
     ax: Vec<f64>,
     row: Vec<f64>,
-    /// Depth that starts at a pixel of the row and runs to its end, as `[a, b]` of `a + b x`.
-    run: Vec<[f64; 2]>,
+    /// Per pixel of a row: its own part, and the depth `a + b x` that starts there and runs to the
+    /// end of the row.
+    parts: Vec<[f64; 3]>,
     edges: Vec<Edge>,
+    /// The edges of a whole cell in pixels, kept while the cells have the same width.
+    scaled: Vec<Edge>,
+    scaled_width: f64,
 }
 
 /// The grid axis `v` runs along, with its sign.
@@ -251,48 +255,54 @@ impl GridDeposit {
             }
             return hit;
         }
-        let edges = match window {
-            None => &chord.edges,
-            Some(_) => {
-                chord.edges(window, &mut s.edges);
-                &s.edges
-            }
+        let to_pixels = |e: &Edge| Edge {
+            x0: e.x0 * width,
+            y0: e.y0 * width,
+            x1: e.x1 * width,
+            y1: e.y1 * width,
+            dxdy: e.dxdy,
+            dydx: e.dydx,
+            f: [e.f[0] / (width * width), e.f[1] / (width * width * width), e.f[2] / (width * width * width)],
         };
-        let share = 1.0 / (width * width);
+        let edges = if window.is_some() {
+            chord.edges(window, &mut s.edges);
+            s.edges.iter_mut().for_each(|e| *e = to_pixels(e));
+            &s.edges
+        } else {
+            if s.scaled_width != width {
+                s.scaled.clear();
+                s.scaled.extend(chord.edges.iter().map(to_pixels));
+                s.scaled_width = width;
+            }
+            &s.scaled
+        };
         let n = xs.len();
         // pixel edges relative to the cell centre
         let left = xs.start as f64 - cx;
         for iy in ys {
             let (r0, r1) = (iy as f64 - cy, (iy + 1) as f64 - cy);
-            s.row.clear();
-            s.row.resize(n, 0.0);
-            s.run.clear();
-            s.run.resize(n + 1, [0.0; 2]);
+            s.parts.clear();
+            s.parts.resize(n + 1, [0.0; 3]);
             for e in edges {
-                let (e0, e1) = (e.y0 * width, e.y1 * width);
-                let (ya, yb) = (e0.max(r0), e1.min(r1));
+                let (ya, yb) = (e.y0.max(r0), e.y1.min(r1));
                 if yb <= ya {
                     continue;
                 }
-                let (x0, x1) = (e.x0 * width, e.x1 * width);
-                let slope = (x1 - x0) / (e1 - e0);
-                let at = |y: f64| (x0 + (y - e0) * slope).clamp(x0.min(x1), x0.max(x1));
-                let (xa, xb) = (at(ya), at(yb));
-                // depth function in pixels, times the sign of the edge
-                let (a, b, c) = (e.f[0] * share, e.f[1] / width * share, e.f[2] / width * share);
+                let (xa, xb) = (e.x0 + (ya - e.y0) * e.dxdy, e.x0 + (yb - e.y0) * e.dxdy);
+                let [a, b, c] = e.f;
                 // from the lower to the higher x: (x, y) at both ends
-                let (p, q) = if xa <= xb { ((xa, ya), (xb, yb)) } else { ((xb, yb), (xa, ya)) };
-                let y_at = |x: f64| if q.0 > p.0 { p.1 + (x - p.0) / (q.0 - p.0) * (q.1 - p.1) } else { p.1 };
-                let mut run = |k: usize, ya: f64, yb: f64| {
+                let ((mut x, mut y), q) = if xa <= xb { ((xa, ya), (xb, yb)) } else { ((xb, yb), (xa, ya)) };
+                let (px, py) = (x, y);
+                let y_at = |x: f64| (py + (x - px) * e.dydx).clamp(ya, yb);
+                let run = |to: &mut [f64; 3], ya: f64, yb: f64| {
                     let dy = (yb - ya).abs();
-                    s.run[k][0] += dy * (a + c * 0.5 * (ya + yb));
-                    s.run[k][1] += dy * b;
+                    to[1] += dy * (a + c * 0.5 * (ya + yb));
+                    to[2] += dy * b;
                 };
-                let (mut x, mut y) = p;
                 if x < left {
                     // left of the view: all of the row's pixels are on the right of this part
                     let to = if q.0 <= left { q.1 } else { y_at(left) };
-                    run(0, y, to);
+                    run(&mut s.parts[0], y, to);
                     if q.0 <= left {
                         continue;
                     }
@@ -303,10 +313,12 @@ impl GridDeposit {
                     let end = left + (k + 1) as f64;
                     let last = q.0 <= end;
                     let (x2, y2) = if last { q } else { (end, y_at(end)) };
-                    // between the edge and the right side of pixel k: Simpson's rule is exact here
-                    let part = |x: f64, y: f64| (end - x) * (a + c * y + b * 0.5 * (end + x));
-                    s.row[k] += (y2 - y).abs() / 6.0 * (part(x, y) + 4.0 * part(0.5 * (x + x2), 0.5 * (y + y2)) + part(x2, y2));
-                    run(k + 1, y, y2);
+                    // Depth times the distance to the right side of pixel k, along the edge: the
+                    // integral of a product of two linear functions.
+                    let (xm, ym, dx, dy) = (0.5 * (x + x2), 0.5 * (y + y2), x2 - x, y2 - y);
+                    let mid = (end - xm) * (a + c * ym + 0.5 * b * (end + xm));
+                    s.parts[k][0] += dy.abs() * (mid - dx * (c * dy + 0.5 * b * dx) / 12.0);
+                    run(&mut s.parts[k + 1], y, y2);
                     if last {
                         break;
                     }
@@ -314,10 +326,11 @@ impl GridDeposit {
                 }
             }
             let (mut a, mut b) = (0.0, 0.0);
-            for (k, (v, r)) in s.row.iter_mut().zip(&s.run).enumerate() {
-                (a, b) = (a + r[0], b + r[1]);
-                *v += a + b * (left + k as f64 + 0.5);
-            }
+            s.row.clear();
+            s.row.extend(s.parts[..n].iter().enumerate().map(|(k, r)| {
+                (a, b) = (a + r[1], b + r[2]);
+                r[0] + a + b * (left + k as f64 + 0.5)
+            }));
             emit(iy, &mut s.row);
         }
         hit
@@ -436,6 +449,9 @@ struct Edge {
     y0: f64,
     x1: f64,
     y1: f64,
+    /// Its slope, and the slope's inverse.
+    dxdy: f64,
+    dydx: f64,
     f: V3,
 }
 
@@ -485,16 +501,29 @@ impl Chord {
                     let s = if b[1] > a[1] { -turn * sign } else { turn * sign };
                     let (a, b) = if b[1] > a[1] { (a, b) } else { (b, a) };
                     if b[1] > a[1] {
-                        out.push(Edge { x0: a[0], y0: a[1], x1: b[0], y1: b[1], f: f.map(|v| v * s) });
+                        let dxdy = (b[0] - a[0]) / (b[1] - a[1]);
+                        out.push(Edge { x0: a[0], y0: a[1], x1: b[0], y1: b[1], dxdy, dydx: 1.0 / dxdy, f: f.map(|v| v * s) });
                     }
                 }
             };
             match window {
                 None => add(face, plane),
                 Some([lo, hi]) => {
-                    add(face.clip(2, lo, -1.0), [lo, 0.0, 0.0]);
-                    add(face.clip(2, lo, 1.0).clip(2, hi, -1.0), plane);
-                    add(face.clip(2, hi, 1.0), [hi, 0.0, 0.0]);
+                    // Far and near faces cover the same hexagon, so depths may count from any level:
+                    // from the side of the window that cuts, where the part beyond it adds nothing.
+                    let base = if lo > -self.half[2] { lo } else { hi };
+                    let (below, above) = face.p[..4].iter().fold((false, false), |m, p| (m.0 || p[2] < lo, m.1 || p[2] > hi));
+                    let mut part = face;
+                    if below {
+                        part = part.clip(2, lo, 1.0);
+                    }
+                    if above {
+                        if base == lo {
+                            add(part.clip(2, hi, 1.0), [hi - base, 0.0, 0.0]);
+                        }
+                        part = part.clip(2, hi, -1.0);
+                    }
+                    add(part, [plane[0] - base, plane[1], plane[2]]);
                 }
             }
         }
@@ -546,8 +575,11 @@ impl Chord {
         }
         // Volume = depth integrated over the three far faces minus over the three near ones.
         let mut v = 0.0;
+        // the rectangle's sides that cut the cube
+        let sides = [(0, x0, 1.0), (0, x1, -1.0), (1, y0, 1.0), (1, y1, -1.0)];
+        let sides = sides.iter().filter(|(axis, bound, keep)| bound * keep > -self.half[*axis]);
         for (_, sign, mut poly) in self.faces_of_cube() {
-            for (axis, bound, keep) in [(0, x0, 1.0), (0, x1, -1.0), (1, y0, 1.0), (1, y1, -1.0)] {
+            for &(axis, bound, keep) in sides.clone() {
                 poly = poly.clip(axis, bound, keep);
             }
             v += sign
@@ -1009,6 +1041,34 @@ mod tests {
         let hi = render_field_map_opts(&s, &MapRequest { field: MapField::from_name("HI").unwrap(), ..req }, &at(center)).unwrap();
         let apart = x.maps[0].values.iter().zip(&hi.values).filter(|v| v.1.is_finite()).map(|(a, b)| (a.log10() - b).abs()).fold(0.0, f32::max);
         assert!(apart < 2e-5, "{apart}");
+    }
+
+    /// Centres stored from face to face (The Well): the cells tile the box, and only maps use it.
+    #[test]
+    fn stretched_centres_are_put_back() {
+        let l = 0.06;
+        let cells = octree(16, l / 16.0, [-0.5 * l; 3], 0.0, 1);
+        let mut s = snapshot(&cells, [0.0; 3], 1.0, |i| 1e-3 * (1 + i % 50) as f32);
+        let want = column(&{
+            let mut s = s.clone();
+            s.meta.gas_kernel.as_mut().unwrap().lattice = Some(CellLattice::At { origin_kpc: [-0.5 * l; 3], unit_kpc: l });
+            s
+        }, frame(face(), [0.0; 3], 0.5 * l, 50), false);
+        for x in [&mut s.x_kpc, &mut s.y_kpc, &mut s.z_kpc] {
+            x.iter_mut().for_each(|v| *v = (*v as f64 * 16.0 / 15.0) as f32);
+        }
+        s.meta.box_size_kpc = l;
+        let g = s.meta.gas_kernel.as_mut().unwrap();
+        (g.radius, g.lattice) = (KernelRadius::Unknown, Some(CellLattice::CentresToFaces));
+        assert!(g.has_map_boxes() && !g.is_grid() && !g.has_tree());
+        let got = column(&s, frame(face(), [0.0; 3], 0.5 * l, 50), false);
+        assert!(got.iter().zip(&want).all(|(a, b)| (a / b - 1.0).abs() < 1e-12));
+        // a file written with the true centres is off that lattice, and keeps them
+        s.x_kpc.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);
+        s.y_kpc.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);
+        s.z_kpc.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);
+        let got = column(&s, frame(face(), [0.0; 3], 0.5 * l, 50), false);
+        assert!(got.iter().zip(&want).all(|(a, b)| (a / b - 1.0).abs() < 1e-5));
     }
 
     /// What still gets a kernel, and says why.

@@ -1131,6 +1131,9 @@ fn render_field_map_opts_impl(
     }) };
 
     let (n_cells, stride) = (cells.len(), exact_stride(cells.len()));
+    const BLOCK: usize = 512;
+    let blocks = n_cells / BLOCK;
+    let block_stride = exact_stride(blocks) as usize;
     let g = if let Some(g) = voronoi_grid { g } else { (0..n_cells)
         .into_par_iter()
         .with_min_len(min_len)
@@ -1138,7 +1141,15 @@ fn render_field_map_opts_impl(
             // Exact: cells in snapshot order are spatially clustered, so a zoom puts every big-footprint
             // cell in a few chunks. A coprime stride spreads them over all chunks (work balance only;
             // sums are reordered, results agree to rounding).
-            let i = cells.start + if exact.is_some() { (k as u64 * stride % n_cells as u64) as usize } else { k };
+            // Boxes: the same by blocks of cells, which keeps neighbours in the file together.
+            let i = cells.start
+                + if exact.is_some() {
+                    (k as u64 * stride % n_cells as u64) as usize
+                } else if grid.is_some() && k < blocks * BLOCK {
+                    (k / BLOCK) * block_stride % blocks * BLOCK + k % BLOCK
+                } else {
+                    k
+                };
             let d0 = snap.delta_kpc(
                 [
                     snap.x_kpc[i] as f64,
@@ -1223,9 +1234,10 @@ fn render_field_map_opts_impl(
                     if is_column {
                         a[to].iter_mut().zip(shares).for_each(|(a, f)| *a += num * f);
                     } else if acc != Acc::Sum {
-                        for (p, _) in to.zip(shares).filter(|x| *x.1 > 0.0) {
-                            a[p] = if acc == Acc::Max { a[p].max(val) } else { a[p].min(val) };
-                            b[p] = 1.0;
+                        for ((a, b), f) in a[to.clone()].iter_mut().zip(&mut b[to]).zip(shares) {
+                            let v = if *f > 0.0 { val } else { init_a };
+                            *a = if acc == Acc::Max { a.max(v) } else { a.min(v) };
+                            *b = if *f > 0.0 { 1.0 } else { *b };
                         }
                     } else if sigma {
                         for (p, f) in to.zip(shares) {

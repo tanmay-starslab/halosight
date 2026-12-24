@@ -159,6 +159,11 @@ pub enum CellLattice {
     /// Every face is a whole number of its own cell's sides from `origin_kpc`, and `unit_kpc` is a
     /// whole number of sides for every cell size.
     At { origin_kpc: [f64; 3], unit_kpc: f64 },
+    /// `n` equal cells per axis fill the cube of side `box_size_kpc` centred on the origin, but their
+    /// stored centres are stretched to run from face to face: centre `k` lies at `k / (n - 1)` of the
+    /// side, not at `(k + 1/2) / n`. Maps draw the cells where they belong; with
+    /// [`KernelRadius::Unknown`] sightlines keep the stored centres and the nearest cell.
+    CentresToFaces,
 }
 
 /// Record that the gas elements are particles with a smoothing kernel, or cubic grid cells
@@ -210,6 +215,12 @@ impl GasKernel {
         self.kernel == SmoothingKernel::Cube
             && matches!(self.radius, KernelRadius::CellSide | KernelRadius::CellSphere)
             && self.sampling_factor == 1.0
+    }
+
+    /// True when 2D maps can draw every cell as its box.
+    pub fn has_map_boxes(&self) -> bool {
+        self.is_grid()
+            || (self.kernel == SmoothingKernel::Cube && self.sampling_factor == 1.0 && self.lattice == Some(CellLattice::CentresToFaces))
     }
 
     /// True when sightlines use a tree over the elements ([`KernelIndex`]).
@@ -390,20 +401,23 @@ pub(crate) struct CellBoxes {
     to_h: f64,
     /// Origin and unit of the cell lattice, for grid cells that record one.
     lattice: Option<([f64; 3], f64)>,
+    /// The stored centres are stretched ([`CellLattice::CentresToFaces`]).
+    stretched: bool,
 }
 
 impl CellBoxes {
     fn new(gas: &GasKernel, box_size_kpc: f64) -> Self {
         let lattice = gas.lattice.map(|l| match l {
-            CellLattice::CentredBox => ([-0.5 * box_size_kpc; 3], box_size_kpc),
+            CellLattice::CentredBox | CellLattice::CentresToFaces => ([-0.5 * box_size_kpc; 3], box_size_kpc),
             CellLattice::At { origin_kpc, unit_kpc } => (origin_kpc, unit_kpc),
         });
-        Self { to_h: gas.radius_per_hsml(), lattice }
+        let stretched = gas.lattice == Some(CellLattice::CentresToFaces);
+        Self { to_h: if stretched { HALF_DIAGONAL } else { gas.radius_per_hsml() }, lattice, stretched }
     }
 
-    /// `None` unless the snapshot records cubic grid cells of known size, all of them loaded.
+    /// `None` unless the snapshot records cubic grid cells a map can place, all of them loaded.
     pub(crate) fn of(snap: &GasSnapshot) -> Option<Self> {
-        let gas = snap.meta.gas_kernel.as_ref().filter(|g| g.is_grid())?;
+        let gas = snap.meta.gas_kernel.as_ref().filter(|g| g.has_map_boxes())?;
         Some(Self::new(gas, snap.meta.box_size_kpc))
     }
 
@@ -427,11 +441,13 @@ impl CellBoxes {
         let (origin, unit) = self.lattice?;
         let n = (unit / side).round();
         let exact = unit / n;
-        let k: [f64; 3] = std::array::from_fn(|a| ((c[a] - origin[a]) / exact - 0.5).round());
+        // Spacing of the stored centres, and the first of them in units of it.
+        let (step, first) = if self.stretched { (unit / (n - 1.0), 0.0) } else { (exact, 0.5) };
+        let k: [f64; 3] = std::array::from_fn(|a| ((c[a] - origin[a]) / step - first).round());
         // Above 2^22 sides per unit an f32 size no longer tells n from n + 1.
         if !((1.0..4_194_304.0).contains(&n)
             && (exact / side - 1.0).abs() < 1e-5
-            && (0..3).all(|a| (origin[a] + (k[a] + 0.5) * exact - c[a]).abs() <= ulp[a] + 1e-3 * exact))
+            && (0..3).all(|a| (origin[a] + (k[a] + first) * step - c[a]).abs() <= ulp[a] + 1e-3 * exact))
         {
             return None;
         }

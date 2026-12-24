@@ -1201,7 +1201,9 @@ pub async fn maps_export_handler(
         _ => {
             let (ow, oh) = (rw.unwrap_or(map.width), rh.unwrap_or(map.height));
             let vals = cgs_core::maps_export::resample(&map.values, map.width, map.height, ow, oh, bilinear);
-            let (vmin, vmax) = (req.vmin.unwrap_or(map.p5), req.vmax.unwrap_or(map.p99));
+            // a flat map (a zoom inside one grid cell) gets the range the app gives it
+            let p99 = if map.p99 > map.p5 { map.p99 } else { map.p5 + 1.0 };
+            let (vmin, vmax) = (req.vmin.unwrap_or(map.p5), req.vmax.unwrap_or(p99));
             if !(vmin.is_finite() && vmax.is_finite()) || vmin >= vmax {
                 return *unprocessable(format!("vmin must be below vmax (got {vmin}, {vmax})"));
             }

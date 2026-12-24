@@ -888,7 +888,7 @@ pub async fn export_fits_2d_handler(
             axis.ctypes(),
             redshift,
         );
-        let how = if snap.meta.gas_kernel.as_ref().is_some_and(|g| g.is_grid()) {
+        let how = if snap.meta.gas_kernel.as_ref().is_some_and(|g| g.has_map_boxes()) {
             "projection of grid cells as their own boxes (grid_cells_exact)"
         } else {
             "M4 cubic-spline projection"

@@ -50,7 +50,7 @@ impl<'a> GasSupport<'a> {
         let g = self.snap.meta.gas_kernel.as_ref().filter(|g| g.kernel == SmoothingKernel::Cube)?;
         Some(match () {
             _ if self.boxes.is_some() => return None,
-            _ if g.is_grid() => "a smoothing factor or preset was requested".to_string(),
+            _ if g.has_map_boxes() => "a smoothing factor or preset was requested".to_string(),
             _ if g.sampling_factor != 1.0 => format!("one grid cell in {:.3} was loaded, so the boxes leave gaps", g.sampling_factor),
             _ => format!("the grid cells of this data are not known cubes: {}", g.source),
         })
