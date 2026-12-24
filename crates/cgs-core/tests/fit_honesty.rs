@@ -162,7 +162,13 @@ fn a_weaker_line_sent_by_name_uses_its_own_atomic_data() {
     assert_eq!((given.status, given.weaker_line.as_deref()), (ColumnStatus::Measured, Some("OVI_1037")), "{given:?}");
     let named = |id: &str| TransitionSpectrumInput { line_id: Some(id.into()), lambda_rest_a: None, f_osc: None, gamma_s: None, ..ovi(1, comp, 0.02) };
     let by_name = check_column(&ovi(0, comp, 0.02), &[comp], [named("OVI_1037")]);
-    assert_eq!((by_name.status, by_name.weaker_line), (given.status, given.weaker_line), "{:?}", by_name.reasons);
+    assert_eq!(by_name, given);
+    // too low a fit, so that the limit comes from the weaker line and carries its f and wavelength
+    let low = (0.0, 13.6, 25.0);
+    let limited = |weaker| check_column(&ovi(0, comp, 0.02), &[low], [weaker]);
+    let given = limited(ovi(1, comp, 0.002));
+    assert!(given.log10_n_limit > check_column(&ovi(0, comp, 0.02), &[low], None).log10_n_limit, "{given:?}");
+    assert_eq!(limited(TransitionSpectrumInput { flux_err: vec![0.002; 601], ..named("OVI_1037") }), given);
     let unknown = check_column(&ovi(0, comp, 0.02), &[comp], [named("no such line")]);
     assert_eq!(unknown, check_column(&ovi(0, comp, 0.02), &[comp], None));
 }
