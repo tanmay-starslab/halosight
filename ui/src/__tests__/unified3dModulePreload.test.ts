@@ -1,6 +1,9 @@
 /**
  * portals/unified3d/index.html announces its modules with `modulepreload` links. This walks the static imports of the
  * page and of the viewer it picks, and fails when an announced address is missing, stale or announced twice.
+ *
+ * Source-level on purpose: it runs the page's own head script and viewer choice, cut out of the HTML, and needs the
+ * module sources for the walk; happy-dom loads no module graphs.
  */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
