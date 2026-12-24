@@ -19,8 +19,8 @@ use axum::{
     Json,
 };
 use cgs_core::multisim_compare::{
-    compare_two_snapshots, meta_from_loaded_snapshot, MultiSimCompareRequest, ResolvedSimMeta,
-    SimTargetSpec,
+    compare_two_snapshots, meta_from_loaded_snapshot, CompareScaleMode, MultiSimCompareRequest,
+    ResolvedSimMeta, SimTargetSpec,
 };
 use std::sync::Arc;
 
@@ -168,8 +168,13 @@ fn validate_compare_request(req: &MultiSimCompareRequest) -> Result<(), String> 
     Ok(())
 }
 
-/// The profiles and maps reach this many R_200c from the centre.
-const COMPARE_REACH_R200: f64 = 1.25;
+/// How far from the centre the asked maps and profiles reach (the profiles go to 1.25 R_200c).
+fn compare_reach_kpc(req: &MultiSimCompareRequest, r200c_kpc: f64) -> f64 {
+    match (req.scale_mode, req.half_extent_kpc) {
+        (CompareScaleMode::Physical, Some(kpc)) => kpc.max(1.25 * r200c_kpc),
+        _ => req.half_extent_r200.max(1.25) * r200c_kpc,
+    }
+}
 
 fn active_name(active: &LoadedSnapshot) -> String {
     let file = std::path::Path::new(&active.source).file_name().and_then(|f| f.to_str());
@@ -180,6 +185,7 @@ fn active_name(active: &LoadedSnapshot) -> String {
 async fn load_side(
     state: &AppState,
     spec: &SimTargetSpec,
+    ask: &MultiSimCompareRequest,
 ) -> Result<(Arc<LoadedSnapshot>, ResolvedSimMeta), Box<Response>> {
     if spec.use_active_snapshot || spec.id.eq_ignore_ascii_case("active") {
         let Some(active) = state.loaded.read().ok().and_then(|g| g.clone()) else {
@@ -189,6 +195,8 @@ async fn load_side(
         let mut meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
         // what this server holds, not what the page thinks is open
         meta.name = active_name(&active);
+        meta.suite = "Opened File".into();
+        meta.physics_summary = format!("{} gas cells from the opened file", meta.num_cells);
         return Ok((active, meta));
     }
     let req = crate::maps_api::MapRenderRequest {
@@ -206,14 +214,18 @@ async fn load_side(
         .map_err(|e| e.into_response())?;
     let loaded = bundle.loaded;
     let mut meta = meta_from_loaded_snapshot(&loaded.snapshot, &loaded.source, spec);
-    if COMPARE_REACH_R200 * meta.r200c_kpc > crate::maps_api::CUTOUT_RADIUS_KPC {
+    let reach_kpc = compare_reach_kpc(ask, meta.r200c_kpc);
+    if reach_kpc > crate::maps_api::CUTOUT_RADIUS_KPC {
         let e = maps_hosted::HostedErr::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "out_of_region",
-            format!("The hosted cells of {} end inside its halo", spec.id),
+            format!("The hosted cells of {} end 400 kpc from its centre, this comparison needs {reach_kpc:.0} kpc", spec.id),
             serde_json::json!({ "object_id": spec.id, "r200c_kpc": meta.r200c_kpc }),
         );
         return Err(e.into_response());
+    }
+    if spec.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        meta.name = spec.id.clone();
     }
     meta.suite = spec.suite.clone().unwrap_or_default();
     meta.is_active_snapshot = false;
@@ -234,7 +246,7 @@ pub async fn multisim_compare_handler(
             .into_response();
     }
     let ((snap_a, meta_a), (snap_b, meta_b)) =
-        match tokio::try_join!(load_side(&state, &req.sim_a), load_side(&state, &req.sim_b)) {
+        match tokio::try_join!(load_side(&state, &req.sim_a, &req), load_side(&state, &req.sim_b, &req)) {
             Ok(sides) => sides,
             Err(resp) => return *resp,
         };

@@ -916,7 +916,7 @@ export class MultiSimCompareModal {
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), listenerOpts);
     this.el
       .querySelector('[data-action="load-cells"]')
-      ?.addEventListener('click', () => void this.fetchComparison(true), listenerOpts);
+      ?.addEventListener('click', (e) => void this.fetchComparison((e.currentTarget as HTMLElement).textContent === 'Download'), listenerOpts);
 
     this.presetSelectEl.addEventListener('change', () => {
       const preset = MASS_MATCHED_PRESETS.find((p) => p.id === this.presetSelectEl.value);
@@ -1312,7 +1312,10 @@ export class MultiSimCompareModal {
     }
     this.cancelScheduledFrames();
     this.openState = true;
-    if ([this.simA, this.simB].some((sim) => sim.use_active_snapshot)) this.data = null;
+    const d = this.data;
+    // a choice made just before closing never got its answer: do not show the older one under it
+    const answered = d && d.field === this.field && d.scale_mode === this.scaleMode && d.view === this.view;
+    if (!answered || [this.simA, this.simB].some((sim) => sim.use_active_snapshot)) this.data = null;
     this.refreshPickerOptions();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -1511,7 +1514,7 @@ export class MultiSimCompareModal {
       return;
     }
     this.offscreenKey = key;
-    const stops = colormapForField(this.field, cvd);
+    const stops = colormapForField(d.field as CompareFieldId, cvd);
     const sharedMin = finiteOr(d.shared_min, 0);
     const sharedMax = finiteOr(d.shared_max, sharedMin + 1);
     const loA = this.lockBounds ? sharedMin : finiteOr(d.a_min, sharedMin);
@@ -1931,7 +1934,7 @@ export class MultiSimCompareModal {
       });
     };
 
-    const stopsField = colormapForField(this.field, cvd);
+    const stopsField = colormapForField(d.field as CompareFieldId, cvd);
     const divStops = isLight ? CMAP_DIVERGING : CMAP_DIVERGING_DARK;
     const barGap = 24;
     const halfW = Math.min(250, Math.floor((w - 28 - barGap) * 0.48));
@@ -2497,7 +2500,7 @@ export class MultiSimCompareModal {
     }
     if (!url || typeof document === 'undefined' || !document.body) return;
     const safeFilename = sanitizeExportFilename(
-      `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}_2x.png`,
+      `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.data.field}_2x.png`,
       'halosight_compare_2x.png',
     );
     const a = document.createElement('a');

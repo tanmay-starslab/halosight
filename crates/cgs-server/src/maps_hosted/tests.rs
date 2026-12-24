@@ -1975,4 +1975,17 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
         assert_eq!((status, j["code"].as_str()), (want_status, Some(code)), "{j}");
         assert!(j["map_a"].is_null());
     }
+    // asked by id alone: named by its id, and what the cells do not hold is null
+    let ids = json!({ "sim_a": { "id": "cgm-910071" }, "sim_b": { "id": "cgm-910072" }, "grid_size": 48 });
+    let (status, j) = call_json(&app, "POST", "/api/compare/multisim", ids).await;
+    assert_eq!((status, j["sim_a"]["name"].as_str()), (StatusCode::OK, Some("cgm-910071")), "{j}");
+    assert!(j["sim_a"]["mstar_msun"].is_null() && j["sim_a"]["sfr_msun_yr"].is_null());
+    // wider than the 400 kpc cutout: the missing gas must not count as empty space
+    for (key, value) in [("half_extent_r200", 2.5), ("half_extent_kpc", 1000.0)] {
+        let mut wide = body("cgm-910071", "cgm-910072", 200.0);
+        wide[key] = json!(value);
+        wide["scale_mode"] = json!(if key == "half_extent_kpc" { "physical" } else { "virial" });
+        let (status, j) = call_json(&app, "POST", "/api/compare/multisim", wide).await;
+        assert_eq!((status, j["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_region")), "{key}: {j}");
+    }
 }

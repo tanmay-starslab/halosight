@@ -641,6 +641,51 @@ describe('MultiSimCompareModal hardening & offline behavior', () => {
     });
   });
 
+  it('never shows the last answer under a field chosen after it, and names the picture after what it shows', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasPrototypes(window);
+      const origFetch = globalThis.fetch;
+      const asked: string[] = [];
+      globalThis.fetch = withCachedCells((_url, init) => {
+        const { field, sim_a, sim_b } = JSON.parse(String(init?.body)) as Record<string, string>;
+        asked.push(field);
+        return asked.length === 1 ? Promise.resolve(makeJsonResponse(makeComparePayload({ field, sim_a, sim_b }))) : new Promise(() => {});
+      });
+      const saved: string[] = [];
+      const createElement = document.createElement.bind(document);
+      document.createElement = ((tag: string) => {
+        const el = createElement(tag);
+        if (tag === 'a') el.click = () => void saved.push((el as HTMLAnchorElement).download);
+        return el;
+      }) as typeof document.createElement;
+      const modal = new MultiSimCompareModal();
+      document.body.appendChild(modal.el);
+      const scorecard = modal.el.querySelector<HTMLElement>('[data-slot="ms-scorecard"]')!;
+      try {
+        modal.open();
+        await flushAsync(20);
+        assert.match(scorecard.textContent ?? '', /\d dex/);
+        const pick = modal.el.querySelector<HTMLSelectElement>('[data-slot="ms-field"]')!;
+        pick.value = 'T';
+        pick.dispatchEvent(new window.Event('change') as unknown as Event);
+        await flushAsync(5);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')!.click();
+        assert.match(saved.at(-1) ?? '', /_nH_2x\.png$/, 'the picture is still density while temperature loads');
+        modal.close();
+        modal.open();
+        await flushAsync(20);
+        assert.deepEqual(asked, ['nH', 'T', 'T'], 'the unanswered choice is asked again');
+        assert.equal(scorecard.style.visibility, 'hidden');
+        assert.doesNotMatch(scorecard.textContent ?? '', /\d dex/);
+      } finally {
+        modal.destroy();
+        document.createElement = createElement;
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
   it('offers only galaxies whose hosted cells can be compared, and the opened file only when one is open', () => {
     const cgm = (id: string, suite: string, r200c?: number) => hasComparableCells({ id, suite, r200c, scale: 'CGM' });
     assert.ok(cgm('cgm-488530', 'TNG50-1', 246.4) && cgm('cgm-m11b', 'FIRE-2', 68.2));
