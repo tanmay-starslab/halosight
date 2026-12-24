@@ -164,6 +164,7 @@ export function buildRayCastRequestPayload(
       num_samples: 256,
     },
     model: cloudyModel,
+    ...(spectraControls.estimator ? { estimator: spectraControls.estimator } : {}),
     synthesis: {
       v_min_kms: -spectraControls.velWindow,
       v_max_kms: spectraControls.velWindow,
@@ -305,9 +306,9 @@ export function resolveLosStateHeaderLayout(
   input: LosStateHeaderLayoutInput,
 ): LosStateHeaderLayout {
   const { losFromSalsa, plotX, rightEdge, legendW, measureTitleWidth } = input;
-  const srcLabel = losFromSalsa ? 'SALSA Voronoi LOS Trace' : 'Multiphase Sightline Profile';
+  const srcLabel = losFromSalsa ? 'Simulation LOS Trace' : 'Multiphase Sightline Profile';
   const fullTitle = `1D Gas State — ${srcLabel}`;
-  const midTitle = `1D Gas State — ${losFromSalsa ? 'SALSA Trace' : 'Multiphase Profile'}`;
+  const midTitle = `1D Gas State — ${losFromSalsa ? 'Simulation Trace' : 'Multiphase Profile'}`;
   const shortTitle = '1D Sightline Gas State';
 
   for (const cand of [fullTitle, midTitle, shortTitle]) {

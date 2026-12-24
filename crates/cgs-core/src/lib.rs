@@ -88,6 +88,7 @@ pub mod io;
 pub mod ionization;
 pub mod jwst_nebular;
 pub mod kinematics;
+pub mod kernel_ray;
 pub mod lensing;
 pub mod lenstronomy_toolkit;
 pub mod line_catalog;

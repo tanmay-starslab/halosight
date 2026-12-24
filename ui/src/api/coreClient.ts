@@ -3907,6 +3907,7 @@ export interface CastLocalSurveyParams {
   b_max_kpc?: number;
   seed?: number;
   model?: 'c17-fg11' | 'c23-fg20';
+  estimator?: 'nearest_cell';
   signal?: AbortSignal;
 }
 
@@ -4029,6 +4030,7 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
     rayPayload,
     rayEndpoints ?? null,
     model ?? null,
+    params.controls.estimator ?? null,
     synthesisPayload.v_min_kms,
     synthesisPayload.redshift,
     ion,
@@ -4044,6 +4046,7 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
   const body = {
     ray: rayPayload,
     ...(model ? { model } : {}),
+    ...(params.controls.estimator ? { estimator: params.controls.estimator } : {}),
     synthesis: synthesisPayload,
     include_samples: false,
     include_absorbers: false,
@@ -4143,6 +4146,7 @@ export function lineCastKey(params: LineCastParams): string {
     Boolean(params.boxFrame),
     synthesisPayload,
     model,
+    params.controls.estimator ?? null,
   ]);
 }
 
@@ -4176,6 +4180,7 @@ export async function fetchLineSpectra(
       ray: rayPayload,
       model,
       lines: lines.map((l) => l.serverId),
+      ...(params.controls.estimator ? { estimator: params.controls.estimator } : {}),
       synthesis: synthesisPayload,
       include_samples: false,
       include_absorbers: false,
@@ -4373,6 +4378,7 @@ async function castSightlineRayInternal(params: {
   const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const { rayPayload, synthesisPayload, halfBoxKpc } = buildRayRequest(params);
+  const estimatorPayload = controls.estimator ? { estimator: controls.estimator } : {};
 
   let hostedFallbackReason: string | undefined;
   if (!isLocalSnapshot) {
@@ -4386,6 +4392,7 @@ async function castSightlineRayInternal(params: {
           ...(rayEndpoints ? { p0: rayEndpoints.p0, p1: rayEndpoints.p1 } : {}),
           ray: rayPayload,
           ...(model ? { model } : {}),
+          ...estimatorPayload,
           synthesis: synthesisPayload,
           include_samples: false,
           include_absorbers: true,
@@ -4429,6 +4436,7 @@ async function castSightlineRayInternal(params: {
       body: JSON.stringify({
         ray: rayPayload,
         ...(model ? { model } : {}),
+        ...estimatorPayload,
         synthesis: synthesisPayload,
         include_samples: false,
         include_absorbers: true,
@@ -4474,7 +4482,10 @@ function parseRustRayCastResponse(
   t0: number,
   fallbackReason?: string,
 ): CastSightlineResult {
-  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
+  const estimator = typeof json.estimator?.id === 'string' ? json.estimator.id : undefined;
+  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>).map((sp) =>
+    estimator ? { ...sp, estimator } : sp,
+  );
   const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
   const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
   const parsedLos: LosProfileSample[] = [];

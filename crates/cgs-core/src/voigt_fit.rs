@@ -598,13 +598,14 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         is_emission: false,
     },
     // --- Optical Absorption Doublets ---
+    // Ca II f: Verner et al. 1996, the halosight-v1 value (docs/IONS_AND_LINES.md, section 6).
     AtomicLineEntry {
         id: "CaII_3935",
         ion: "Ca II",
         label: "Ca II K 3934.78",
         band: "Optical",
         lambda_rest_a: 3934.7750,
-        f_osc: 0.6267,
+        f_osc: 0.650,
         gamma_s: 1.47e8,
         mass_amu: 40.078,
         doublet_partner: Some("CaII_3970"),
@@ -616,7 +617,7 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         label: "Ca II H 3969.59",
         band: "Optical",
         lambda_rest_a: 3969.5901,
-        f_osc: 0.3116,
+        f_osc: 0.322,
         gamma_s: 1.44e8,
         mass_amu: 40.078,
         doublet_partner: Some("CaII_3935"),
@@ -5244,6 +5245,7 @@ mod tests {
             redshift: 0.15,
             resolving_power: 18_000.0,
             snr: 30.0,
+            estimator: String::new(),
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =

@@ -530,6 +530,15 @@ fn stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_fr
         ("OIV_787", IonId::OVI.spec().solar_abundance),
         ("MgX_609", IonId::MgII.spec().solar_abundance),
         ("NeIX_13", IonId::NeVIII.spec().solar_abundance),
+        ("NaI_5891", 10f64.powf(-5.76)),
+        ("AlII_1670", 10f64.powf(-5.55)),
+        ("PV_1117", 10f64.powf(-6.59)),
+        ("ArI_1048", 10f64.powf(-5.60)),
+        ("CaII_3934", 10f64.powf(-5.66)),
+        ("TiII_3384", 10f64.powf(-7.05)),
+        ("CrII_2056", 10f64.powf(-6.36)),
+        ("MnII_2576", 10f64.powf(-6.57)),
+        ("ZnII_2026", 10f64.powf(-7.44)),
     ] {
         let l = line(id);
         let row = table.row(l.element, l.stage).unwrap();
@@ -545,7 +554,7 @@ fn stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_fr
                     * KPC_TO_CM
             })
             .sum();
-        assert!(expected > 1e6, "{id}: the ray holds no such ion ({expected:e} cm^-2)");
+        assert!(expected > 1e3, "{id}: the ray holds no such ion ({expected:e} cm^-2)");
         let s = one(id, C23, &samples, Some(&snap), z, &clean());
         assert!(
             (s.log10_n_cm2 - expected.log10()).abs() < 1e-9,
@@ -563,6 +572,14 @@ fn stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_fr
     let notes = |id: &str| one(id, C23, &samples, Some(&snap), z, &clean()).notes;
     assert!(notes("OIV_787").contains(&"gamma_lower_limit".to_string()));
     assert!(notes("MgX_609").contains(&"no_dust_depletion".to_string()));
+    for (id, strong) in [("MgX_609", false), ("NaI_5891", false), ("ZnII_2026", false), ("AlII_1670", true),
+        ("CaII_3934", true), ("TiII_3384", true), ("CrII_2056", true), ("MnII_2576", true),
+        ("FeII_1608", true)]
+    {
+        let n = notes(id);
+        assert!(n.contains(&"no_dust_depletion".to_string()), "{id}");
+        assert_eq!(n.contains(&"strongly_depleted".to_string()), strong, "{id}");
+    }
     assert!(notes("HI_1025").contains(&"multiplet_mean".to_string()));
     assert!(notes("HI_1025").contains(&"density_follows_hi_source".to_string()));
     assert!(!notes("OIV_787").contains(&"density_follows_hi_source".to_string()));
@@ -644,9 +661,15 @@ fn a_line_the_model_cannot_provide_is_refused_with_the_reason() {
         let err = resolve_lines(&ids(&["CII_1335"]), None, model).unwrap_err();
         assert!(err.contains("excited level"), "{err}");
     }
-    // An element no table holds.
-    let err = resolve_lines(&ids(&["NaI_5891"]), None, C23).unwrap_err();
-    assert!(err.contains("no solar abundance on file for Na"), "{err}");
+    // Ten elements scaled from the solar ratio: c23 only.
+    assert!(resolve_lines(&ids(&["NaI_5891", "ZnII_2026"]), None, C23).is_ok());
+    // Ni II is in the table but rests on one estimated rate: refused under either model.
+    for model in ALL_IONIZATION_MODELS {
+        let err = resolve_lines(&ids(&["NiII_1741"]), None, model).unwrap_err();
+        assert!(err.contains("charge exchange of Ni III with H"), "{err}");
+    }
+    let err = resolve_lines(&ids(&["NaI_5891"]), None, C17).unwrap_err();
+    assert!(err.contains("model=c23-fg20"), "{err}");
     // Unknown ids name the ion's real lines; nothing is guessed.
     let err = resolve_lines(&ids(&["OVI_1038"]), None, C23).unwrap_err();
     assert!(err.contains("OVI_1031") && err.contains("OVI_1037"), "{err}");
@@ -661,7 +684,8 @@ fn a_line_the_model_cannot_provide_is_refused_with_the_reason() {
     let count = |m| line_catalog().iter().filter(|l| line_density_source(l, m).is_ok()).count();
     let (n17, n23) = (count(C17), count(C23));
     println!("synthesisable lines: c17-fg11 {n17}, c23-fg20 {n23}, list {}", line_catalog().len());
-    assert!(n17 >= 60 && n23 > n17 + 60, "c17 {n17}, c23 {n23}");
+    let excited = line_catalog().iter().filter(|l| !l.from_ground_level()).count();
+    assert_eq!((n17, n23, excited, line_catalog().len()), (114, 272, 40, 320));
 }
 
 #[test]

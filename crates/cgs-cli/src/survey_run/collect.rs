@@ -66,7 +66,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     }
     cols!(
         key, obj, suite, source, prov, dprov, idx, b, az, inc, seed, ion, lam, logn, ew, ewe, ews,
-        logaod, logaode, dv90, vc, sat, fitn, chi2, ncell, nh, model, hisrc, url
+        logaod, logaode, dv90, vc, sat, fitn, chi2, ncell, nh, model, hisrc, estim, url
     );
     let (
         mut c_key,
@@ -141,6 +141,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
             nh.push(jf(r, "total_nh_cm2"));
             model.push(js(r, "model"));
             hisrc.push(js(r, "hi_source"));
+            estim.push(js(r, "estimator"));
             url.push(js(r, "bundle_url"));
             for (i, c) in comps.iter().enumerate() {
                 c_key.push(js(r, "ray_key"));
@@ -187,6 +188,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     ray_t.push("total_nh_cm2", Col::F64(nh));
     ray_t.push("ionization_model", Col::Str(model));
     ray_t.push("hi_source", Col::Str(hisrc));
+    ray_t.push("estimator", Col::Str(estim));
     ray_t.push("bundle_url", Col::Str(url));
 
     let mut comp_t = Table::default();
@@ -739,6 +741,7 @@ pub struct MethodsFacts {
     pub counts: Counts,
     pub models: BTreeSet<String>,
     pub hi_sources: BTreeSet<String>,
+    pub estimators: BTreeSet<String>,
     pub n_components: usize,
     pub version: String,
     pub commit: String,
@@ -820,6 +823,17 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let estimators = f
+        .estimators
+        .iter()
+        .map(|e| match e.as_str() {
+            cgs_core::kernel_ray::ESTIMATOR_KERNEL => "the line integral of each particle's smoothing kernel",
+            cgs_core::kernel_ray::ESTIMATOR_NEAREST_CELL => "the nearest gas cell at every point of the path",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let estimators = if estimators.is_empty() { "an unrecorded estimator".to_string() } else { estimators };
     let mut s = String::new();
     if f.counts.stand_in > 0 {
         let _ = writeln!(
@@ -831,6 +845,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
     let _ = write!(
         s,
         "We cast {} sightlines through {} object{} ({}) using HaloSight v{} (commit {}), with {}. \
+         Column densities along each path come from {}. \
          Ion abundances were taken from {} tables with the {} ultraviolet background, \
          attenuated for self-shielding as built into those tables (Rahmati et al. 2013 prescription), \
          with the neutral hydrogen fraction from the source \\texttt{{{}}}. \
@@ -844,6 +859,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         f.version,
         f.commit,
         if f.counts.stand_in == 0 { "gas cells from hosted simulation bundles" } else if f.counts.real == 0 { "procedural stand-in objects, which are not simulation data" } else { "a mix of simulation gas cells and procedural stand-in objects (kept separate in all tables)" },
+        estimators,
         cloudy,
         uvb,
         hi,

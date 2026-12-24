@@ -22,6 +22,7 @@ use cgs_core::{
         ionization_model_catalog, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
         IonId, IonizationModel, IonizationModelInfo, ALL_IONS,
     },
+    kernel_ray::{EstimatorRecord, GasKernel, RayEstimator},
     kinematics::{
         compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
         compute_kinematics_with_continuum_err, compute_velocity_xcorr, compute_windowed_kinematics,
@@ -136,6 +137,28 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
             )
         }),
     }
+}
+
+/// Parse the optional `estimator` of a ray request and check that the data supports it: 400 for an
+/// unknown name, 422 with the reason for an estimator this data cannot use.
+pub(crate) fn resolve_estimator(
+    raw: Option<&str>,
+    gas_kernel: Option<&GasKernel>,
+    fixed_step: bool,
+) -> Result<RayEstimator, Box<Response>> {
+    let refuse = |status: StatusCode, e: String| {
+        Box::new((status, Json(serde_json::json!({ "error": e }))).into_response())
+    };
+    let estimator = parse_estimator(raw).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
+    EstimatorRecord::select(estimator, gas_kernel, fixed_step)
+        .map(|_| estimator)
+        .map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))
+}
+
+pub(crate) fn parse_estimator(raw: Option<&str>) -> Result<RayEstimator, String> {
+    raw.map_or(Ok(RayEstimator::Auto), |s| {
+        RayEstimator::from_name(&crate::api_helpers::truncate_error_value(s, 64))
+    })
 }
 
 /// Lines of a ray request, resolved against the line list before any work is done.
@@ -1456,6 +1479,9 @@ pub(crate) struct SpectrumExportRequest {
     resolving_power: f64,
     #[serde(default = "default_export_snr")]
     snr: f64,
+    /// Estimator id of the sightline the spectrum comes from, written to the file header.
+    #[serde(default)]
+    estimator: String,
     vel_kms: Vec<f64>,
     flux: Vec<f64>,
     #[serde(default)]
@@ -1574,6 +1600,7 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         redshift: req.redshift,
         resolving_power: req.resolving_power,
         snr: req.snr,
+        estimator: req.estimator,
     };
     let obj_tok = sanitize_filename_token(&meta.object, "sightline");
     let ion_tok = sanitize_filename_token(&meta.ion, "ion");
@@ -1696,6 +1723,9 @@ pub struct RayCastApiRequest {
     /// Optional H I neutral-fraction mode (`snapshot` default, `cloudy` or `eeos`).
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: Option<String>,
     /// Optional line ids of the line list to synthesise beyond the 16 ions (at most 64).
     #[serde(default)]
     pub lines: Option<Vec<String>>,
@@ -1814,6 +1844,8 @@ pub struct RayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// Estimator of the path elements, with the smoothing kernel of particle data.
+    pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,
     pub raycast_ms: f64,
@@ -2039,6 +2071,11 @@ pub(crate) async fn ray_cast_handler(
         Err(resp) => return *resp,
     };
 
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match resolve_estimator(req.estimator.as_deref(), gas_kernel, req.ray.step_kpc.is_some()) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let counters = state.counters.clone();
     let load_sampling = state.load_sampling_of(&loaded, false);
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2060,7 +2097,7 @@ pub(crate) async fn ray_cast_handler(
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded
             .index
-            .cast_ray_with_hi_model(&loaded.snapshot, &req.ray, hi_model);
+            .cast_ray_with_estimator(&loaded.snapshot, &req.ray, hi_model, estimator);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -2101,7 +2138,7 @@ pub(crate) async fn ray_cast_handler(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -2109,6 +2146,7 @@ pub(crate) async fn ray_cast_handler(
             req.ray.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = req.attribution.as_ref().map(|a| {
             a.run(&rc.samples, &req.synthesis)
         });
@@ -2141,6 +2179,7 @@ pub(crate) async fn ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            estimator: rc.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
@@ -2203,6 +2242,9 @@ pub struct CompoundRayCastApiRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: Option<String>,
     #[serde(default)]
     pub object_id: Option<String>,
     #[serde(default)]
@@ -2223,6 +2265,8 @@ pub struct CompoundRayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// Estimator of the path elements, with the smoothing kernel of particle data.
+    pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,
     pub z_start: f64,
@@ -2334,6 +2378,10 @@ pub(crate) async fn compound_ray_cast_handler(
         Err(resp) => return *resp,
     };
 
+    let estimator = match resolve_estimator(req.estimator.as_deref(), loaded.snapshot.meta.gas_kernel.as_ref(), false) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     const MAX_COMPOUND_SERIALIZED_SAMPLES: usize = 50_000;
     let periodic_box_kpc = cgs_core::raycast::periodic_box_size_kpc(&loaded.snapshot, &loaded.index);
     if !periodic_box_kpc.is_finite() || periodic_box_kpc <= 0.0 {
@@ -2385,6 +2433,7 @@ pub(crate) async fn compound_ray_cast_handler(
             req.total_length_kpc,
             z0,
             req.hubble_flow,
+            estimator,
             Some(&cancelled),
         )?;
         if cancelled.load(Ordering::Acquire) {
@@ -2429,7 +2478,7 @@ pub(crate) async fn compound_ray_cast_handler(
         } else {
             None
         };
-        let diag = {
+        let mut diag = {
             let spec_refs: Vec<&IonSpectrum> =
                 spectra.iter().flatten().map(|s| &s.spectrum).collect();
             let kin_refs: Vec<&SpectrumKinematics> =
@@ -2444,6 +2493,7 @@ pub(crate) async fn compound_ray_cast_handler(
                 model,
             )
         };
+        diag.provenance.column_estimator = compound.ray.estimator.id.clone();
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         counters.set_last_raycast_ms(compound.elapsed_ms);
@@ -2473,6 +2523,7 @@ pub(crate) async fn compound_ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            estimator: compound.ray.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             z_start: compound.z_start,
             z_end: compound.z_end,
@@ -2888,6 +2939,9 @@ pub struct SpectrumQueryRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2924,6 +2978,9 @@ pub struct SpectrumPostRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub hi_model: Option<String>,
+    /// Sightline estimator: `auto` (default), `kernel` or `nearest_cell`.
+    #[serde(default)]
+    pub estimator: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window. Forces local
     /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
@@ -2982,6 +3039,8 @@ pub struct SpectrumApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// Estimator of the path elements, with the smoothing kernel of particle data.
+    pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,
     pub raycast_ms: f64,
@@ -3212,6 +3271,11 @@ async fn execute_spectrum_request(
             req.num_samples,
         )
     });
+    let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
+    let estimator = match resolve_estimator(req.estimator.as_deref(), gas_kernel, ray.step_kpc.is_some()) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
     let mut synthesis = req.synthesis.unwrap_or_default();
     synthesis.num_pixels = synthesis.num_pixels.min(MAX_NUM_PIXELS);
     // Deterministic noise seed per object so repeated calls are bit-reproducible
@@ -3231,7 +3295,7 @@ async fn execute_spectrum_request(
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded
             .index
-            .cast_ray_with_hi_model(&loaded.snapshot, &ray, hi_model);
+            .cast_ray_with_estimator(&loaded.snapshot, &ray, hi_model, estimator);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -3249,7 +3313,7 @@ async fn execute_spectrum_request(
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies_with_model(
+        let mut diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
@@ -3257,6 +3321,7 @@ async fn execute_spectrum_request(
             ray.redshift,
             model,
         );
+        diag.provenance.column_estimator = rc.estimator.id.clone();
         let attribution = attribution_req.map(|a| {
             a.run(&rc.samples, &synthesis)
         });
@@ -3295,6 +3360,7 @@ async fn execute_spectrum_request(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            estimator: rc.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
@@ -3418,6 +3484,7 @@ pub(crate) async fn spectrum_get_handler(
         remote_hf: q.remote_hf,
         model: q.model,
         hi_model: q.hi_model,
+        estimator: q.estimator,
         attribution: None,
         include_absorbers: false,
         spice: None,

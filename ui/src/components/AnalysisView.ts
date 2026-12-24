@@ -1893,7 +1893,7 @@ export class AnalysisView {
       this.clearPhaseVelocityHighlight();
     }
 
-    // Consume real SALSA Voronoi LOS profile if supplied in update payload
+    // Consume the traced LOS profile if supplied in update payload
     if (payload.losProfile !== undefined) {
       const normalized = normalizeLosProfileSamples(payload.losProfile);
       if (normalized.length > 0) {
@@ -3653,7 +3653,7 @@ export class AnalysisView {
         if (this.localSurveyMeta && this.localSurveyObjectId === obj.id) {
           const ms = this.localSurveyMeta.elapsedMs;
           const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
-          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
+          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} rays (${timeStr})`;
         } else {
           const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
           this.countPillEl.textContent = `${built.points.length} sightlines${suffix}`;
@@ -3985,7 +3985,7 @@ export class AnalysisView {
       const bounds = getPhysicalRayBounds(st.activeObject);
       const bPhys = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
       const losSrcLabel = this.losFromSalsa
-        ? 'SALSA Voronoi LOS Trace'
+        ? 'Simulation LOS Trace'
         : 'Multiphase Sightline Profile';
       const activeTxt = isLos
         ? `   ${u.activeHosted?.sid ? `${u.activeHosted.sid} ` : ''}(b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`

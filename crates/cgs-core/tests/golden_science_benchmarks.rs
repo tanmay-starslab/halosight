@@ -1195,6 +1195,7 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
             vsys_kms: None,
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc: vec![0.0, 1.0],
         y_kpc: vec![0.0, 0.0],

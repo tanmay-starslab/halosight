@@ -1111,7 +1111,7 @@ pub(crate) async fn lines_handler(
     axum::extract::Query(q): axum::extract::Query<LinesQuery>,
 ) -> Response {
     use cgs_core::ionization::{band_of_wavelength, IonizationModel, ALL_IONIZATION_MODELS};
-    use cgs_core::voigt::{line_density_source, MAX_LINES_PER_REQUEST};
+    use cgs_core::voigt::{line_density_source, line_notes, MAX_LINES_PER_REQUEST};
     if let Some(list) = q.list.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
         if list != cgs_core::LINE_LIST_ID {
             return (
@@ -1153,6 +1153,7 @@ pub(crate) async fn lines_handler(
                     obj.insert("band".into(), band_of_wavelength(line.lambda_a).into());
                     obj.insert("citation".into(), line.source.citation().into());
                     obj.insert("availability".into(), availability.into());
+                    obj.insert("notes".into(), line_notes(line).into());
                 }
                 v
             })

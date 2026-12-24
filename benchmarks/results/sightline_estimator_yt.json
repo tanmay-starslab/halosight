@@ -1,0 +1,1507 @@
+{
+ "snapshot_600.hdf5": {
+  "particles": 753678,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -18990.791015625,
+     -696.0714416503906,
+     678.4397888183594
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 20.330722047591895,
+    "log_N_H_nearest": 20.340497727305575,
+    "log_N_H_yt_table": 20.330713709777783,
+    "particles": 2987,
+    "particles_yt_table": 2987,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.341671348870439e-06
+   },
+   {
+    "origin_kpc": [
+     -18990.791015625,
+     411.6265770583261,
+     -146.50089587806133
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 17.812417121259603,
+    "log_N_H_nearest": 17.857381113867802,
+    "log_N_H_yt_table": 17.812408488863774,
+    "particles": 541,
+    "particles_yt_table": 541,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.33029531745457e-06
+   },
+   {
+    "origin_kpc": [
+     -18990.791015625,
+     -1599.776352674761,
+     604.7067812263053
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 17.759560344076604,
+    "log_N_H_nearest": 17.8338801040056,
+    "log_N_H_yt_table": 17.759551921145867,
+    "particles": 809,
+    "particles_yt_table": 809,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.1669624080538435e-06
+   },
+   {
+    "origin_kpc": [
+     -18990.791015625,
+     -711.0899660060743,
+     1017.7611596303434
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.032361982674306,
+    "log_N_H_nearest": 19.049614133839466,
+    "log_N_H_yt_table": 19.032353279025358,
+    "particles": 2155,
+    "particles_yt_table": 2155,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.422354128496383e-06
+   },
+   {
+    "origin_kpc": [
+     -18990.791015625,
+     -595.4382084596073,
+     57.835638584411186
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.52145500486601,
+    "log_N_H_nearest": 18.55196705206849,
+    "log_N_H_yt_table": 18.52144666906611,
+    "particles": 1171,
+    "particles_yt_table": 1171,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.038468079546537e-06
+   },
+   {
+    "origin_kpc": [
+     -1609.6119995117188,
+     -18990.791015625,
+     678.4397888183594
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 20.054940898653676,
+    "log_N_H_nearest": 20.061352069814316,
+    "log_N_H_yt_table": 20.05493243391599,
+    "particles": 1650,
+    "particles_yt_table": 1650,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.089910825147e-06
+   },
+   {
+    "origin_kpc": [
+     -1649.2010584631767,
+     -18990.791015625,
+     1128.6216104507441
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.348512639433107,
+    "log_N_H_nearest": 18.383205156735045,
+    "log_N_H_yt_table": 18.34850435447398,
+    "particles": 912,
+    "particles_yt_table": 912,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.929288098799877e-06
+   },
+   {
+    "origin_kpc": [
+     -1845.2802442838843,
+     -18990.791015625,
+     599.9029392224179
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.375808500139332,
+    "log_N_H_nearest": 19.38339053600872,
+    "log_N_H_yt_table": 19.375800158783786,
+    "particles": 1166,
+    "particles_yt_table": 1166,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.063994570808313e-06
+   },
+   {
+    "origin_kpc": [
+     -2023.9113829060352,
+     -18990.791015625,
+     484.5313673931688
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.598167423583007,
+    "log_N_H_nearest": 18.624567279846755,
+    "log_N_H_yt_table": 18.598158618330004,
+    "particles": 799,
+    "particles_yt_table": 799,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.570321573966883e-06
+   },
+   {
+    "origin_kpc": [
+     -2108.0545029057776,
+     -18990.791015625,
+     -413.73196670191714
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.153292304284356,
+    "log_N_H_nearest": 18.181147201727597,
+    "log_N_H_yt_table": 18.153283467358104,
+    "particles": 450,
+    "particles_yt_table": 450,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.534002511624147e-06
+   },
+   {
+    "origin_kpc": [
+     -1609.6119995117188,
+     -696.0714416503906,
+     -18990.791015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 19.995996670124104,
+    "log_N_H_nearest": 20.000276985975884,
+    "log_N_H_yt_table": 19.99598798502065,
+    "particles": 1804,
+    "particles_yt_table": 1804,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.617098182028279e-06
+   },
+   {
+    "origin_kpc": [
+     -2533.9712043567124,
+     -794.7736013190513,
+     -18990.791015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.802561478049807,
+    "log_N_H_nearest": 18.819373466313724,
+    "log_N_H_yt_table": 18.802552818616487,
+    "particles": 1357,
+    "particles_yt_table": 1357,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.416460862405816e-06
+   },
+   {
+    "origin_kpc": [
+     -1478.602387991455,
+     -1061.32311851028,
+     -18990.791015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.794028041526634,
+    "log_N_H_nearest": 18.80285898028053,
+    "log_N_H_yt_table": 18.794019415813075,
+    "particles": 1097,
+    "particles_yt_table": 1097,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.354077949531831e-06
+   },
+   {
+    "origin_kpc": [
+     -364.43121744877726,
+     -416.2006697251596,
+     -18990.791015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.700039587060875,
+    "log_N_H_nearest": 18.71691926484484,
+    "log_N_H_yt_table": 18.700030851285973,
+    "particles": 959,
+    "particles_yt_table": 959,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.421302207349087e-06
+   },
+   {
+    "origin_kpc": [
+     -957.4170913831105,
+     -784.2076267811678,
+     -18990.791015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.79119750559958,
+    "log_N_H_nearest": 18.80426900574914,
+    "log_N_H_yt_table": 18.791188862917476,
+    "particles": 1063,
+    "particles_yt_table": 1063,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.3880863178567246e-06
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.63239582926667e-06,
+   "max_abs_dex": 8.836926252087096e-06
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.016888413558866944,
+   "max_abs_dex": 0.07432818285973397
+  },
+  "same_particles_on_every_ray": true,
+  "kernel_minus_yt_ray_object": {
+   "rays": 15,
+   "median_dex": 7.354077949531831e-06,
+   "max_abs_dex": 7.617098182028279e-06
+  }
+ },
+ "gizmo_mhd_mwdisk.hdf5": {
+  "particles": 409013,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -835.7239929199219,
+     -0.22996458411216736,
+     -0.19285434484481812
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 22.65453478721366,
+    "log_N_H_nearest": 22.970673056115334,
+    "log_N_H_yt_table": 22.6545263506923,
+    "particles": 2452,
+    "particles_yt_table": 2452,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.138990871118194e-06
+   },
+   {
+    "origin_kpc": [
+     -835.7239929199219,
+     11.079852803299403,
+     -8.615663036187444
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.67401484929375,
+    "log_N_H_nearest": 18.832432129168343,
+    "log_N_H_yt_table": 18.67400609234653,
+    "particles": 399,
+    "particles_yt_table": 399,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.464910226904812e-06
+   },
+   {
+    "origin_kpc": [
+     -835.7239929199219,
+     -9.456971713462575,
+     -0.9456830375086154
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 21.987561371927136,
+    "log_N_H_nearest": 22.190184023557435,
+    "log_N_H_yt_table": 21.987552837016732,
+    "particles": 1998,
+    "particles_yt_table": 1998,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.426118803775741e-06
+   },
+   {
+    "origin_kpc": [
+     -835.7239929199219,
+     -0.38330670897141683,
+     3.2716844326131453
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.769493767117112,
+    "log_N_H_nearest": 20.089174385249233,
+    "log_N_H_yt_table": 19.769485026619645,
+    "particles": 617,
+    "particles_yt_table": 617,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.4311314963519615e-06
+   },
+   {
+    "origin_kpc": [
+     -835.7239929199219,
+     0.7975207695398494,
+     -6.529346322322485
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.3645799933305,
+    "log_N_H_nearest": 19.557293836305334,
+    "log_N_H_yt_table": 19.36457137860036,
+    "particles": 477,
+    "particles_yt_table": 477,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.316525905987321e-06
+   },
+   {
+    "origin_kpc": [
+     -2.948167085647583,
+     -835.7239929199219,
+     -0.19285434484481812
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 22.68555708766918,
+    "log_N_H_nearest": 23.014755032283755,
+    "log_N_H_yt_table": 22.68554870890894,
+    "particles": 3025,
+    "particles_yt_table": 3025,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.16092706946401e-06
+   },
+   {
+    "origin_kpc": [
+     -3.3523792623583546,
+     -835.7239929199219,
+     4.403591715183233
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.604479048459027,
+    "log_N_H_nearest": 19.884287391846254,
+    "log_N_H_yt_table": 19.604470524008228,
+    "particles": 641,
+    "particles_yt_table": 641,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.222763713097324e-06
+   },
+   {
+    "origin_kpc": [
+     -5.3543868020032335,
+     -835.7239929199219,
+     -0.9947312211329568
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 21.690110195892544,
+    "log_N_H_nearest": 22.1116657282749,
+    "log_N_H_yt_table": 21.69010171615454,
+    "particles": 1850,
+    "particles_yt_table": 1850,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.217845813787884e-06
+   },
+   {
+    "origin_kpc": [
+     -7.178246304683437,
+     -835.7239929199219,
+     -2.172697947667806
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 21.249535814428157,
+    "log_N_H_nearest": 21.472671374047238,
+    "log_N_H_yt_table": 21.24952734477016,
+    "particles": 1369,
+    "particles_yt_table": 1369,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.221857910202658e-06
+   },
+   {
+    "origin_kpc": [
+     -8.037364318375934,
+     -835.7239929199219,
+     -11.344145492790101
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.768059196126632,
+    "log_N_H_nearest": 18.8808338727564,
+    "log_N_H_yt_table": 18.768050768794147,
+    "particles": 433,
+    "particles_yt_table": 433,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.109635759006549e-06
+   },
+   {
+    "origin_kpc": [
+     -2.948167085647583,
+     -0.22996458411216736,
+     -835.7239929199219
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.45958470699376,
+    "log_N_H_nearest": 21.921132573099875,
+    "log_N_H_yt_table": 21.459575543758053,
+    "particles": 794,
+    "particles_yt_table": 794,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.4792348755676585e-06
+   },
+   {
+    "origin_kpc": [
+     -12.386058668551046,
+     -1.2377332924980557,
+     -835.7239929199219
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.00037637997099,
+    "log_N_H_nearest": 20.204522707578153,
+    "log_N_H_yt_table": 20.00036826425947,
+    "particles": 696,
+    "particles_yt_table": 696,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.802216202270442e-06
+   },
+   {
+    "origin_kpc": [
+     -1.610532859293023,
+     -3.9592569507689053,
+     -835.7239929199219
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.33976644304269,
+    "log_N_H_nearest": 21.595090694660005,
+    "log_N_H_yt_table": 21.339757611799936,
+    "particles": 836,
+    "particles_yt_table": 836,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.56989202130226e-06
+   },
+   {
+    "origin_kpc": [
+     9.765376697578624,
+     2.627571738141225,
+     -835.7239929199219
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.96280218303187,
+    "log_N_H_nearest": 21.44839555301939,
+    "log_N_H_yt_table": 20.962793241231488,
+    "particles": 641,
+    "particles_yt_table": 641,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 8.465327367000427e-06
+   },
+   {
+    "origin_kpc": [
+     3.7108728217569027,
+     -1.1298525880775436,
+     -835.7239929199219
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.239210521828408,
+    "log_N_H_nearest": 20.388020923863486,
+    "log_N_H_yt_table": 20.23920226327496,
+    "particles": 672,
+    "particles_yt_table": 672,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.8996732448733106e-06
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.52445079857489e-06,
+   "max_abs_dex": 9.163235706211026e-06
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.2553330828600693,
+   "max_abs_dex": 0.48560231178790403
+  },
+  "same_particles_on_every_ray": true,
+  "kernel_minus_yt_ray_object": {
+   "rays": 15,
+   "median_dex": 7.222763713097324e-06,
+   "max_abs_dex": 8.465327367000427e-06
+  }
+ },
+ "snap_N64L16_127.hdf5": {
+  "particles": 232474,
+  "record": {
+   "code": "SIMBA (GIZMO MFM)",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -20952.271484375,
+     195.20748901367188,
+     1064.2593383789062
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.295483108103934,
+    "log_N_H_nearest": 19.571898115160828,
+    "log_N_H_yt_table": 19.29547448271864,
+    "particles": 524,
+    "particles_yt_table": 503,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.2920350943826914e-06
+   },
+   {
+    "origin_kpc": [
+     -20952.271484375,
+     8375.993945100628,
+     -5028.252760096036
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.78457061196427,
+    "log_N_H_nearest": 18.927104106026697,
+    "log_N_H_yt_table": 18.78456120300219,
+    "particles": 458,
+    "particles_yt_table": 432,
+    "same_particles": false
+   },
+   {
+    "origin_kpc": [
+     -20952.271484375,
+     -6479.00946501297,
+     519.712016195558
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.90787942633346,
+    "log_N_H_nearest": 19.408148306953425,
+    "log_N_H_yt_table": 18.907871010894702,
+    "particles": 429,
+    "particles_yt_table": 414,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.1764734803935105e-06
+   },
+   {
+    "origin_kpc": [
+     -20952.271484375,
+     84.28976724811773,
+     3570.2814018971953
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.745510916893522,
+    "log_N_H_nearest": 18.934311006115763,
+    "log_N_H_yt_table": 18.745502890669236,
+    "particles": 423,
+    "particles_yt_table": 394,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.707140268555972e-06
+   },
+   {
+    "origin_kpc": [
+     -20952.271484375,
+     938.4235796943277,
+     -3519.146915921083
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.818706986622487,
+    "log_N_H_nearest": 19.05569009445835,
+    "log_N_H_yt_table": 18.818698932112856,
+    "particles": 436,
+    "particles_yt_table": 413,
+    "same_particles": true
+   },
+   {
+    "origin_kpc": [
+     -273.80804443359375,
+     -20952.271484375,
+     1064.2593383789062
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.10844440431663,
+    "log_N_H_nearest": 19.667940702428606,
+    "log_N_H_yt_table": 19.108436085886343,
+    "particles": 463,
+    "particles_yt_table": 445,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.97614965686329e-06
+   },
+   {
+    "origin_kpc": [
+     -566.1888484155857,
+     -20952.271484375,
+     4389.029525726526
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.446025224022865,
+    "log_N_H_nearest": 19.851306944459374,
+    "log_N_H_yt_table": 19.446016868339655,
+    "particles": 516,
+    "particles_yt_table": 491,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.137698122583343e-06
+   },
+   {
+    "origin_kpc": [
+     -2014.3109183210097,
+     -20952.271484375,
+     484.2337496113164
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.18355469302648,
+    "log_N_H_nearest": 19.347815393929547,
+    "log_N_H_yt_table": 19.183546258543668,
+    "particles": 490,
+    "particles_yt_table": 466,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.137668597868815e-06
+   },
+   {
+    "origin_kpc": [
+     -3333.5722826945084,
+     -20952.271484375,
+     -367.8307808808854
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.380390330828504,
+    "log_N_H_nearest": 21.963750474577004,
+    "log_N_H_yt_table": 19.380382131784007,
+    "particles": 422,
+    "particles_yt_table": 405,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.9334047152300015e-06
+   },
+   {
+    "origin_kpc": [
+     -3955.002388048705,
+     -20952.271484375,
+     -7001.859544542485
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.909805883377683,
+    "log_N_H_nearest": 19.129418809942276,
+    "log_N_H_yt_table": 18.909797033338986,
+    "particles": 430,
+    "particles_yt_table": 401,
+    "same_particles": true
+   },
+   {
+    "origin_kpc": [
+     -273.80804443359375,
+     195.20748901367188,
+     -20952.271484375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 19.056839976583557,
+    "log_N_H_nearest": 19.182555918833717,
+    "log_N_H_yt_table": 19.05683152440861,
+    "particles": 416,
+    "particles_yt_table": 395,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.1397845083518e-06
+   },
+   {
+    "origin_kpc": [
+     -7100.565099005658,
+     -533.7468625930934,
+     -20952.271484375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 19.325757398277364,
+    "log_N_H_nearest": 19.507526153001077,
+    "log_N_H_yt_table": 19.325748908282446,
+    "particles": 576,
+    "particles_yt_table": 543,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.062767242118843e-06
+   },
+   {
+    "origin_kpc": [
+     693.7495727512576,
+     -2502.320104835151,
+     -20952.271484375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.761798081275657,
+    "log_N_H_nearest": 18.958797309445384,
+    "log_N_H_yt_table": 18.761789442356303,
+    "particles": 412,
+    "particles_yt_table": 393,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.331950936969356e-06
+   },
+   {
+    "origin_kpc": [
+     8922.342806459064,
+     2262.1634479035843,
+     -20952.271484375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.896789032708597,
+    "log_N_H_nearest": 19.12370940861886,
+    "log_N_H_yt_table": 18.8956399698517,
+    "particles": 427,
+    "particles_yt_table": 374,
+    "same_particles": false
+   },
+   {
+    "origin_kpc": [
+     4542.908408094813,
+     -455.71297615927983,
+     -20952.271484375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.83752073141872,
+    "log_N_H_nearest": 19.214178248692225,
+    "log_N_H_yt_table": 18.8375121454188,
+    "particles": 434,
+    "particles_yt_table": 409,
+    "same_particles": true
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.452174945716706e-06,
+   "max_abs_dex": 0.0011490628568964212
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.2280694387671609,
+   "max_abs_dex": 2.5833683427929977
+  },
+  "same_particles_on_every_ray": false,
+  "kernel_minus_yt_ray_object": {
+   "rays": 10,
+   "median_dex": 7.137683360226079e-06,
+   "max_abs_dex": 7.331950936969356e-06
+  }
+ },
+ "snapshot_200.hdf5": {
+  "particles": 4334546,
+  "record": {
+   "code": "GIZMO or Gadget",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLength of the snapshot; the file does not name its kernel, cubic spline assumed: the default of GIZMO (Hopkins 2015) and Gadget (Springel 2005)"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -7906.004541015625,
+     -264.4145050048828,
+     901.7243041992188
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 20.51364625986477,
+    "log_N_H_nearest": 20.661783666265592,
+    "log_N_H_yt_table": 20.513637861440206,
+    "particles": 3221,
+    "particles_yt_table": 3221,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.9639474514929e-06
+   },
+   {
+    "origin_kpc": [
+     -7906.004541015625,
+     1304.9124839675405,
+     -267.00729857519696
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.63078966358203,
+    "log_N_H_nearest": 19.763031108314994,
+    "log_N_H_yt_table": 19.63078091911818,
+    "particles": 1347,
+    "particles_yt_table": 1347,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.466622670721966e-06
+   },
+   {
+    "origin_kpc": [
+     -7906.004541015625,
+     -1544.735028274143,
+     797.263343867081
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.893227547574586,
+    "log_N_H_nearest": 20.04495759868001,
+    "log_N_H_yt_table": 19.893218978677123,
+    "particles": 1833,
+    "particles_yt_table": 1833,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.162742958495423e-06
+   },
+   {
+    "origin_kpc": [
+     -7906.004541015625,
+     -285.6919427251283,
+     1382.4565761329786
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 20.30030509815433,
+    "log_N_H_nearest": 20.357416950590824,
+    "log_N_H_yt_table": 20.300296588375076,
+    "particles": 2986,
+    "particles_yt_table": 2986,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.2922486638722596e-06
+   },
+   {
+    "origin_kpc": [
+     -7906.004541015625,
+     -121.84275154273234,
+     22.48571572022388
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 20.73754868683989,
+    "log_N_H_nearest": 20.76428714362765,
+    "log_N_H_yt_table": 20.73754021932639,
+    "particles": 3951,
+    "particles_yt_table": 3951,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.1539090140694585e-06
+   },
+   {
+    "origin_kpc": [
+     -226.98667907714844,
+     -7906.004541015625,
+     901.7243041992188
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.939177937351552,
+    "log_N_H_nearest": 20.059243301862704,
+    "log_N_H_yt_table": 19.939169080701742,
+    "particles": 1888,
+    "particles_yt_table": 1888,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.559051669287556e-06
+   },
+   {
+    "origin_kpc": [
+     -283.0743289882389,
+     -7906.004541015625,
+     1539.5177015874733
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.99312445480105,
+    "log_N_H_nearest": 20.08688556053415,
+    "log_N_H_yt_table": 19.99311594209931,
+    "particles": 2042,
+    "particles_yt_table": 2042,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.249132479683559e-06
+   },
+   {
+    "origin_kpc": [
+     -560.8687757480941,
+     -7906.004541015625,
+     790.4575188316185
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 20.64188721765845,
+    "log_N_H_nearest": 20.74517610052032,
+    "log_N_H_yt_table": 20.641878647355,
+    "particles": 2298,
+    "particles_yt_table": 2298,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.065944840562711e-06
+   },
+   {
+    "origin_kpc": [
+     -813.9437674659694,
+     -7906.004541015625,
+     627.0052797070289
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.9722745214277,
+    "log_N_H_nearest": 20.045958234331604,
+    "log_N_H_yt_table": 19.97226592305007,
+    "particles": 2271,
+    "particles_yt_table": 2271,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.282708925286113e-06
+   },
+   {
+    "origin_kpc": [
+     -933.153215277273,
+     -7906.004541015625,
+     -645.6059099772069
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.896485826530295,
+    "log_N_H_nearest": 19.99424616014509,
+    "log_N_H_yt_table": 19.896477262718868,
+    "particles": 1718,
+    "particles_yt_table": 1718,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.440889611077318e-06
+   },
+   {
+    "origin_kpc": [
+     -226.98667907714844,
+     -264.4145050048828,
+     -7906.004541015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.788835390299166,
+    "log_N_H_nearest": 20.863988748402022,
+    "log_N_H_yt_table": 20.788826871607174,
+    "particles": 3371,
+    "particles_yt_table": 3371,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.220516023593171e-06
+   },
+   {
+    "origin_kpc": [
+     -1536.5690951939334,
+     -404.2504173399634,
+     -7906.004541015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.099053517463382,
+    "log_N_H_nearest": 20.195998742132353,
+    "log_N_H_yt_table": 20.099044965437823,
+    "particles": 2485,
+    "particles_yt_table": 2485,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.16828786951731e-06
+   },
+   {
+    "origin_kpc": [
+     -41.37930621824057,
+     -781.8834402042594,
+     -7906.004541015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 19.84962777966756,
+    "log_N_H_nearest": 19.998544455994622,
+    "log_N_H_yt_table": 19.849619394093015,
+    "particles": 2137,
+    "particles_yt_table": 2137,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.075319761237743e-06
+   },
+   {
+    "origin_kpc": [
+     1537.1184961935653,
+     132.09135524646257,
+     -7906.004541015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 20.325498648884093,
+    "log_N_H_nearest": 20.41017309365171,
+    "log_N_H_yt_table": 20.325490218426914,
+    "particles": 2325,
+    "particles_yt_table": 2325,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.258436225405042e-06
+   },
+   {
+    "origin_kpc": [
+     697.0079964660595,
+     -389.28111277586794,
+     -7906.004541015625
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 19.77538458975704,
+    "log_N_H_nearest": 19.920992680638648,
+    "log_N_H_yt_table": 19.775376191136967,
+    "particles": 1638,
+    "particles_yt_table": 1638,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.07553298763533e-06
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.518691991810101e-06,
+   "max_abs_dex": 8.856649809985129e-06
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.09776889742622075,
+   "max_abs_dex": 0.15173862000288807
+  },
+  "same_particles_on_every_ray": true,
+  "kernel_minus_yt_ray_object": {
+   "rays": 15,
+   "median_dex": 7.220516023593171e-06,
+   "max_abs_dex": 7.559051669287556e-06
+  }
+ },
+ "eagle_0005.hdf5": {
+  "particles": 800648,
+  "record": {
+   "code": "SWIFT",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "SmoothingLengths and HydroScheme 'Kernel function' = Cubic spline (M4) of the snapshot"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -6510.213037109375,
+     212.46990203857422,
+     171.27739715576172
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.25792145748351,
+    "log_N_H_nearest": 19.315283805850974,
+    "log_N_H_yt_table": 19.257912848777305,
+    "particles": 1998,
+    "particles_yt_table": 1958,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.01136807468083503
+   },
+   {
+    "origin_kpc": [
+     -6510.213037109375,
+     2447.8156383585992,
+     -1493.4611968544677
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 17.766969819885382,
+    "log_N_H_nearest": 17.86321096315198,
+    "log_N_H_yt_table": 17.766961415499313,
+    "particles": 727,
+    "particles_yt_table": 687,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.03665134943925777
+   },
+   {
+    "origin_kpc": [
+     -6510.213037109375,
+     -1611.2156924384192,
+     22.483446671779575
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.630031813437398,
+    "log_N_H_nearest": 18.701960166987046,
+    "log_N_H_yt_table": 18.630023155291315,
+    "particles": 1182,
+    "particles_yt_table": 1135,
+    "same_particles": true
+   },
+   {
+    "origin_kpc": [
+     -6510.213037109375,
+     182.1623689227964,
+     856.0313343082772
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.963987430860804,
+    "log_N_H_nearest": 19.01766502389953,
+    "log_N_H_yt_table": 18.963978879695617,
+    "particles": 1784,
+    "particles_yt_table": 1743,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.0023099583184658327
+   },
+   {
+    "origin_kpc": [
+     -6510.213037109375,
+     415.5487781815041,
+     -1081.1080163210563
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.890233264548208,
+    "log_N_H_nearest": 18.942944007254273,
+    "log_N_H_yt_table": 18.890224864687383,
+    "particles": 1514,
+    "particles_yt_table": 1473,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": -0.002208774471237892
+   },
+   {
+    "origin_kpc": [
+     -572.759521484375,
+     -6510.213037109375,
+     171.27739715576172
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.068642974807357,
+    "log_N_H_nearest": 19.14464619244088,
+    "log_N_H_yt_table": 19.068634451149414,
+    "particles": 1655,
+    "particles_yt_table": 1623,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.02313997017192137
+   },
+   {
+    "origin_kpc": [
+     -652.6506403971139,
+     -6510.213037109375,
+     1079.7488384316316
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.40131053868027,
+    "log_N_H_nearest": 18.43695213136061,
+    "log_N_H_yt_table": 18.401302045950114,
+    "particles": 1074,
+    "particles_yt_table": 1035,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.011994807326238414
+   },
+   {
+    "origin_kpc": [
+     -1048.3404083686848,
+     -6510.213037109375,
+     12.789245219778422
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.922165791608908,
+    "log_N_H_nearest": 18.973887777800947,
+    "log_N_H_yt_table": 18.92215688222644,
+    "particles": 1573,
+    "particles_yt_table": 1537,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.0038155858736965064
+   },
+   {
+    "origin_kpc": [
+     -1408.819841706028,
+     -6510.213037109375,
+     -220.03174644516054
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.81185237150775,
+    "log_N_H_nearest": 18.858254366098052,
+    "log_N_H_yt_table": 18.811843821403897,
+    "particles": 1436,
+    "particles_yt_table": 1403,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": -0.021142976637370216
+   },
+   {
+    "origin_kpc": [
+     -1578.6215036710378,
+     -6510.213037109375,
+     -2032.7361839801983
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.35922872866938,
+    "log_N_H_nearest": 18.44852440577489,
+    "log_N_H_yt_table": 18.359219764058526,
+    "particles": 971,
+    "particles_yt_table": 927,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": -0.008828410337875504
+   },
+   {
+    "origin_kpc": [
+     -572.759521484375,
+     212.46990203857422,
+     -6510.213037109375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.85332702476086,
+    "log_N_H_nearest": 18.89672766549796,
+    "log_N_H_yt_table": 18.853318554571864,
+    "particles": 1520,
+    "particles_yt_table": 1487,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.0012007799435124029
+   },
+   {
+    "origin_kpc": [
+     -2438.125688508074,
+     13.28795167441345,
+     -6510.213037109375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.89867199804363,
+    "log_N_H_nearest": 19.083868520602724,
+    "log_N_H_yt_table": 18.898663322289934,
+    "particles": 1553,
+    "particles_yt_table": 1503,
+    "same_particles": true
+   },
+   {
+    "origin_kpc": [
+     -308.38080852960053,
+     -524.6116533697078,
+     -6510.213037109375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.94193171196761,
+    "log_N_H_nearest": 18.975353062252534,
+    "log_N_H_yt_table": 18.941923085851265,
+    "particles": 1657,
+    "particles_yt_table": 1609,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.019326587978229802
+   },
+   {
+    "origin_kpc": [
+     1940.0278132593944,
+     777.2519330409884,
+     -6510.213037109375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.586127734807565,
+    "log_N_H_nearest": 18.698033847769977,
+    "log_N_H_yt_table": 18.58611931065098,
+    "particles": 1253,
+    "particles_yt_table": 1206,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 0.011412557601927355
+   },
+   {
+    "origin_kpc": [
+     743.3763589737475,
+     34.6101945008985,
+     -6510.213037109375
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 18.711688872947438,
+    "log_N_H_nearest": 18.77203138067234,
+    "log_N_H_yt_table": 18.711680214471265,
+    "particles": 1329,
+    "particles_yt_table": 1283,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": -0.008006713218751661
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.5511651874981e-06,
+   "max_abs_dex": 8.96461085275746e-06
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.057370957073668905,
+   "max_abs_dex": 0.18520519831279003
+  },
+  "same_particles_on_every_ray": true,
+  "kernel_minus_yt_ray_object": {
+   "rays": 13,
+   "median_dex": 0.0038155858736965064,
+   "max_abs_dex": 0.03665134943925777
+  }
+ },
+ "galaxy.00300": {
+  "particles": 76962,
+  "record": {
+   "code": "Gasoline or ChaNGa (Tipsy)",
+   "kernel": "cubic_spline",
+   "radius": "stored",
+   "source": "Tipsy files hold no smoothing length: the support radius is the distance to neighbour 32 computed by yt, not the simulation's own; cubic spline kernel (Wadsley et al. 2004)"
+  },
+  "rays": [
+   {
+    "origin_kpc": [
+     -7972.645849609376,
+     0.026297828182578087,
+     0.06426999717950821
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 23.076798772290935,
+    "log_N_H_nearest": 23.32698209708924,
+    "log_N_H_yt_table": 23.076790149325713,
+    "particles": 2202,
+    "particles_yt_table": 2202,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.287678794646299e-06
+   },
+   {
+    "origin_kpc": [
+     -7972.645849609376,
+     6.577472526330037,
+     -4.814614364603186
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 18.817560321671866,
+    "log_N_H_nearest": 19.91450003980798,
+    "log_N_H_yt_table": 18.81755209210319,
+    "particles": 98,
+    "particles_yt_table": 98,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.922169257187016e-06
+   },
+   {
+    "origin_kpc": [
+     -7972.645849609376,
+     -5.318415846213982,
+     -0.37180355860645686
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 21.849156689382827,
+    "log_N_H_nearest": 22.244885204649872,
+    "log_N_H_yt_table": 21.84914774754147,
+    "particles": 950,
+    "particles_yt_table": 950,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.593244108552759e-06
+   },
+   {
+    "origin_kpc": [
+     -7972.645849609376,
+     -0.06252509566553148,
+     2.0710927426020898
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 20.00249123729086,
+    "log_N_H_nearest": 20.884343377322338,
+    "log_N_H_yt_table": 20.002482998509425,
+    "particles": 258,
+    "particles_yt_table": 258,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.9231223192317e-06
+   },
+   {
+    "origin_kpc": [
+     -7972.645849609376,
+     0.6214653557373917,
+     -3.606122237806577
+    ],
+    "axis": 0,
+    "log_N_H_kernel": 19.38188286940911,
+    "log_N_H_nearest": 20.278973046145822,
+    "log_N_H_yt_table": 19.381874055719624,
+    "particles": 154,
+    "particles_yt_table": 154,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.4975675213297764e-06
+   },
+   {
+    "origin_kpc": [
+     0.006665454711765051,
+     -7972.645849609376,
+     0.06426999717950821
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 23.15280807377709,
+    "log_N_H_nearest": 23.32068276115997,
+    "log_N_H_yt_table": 23.152799477996084,
+    "particles": 2383,
+    "particles_yt_table": 2383,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.283088218619384e-06
+   },
+   {
+    "origin_kpc": [
+     -0.22747312542995787,
+     -7972.645849609376,
+     2.7267463306499087
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 19.866097557392727,
+    "log_N_H_nearest": 20.607574799728226,
+    "log_N_H_yt_table": 19.866089063453344,
+    "particles": 263,
+    "particles_yt_table": 263,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.176525036055946e-06
+   },
+   {
+    "origin_kpc": [
+     -1.3871294390518054,
+     -7972.645849609376,
+     -0.4002145584080563
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 21.725532428855573,
+    "log_N_H_nearest": 22.428558155908842,
+    "log_N_H_yt_table": 21.725523980374206,
+    "particles": 904,
+    "particles_yt_table": 904,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.108746296137387e-06
+   },
+   {
+    "origin_kpc": [
+     -2.443594085442435,
+     -7972.645849609376,
+     -1.0825479285935196
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 20.78355069849543,
+    "log_N_H_nearest": 21.3631441223143,
+    "log_N_H_yt_table": 20.78354185406062,
+    "particles": 433,
+    "particles_yt_table": 433,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.564792279689163e-06
+   },
+   {
+    "origin_kpc": [
+     -2.9412353824884425,
+     -7972.645849609376,
+     -6.395078895704291
+    ],
+    "axis": 1,
+    "log_N_H_kernel": 18.59269850644099,
+    "log_N_H_nearest": 19.571686630556098,
+    "log_N_H_yt_table": 18.59268818318256,
+    "particles": 83,
+    "particles_yt_table": 83,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 9.023072269230591e-06
+   },
+   {
+    "origin_kpc": [
+     0.006665454711765051,
+     0.026297828182578087,
+     -7972.645849609376
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 23.07660630097916,
+    "log_N_H_nearest": 23.667816319679524,
+    "log_N_H_yt_table": 23.076598388875333,
+    "particles": 190,
+    "particles_yt_table": 190,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.828673373902751e-06
+   },
+   {
+    "origin_kpc": [
+     -5.46020234905979,
+     -0.5574488971457044,
+     -7972.645849609376
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.191470096595026,
+    "log_N_H_nearest": 21.449911401034292,
+    "log_N_H_yt_table": 21.19146103973535,
+    "particles": 164,
+    "particles_yt_table": 164,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.995788654386673e-06
+   },
+   {
+    "origin_kpc": [
+     0.7814857014846098,
+     -2.1338825670932424,
+     -7972.645849609376
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.835593108931466,
+    "log_N_H_nearest": 22.114362380821532,
+    "log_N_H_yt_table": 21.835584685932254,
+    "particles": 165,
+    "particles_yt_table": 165,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 7.27441859046777e-06
+   },
+   {
+    "origin_kpc": [
+     7.3709440724342885,
+     1.6815163884946454,
+     -7972.645849609376
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.35552844179087,
+    "log_N_H_nearest": 21.64623792316181,
+    "log_N_H_yt_table": 21.355520300139776,
+    "particles": 146,
+    "particles_yt_table": 146,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.6941185719779916e-06
+   },
+   {
+    "origin_kpc": [
+     3.8638925222238267,
+     -0.4949593522654637,
+     -7972.645849609376
+    ],
+    "axis": 2,
+    "log_N_H_kernel": 21.03070181048581,
+    "log_N_H_nearest": 21.43252602262066,
+    "log_N_H_yt_table": 21.030694336195527,
+    "particles": 147,
+    "particles_yt_table": 147,
+    "same_particles": true,
+    "log_mass_column_kernel_minus_yt_ray": 6.303853220401825e-06
+   }
+  ],
+  "kernel_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 8.493939382958615e-06,
+   "max_abs_dex": 1.0323258429423277e-05
+  },
+  "nearest_minus_yt_table": {
+   "rays": 15,
+   "median_dex": 0.5796022682536801,
+   "max_abs_dex": 1.0969479477047912
+  },
+  "same_particles_on_every_ray": true,
+  "kernel_minus_yt_ray_object": {
+   "rays": 15,
+   "median_dex": 7.27441859046777e-06,
+   "max_abs_dex": 9.023072269230591e-06
+  }
+ }
+}

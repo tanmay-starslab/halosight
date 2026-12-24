@@ -462,9 +462,9 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "SiIII_1206", ion_key: "SiIII", lambda0_a: 1206.5000, f_osc: 1.630 },
     SalsaLineSpec { line_name: "SiIV_1393", ion_key: "SiIV", lambda0_a: 1393.7550, f_osc: 0.5130 },
     SalsaLineSpec { line_name: "SiIV_1402", ion_key: "SiIV", lambda0_a: 1402.7700, f_osc: 0.2540 },
-    // CaII
-    SalsaLineSpec { line_name: "CaII_3934", ion_key: "CaII", lambda0_a: 3934.777, f_osc: 0.6267 },
-    SalsaLineSpec { line_name: "CaII_3969", ion_key: "CaII", lambda0_a: 3969.591, f_osc: 0.3116 },
+    // CaII: Verner et al. 1996, as temet 0.9.3 and halosight-v1 (docs/IONS_AND_LINES.md, section 6)
+    SalsaLineSpec { line_name: "CaII_3934", ion_key: "CaII", lambda0_a: 3934.777, f_osc: 0.650 },
+    SalsaLineSpec { line_name: "CaII_3969", ion_key: "CaII", lambda0_a: 3969.591, f_osc: 0.322 },
     // FeI
     SalsaLineSpec { line_name: "FeI_3021", ion_key: "FeI", lambda0_a: 3021.519, f_osc: 0.104 },
     SalsaLineSpec { line_name: "FeI_2984", ion_key: "FeI", lambda0_a: 2984.440, f_osc: 0.043 },

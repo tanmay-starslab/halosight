@@ -23,8 +23,13 @@
 //! starting `rho` comes from the largest cell size of the bricks the ray crosses. The certificate
 //! is applied per traced segment (each with its own `dmax`), so small cells in dense gas keep a
 //! narrow corridor while the few huge outskirt cells widen it only where they sit.
+//!
+//! Particle data that records its smoothing kernel needs no search: a particle contributes only if
+//! the ray passes within its support radius, so the corridor is every brick whose bounding box,
+//! grown by the largest support radius in the brick, meets the ray.
 
 use crate::io::brick_index::{morton3_from_pos, BrickDirectory, SpatialBrick};
+use crate::kernel_ray::RayEstimator;
 use crate::raycast::{IndexSupport, RaySpec, SpatialIndex};
 use crate::snapshot::{ElementAbundances, GasSnapshot, HiModel, SnapshotMeta};
 use serde::{Deserialize, Serialize};
@@ -432,12 +437,18 @@ impl BrickedPack {
     /// Bricks whose seed bbox, grown by `rho`, meets the segment `origin + t dir`, `t in [0, len]`.
     /// A superset of the bricks holding a seed within `rho` of the segment.
     pub fn corridor(&self, origin: [f64; 3], dir: [f64; 3], len: f64, rho: f64) -> Vec<usize> {
+        if !rho.is_finite() || rho < 0.0 {
+            return Vec::new();
+        }
+        self.corridor_by(origin, dir, len, |_| rho)
+    }
+
+    /// [`Self::corridor`] with its own radius for every brick.
+    fn corridor_by(&self, origin: [f64; 3], dir: [f64; 3], len: f64, rho_of: impl Fn(usize) -> f64) -> Vec<usize> {
         if !origin.iter().all(|v| v.is_finite())
             || !dir.iter().all(|v| v.is_finite())
             || !len.is_finite()
             || len < 0.0
-            || !rho.is_finite()
-            || rho < 0.0
             || dir.iter().all(|v| v.abs() < 1e-300)
         {
             return Vec::new();
@@ -445,6 +456,7 @@ impl BrickedPack {
         (0..self.dir.bricks.len())
             .filter(|&i| {
                 let b = &self.dir.bricks[i];
+                let rho = rho_of(i);
                 let (mut t0, mut t1) = (0.0f64, len);
                 for a in 0..3 {
                     if !b.bbox_min[a].is_finite()
@@ -555,7 +567,13 @@ impl BrickedPack {
     }
 
     /// Fetch the bricks `ray` needs and return the certified corridor snapshot and index.
-    pub fn resolve_ray(&self, spec: &RaySpec, hi: HiModel, fetch: &mut Fetch) -> Result<Resolved, String> {
+    pub fn resolve_ray(
+        &self,
+        spec: &RaySpec,
+        hi: HiModel,
+        estimator: RayEstimator,
+        fetch: &mut Fetch,
+    ) -> Result<Resolved, String> {
         let d = spec.direction;
         let dir_norm_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         if !spec.origin_kpc.iter().all(|v| v.is_finite())
@@ -599,6 +617,37 @@ impl BrickedPack {
             return Err("invalid ray".into());
         }
         let mut got: BTreeMap<usize, Arc<Vec<u8>>> = BTreeMap::new();
+        let empty = self.assemble(&got)?;
+        let est = index0.resolve_estimator(&empty, estimator, spec.step_kpc.is_some());
+        if let Some(gas) = est.gas_kernel.as_ref().filter(|_| est.is_kernel()) {
+            let to_h = gas.radius_per_hsml() * (1.0 + 1e-6);
+            let reach = |i: usize| self.meta.brick_max_size_kpc[i] as f64 * to_h;
+            let need = self.corridor_by(spec.origin_kpc, dir, spec.length_kpc, reach);
+            let bytes = need.iter().try_fold(0u64, |sum, &i| {
+                let (a, z) = self.checked_span(i).ok_or_else(|| format!("brick {i} span is invalid"))?;
+                sum.checked_add(z - a).ok_or_else(|| "corridor byte total overflows u64".to_string())
+            })?;
+            if bytes > MAX_CORRIDOR_BYTES {
+                return Err(format!("sightline corridor holds {bytes} bytes of bricks, above the {MAX_CORRIDOR_BYTES} cap"));
+            }
+            if !need.is_empty() {
+                insert_fetched(self, fetch(&need)?, &need, &mut got)?;
+            }
+            let snapshot = self.assemble(&got)?;
+            let mut index = SpatialIndex::build(&snapshot);
+            index.set_support(&self.meta.support);
+            let radius_kpc = need.iter().map(|&i| reach(i)).fold(0.0, f64::max);
+            return Ok(Resolved {
+                bricks_used: got.len(),
+                bricks_total: self.dir.bricks.len(),
+                bytes,
+                snapshot,
+                index,
+                radius_kpc,
+                dmax_kpc: radius_kpc,
+                passes: 1,
+            });
+        }
         // Start from the largest cell size among the bricks the ray itself crosses.
         let mut rho = self
             .corridor(o, dir, len, 0.0)
@@ -645,7 +694,7 @@ impl BrickedPack {
             let snapshot = self.assemble(&got)?;
             let mut index = SpatialIndex::build(&snapshot);
             index.set_support(&self.meta.support);
-            let rc = index.cast_ray_with_hi_model(&snapshot, spec, hi);
+            let rc = index.cast_ray_with_estimator(&snapshot, spec, hi, estimator);
             // Per traced segment: r = largest distance from a point of the segment to its owner
             // seed (convex, so the ends suffice). Every seed within r of that piece must be loaded.
             let mut need: Vec<usize> = Vec::new();
@@ -729,6 +778,7 @@ pub(crate) mod tests {
                 vsys_kms: None,
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
+                gas_kernel: None,
             },
             x_kpc: vec![],
             y_kpc: vec![],
@@ -824,7 +874,7 @@ pub(crate) mod tests {
                     })
                     .collect())
             };
-            let r = pack.resolve_ray(&spec, HiModel::Snapshot, &mut fetch).unwrap();
+            let r = pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut fetch).unwrap();
             let got = r.index.cast_ray_with_hi_model(&r.snapshot, &spec, HiModel::Snapshot);
             assert_eq!(want.samples.len(), got.samples.len(), "segment count");
             assert!(want.samples.len() > 10);
@@ -841,6 +891,59 @@ pub(crate) mod tests {
             assert!(r.bricks_used < r.bricks_total, "corridor should be a strict subset");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Particle data: the corridor holds every particle whose kernel the ray crosses, so columns
+    /// equal those of the full snapshot, with stored and with volume-derived support radii.
+    #[test]
+    fn kernel_corridor_equals_the_full_snapshot() {
+        use crate::kernel_ray::{GasKernel, KernelRadius, SmoothingKernel};
+        for (radius, n_ngb) in [(KernelRadius::Stored, None), (KernelRadius::FromVolume, Some(64.0))] {
+            let mut full = cloud(8000);
+            full.meta.gas_kernel = Some(GasKernel {
+                code: "test".into(),
+                kernel: SmoothingKernel::CubicSpline,
+                radius,
+                neighbour_number: n_ngb,
+                sampling_factor: 1.0,
+                source: "test".into(),
+            });
+            let dir = std::env::temp_dir().join(format!("cgsb_kernel_{}_{radius:?}", std::process::id()));
+            write_pack(&full, &dir, 64).unwrap();
+            let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+            let pack = BrickedPack::parse(&read(META_FILE), &read(INDEX_FILE)).unwrap();
+            let data = read(DATA_FILE);
+            let _ = std::fs::remove_dir_all(&dir);
+            let index = SpatialIndex::build(&full);
+            for (o, d) in [([-80.0, 3.0, 2.0], [1.0, 0.0, 0.0]), ([-60.0, -40.0, 30.0], [0.7, 0.5, -0.3])] {
+                let spec = RaySpec {
+                    origin_kpc: o,
+                    direction: d,
+                    length_kpc: 160.0,
+                    step_kpc: None,
+                    num_samples: None,
+                    redshift: Some(0.0),
+                    hubble_flow: false,
+                };
+                let mut fetch = |ids: &[usize]| -> Result<Fetched, String> {
+                    let span = |i: usize| pack.span(i);
+                    Ok(ids.iter().map(|&i| (i, Arc::new(data[span(i).0 as usize..span(i).1 as usize].to_vec()))).collect())
+                };
+                let want = index.cast_ray(&full, &spec);
+                let r = pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut fetch).unwrap();
+                let got = r.index.cast_ray(&r.snapshot, &spec);
+                assert_eq!(got.estimator.id, "kernel_integral");
+                assert_eq!(want.samples.len(), got.samples.len());
+                assert!((want.total_nh_cm2 / got.total_nh_cm2 - 1.0).abs() < 1e-12);
+                assert!(r.bricks_used < r.bricks_total);
+                // The nearest-cell option of the same pack still certifies its own corridor.
+                let cells = pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::NearestCell, &mut fetch).unwrap();
+                let near = |i: &SpatialIndex, s: &GasSnapshot| {
+                    i.cast_ray_with_estimator(s, &spec, HiModel::Snapshot, RayEstimator::NearestCell).total_nh_cm2
+                };
+                assert_eq!(near(&cells.index, &cells.snapshot), near(&index, &full));
+            }
+        }
     }
 
     fn small_pack(n: usize, brick_cells: usize, tag: &str) -> (BrickedPack, Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -1130,7 +1233,7 @@ pub(crate) mod tests {
         bad_specs.push(s);
         for spec in &bad_specs {
             assert!(
-                pack.resolve_ray(spec, HiModel::Snapshot, &mut ok_fetch).is_err(),
+                pack.resolve_ray(spec, HiModel::Snapshot, RayEstimator::Auto, &mut ok_fetch).is_err(),
                 "expected invalid ray error for {spec:?}"
             );
         }
@@ -1143,16 +1246,16 @@ pub(crate) mod tests {
             called = true;
             Ok(Vec::new())
         };
-        let empty = pack.resolve_ray(&miss, HiModel::Snapshot, &mut track).unwrap();
+        let empty = pack.resolve_ray(&miss, HiModel::Snapshot, RayEstimator::Auto, &mut track).unwrap();
         assert_eq!((empty.bricks_used, empty.bytes, called), (0, 0, false));
 
         // Untrusted fetchers: out-of-bounds, unexpected, duplicate, missing, short buffer
         let spec = basic_ray();
         let mut f_oob = |_: &[usize]| -> Result<Fetched, String> { Ok(vec![(999, Arc::new(Vec::new()))]) };
-        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, &mut f_oob).is_err());
+        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut f_oob).is_err());
 
         let mut f_missing = |_: &[usize]| -> Result<Fetched, String> { Ok(Vec::new()) };
-        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, &mut f_missing).is_err());
+        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut f_missing).is_err());
 
         let mut f_dup = |ids: &[usize]| -> Result<Fetched, String> {
             let i = ids[0];
@@ -1160,7 +1263,7 @@ pub(crate) mod tests {
             let buf = Arc::new(data[a as usize..b as usize].to_vec());
             Ok(vec![(i, buf.clone()), (i, buf)])
         };
-        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, &mut f_dup).is_err());
+        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut f_dup).is_err());
 
         let mut f_unexpected = |ids: &[usize]| -> Result<Fetched, String> {
             let extra = (0..pack.dir.bricks.len()).find(|j| !ids.contains(j));
@@ -1172,11 +1275,11 @@ pub(crate) mod tests {
                 None => Ok(Vec::new()),
             }
         };
-        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, &mut f_unexpected).is_err());
+        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut f_unexpected).is_err());
 
         let mut f_short = |ids: &[usize]| -> Result<Fetched, String> {
             Ok(ids.iter().map(|&i| (i, Arc::new(vec![0u8; 3]))).collect())
         };
-        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, &mut f_short).is_err());
+        assert!(pack.resolve_ray(&spec, HiModel::Snapshot, RayEstimator::Auto, &mut f_short).is_err());
     }
 }

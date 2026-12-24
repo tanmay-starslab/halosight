@@ -478,6 +478,7 @@ fn invariant_02_redshift_wavelength_scaling_and_optical_depth_invariance() {
                 redshift: z,
                 resolving_power: 30_000.0,
                 snr: 0.0,
+                estimator: String::new(),
             };
             let ascii = format_spectrum_ascii(
                 &spec_z.velocity_kms,
@@ -1009,6 +1010,7 @@ fn build_eeos_probe_snapshot(format: SimFormat, with_sfr: bool) -> GasSnapshot {
             vsys_kms: Some([0.0, 0.0, 0.0]),
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
+            gas_kernel: None,
         },
         x_kpc: vec![-20.0, -10.0, 0.0, 10.0, 20.0],
         y_kpc: vec![0.0; n],

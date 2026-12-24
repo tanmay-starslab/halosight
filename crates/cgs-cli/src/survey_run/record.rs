@@ -55,6 +55,9 @@ pub fn request_for(spec: &Spec, plan: &RayPlan) -> (&'static str, Value) {
     if let Some(m) = &spec.model.hi_model {
         body.insert("hi_model".into(), json!(m));
     }
+    if let Some(e) = &spec.model.estimator {
+        body.insert("estimator".into(), json!(e));
+    }
     if let Some(a) = attribution_json(spec) {
         body.insert("attribution".into(), a);
     }
@@ -272,6 +275,8 @@ pub fn build_record(
         "cache_status": s("cache_status"),
         "model": s("model"),
         "hi_source": s("hi_source"),
+        "estimator": resp["estimator"]["id"].as_str().unwrap_or(""),
+        "estimator_kernel": resp["estimator"]["gas_kernel"].clone(),
         "abundance_source": s("abundance_source"),
         "num_cells": resp.get("num_cells_intersected").cloned().unwrap_or(Value::Null),
         "total_nh_cm2": f(resp, "total_nh_cm2"),
@@ -310,6 +315,7 @@ snr = 20
             "available": true, "source": "hosted_option_b", "synthetic": synthetic, "data_provenance": dp,
             "bundle_url": "https://huggingface.co/x/gas.cgs1", "cache_status": "disk_hit",
             "model": "c17-fg11", "hi_source": "snapshot_x_HI", "abundance_source": "a",
+            "estimator": {"id": "kernel_integral", "reason": "r", "gas_kernel": {"kernel": "cubic_spline"}},
             "num_cells_intersected": 12, "total_nh_cm2": 1.0e19,
             "spectra": [{
                 "ion": "OVI", "label": "O VI 1032", "lambda_a": 1031.9,
@@ -330,6 +336,8 @@ snr = 20
         let plan = &spec.plan().unwrap()[0];
         let rec = build_record(&spec, plan, "0.0.0", &reply("simulation_cells", false)).unwrap();
         assert_eq!(rec["provenance"], REAL);
+        assert_eq!(rec["estimator"], "kernel_integral");
+        assert_eq!(rec["estimator_kernel"]["kernel"], "cubic_spline");
         assert_eq!(rec["ions"][0]["components"][0]["b_kms"], 20.0);
         assert_eq!(rec["ions"][0]["flux_observed"].as_array().unwrap().len(), 4);
         assert_eq!(rec["velocity_kms"].as_array().unwrap().len(), 4);

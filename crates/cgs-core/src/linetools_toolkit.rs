@@ -595,17 +595,17 @@ const ATOMIC_CATALOG: &[StaticTransition] = &[
         source: "Morton2003",
         doublet_partner: None,
     },
-    // Optical Ca II H & K and Na I D (Morton 2003)
+    // Optical Ca II H & K (Verner et al. 1996) and Na I D (Morton 2003)
     StaticTransition {
         id: "CaII 3934",
         ion: "Ca II",
         ion_key: "CaII",
         lambda_rest_a: 3934.7750,
-        f_osc: 0.6267,
+        f_osc: 0.650,
         gamma_s_inv: 1.450e8,
         ip_ev: 6.11,
         phase: IonPhase::Low,
-        source: "Morton2003",
+        source: "Verner1996",
         doublet_partner: Some("CaII 3969"),
     },
     StaticTransition {
@@ -613,11 +613,11 @@ const ATOMIC_CATALOG: &[StaticTransition] = &[
         ion: "Ca II",
         ion_key: "CaII",
         lambda_rest_a: 3969.5901,
-        f_osc: 0.3116,
+        f_osc: 0.322,
         gamma_s_inv: 1.410e8,
         ip_ev: 6.11,
         phase: IonPhase::Low,
-        source: "Morton2003",
+        source: "Verner1996",
         doublet_partner: Some("CaII 3934"),
     },
     StaticTransition {
