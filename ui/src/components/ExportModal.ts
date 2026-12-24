@@ -3215,7 +3215,7 @@ export class ExportModal {
       g.font = `500 12px ${MONO_FONT}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText('3D WebGL2 render unavailable — click Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
+      g.fillText('The 3D view has not loaded. Press Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
     }
     g.strokeStyle = pal.border;
     g.lineWidth = 1;

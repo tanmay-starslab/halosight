@@ -918,6 +918,8 @@ export class Viewport3D {
   private mountedKey = '';
   private activeLoadId = 0;
   private iframeReady = false;
+  /** Last `cgs:lod-stage` of this load; `instant_prior` is a stand-in shape, not the object's gas. */
+  private lodStage: string | null = null;
   private readonly readyWaiters = new Set<(ok: boolean) => void>();
   private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
@@ -1550,6 +1552,7 @@ export class Viewport3D {
     this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
+    this.lodStage = null;
     const iframe = document.createElement('iframe');
     iframe.className = 'local3d-iframe';
     setElementCursor(iframe, resolve3DCursor({}));
@@ -2298,6 +2301,7 @@ export class Viewport3D {
     this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
     this.stopHandsFree();
     this.iframeReady = false;
+    this.lodStage = null;
     this.setEmptyState(null);
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
@@ -3560,6 +3564,7 @@ export class Viewport3D {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     } else if (msg.type === 'cgs:lod-stage') {
       const stage = typeof msg.stage === 'string' ? msg.stage : 'instant_prior';
+      this.lodStage = stage;
       const label = typeof msg.label === 'string' ? msg.label : 'Preview';
       const tooltip =
         typeof msg.tooltip === 'string'
@@ -4185,6 +4190,11 @@ export class Viewport3D {
       return Promise.resolve(null);
     }
     const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(50, Math.min(120_000, Math.round(timeoutMs))) : 5000;
+    // Only the object's own gas may be saved under its name: wait for it, or give no picture.
+    if (this.lodStage ? this.lodStage === 'instant_prior' : !this.iframeReady) {
+      if (safeTimeoutMs <= 100) return Promise.resolve(null);
+      return new Promise((r) => window.setTimeout(r, 100)).then(() => this.captureFrameDataUrl(safeTimeoutMs - 100));
+    }
     const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
     return new Promise<string | null>((resolve) => {
       const timer = window.setTimeout(() => {
@@ -4195,8 +4205,8 @@ export class Viewport3D {
         }
       }, safeTimeoutMs);
       this.pendingCaptures.set(requestId, { resolve, timer });
-      // Always send immediately so live WebGL2 frames can be captured as soon as L0 renders
-      // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
+      // Sent as soon as the first real level renders, even before full S1/L2 streaming completes and
+      // emits cgs-unified3d-ready.
       // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
       this.postRaw({ type: 'cgs:capture-frame', requestId });
     });
