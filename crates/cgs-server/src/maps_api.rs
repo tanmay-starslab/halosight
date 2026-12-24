@@ -456,6 +456,8 @@ pub struct MapWithProvenance<'a> {
     /// Which cells were mapped (`all`), and what that covers for this data.
     pub cell_set: &'a str,
     pub cell_set_label: &'a str,
+    /// Simulation code of the mapped snapshot, as in the `SIMCODE` card.
+    pub simcode: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<&'a serde_json::Value>,
 }
@@ -469,8 +471,18 @@ impl Rendered {
             smoothing_preset: s("smoothing_preset"),
             cell_set: s("cell_set"),
             cell_set_label: s("cell_set_label"),
+            simcode: s("simcode"),
             provenance: self.provenance.as_ref(),
         }
+    }
+}
+
+/// Simulation code of a snapshot, or empty when its file type names none (CGS1, NPZ, yt).
+fn simcode_of(format: cgs_core::snapshot::SimFormat) -> &'static str {
+    use cgs_core::snapshot::SimFormat as F;
+    match format {
+        F::CgsBinary | F::NumpyNpz | F::FitsCube | F::YtGeneric => "",
+        f => cgs_core::fits_export::fits_simcode_label(f),
     }
 }
 
@@ -678,6 +690,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         cell_range = Some(range);
         cell_set_label = label;
     }
+    let simcode = simcode_of(loaded.snapshot.meta.format);
     let cell_set = match halo_set {
         None => "all",
         Some(true) => "fof",
@@ -974,7 +987,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "center_shift_kpc": shift, "model": map.model, "cold_phase": map.cold_phase, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
                 "smoothing_preset": smoothing_preset(method, hsml_fac, kernel_support), "cell_set": cell_set,
-                "cell_set_label": cell_set_label,
+                "cell_set_label": cell_set_label, "simcode": simcode,
             });
             let provenance = match (&sel, &bundle, support) {
                 (Some(sel), Some(bundle), Some((n_in_view, support))) => {
@@ -1034,7 +1047,7 @@ pub async fn maps_render_handler(
 }
 
 fn safe_name(map: &FieldMap, ext: &str) -> String {
-    let stem: String = format!("cgs_map_{}_{}", map.field, map.method)
+    let stem: String = format!("cgs_map_{}_{}_{}", map.snapshot_name, map.field, map.method)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
@@ -1059,6 +1072,9 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
         })
         .collect();
     cards.extend(cgs_core::io::fits_writer::long_text_cards("SFGAS", settings["cold_phase"].as_str().unwrap_or("")));
+    if let Some(code) = settings["simcode"].as_str().filter(|c| !c.is_empty()) {
+        cards.push(("SIMCODE".into(), code.into()));
+    }
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
     let ls = &settings["provenance"]["load_sampling"];
     if ls.is_object() {
@@ -1928,7 +1944,11 @@ mod tests {
         for f in lim["extra_fields"].as_array().unwrap() {
             assert!(super::MapField::from_name(f.as_str().unwrap()).is_some(), "{f}");
         }
-        // FITS header says which preset and cell set
+        // FITS header says which preset, cell set and simulation code; a container format names no code
+        assert_eq!(super::simcode_of(cgs_core::snapshot::SimFormat::GizmoFire), "GIZMO/FIRE");
+        assert_eq!(super::simcode_of(cgs_core::snapshot::SimFormat::CgsBinary), "");
+        assert!(super::fits_cards_for(&serde_json::json!({ "simcode": "GIZMO/FIRE" })).contains(&("SIMCODE".to_string(), "GIZMO/FIRE".to_string())));
+        assert!(!super::fits_cards_for(&serde_json::json!({ "simcode": "" })).iter().any(|(k, _)| k == "SIMCODE"));
         let s = serde_json::json!({ "smoothing_preset": "temet", "cell_set": "all" });
         let cards = super::fits_cards_for(&s);
         assert!(cards.contains(&("SMOOTHPR".to_string(), "temet".to_string())) && cards.contains(&("CELLSET".to_string(), "all".to_string())));

@@ -339,6 +339,11 @@ mod tests {
         let tot: f64 = lum.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(*v as f64) * pix * pix).sum();
         assert!((tot / 1.0e4 - 1.0).abs() < 2e-3, "luminosity {tot} vs 1e4 (the stellar mass would give 2e6)");
         assert_eq!(lum.unit, "log10(i-band luminosity kpc^-2, snapshot units)");
+        // a weighted map of these is logarithmic too, and its unit says so
+        for qty in [PartQty::Mass, PartQty::Luminosity] {
+            let m = render_field_map_opts(&view, &request(&view, qty, MapMethod::Weighted, n), &opts(&snap)).unwrap();
+            assert!(m.log && m.unit.starts_with("log10("), "{} {}", m.log, m.unit);
+        }
     }
 
     #[test]
