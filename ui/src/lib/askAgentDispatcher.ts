@@ -8,6 +8,7 @@ import type {
   SpectraViewMode,
   TransferPresetId,
 } from '../types';
+import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { AskNavigateAction, AskStudioContext, AskUndoSnapshot } from '../components/AskChatDrawer';
 import type { VoInteropTabId } from '../components/VoInteropModal';
 import type { SpectraPane } from '../components/SpectraPane';
@@ -111,6 +112,7 @@ export interface AskAgentDispatcherHost {
   openUniversalImporter: () => void;
   openVoInterop: (tab: VoInteropTabId) => void;
   openSettingsModal: () => void;
+  activateWorkspace: (ws: WorkspaceId) => void;
   openScalingExplorer: (mode: 'atlas' | 'supplementary') => void;
   openMergerHistory: () => void;
   toggleNotebookConsole: (tabHint?: string) => void;
@@ -207,7 +209,11 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     if (action.tab) {
       const lower = action.tab.trim().toLowerCase();
       if (lower === 'spectra' || lower === 'analysis' || lower === 'detectability') {
-        if (store.get().layoutMode === '3d') {
+        // The tabs live in Spectra and in the split 3D View; from anywhere else, go to Spectra.
+        const ws = workspaceRouter.getActive();
+        if (ws !== 'cgm' && ws !== 'spectra') {
+          host.activateWorkspace('spectra');
+        } else if (ws === 'cgm' && store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
         host.setActiveRightTab(host.spectra.el, lower);
@@ -887,31 +893,38 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         // Object first: selectObject resets the sightline flags and clamps the ray and velocity window.
         const objectChanged = store.get().activeObject.id !== prev.objectId;
         if (objectChanged) store.selectObject(prevObject);
-        if (prev.custom) {
-          store.updateRay({ ...prev.ray, custom: true });
-        } else {
-          // The pane's hosted catalog still belongs to the other object right after a switch; use the store alone then.
-          if (!objectChanged && prev.sid && prev.sid !== store.getSelectedSightlineId()) {
-            host.spectra.selectHostedSightline({ sid: prev.sid }, { dispatchEvent: true });
+        const rest = (): void => {
+          if (prev.custom) {
+            store.updateRay({ ...prev.ray, custom: true });
+          } else {
+            // The pane's hosted catalog still belongs to the other object right after a switch; use the store alone then.
+            if (!objectChanged && prev.sid && prev.sid !== store.getSelectedSightlineId()) {
+              host.spectra.selectHostedSightline({ sid: prev.sid }, { dispatchEvent: true });
+            }
+            store.selectSightline(prev.sid, prev.ray, { matchNearest: prev.matchNearest });
           }
-          store.selectSightline(prev.sid, prev.ray, { matchNearest: prev.matchNearest });
-        }
-        store.updateSpectraControls(prev.spectraControls);
-        store.patch({
-          transfer: prev.transfer,
-          layoutMode: prev.layoutMode,
-          renderMode: prev.renderMode,
-          activeField: prev.activeField,
-          activeEmissionLine: prev.activeEmissionLine,
-          suiteFilter: prev.suiteFilter,
-          searchQuery: prev.searchQuery,
-          zoomCenter: prev.zoomCenter,
-          zoomHalfExtent: prev.zoomHalfExtent,
-          lodLevel: prev.lodLevel,
+          store.updateSpectraControls(prev.spectraControls);
+          store.patch({
+            transfer: prev.transfer,
+            layoutMode: prev.layoutMode,
+            renderMode: prev.renderMode,
+            activeField: prev.activeField,
+            activeEmissionLine: prev.activeEmissionLine,
+            suiteFilter: prev.suiteFilter,
+            searchQuery: prev.searchQuery,
+            zoomCenter: prev.zoomCenter,
+            zoomHalfExtent: prev.zoomHalfExtent,
+            lodLevel: prev.lodLevel,
+          });
+          if (host.getActiveRightTab(host.spectra.el) !== prev.rightTab) {
+            host.setActiveRightTab(host.spectra.el, prev.rightTab);
+          }
+        };
+        if (store.get().activeObject.id === prev.objectId) rest();
+        // A local file is loading again; the rest belongs to it, not to what is still on screen.
+        else void store.objectReady().then(() => {
+          if (store.get().activeObject.id === prev.objectId) rest();
         });
-        if (host.getActiveRightTab(host.spectra.el) !== prev.rightTab) {
-          host.setActiveRightTab(host.spectra.el, prev.rightTab);
-        }
       },
     };
   };

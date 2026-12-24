@@ -95,6 +95,8 @@ interface AskReplyBlock {
   actions?: AskReplyAction[];
   note?: string;
   undo?: AskUndoSnapshot;
+  /** Written by the model; everything else is built-in text. */
+  fromModel?: boolean;
 }
 
 interface ChatQuotaInfo {
@@ -3041,32 +3043,11 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     };
   }
 
-  // 12. Grounded general fallback referencing active context
-  const topSummary =
-    topIons.length > 0
-      ? `Leading ions here: ${topIons
-          .slice(0, 4)
-          .map((i) => `${i.name} (log N = ${formatLogN(i.logN)})`)
-          .join(', ')}.`
-      : 'Cast or select a sightline to inspect live ion column densities.';
-
+  // 12. Nothing here matches: say so instead of answering something else
   return {
-    heading: `HaloSight Assistant (${scale} Context)`,
+    heading: 'No built-in answer to that',
     paragraphs: [
-      `Currently viewing ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) at ${bStr} on the ${ctx.activeTab} tab. ${topSummary}`,
-      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
-    ],
-    actions: [
-      {
-        label: 'Open Interactive Explainer →',
-        action: { openExplainer: true },
-        attr: 'open-explainer',
-      },
-      {
-        label: 'Open Analysis Tab →',
-        action: { tab: 'analysis' },
-        attr: 'open-analysis',
-      },
+      'Free questions need an AI key. Without one, Ask only explains HaloSight topics: ions and lines, spectra, Voigt fits, phase diagrams, detectability, dust, sightline bundles and the four scales.',
     ],
   };
 }
@@ -3623,7 +3604,7 @@ export class AskChatDrawer {
       this.modePillEl.classList.remove('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'local');
       this.modePillEl.dataset.tooltip =
-        'Local Physics mode. Set ANTHROPIC_API_KEY on the server or configure a BYO-AI provider in Agent Workspace to enable Claude AI.';
+        'Built-in text only: this server has no AI key.';
       this.modeLabelEl.textContent = 'Local Physics';
       this.quotaBadgeEl.hidden = true;
     }
@@ -3954,7 +3935,7 @@ export class AskChatDrawer {
     const draftTag = document.createElement('span');
     draftTag.className = 'ask-draft-tag';
     draftTag.setAttribute('data-ask-draft', '');
-    draftTag.textContent = 'AI draft';
+    draftTag.textContent = reply.fromModel ? 'AI draft' : 'Built-in text';
 
     const tools = document.createElement('div');
     tools.className = 'ask-msg-tools';
@@ -4602,7 +4583,7 @@ export class AskChatDrawer {
           if (outcome.kind === 'aborted' || turnController.signal.aborted || this.destroyed) {
             aborted = true;
           } else if (outcome.kind === 'ok') {
-            reply = outcome.reply;
+            reply = { ...outcome.reply, fromModel: true };
             this.remoteHistory = outcome.nextHistory;
           } else if (outcome.kind === 'rate_limited') {
             const localReply = answerLocally(clean, ctx);
@@ -4634,7 +4615,7 @@ export class AskChatDrawer {
           reply = {
             ...localReply,
             notice:
-              'Local Physics mode active (no server ANTHROPIC_API_KEY detected). Set ANTHROPIC_API_KEY on the server or configure a BYO-AI provider in Agent Workspace for Claude AI.',
+              'No AI key on this server, so answers are built-in text. Whoever runs the server can add one.',
           };
         } else {
           reply = localReply;
