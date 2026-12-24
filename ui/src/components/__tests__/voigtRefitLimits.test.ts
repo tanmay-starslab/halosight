@@ -5,7 +5,7 @@ import { CATALOG_OBJECTS, SPECTRA_LINE_CATALOG } from '../../data/catalog';
 import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import type { IonSpectrum } from '../../types';
-import type { IonZoomModal } from '../IonZoomModal';
+import type { IonZoomContext, IonZoomModal } from '../IonZoomModal';
 import { SpectraPane } from '../SpectraPane';
 
 const realFetch = globalThis.fetch;
@@ -83,6 +83,15 @@ describe('Refit Voigt', () => {
         el.querySelector<HTMLButtonElement>('[data-zoom-copy-latex]')!.click();
         await tick();
         assert.match(copied, /\$>14\.02\$/);
+
+        const ctx = (modal as unknown as { context: IonZoomContext }).context;
+        modal.update({ ...ctx });
+        assert.match(btn.textContent!, /Undo Refit/, 'a redraw of the same spectrum keeps the fit');
+        modal.update({ ...ctx, spec: { ...spec, noisy: Float32Array.from(FLUX) } });
+        assert.equal(text('fit-logn'), null, 'new noise: the old fit does not describe it');
+        modal.update(ctx);
+        btn.click();
+        await tick();
 
         assert.match(btn.textContent!, /Undo Refit/);
         btn.click();
