@@ -18,7 +18,10 @@ fn ray(i: usize) -> Value {
             "origin_kpc": [b, 0.0, -100.0], "direction": [0.0, 0.0, 1.0], "length_kpc": 200.0,
             "num_samples": 64, "step_kpc": null, "redshift": null, "hubble_flow": false
         },
-        "synthesis": {"snr": 10.0 + i as f64, "noise_seed": 1000 + i, "num_pixels": 128}
+        "synthesis": {
+            "v_min_kms": -400.0, "v_max_kms": 400.0, "num_pixels": 128, "b_turb_kms": 5.0,
+            "resolving_power": 20000.0, "snr": 10.0 + i as f64, "noise_seed": 1000 + i, "run_voigt_fit": false
+        }
     })
 }
 
