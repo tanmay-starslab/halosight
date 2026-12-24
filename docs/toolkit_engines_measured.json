@@ -195,9 +195,9 @@
    "requested": "upstream_rebound"
   },
   "rockstar": {
-   "default": "upstream",
-   "note": "2026-12-23: Built-in: halo catalogue, subhalos and merger history. 2026-12-20: /api/labs (cgm, ytree 3.3.1) runs ROCKSTAR/Consistent-Trees analysis via ytree in mode=auto/ytree_reader, while mode=rockstar_binary adds strict external compiled-binary preflight requiring ROCKSTAR_EXE or rockstar on PATH, failing honestly when absent (#3010, #2935)",
-   "requested": "upstream"
+   "default": "upstream_pynbody (2.8.0)",
+   "note": "2026-12-23: Built-in: Peebles spin and virial ratio, halo finder and subhalos, merger history, subhalo mass function",
+   "requested": "upstream_pynbody (2.8.0)"
   },
   "skirt": {
    "default": "builtin_rust",

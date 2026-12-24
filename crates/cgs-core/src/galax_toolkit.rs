@@ -1872,6 +1872,20 @@ pub fn generate_galax_bibtex() -> String {
 mod tests {
     use super::*;
 
+    /// Mean stream length over seeds against galax 0.1.0: 6.59 +- 0.26 kpc (Chen+25), 12.49 +- 2.30 kpc (Fardal+15).
+    #[test]
+    fn stream_length_follows_the_published_recipes() {
+        for (method, galax, tol) in [("chen25", 6.59, 0.08), ("fardal15", 12.49, 0.15)] {
+            let length = |seed: u64| {
+                let req = serde_json::json!({"stream": {"method": method, "seed": seed}});
+                run_galax_toolkit(&serde_json::from_value(req).unwrap()).unwrap().summary.stream_length_kpc
+            };
+            let mean = (1..=8).map(length).sum::<f64>() / 8.0;
+            assert!((mean / galax - 1.0).abs() < tol, "{method}: {mean} kpc, galax {galax}");
+        }
+    }
+
+
     #[test]
     fn yoshida4_conserves_energy_and_lz_to_high_precision() {
         let req = preset_request("solar_circle");

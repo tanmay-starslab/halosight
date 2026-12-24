@@ -2285,6 +2285,28 @@ pub fn run_galpy_toolkit(req: &GalpyToolkitRequest) -> Result<GalpyToolkitResult
 mod tests {
     use super::*;
 
+    /// Values of galpy 1.12.2 for the same orbits (`scripts/upstream_lab_worker.py`).
+    #[test]
+    fn frequencies_focal_length_and_stream_follow_galpy() {
+        let near = |got: f64, want: f64| assert!((got / want - 1.0).abs() < 0.05, "{got}, galpy {want}");
+        let default = run_galpy_toolkit(&GalpyToolkitRequest::default()).unwrap();
+        near(default.actions.staeckel_delta_kpc, 5.7225);
+        near(default.actions.j_r_kpc_kms, 6.9805);
+        // An inclined orbit: its cylindrical radius peaks with the vertical oscillation too.
+        let gd1: GalpyToolkitRequest = serde_json::from_value(serde_json::json!({
+            "preset_id": "gd1_stream",
+            "potential": {"bulge_mass_1e10": 0.5, "bulge_a_kpc": 0.6, "disk_mass_1e10": 6.8, "disk_a_kpc": 3.0, "disk_b_kpc": 0.28,
+                          "halo_mass_1e10": 44.14, "halo_rs_kpc": 16.0, "halo_qy": 1.0, "halo_qz": 1.0, "include_bar": false},
+            "initial": {"x_kpc": -12.4, "y_kpc": 0.8, "z_kpc": 6.5, "vx_kms": -65.0, "vy_kms": -205.0, "vz_kms": -95.0},
+        }))
+        .unwrap();
+        let gd1 = run_galpy_toolkit(&gd1).unwrap();
+        near(gd1.actions.omega_r_gyr_inv, 15.796);
+        let last = gd1.stream_particles.iter().map(|p| p.release_t_gyr).fold(0.0, f64::max);
+        assert!(gd1.stream_particles.is_empty() || last > 0.9 * gd1.t_total_gyr, "stars leave over the whole run, last at {last} Gyr");
+    }
+
+
     #[test]
     fn mw_potential_2014_reproduces_solar_circular_velocity() {
         let cfg = PotentialConfig::default();

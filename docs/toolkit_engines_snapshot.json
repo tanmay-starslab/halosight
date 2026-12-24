@@ -487,13 +487,13 @@
    "default_engine": "upstream",
    "default_run_tries_upstream": true,
    "env_group": "cgm",
-   "module": "ytree",
+   "module": "pynbody",
    "needs": null,
    "python_available": true,
    "slug": "rockstar",
    "upstream_importable": true,
    "upstream_on_request": "upstream",
-   "upstream_version": "3.3.1"
+   "upstream_version": "2.8.0"
   },
   {
    "backend_mode": "auto",

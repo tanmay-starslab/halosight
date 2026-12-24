@@ -2193,6 +2193,14 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    /// The damped H I line keeps its wings: 2199 mA with Trident 1.4.2, 2014 when they were cut at 12 b.
+    #[test]
+    fn damped_line_width_follows_trident() {
+        let ew = run_trident_yt_toolkit(&TridentYtRequest::default()).unwrap().ion_summaries[0].ew_rest_ma;
+        assert!((ew / 2199.0 - 1.0).abs() < 0.04, "{ew} mA");
+    }
+
+
     #[test]
     fn validates_coordinate_bounds_and_ray_length() {
         let bad = TridentYtRequest {

@@ -1645,6 +1645,16 @@ pub fn detect_local_pynbody_bridge() -> PynbodyBridgeStatus {
 mod tests {
     use super::*;
 
+    /// pynbody 2.8.0 on particles of the same galaxy: mean angular momentum of the stars and gas within 10 kpc.
+    #[test]
+    fn angular_momentum_is_measured_inside_the_alignment_radius() {
+        let a = run_pynbody_toolkit(&PynbodyToolkitRequest::default()).unwrap().alignment;
+        for (got, want) in [(a.j_star_kpc_kms, 769.87), (a.j_gas_kpc_kms, 1148.2)] {
+            assert!((got / want - 1.0).abs() < 0.02, "{got} kpc km/s, pynbody {want}");
+        }
+    }
+
+
     #[test]
     fn alignment_rotation_matrix_is_proper_orthonormal_for_all_modes() {
         for mode in [
