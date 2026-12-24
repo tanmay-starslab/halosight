@@ -5329,80 +5329,132 @@ pub fn toolkit_status_subpath(slug: &str) -> &'static str {
     }
 }
 
-/// Invoke an API route on the in-process Axum router without binding a TCP port, returning raw
-/// status code, Content-Type header, and response bytes.
-pub async fn invoke_local_api_raw(
-    state: AppState,
-    method: &str,
-    uri: &str,
-    content_type: Option<&str>,
-    body: Vec<u8>,
-) -> Result<(u16, String, Vec<u8>), String> {
-    use axum::body::Body;
-    use axum::http::{header, Request};
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
-
-    let auth_header = state
-        .auth_token
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("Bearer {t}"));
-    let router = build_router(state);
-    let mut req_builder = Request::builder().method(method).uri(uri);
-    if let Some(bearer) = auth_header {
-        req_builder = req_builder.header(header::AUTHORIZATION, bearer);
-    }
-    if let Some(ctype) = content_type {
-        req_builder = req_builder.header(header::CONTENT_TYPE, ctype);
-    }
-    let req_body = if body.is_empty() {
-        Body::empty()
-    } else {
-        Body::from(body)
-    };
-    let req = req_builder
-        .body(req_body)
-        .map_err(|e| format!("Failed to construct local API request: {e}"))?;
-    let resp = router
-        .oneshot(req)
-        .await
-        .map_err(|e| format!("Local API dispatch error: {e}"))?;
-    let status = resp.status().as_u16();
-    let resp_ctype = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let raw_bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format!("Failed to read local API response body: {e}"))?
-        .to_bytes();
-    Ok((status, resp_ctype, raw_bytes.to_vec()))
+/// In-process API handle: the router is built once and shared by every call and clone.
+///
+/// Building the router costs far more than most requests, so anything that calls the API in a loop
+/// should hold one of these. All mutable server state lives in [`AppState`], not in the router, so
+/// a reused router and a fresh one built from the same state answer identically.
+#[derive(Clone)]
+pub struct LocalApi {
+    router: Router,
+    bearer: Option<String>,
 }
 
-/// Invoke an API route with a JSON request body on the in-process Axum router, returning raw
-/// status code, Content-Type header, and response bytes (e.g., FITS or ZIP exports).
+impl LocalApi {
+    pub fn new(state: AppState) -> Self {
+        let bearer = state
+            .auth_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("Bearer {t}"));
+        Self {
+            router: build_router(state),
+            bearer,
+        }
+    }
+
+    /// Call a route without binding a TCP port, returning raw status code, Content-Type header,
+    /// and response bytes.
+    pub async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<(u16, String, Vec<u8>), String> {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let mut req_builder = Request::builder().method(method).uri(uri);
+        if let Some(bearer) = &self.bearer {
+            req_builder = req_builder.header(header::AUTHORIZATION, bearer);
+        }
+        if let Some(ctype) = content_type {
+            req_builder = req_builder.header(header::CONTENT_TYPE, ctype);
+        }
+        let req_body = if body.is_empty() {
+            Body::empty()
+        } else {
+            Body::from(body)
+        };
+        let req = req_builder
+            .body(req_body)
+            .map_err(|e| format!("Failed to construct local API request: {e}"))?;
+        let resp = self
+            .router
+            .clone()
+            .oneshot(req)
+            .await
+            .map_err(|e| format!("Local API dispatch error: {e}"))?;
+        let status = resp.status().as_u16();
+        let resp_ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let raw_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("Failed to read local API response body: {e}"))?
+            .to_bytes();
+        Ok((status, resp_ctype, raw_bytes.to_vec()))
+    }
+
+    /// Call a route with a JSON request body, returning raw status code, Content-Type header, and
+    /// response bytes (e.g., FITS or ZIP exports).
+    pub async fn bytes(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(u16, String, Vec<u8>), String> {
+        let (ctype, bytes) = if let Some(val) = body {
+            let vec = serde_json::to_vec(&val)
+                .map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+            (Some("application/json"), vec)
+        } else {
+            (None, Vec::new())
+        };
+        self.raw(method, uri, ctype, bytes).await
+    }
+
+    /// Call a route with a JSON request body and parse the reply as JSON.
+    pub async fn json(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let (status, _, raw_bytes) = self.bytes(method, uri, body).await?;
+        if raw_bytes.is_empty() {
+            return Ok((status, serde_json::json!({})));
+        }
+        match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+            Ok(val) => Ok((status, val)),
+            Err(_) => Ok((
+                status,
+                serde_json::json!({ "text": String::from_utf8_lossy(&raw_bytes).to_string() }),
+            )),
+        }
+    }
+}
+
+/// One-off [`LocalApi::bytes`]: builds the whole router for this single call. In a loop, keep a
+/// [`LocalApi`] instead.
 pub async fn invoke_local_api_bytes(
     state: AppState,
     method: &str,
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> Result<(u16, String, Vec<u8>), String> {
-    let (ctype, bytes) = if let Some(val) = body {
-        let vec =
-            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
-        (Some("application/json"), vec)
-    } else {
-        (None, Vec::new())
-    };
-    invoke_local_api_raw(state, method, uri, ctype, bytes).await
+    LocalApi::new(state).bytes(method, uri, body).await
 }
 
-/// Invoke an API route on the in-process Axum router without binding a TCP port.
+/// One-off [`LocalApi::json`]; see [`invoke_local_api_bytes`] for the cost.
 ///
 /// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
 /// execution shares identical validation, serialization, and route parity with `cgs-server`.
@@ -5412,17 +5464,7 @@ pub async fn invoke_local_api_json(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> Result<(u16, serde_json::Value), String> {
-    let (status, _, raw_bytes) = invoke_local_api_bytes(state, method, uri, body).await?;
-    if raw_bytes.is_empty() {
-        return Ok((status, serde_json::json!({})));
-    }
-    match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
-        Ok(val) => Ok((status, val)),
-        Err(_) => Ok((
-            status,
-            serde_json::json!({ "text": String::from_utf8_lossy(&raw_bytes).to_string() }),
-        )),
-    }
+    LocalApi::new(state).json(method, uri, body).await
 }
 
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
