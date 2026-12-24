@@ -948,7 +948,7 @@ fn component_tau_profile_into(
     for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
         let u = (v - v_comp_kms) * inv_b_safe;
         let h = faddeeva_voigt_h(a, u);
-        *slot = (tau_scale * h).clamp(0.0, 1.0e6);
+        *slot = (tau_scale * h).max(0.0);
     }
 }
 
@@ -978,7 +978,7 @@ fn component_tau_profile_add_into(
     for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
         let u = (v - v_comp_kms) * inv_b_safe;
         let h = faddeeva_voigt_h(a, u);
-        *slot += (tau_scale * h).clamp(0.0, 1.0e6);
+        *slot += (tau_scale * h).max(0.0);
     }
 }
 
@@ -1714,7 +1714,7 @@ fn run_lm_optimizer(
                 let can_scale_cached = if let Some(scale) = log_n_scale {
                     if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
                         for i in 0..n_model {
-                            let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
+                            let new_t = (old_tc[i] * scale).max(0.0);
                             let t_pert = base_tot[i] - old_tc[i] + new_t;
                             raw[i] = (-t_pert).exp();
                         }
@@ -2175,7 +2175,7 @@ fn calibrate_saturated_log_n_profile_errors(
                                 let scale = 10.0_f64.powf(log_n - opt_ln);
                                 let base_tc = &opt_tau_comp[l_idx * n_comps + c_idx];
                                 for i in 0..n_model {
-                                    tc[i] = (base_tc[i] * scale).clamp(0.0, 1.0e6);
+                                    tc[i] = (base_tc[i] * scale).max(0.0);
                                 }
                             }
                             for i in 0..n_model {
@@ -2299,7 +2299,7 @@ fn calibrate_saturated_log_n_profile_errors(
                         let can_scale = if let Some(scale) = log_n_scale {
                             if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
                                 for i in 0..n_model {
-                                    let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
+                                    let new_t = (old_tc[i] * scale).max(0.0);
                                     raw[i] = (-(base_tot[i] - old_tc[i] + new_t)).exp();
                                 }
                                 true
@@ -3643,6 +3643,12 @@ mod tests {
             (total_hi - 20.65).abs() < 0.12,
             "recovered total log N(HI) = {total_hi}"
         );
+        // The optical depth of a damped line is not cut off (it was, at 1e6 per component).
+        let core = res.components.iter().flat_map(|c| &c.ions).filter(|i| i.ion == "HI");
+        let core = core.map(|i| 1.4975e-15 * 10_f64.powf(i.log_n) * 0.4164 * 1215.67 / i.b_total_kms);
+        let core = core.fold(0.0, f64::max);
+        let peak = res.lines[0].peak_tau;
+        assert!((peak / core - 1.0).abs() < 0.1, "peak tau {peak:e}, line-centre value {core:e}");
         assert!(res.latex_table.contains("\\begin{tabular}"));
         assert!(res.csv_table.contains("component,v_kms"));
         assert!(res.run_voigtfit_py.contains("import VoigtFit"));
@@ -3992,7 +3998,7 @@ mod tests {
         let tau_pert_ref = component_tau_profile(&vel, &line, -12.0, 14.5, pert_log_n);
         let scale = ((pert_log_n - orig_log_n) * std::f64::consts::LN_10).exp();
         for (o, r) in tau_orig.iter().zip(tau_pert_ref.iter()) {
-            let scaled = (o * scale).clamp(0.0, 1.0e6);
+            let scaled = (o * scale).max(0.0);
             assert!(
                 (scaled - r).abs() <= 1e-12 * r.abs().max(1e-15),
                 "linear LogN scaling mismatch: scaled={scaled}, ref={r}"
@@ -4041,7 +4047,7 @@ mod tests {
         let pert_tau_ref = component_tau_profile(&vel, &line, -12.0, 14.5, 13.815);
         let scale = 10.0_f64.powf(0.015);
         for i in 0..vel.len() {
-            let scaled = (base_tau[i] * scale).clamp(0.0, 1.0e6);
+            let scaled = (base_tau[i] * scale).max(0.0);
             let rel = (scaled - pert_tau_ref[i]).abs() / pert_tau_ref[i].abs().max(1e-12);
             assert!(rel <= 1e-12, "LogN scale parity[{i}] rel={rel:.3e}");
         }

@@ -1346,11 +1346,10 @@ fn estimate_frequencies_prepared(
     let mut r_peak_first = 0.0_f64;
     let mut r_peak_last = 0.0_f64;
     // Spherical radius: the cylindrical one also peaks with the vertical oscillation of an inclined orbit.
-    let r_sph = |i: usize| orbit[i].r_cyl_kpc.hypot(orbit[i].z_kpc);
-    for i in 1..orbit.len() - 1 {
-        let r_cur = r_sph(i);
-        if r_cur > r_sph(i - 1) && r_cur >= r_sph(i + 1) {
-            let t = orbit[i].t_gyr;
+    for w in orbit.windows(3) {
+        let [r_prev, r_cur, r_next] = [&w[0], &w[1], &w[2]].map(|p| p.r_cyl_kpc.hypot(p.z_kpc));
+        if r_cur > r_prev && r_cur >= r_next {
+            let t = w[1].t_gyr;
             if r_peak_count == 0 {
                 r_peak_first = t;
             }

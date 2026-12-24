@@ -175,6 +175,8 @@ def trident_yt(a: dict[str, Any]) -> Iterator[Row]:
         tau += 1.4974e-15 * ni * float(line.f_value) * lam0 / b * wofz((vel - vi) / b + 1j * damping).real
     ew = float((1 - np.exp(-tau)).sum() * (vel[1] - vel[0]) / c * lam0 * 1000)
     yield "H I equivalent width", a["ion_summaries"][0]["ew_rest_ma"], ew, 0.01
+    # Near zero, so 100 km/s is added: the tolerance is 0.3 km/s, a pixel is 2.5.
+    yield "H I velocity centre + 100", a["ion_summaries"][0]["v_cen_kms"] + 100, float((tau * vel).sum() / tau.sum()) + 100, 3e-3
 
 
 def voigtfit(a: dict[str, Any]) -> Iterator[Row]:

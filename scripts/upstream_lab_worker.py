@@ -658,7 +658,7 @@ def _lab_trident(inp: dict[str, Any]) -> dict[str, Any]:
             step = obs * (vel[1] - vel[0]) / c_kms
             sg = trident.SpectrumGenerator(lambda_min=obs * (1 + vel[0] / c_kms), lambda_max=obs * (1 + vel[-1] / c_kms), dlambda=step, line_database=ldb)
             sg.make_spectrum(ray, lines=[ion["line"]], ly_continuum=False)
-            v = c_kms * (np.asarray(sg.lambda_field, float) / obs - 1.0)
+            v = c_kms * ((np.asarray(sg.lambda_field, float) + 0.5 * step) / obs - 1.0)  # lambda_field holds left bin edges
             tau = np.interp(vel, v, np.asarray(sg.tau_field, float))
             flux = np.exp(-tau)
             col = float((cells[("grid", ion["field"])].to("cm**-3") * cells[("grid", "dl")].to("cm")).sum())
@@ -730,7 +730,7 @@ def _lab_trident(inp: dict[str, Any]) -> dict[str, Any]:
     versions = f"yt {_version('yt')}, trident {_version('trident')}"
     return {"package": "yt+trident", "version": versions, "display": display, "builtin": builtin, "conventions": {
         "ion_summaries": "thermal widths",
-        "preview_map": "smooth halo"}}
+        "preview_map": "smooth halo", "salsa_absorbers.ew_rest_ma": "linear, at most the whole line"}}
 
 
 # --------------------------------------------------------------------------- galaxy SED (bagpipes)

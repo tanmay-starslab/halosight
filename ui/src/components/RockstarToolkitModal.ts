@@ -1164,8 +1164,8 @@ export class RockstarToolkitModal {
 
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase" data-cursor="pointer">6D Phase-Space Map</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-quantity="shmf" data-cursor="pointer">Subhalo Mass Function</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-quantity="mah_track" data-cursor="pointer">Consistent-Trees MAH</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-cursor="pointer" data-quantity="shmf">Subhalo Mass Function</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-cursor="pointer" data-quantity="mah_track">Consistent-Trees MAH</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog" data-cursor="pointer">Catalog &amp; Exporters</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-lab" aria-controls="rockstar-panel-lab" aria-selected="false" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs Rockstar or consistent-trees analysis on your halo catalog">Your data</button>
             </div>
