@@ -1,0 +1,119 @@
+/** Refit Voigt keeps the catalogue value, states limits and warnings, and can be undone (UI log rows 2, 20). */
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { CATALOG_OBJECTS, SPECTRA_LINE_CATALOG } from '../../data/catalog';
+import { store } from '../../state/store';
+import { withDom } from '../../test/domHarness';
+import type { IonSpectrum } from '../../types';
+import type { IonZoomModal } from '../IonZoomModal';
+import { SpectraPane } from '../SpectraPane';
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const V = Array.from({ length: 41 }, (_, i) => -200 + 10 * i);
+/** A black Mg II core: the data give a floor on N, not N. */
+const FLUX = V.map((v) => (Math.abs(v) < 40 ? 0.01 : 1));
+
+function mgII(): IonSpectrum {
+  const meta = SPECTRA_LINE_CATALOG.find((t) => t.id === 'MgII_2796')!;
+  return {
+    ionId: meta.id, label: meta.label, band: meta.band, wavelengthA: meta.wavelengthA,
+    velocity: Float32Array.from(V), intrinsic: Float32Array.from(FLUX), noisy: Float32Array.from(FLUX),
+    voigtFit: Float32Array.from(FLUX), logNTotal: 15.54, gasLogN: 15.54, ewMilliA: 700,
+    components: [{ vCenter: 0, logN: 15.54, bDoppler: 12 }],
+  };
+}
+
+const WARNING = 'The line is saturated, so the column is a lower limit.';
+const FIT = {
+  optimal_n_comp: 1, chi2_red: 0.97, n_pix: 41, bic: 40, bic_null: 900,
+  components: [{ v_center_kms: 1.2, v_err_kms: 0.8, log10_n_cm2: 14.09, log_n_err_dex: 0.05, b_kms: 25, b_err_kms: 2 }],
+  warnings: [WARNING],
+  column: { status: 'lower_limit', log10_n_fit: 14.09, log10_n_limit: 14.02, reasons: ['saturated'] },
+  transitions: [{ vel_kms: V, model_flux: FLUX, component_fluxes: [FLUX] }],
+};
+
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+describe('Refit Voigt', () => {
+  it('shows the fit as a limit beside the true gas column, leaves the spectrum alone, and undoes', async () => {
+    await withDom(async ({ document }) => {
+      const bodies: Array<Record<string, any>> = [];
+      globalThis.fetch = (async (u: string, init?: RequestInit) => {
+        if (!String(u).endsWith('/api/spectra/auto-deblend')) return new Response('', { status: 404 });
+        bodies.push(JSON.parse(String(init?.body)));
+        return Response.json(FIT);
+      }) as typeof fetch;
+      store.selectObject(CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!);
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const inner = pane as unknown as { spectra: IonSpectrum[]; zoomModal: IonZoomModal | null; openIonZoom(s: IonSpectrum): void };
+      const spec = mgII();
+      inner.spectra = [spec];
+      try {
+        inner.openIonZoom(spec);
+        await tick(200);
+        const modal = inner.zoomModal!;
+        const el = (modal as unknown as { el: HTMLElement }).el;
+        const text = (slot: string) => el.querySelector(`[data-slot="${slot}"]`)?.textContent ?? null;
+        const btn = el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!;
+        assert.match(text('gas-logn')!, /True gas.*15\.54/);
+        assert.equal(text('fit-logn'), null, 'nothing is called a fit before there is one');
+
+        btn.click();
+        await tick();
+        assert.equal(bodies.length, 1, 'fitted by the server, with its limit checks');
+        assert.match(text('gas-logn')!, /15\.54/, 'the catalogue value stays on screen');
+        assert.match(text('fit-logn')!, /Fit.*> 14\.02/);
+        assert.equal(text('refit-warnings'), WARNING);
+        assert.match(el.querySelector('tr[data-comp-idx="0"]')!.textContent!, />14\.02SAT/);
+        assert.equal(inner.spectra[0], spec);
+        assert.equal(spec.logNTotal, 15.54);
+        assert.equal(spec.components[0].logN, 15.54);
+
+        let copied = '';
+        Object.defineProperty(globalThis.navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (t: string) => void (copied = t) },
+        });
+        el.querySelector<HTMLButtonElement>('[data-zoom-copy-latex]')!.click();
+        await tick();
+        assert.match(copied, /\$>14\.02\$/);
+
+        assert.match(btn.textContent!, /Undo Refit/);
+        btn.click();
+        assert.equal(text('fit-logn'), null);
+        assert.equal(text('refit-warnings'), null);
+        assert.match(btn.textContent!, /Refit Voigt/);
+        assert.doesNotMatch(el.querySelector('tr[data-comp-idx="0"]')!.textContent!, /14\.02/);
+      } finally {
+        pane.destroy();
+      }
+    });
+  });
+
+  it('a failed refit says so and keeps the catalogue fit', async () => {
+    await withDom(async ({ document }) => {
+      globalThis.fetch = (async () => Response.json({ error: 'fit diverged' }, { status: 400 })) as typeof fetch;
+      store.selectObject(CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!);
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const inner = pane as unknown as { spectra: IonSpectrum[]; zoomModal: IonZoomModal | null; openIonZoom(s: IonSpectrum): void };
+      inner.spectra = [mgII()];
+      try {
+        inner.openIonZoom(inner.spectra[0]);
+        await tick(200);
+        const el = (inner.zoomModal as unknown as { el: HTMLElement }).el;
+        el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!.click();
+        await tick();
+        assert.match(el.textContent!, /Refit failed: fit diverged/);
+        assert.match(el.querySelector('tr[data-comp-idx="0"]')!.textContent!, /15\.54/);
+      } finally {
+        pane.destroy();
+      }
+    });
+  });
+});

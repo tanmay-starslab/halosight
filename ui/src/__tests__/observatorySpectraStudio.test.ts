@@ -658,23 +658,6 @@ describe('SpectraPane hardening', () => {
             }
           }
         }
-
-        // applyLiveVoigtRefit filters non-finite components and preserves valid numeric totals
-        const internal = pane as unknown as {
-          applyLiveVoigtRefit: (ionId: string, payload: unknown) => void;
-        };
-        internal.applyLiveVoigtRefit('HI_1216', {
-          voigtFit: new Float32Array([1, 0.5, 0.5, 1]),
-          components: [
-            { vCenter: Number.NaN, logN: 14, bDoppler: 20 },
-            { vCenter: 10, logN: 14.2, bDoppler: 25 },
-          ],
-          logNTotal: Number.NaN,
-          ewMilliA: Infinity,
-        });
-        assert.equal(pane.getActiveSpectra()[0].components.length, 1);
-        assert.equal(pane.getActiveSpectra()[0].logNTotal, 0);
-        assert.equal(pane.getActiveSpectra()[0].ewMilliA, 0);
       } finally {
         pane.destroy();
         win.HTMLCanvasElement.prototype.getContext = origGetCtx;

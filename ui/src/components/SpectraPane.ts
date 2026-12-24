@@ -212,7 +212,7 @@ import type { AnalysisView, CloudyModelId } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/coreControlIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
+import type { IonZoomModal } from './IonZoomModal';
 import type { ParsedSpectrumTable } from '../lib/fileDropRouter';
 import type {
   TngSightlineEntry,
@@ -3635,8 +3635,7 @@ export class SpectraPane {
       sourceLabel: spec.line ? lineProvenanceText(spec.line, spec.bTurbKms) : this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
-      onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
-        this.applyLiveVoigtRefit(ionId, updated),
+      requestRefit: this.requestRefit,
     };
     if (this.zoomModal) {
       this.zoomModal.open(payload);
@@ -3652,57 +3651,15 @@ export class SpectraPane {
     }
   }
 
-  private applyLiveVoigtRefit(ionId: string, updated: IonVoigtRefitPayload): void {
-    if (this.destroyed || !updated) return;
-    const idx = this.spectra.findIndex((s) => s.ionId === ionId);
-    if (idx < 0) return;
-    const prev = this.spectra[idx];
-    const safeComps = Array.isArray(updated.components)
-      ? updated.components.filter(
-          (c) => Number.isFinite(c.vCenter) && Number.isFinite(c.logN) && Number.isFinite(c.bDoppler),
-        )
-      : [];
-    this.spectra[idx] = {
-      ...prev,
-      voigtFit: new Float32Array(updated.voigtFit),
-      components: safeComps.map((c) => ({ ...c })),
-      logNTotal: Number.isFinite(updated.logNTotal) ? updated.logNTotal : prev.logNTotal,
-      ewMilliA: Number.isFinite(updated.ewMilliA) ? updated.ewMilliA : prev.ewMilliA,
-    };
-
-    if (this.activeHosted) {
-      const nextCompsByIon: Record<string, HostedComponentDetail[]> = {
-        ...this.activeHosted.componentsByIonId,
-        [ionId]: safeComps.map((c) => ({
-          v: c.vCenter,
-          dv: null,
-          logN: c.logN,
-          dlogN: null,
-          b: c.bDoppler,
-          db: null,
-          region: 0,
-          flag: 0,
-          ew: null,
-          isLowerLimit: false,
-          logNLo: null,
-        })),
-      };
-      let totalComponents = 0;
-      for (const list of Object.values(nextCompsByIon)) totalComponents += list.length;
-      this.activeHosted = {
-        ...this.activeHosted,
-        componentsByIonId: nextCompsByIon,
-        totalComponents,
-      };
-    }
-
-    this.syncProvenance(store.get());
-    this.syncInspector();
-    this.syncDetectabilityIonRail();
-    this.syncAnalysisView(store.get());
-    this.syncSelectedHighlight();
-    this.draw();
-  }
+  /** The expanded view's refit: the "Fitted components" fit, so both views state the same limits. */
+  private requestRefit = async (spec: IonSpectrum, noisy?: Float32Array): Promise<IonFit> => {
+    const inp = this.fitInputFor(spec, store.get());
+    if (noisy) inp.spec = { ...spec, noisy };
+    const key = fitCacheKey(inp);
+    const fit = this.fitCache.get(key) ?? (await requestIonFit(inp));
+    this.fitCache.set(key, fit);
+    return fit;
+  };
 
   private buildCastKey(st: StudioState): string {
     const c = st.spectraControls;
@@ -8632,7 +8589,7 @@ export class SpectraPane {
         sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line, refreshed.bTurbKms) : this.lastProvenance,
         provenanceCapsule: this.lastProvenanceCapsule,
         anomalies: this.lastAnomalies,
-        onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+        requestRefit: this.requestRefit,
       },
       { preserveView: true },
     );

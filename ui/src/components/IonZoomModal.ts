@@ -11,6 +11,8 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { sanitizeErrorMessage } from './ErrorBoundary';
+import type { FitComponent, IonFit } from './spectra/sightlineFit';
 import { findCatalogLine } from '../lib/lineCatalog';
 import { settingsStore } from '../state/settingsStore';
 import {
@@ -813,21 +815,17 @@ function fetchCogDataset(ionKey: string, atom: AtomicParams): Promise<CogDataset
   return req;
 }
 
-export interface IonVoigtRefitPayload {
-  voigtFit: Float32Array;
-  components: VoigtComponent[];
-  logNTotal: number;
-  ewMilliA: number;
-  reducedChi2: number;
-}
-
 export interface IonZoomContext {
   spec: IonSpectrum;
   hostedMeta: HostedSightlineMeta | null;
   detailComponents: HostedComponentDetail[] | null;
   state: StudioState;
   sourceLabel: string;
-  onVoigtRefit?: (ionId: string, updated: IonVoigtRefitPayload) => void;
+  /**
+   * Voigt fit of the drawn (noisy) spectrum by the server's fitter, with its saturation and limit checks.
+   * `noisy` replaces the drawn flux after a continuum normalization.
+   */
+  requestRefit?: (spec: IonSpectrum, noisy?: Float32Array) => Promise<IonFit>;
   /** Optional sibling ion spectra list for zoom-preserving ion blinking. */
   ionList?: ReadonlyArray<IonSpectrum>;
   /** Optional callback triggered when stepping to the previous (-1) or next (+1) ion. */
@@ -2024,268 +2022,6 @@ function evaluateComponentsOnGrid(
   return { composite, perCompFlux, perCompEwMa };
 }
 
-/**
- * Fast exact-Faddeeva multi-component Voigt fitter matching `crates/cgs-core/src/voigt.rs`,
- * upgraded with residual-driven component discovery + multi-scale coordinate descent.
- */
-function runLiveVoigtFitter(
-  vGrid: Float32Array,
-  fluxObs: Float32Array,
-  sigmaNoise: number,
-  atom: AtomicParams,
-  R: number,
-  maxComponents = 7,
-): {
-  components: VoigtComponent[];
-  modelFlux: Float32Array;
-  reducedChi2: number;
-} {
-  const n = vGrid.length;
-  if (n < 5) {
-    return { components: [], modelFlux: new Float32Array(fluxObs), reducedChi2: 0 };
-  }
-
-  const dv = Math.abs(vGrid[n - 1] - vGrid[0]) / Math.max(1, n - 1);
-  if (!Number.isFinite(dv) || !(dv > 0)) {
-    return { components: [], modelFlux: new Float32Array(fluxObs), reducedChi2: 0 };
-  }
-  const safeR = Number.isFinite(R) && R > 0 ? Math.max(300, R) : 18000;
-  const sigLsf = (C_KMS / safeR) * FWHM_TO_SIGMA;
-  const fwhmLsf = sigLsf * 2.35482;
-  const lamCm = atom.lam0A * 1e-8;
-  const kTau = (SIGMA0 * atom.fOsc * lamCm) / (SQPI * 1e5);
-  const a0 = (atom.gammaS * lamCm) / (4 * Math.PI * 1e5);
-  const sigSafe = Math.max(0.005, Number.isFinite(sigmaNoise) ? sigmaNoise : 0.04);
-
-  // Precompute discrete Gaussian LSF kernel directly on vGrid for rapid optimization sweeps
-  const halfK = sigLsf > 0.25 * dv ? Math.min(80, Math.ceil((3.5 * sigLsf) / Math.max(0.25, dv))) : 0;
-  const kernel = new Float64Array(halfK * 2 + 1);
-  if (halfK > 0) {
-    let kSum = 0;
-    const inv2s2 = 0.5 / (sigLsf * sigLsf);
-    for (let j = -halfK; j <= halfK; j++) {
-      const w = Math.exp(-(j * dv) * (j * dv) * inv2s2);
-      kernel[j + halfK] = w;
-      kSum += w;
-    }
-    for (let j = 0; j < kernel.length; j++) kernel[j] /= kSum;
-  } else {
-    kernel[0] = 1;
-  }
-
-  const tauBuf = new Float64Array(n);
-  const rawFluxBuf = new Float64Array(n);
-
-  const evalFastChi2 = (comps: VoigtComponent[]): { chi2: number; model: Float32Array } => {
-    tauBuf.fill(0);
-    for (const c of comps) {
-      const b = Math.max(3, Math.min(260, c.bDoppler));
-      const A = kTau * Math.pow(10, Math.max(9.0, Math.min(21.5, c.logN)));
-      const a = a0 / b;
-      const ib = 1 / b;
-      const wingC = A * a * ISQPI * ib;
-      for (let i = 0; i < n; i++) {
-        const x = (vGrid[i] - c.vCenter) * ib;
-        if (Math.abs(x) > 15 && a < 0.05 && wingC < 1e-7 * x * x) continue;
-        tauBuf[i] += A * voigtH(x, a) * ib;
-      }
-    }
-    for (let i = 0; i < n; i++) {
-      rawFluxBuf[i] = Math.exp(-Math.min(80, tauBuf[i]));
-    }
-    const model = new Float32Array(n);
-    if (halfK === 0) {
-      for (let i = 0; i < n; i++) model[i] = rawFluxBuf[i];
-    } else {
-      for (let i = 0; i < n; i++) {
-        let acc = 0;
-        for (let j = -halfK; j <= halfK; j++) {
-          const idx = i + j < 0 ? 0 : i + j >= n ? n - 1 : i + j;
-          acc += kernel[j + halfK] * rawFluxBuf[idx];
-        }
-        model[i] = acc;
-      }
-    }
-    let chi2 = 0;
-    for (let i = 0; i < n; i++) {
-      const r = (fluxObs[i] - model[i]) / sigSafe;
-      chi2 += r * r;
-    }
-    return { chi2, model };
-  };
-
-  // 1. Apparent optical depth peak detection (5-pixel boxcar smoothed)
-  const tauRaw = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    tauRaw[i] = -Math.log(Math.max(0.005, Math.min(1.0, fluxObs[i])));
-  }
-  const tauSmooth = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const i0 = Math.max(0, i - 2);
-    const i1 = Math.min(n - 1, i + 2);
-    let s = 0;
-    for (let j = i0; j <= i1; j++) s += tauRaw[j];
-    tauSmooth[i] = s / (i1 - i0 + 1);
-  }
-
-  const thresh = Math.max(3.2 * sigSafe, 0.085);
-  const peaks: Array<{ idx: number; tau: number }> = [];
-  for (let i = 2; i < n - 2; i++) {
-    const val = tauSmooth[i];
-    if (
-      val > thresh &&
-      val >= tauSmooth[i - 1] &&
-      val >= tauSmooth[i + 1] &&
-      val >= tauSmooth[i - 2] &&
-      val >= tauSmooth[i + 2]
-    ) {
-      peaks.push({ idx: i, tau: val });
-    }
-  }
-  peaks.sort((a, b) => b.tau - a.tau);
-
-  // Fallback single weakest trough if line is subtle but present
-  if (peaks.length === 0) {
-    let bestIdx = -1;
-    let bestTau = Math.max(1.8 * sigSafe, 0.04);
-    for (let i = 2; i < n - 2; i++) {
-      if (tauSmooth[i] > bestTau) {
-        bestTau = tauSmooth[i];
-        bestIdx = i;
-      }
-    }
-    if (bestIdx >= 0) peaks.push({ idx: bestIdx, tau: bestTau });
-  }
-
-  const minSep = Math.max(14, 0.65 * fwhmLsf);
-  const comps: VoigtComponent[] = [];
-  for (const p of peaks) {
-    const vc = vGrid[p.idx];
-    if (comps.some((c) => Math.abs(c.vCenter - vc) < minSep)) continue;
-    // Estimate local FWHM from half-max crossing
-    let left = p.idx;
-    while (left > 0 && tauSmooth[left] > p.tau * 0.5) left--;
-    let right = p.idx;
-    while (right < n - 1 && tauSmooth[right] > p.tau * 0.5) right++;
-    const estFwhm = Math.max(dv * 2, (right - left) * dv);
-    const bDeconv = Math.sqrt(Math.max(36, (estFwhm * estFwhm - fwhmLsf * fwhmLsf) / (1.665 * 1.665)));
-    const bInit = Math.max(8, Math.min(95, bDeconv));
-    const nInit = Math.max(1e10, (p.tau * bInit) / Math.max(1e-24, kTau));
-    comps.push({
-      vCenter: vc,
-      bDoppler: bInit,
-      logN: Math.max(10.0, Math.min(20.5, Math.log10(nInit))),
-    });
-    if (comps.length >= Math.min(5, maxComponents)) break;
-  }
-
-  if (comps.length === 0) {
-    const ones = new Float32Array(n).fill(1);
-    let c2 = 0;
-    for (let i = 0; i < n; i++) {
-      const r = (fluxObs[i] - 1) / sigSafe;
-      c2 += r * r;
-    }
-    return { components: [], modelFlux: ones, reducedChi2: c2 / Math.max(1, n) };
-  }
-
-  const refine = (scales: number[]) => {
-    let best = evalFastChi2(comps);
-    for (const scale of scales) {
-      const dn = 0.36 * scale;
-      const db = Math.max(1.2, 12.0 * scale);
-      const dvStep = Math.max(0.8, Math.max(12.0, fwhmLsf * 0.65) * scale);
-      for (let k = 0; k < comps.length; k++) {
-        // logN
-        for (const dir of [-1, 1]) {
-          const orig = comps[k].logN;
-          comps[k].logN = Math.max(9.5, Math.min(21.5, orig + dir * dn));
-          const trial = evalFastChi2(comps);
-          if (trial.chi2 < best.chi2) best = trial;
-          else comps[k].logN = orig;
-        }
-        // bDoppler
-        for (const dir of [-1, 1]) {
-          const orig = comps[k].bDoppler;
-          comps[k].bDoppler = Math.max(3.0, Math.min(240.0, orig + dir * db));
-          const trial = evalFastChi2(comps);
-          if (trial.chi2 < best.chi2) best = trial;
-          else comps[k].bDoppler = orig;
-        }
-        // vCenter
-        for (const dir of [-1, 1]) {
-          const orig = comps[k].vCenter;
-          comps[k].vCenter = Math.max(vGrid[0], Math.min(vGrid[n - 1], orig + dir * dvStep));
-          const trial = evalFastChi2(comps);
-          if (trial.chi2 < best.chi2) best = trial;
-          else comps[k].vCenter = orig;
-        }
-      }
-    }
-    return best;
-  };
-
-  let best = refine([1.0, 0.55, 0.28, 0.14, 0.06]);
-
-  // 2. Residual-driven component discovery (up to 2 extra components if significant >3.2σ deficit remains)
-  for (let extra = 0; extra < 2 && comps.length < maxComponents; extra++) {
-    let worstIdx = -1;
-    let worstDeficit = 3.2;
-    for (let i = 2; i < n - 2; i++) {
-      // 3-pixel averaged positive absorption deficit (model > obs)
-      const def =
-        ((best.model[i - 1] - fluxObs[i - 1]) +
-          (best.model[i] - fluxObs[i]) +
-          (best.model[i + 1] - fluxObs[i + 1])) /
-        (3 * sigSafe);
-      if (def > worstDeficit) {
-        const vc = vGrid[i];
-        if (!comps.some((c) => Math.abs(c.vCenter - vc) < minSep * 0.8)) {
-          worstDeficit = def;
-          worstIdx = i;
-        }
-      }
-    }
-    if (worstIdx < 0) break;
-    const bNew = Math.max(10, Math.min(40, fwhmLsf * 0.75 + 10));
-    const tauDef = Math.max(0.08, -Math.log(Math.max(0.02, fluxObs[worstIdx] / Math.max(0.05, best.model[worstIdx]))));
-    const nNew = Math.max(1e10, (tauDef * bNew) / Math.max(1e-24, kTau));
-    comps.push({
-      vCenter: vGrid[worstIdx],
-      bDoppler: bNew,
-      logN: Math.max(10.0, Math.min(19.5, Math.log10(nNew))),
-    });
-    const prevChi2 = best.chi2;
-    const after = refine([0.65, 0.3, 0.12, 0.04]);
-    // Keep only if BIC-like improvement is substantial (delta chi2 > 14)
-    if (prevChi2 - after.chi2 > 14) {
-      best = after;
-    } else {
-      comps.pop();
-      break;
-    }
-  }
-
-  // Final fine polish and sort blue-to-red by velocity
-  comps.sort((a, b) => a.vCenter - b.vCenter);
-  best = refine([0.08, 0.03]);
-
-  // Evaluate final composite on fine oversampled grid for publication-grade fidelity
-  const exactEval = evaluateComponentsOnGrid(vGrid, atom, comps, R);
-  let exactChi2 = 0;
-  for (let i = 0; i < n; i++) {
-    const r = (fluxObs[i] - exactEval.composite[i]) / sigSafe;
-    exactChi2 += r * r;
-  }
-  const dof = Math.max(1, n - 3 * comps.length);
-
-  return {
-    components: comps,
-    modelFlux: exactEval.composite,
-    reducedChi2: exactChi2 / dof,
-  };
-}
-
 function chooseNiceStep(span: number, targetTicks: number): number {
   const raw = Math.max(1, span / Math.max(2, targetTicks));
   const candidates = [5, 10, 20, 25, 50, 100, 150, 200, 250, 300, 500, 750, 1000];
@@ -2430,6 +2166,43 @@ export function sliceSpectrumWindow(
   return { vSlice, fSlice };
 }
 
+function catalogBadge(ctx: IonZoomContext): string {
+  if (ctx.detailComponents && ctx.detailComponents.length > 0) return 'Catalog Voigt Fit';
+  return ctx.spec.components.length > 0 ? 'Voigt Model' : 'LSF Profile';
+}
+
+/** A fitted component in the catalogue's terms, so both are drawn and listed by the same code. */
+function refitDetail(c: FitComponent): HostedComponentDetail {
+  return {
+    v: c.v,
+    dv: c.dv,
+    logN: c.logN,
+    dlogN: c.dlogN,
+    b: c.b,
+    db: c.db,
+    region: 0,
+    flag: c.flags,
+    ew: null,
+    isLowerLimit: c.limit,
+    logNLo: c.logNLo,
+  };
+}
+
+/** The fitted total, its lower limit, or 0 when the data constrain neither. */
+function refitLogN(fit: IonFit): number {
+  const c = fit.column;
+  if (!c || c.status === 'not_detected') return 0;
+  return c.status === 'lower_limit' ? (c.log10_n_limit ?? 0) : c.log10_n_fit;
+}
+
+function equivalentWidthMa(velocity: Float32Array, model: Float32Array, lam0A: number): number {
+  if (velocity.length < 2) return 0;
+  const dv = Math.abs(velocity[velocity.length - 1] - velocity[0]) / (velocity.length - 1);
+  let ewKms = 0;
+  for (const f of model) ewKms += (1 - Math.max(0, Math.min(1, finiteOr(f, 1)))) * dv;
+  return (ewKms / C_KMS) * lam0A * 1000;
+}
+
 export class IonZoomModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -2513,6 +2286,8 @@ export class IonZoomModal {
   private preserveViewUntil = 0;
   private globalChi2Red = 0;
   private activeLogNTotal = 0;
+  /** The fitted total is a lower limit (saturated or not constrained by the data). */
+  private activeLogNIsLimit = false;
   private activeEwMilliA = 0;
   private activeR = 18000;
   private activeSigma = 0.04;
@@ -2523,7 +2298,9 @@ export class IonZoomModal {
   private tempLabelTimers = new Map<HTMLButtonElement, { timer: number; label: string }>();
   private revokeTimers = new Map<number, string>();
   private openRafId: number | null = null;
-  private refitRafId: number | null = null;
+  /** The refit on screen; null shows the catalogue values. Never written back to the spectrum. */
+  private refit: IonFit | null = null;
+  private refitToken = 0;
   private refitBtnOrigHtml: string | null = null;
   private destroyed = false;
 
@@ -3293,7 +3070,8 @@ export class IonZoomModal {
     });
 
     this.refitBtn.addEventListener('click', () => {
-      this.triggerVoigtRefit();
+      if (this.refit) this.undoRefit();
+      else void this.triggerVoigtRefit();
     });
 
     this.copyLatexBtn.addEventListener('click', () => {
@@ -3369,7 +3147,7 @@ export class IonZoomModal {
       this.recomputeActiveKinematics();
       this.recomputeCaliperKinematics();
       this.syncHeaderAndTable();
-      this.triggerVoigtRefit();
+      void this.triggerVoigtRefit();
     });
 
     this.el.querySelector('[data-cont-clear]')?.addEventListener('click', () => {
@@ -3974,12 +3752,8 @@ export class IonZoomModal {
     this.hoverVel = null;
     this.hoveredCompIdx = null;
     this.hudEl.classList.remove('visible');
-    this.fitSourceBadge =
-      ctx.detailComponents && ctx.detailComponents.length > 0
-        ? 'Catalog Voigt Fit'
-        : ctx.spec.components.length > 0
-          ? 'Voigt Model'
-          : 'LSF Profile';
+    this.dropRefit();
+    this.fitSourceBadge = catalogBadge(ctx);
 
     this.syncViewModeChrome();
     this.rebuildDecompositionFromContext();
@@ -4028,7 +3802,8 @@ export class IonZoomModal {
     if (ctx.ionList) {
       this.ionList = [...ctx.ionList];
     }
-    const sameIon = this.context?.spec.ionId === ctx.spec.ionId;
+    const prevSpec = this.context?.spec;
+    const sameIon = prevSpec?.ionId === ctx.spec.ionId;
     const shouldPreserve =
       sameIon || Boolean(opts?.preserveView) || performance.now() <= this.preserveViewUntil;
     this.preserveViewUntil = 0;
@@ -4062,12 +3837,9 @@ export class IonZoomModal {
     }
     this.partnerFitCache.clear();
     this.resetZoomBtn.hidden = this.viewMode !== 'voigt' || this.zoomRange === null;
-    this.fitSourceBadge =
-      ctx.detailComponents && ctx.detailComponents.length > 0
-        ? 'Catalog Voigt Fit'
-        : ctx.spec.components.length > 0
-          ? 'Voigt Model'
-          : 'LSF Profile';
+    // Another ion, or new noise under the same one: the fit no longer describes what is drawn.
+    if (prevSpec !== ctx.spec) this.dropRefit();
+    if (!this.refit) this.fitSourceBadge = catalogBadge(ctx);
     this.rebuildDecompositionFromContext();
     if (this.viewMode === 'thermal') {
       this.recomputeThermalDecomposition();
@@ -4149,15 +3921,7 @@ export class IonZoomModal {
       window.cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
     }
-    if (this.refitRafId !== null) {
-      if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(this.refitRafId);
-      } else {
-        window.cancelAnimationFrame(this.refitRafId);
-      }
-      this.refitRafId = null;
-      this.resetRefitButton();
-    }
+    this.dropRefit();
     this.pointerMoveScheduler?.cancel();
     this.sliderDrawScheduler?.cancel();
     this.pendingPointerEv = null;
@@ -4616,7 +4380,9 @@ export class IonZoomModal {
 
   private rebuildDecompositionFromContext(): void {
     if (!this.context) return;
-    const { spec, detailComponents, state } = this.context;
+    const { spec, state } = this.context;
+    const refit = this.refit;
+    const detailComponents = refit ? refit.components.map(refitDetail) : this.context.detailComponents;
     const c = state.spectraControls;
     this.activeR = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
     this.activeSigma = 1 / this.pixelSnr(this.activeR);
@@ -4631,15 +4397,18 @@ export class IonZoomModal {
           }))
         : spec.components;
 
-    const evaluated = evaluateComponentsOnGrid(spec.velocity, atom, comps, this.activeR);
+    // A refit's curves are the fitted ones: its limits are lower than the columns that drew them.
+    const drawn = refit ? refit.components.map((f) => ({ vCenter: f.v, bDoppler: f.b, logN: f.logN })) : comps;
+    const evaluated = evaluateComponentsOnGrid(spec.velocity, atom, drawn, this.activeR);
+    const modelFlux = refit ? refit.model : spec.voigtFit;
     this.activeModelFlux =
-      spec.voigtFit.length === spec.velocity.length
-        ? new Float32Array(spec.voigtFit)
-        : evaluated.composite;
+      modelFlux.length === spec.velocity.length ? new Float32Array(modelFlux) : evaluated.composite;
 
     this.computeResidualsAndTable(comps, detailComponents, evaluated.perCompFlux, evaluated.perCompEwMa);
-    this.activeLogNTotal = spec.logNTotal;
-    this.activeEwMilliA = spec.ewMilliA;
+    if (refit) this.globalChi2Red = refit.chi2nu;
+    this.activeLogNTotal = refit ? refitLogN(refit) : spec.logNTotal;
+    this.activeLogNIsLimit = refit?.column?.status === 'lower_limit';
+    this.activeEwMilliA = refit ? equivalentWidthMa(spec.velocity, this.activeModelFlux, atom.lam0A) : spec.ewMilliA;
     this.recomputeActiveKinematics();
     this.recomputeCaliperKinematics();
     this.recomputeCompareLsf();
@@ -5041,6 +4810,7 @@ export class IonZoomModal {
           ion: spec.label,
           lambda0A: atomLine.lambda0A,
           logN: this.activeLogNTotal,
+          logNIsLimit: this.activeLogNIsLimit,
           ewMa: kin.ewMa,
           ewErrMa: kin.ewErrMa,
           dv90Kms: kin.dv90Kms,
@@ -5117,103 +4887,79 @@ export class IonZoomModal {
     });
   }
 
-  private triggerVoigtRefit(): void {
-    if (this.destroyed || !this.openState || !this.context || this.refitRafId !== null) return;
+  private async triggerVoigtRefit(): Promise<void> {
+    const ctx = this.context;
+    if (this.destroyed || !this.openState || !ctx?.requestRefit) return;
+    const { spec } = ctx;
+    const token = ++this.refitToken;
     uisfx.play('ray');
     this.refitBtn.classList.add('ion-zoom-btn-busy');
-    if (this.refitBtnOrigHtml === null) {
-      this.refitBtnOrigHtml = this.refitBtn.innerHTML;
-    }
+    this.refitBtnOrigHtml ??= this.refitBtn.innerHTML;
     this.refitBtn.innerHTML = '<span>Refitting…</span>';
     this.beginAsyncTask('refit', 'Refitting Voigt profile…');
-
-    const runRefit = (): void => {
-      try {
-        if (this.destroyed || !this.openState || !this.context) return;
-        const t0 = performance.now();
-        const { spec, state } = this.context;
-        const atom = getAtomicParams(spec);
-        const obs =
-          this.continuumApplied &&
-          this.continuumFit &&
-          this.continuumFit.normalizedFlux.length === spec.velocity.length
-            ? Float32Array.from(this.continuumFit.normalizedFlux)
-            : spec.noisy.length === spec.velocity.length
-              ? spec.noisy
-              : spec.intrinsic;
-        const fit = runLiveVoigtFitter(spec.velocity, obs, this.activeSigma, atom, this.activeR, 7);
-        const elapsedMs = performance.now() - t0;
-
-        const evaluated = evaluateComponentsOnGrid(spec.velocity, atom, fit.components, this.activeR);
-        this.activeModelFlux = fit.modelFlux;
-        this.computeResidualsAndTable(fit.components, null, evaluated.perCompFlux, evaluated.perCompEwMa);
-
-        // Compute total log10 N and total EW from refitted composite
-        let sumN = 0;
-        for (const c of fit.components) {
-          if (Number.isFinite(c.logN) && c.logN > 0) sumN += Math.pow(10, Math.min(24, c.logN));
-        }
-        const computedLogN = sumN > 0 ? Math.log10(sumN) : spec.logNTotal;
-        this.activeLogNTotal = Number.isFinite(computedLogN) ? computedLogN : 0;
-
-        let ewKmS = 0;
-        const v = spec.velocity;
-        if (v.length > 1) {
-          const dv = Math.abs(v[v.length - 1] - v[0]) / (v.length - 1);
-          if (Number.isFinite(dv) && dv > 0) {
-            for (let i = 0; i < v.length; i++) {
-              const fm = finiteOr(this.activeModelFlux[i], 1);
-              ewKmS += (1 - Math.max(0, Math.min(1, fm))) * dv;
-            }
-          }
-        }
-        const computedEw = (ewKmS / C_KMS) * atom.lam0A * 1000;
-        this.activeEwMilliA = Number.isFinite(computedEw) ? Math.max(0, computedEw) : 0;
-        this.fitSourceBadge = `Live Refit (${fit.components.length}c, ${elapsedMs.toFixed(1)} ms)`;
-
-        this.context.onVoigtRefit?.(spec.ionId, {
-          voigtFit: new Float32Array(this.activeModelFlux),
-          components: fit.components,
-          logNTotal: this.activeLogNTotal,
-          ewMilliA: this.activeEwMilliA,
-          reducedChi2: this.globalChi2Red,
-        });
-
-        // Update local context copy so subsequent reads stay consistent
-        this.context = {
-          ...this.context,
-          detailComponents: null,
-          spec: {
-            ...spec,
-            voigtFit: new Float32Array(this.activeModelFlux),
-            components: fit.components,
-            logNTotal: this.activeLogNTotal,
-            ewMilliA: this.activeEwMilliA,
-          },
-          state,
-        };
-
-        this.recomputeActiveKinematics();
-        this.recomputeCaliperKinematics();
-        if (this.viewMode === 'thermal') {
-          this.recomputeThermalDecomposition();
-        }
-        this.syncHeaderAndTable();
-        this.draw();
-      } finally {
-        this.resetRefitButton();
-        this.endAsyncTask('refit');
-      }
-    };
-
-    if (typeof requestAnimationFrame === 'function') {
-      this.refitRafId = requestAnimationFrame(() => {
-        this.refitRafId = null;
-        runRefit();
-      });
-    } else {
-      runRefit();
+    const normalized =
+      this.continuumApplied && this.continuumFit?.normalizedFlux.length === spec.velocity.length
+        ? Float32Array.from(this.continuumFit.normalizedFlux)
+        : undefined;
+    let fit: IonFit | null = null;
+    let failed = '';
+    try {
+      fit = await ctx.requestRefit(spec, normalized);
+    } catch (err) {
+      failed = sanitizeErrorMessage(err, 'the server gave no reason');
     }
+    if (this.destroyed || token !== this.refitToken) return;
+    this.resetRefitButton();
+    this.endAsyncTask('refit');
+    this.refit = fit;
+    this.fitSourceBadge = fit ? 'Refit' : `Refit failed: ${failed}`;
+    if (fit) this.setRefitButtonLabel('Undo Refit');
+    this.showActiveDecomposition();
+  }
+
+  /** Back to the catalogue values. */
+  private undoRefit(): void {
+    if (!this.context) return;
+    uisfx.play('click');
+    this.dropRefit();
+    this.fitSourceBadge = catalogBadge(this.context);
+    this.showActiveDecomposition();
+  }
+
+  /** Forget the refit on screen and any one still on its way. */
+  private dropRefit(): void {
+    this.refitToken += 1;
+    this.refit = null;
+    this.resetRefitButton();
+    this.endAsyncTask('refit');
+    this.setRefitButtonLabel('Refit Voigt');
+  }
+
+  private setRefitButtonLabel(text: string): void {
+    const label = this.refitBtn?.querySelector('span');
+    if (label) label.textContent = text;
+  }
+
+  private showActiveDecomposition(): void {
+    this.hoveredCompIdx = null;
+    this.rebuildDecompositionFromContext();
+    if (this.viewMode === 'thermal') this.recomputeThermalDecomposition();
+    this.syncHeaderAndTable();
+    this.draw();
+  }
+
+  private logNCaption(): string {
+    const kind = this.refit ? 'Fit ' : this.context?.spec.gasLogN ? 'True gas ' : '';
+    const n = this.formatActiveLogN();
+    if (/^\d/.test(n)) return `${kind}log₁₀ N = ${n} cm⁻²`;
+    return n.startsWith('>') ? `${kind}log₁₀ N ${n} cm⁻²` : `${kind}log₁₀ N ${n}`;
+  }
+
+  /** Total column as the app states it: a value, or a lower limit. */
+  private formatActiveLogN(): string {
+    if (this.refit?.column?.status === 'not_detected') return 'not detected';
+    if (!(this.activeLogNTotal > 0)) return this.refit ? 'not constrained' : '0.00';
+    return `${this.activeLogNIsLimit ? '> ' : ''}${this.activeLogNTotal.toFixed(2)}`;
   }
 
   private formatImpactForContext(): string {
@@ -5237,7 +4983,6 @@ export class IonZoomModal {
     const safeWave = finiteOr(spec.wavelengthA, 0);
     const waveStr = safeWave >= 100 ? safeWave.toFixed(2) : safeWave.toFixed(3);
     const safeEwTotal = finiteOr(this.activeEwMilliA, 0);
-    const safeLogNTotal = finiteOr(this.activeLogNTotal, 0);
     const safeChi2Global = finiteOr(this.globalChi2Red, 0);
     const ewStr = safeEwTotal >= 10 ? safeEwTotal.toFixed(1) : safeEwTotal.toFixed(2);
     const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
@@ -5303,7 +5048,8 @@ export class IonZoomModal {
     this.metricsEl.innerHTML = `
       <span>${formatMathHtml('R')} <strong>${finiteOr(this.activeR, 0).toLocaleString()}</strong></span>
       <span>S/N <strong>${escapeHtml(String(finiteOr(state.spectraControls.snr, 0)))}</strong></span>
-      <span>${formatMathHtml('log10 N')} <strong>${safeLogNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
+      ${spec.gasLogN ? `<span data-slot="gas-logn">True gas ${formatMathHtml('log10 N')} <strong>${spec.gasLogN.toFixed(2)}</strong></span>` : ''}
+      ${this.refit || !spec.gasLogN ? `<span data-slot="fit-logn">${this.refit ? 'Fit ' : ''}${formatMathHtml('log10 N')} <strong>${escapeHtml(this.formatActiveLogN())}</strong></span>` : ''}
       <span>EW <strong>${ewStr}</strong> mÅ</span>
       <span>${formatMathHtml('chi^2_nu')} <strong style="color:${chiCol};">${safeChi2Global.toFixed(2)}</strong></span>
       <span>Comps <strong>${this.decomposed.length}</strong></span>
@@ -5388,7 +5134,7 @@ export class IonZoomModal {
           <td>Total (0)</td>
           <td>—</td>
           <td>—</td>
-          <td>${safeLogNTotal.toFixed(2)}</td>
+          <td>${escapeHtml(this.formatActiveLogN())}</td>
           <td>${ewStr}</td>
           <td style="color:${chiCol};">${safeChi2Global.toFixed(2)}</td>
         </tr>
@@ -5450,15 +5196,16 @@ export class IonZoomModal {
     }
     const bEff = sumN > 0 ? Math.sqrt(Math.max(4, sumVar / sumN)) : 0;
 
+    const warnings = this.refit?.warnings.join(' ') ?? '';
     this.tableFootEl.innerHTML = `
       <tr>
         <td>Total (${this.decomposed.length})</td>
         <td>${vMean >= 0 ? '+' : ''}${finiteOr(vMean, 0).toFixed(1)}</td>
         <td>${finiteOr(bEff, 0).toFixed(1)} (b<sub>eff</sub>)</td>
-        <td>${safeLogNTotal.toFixed(2)}</td>
+        <td>${escapeHtml(this.formatActiveLogN())}</td>
         <td>${ewStr}</td>
         <td style="color:${chiCol};">${safeChi2Global.toFixed(2)}</td>
-      </tr>
+      </tr>${warnings ? `<tr data-slot="refit-warnings"><td colspan="6" style="white-space:normal;text-align:left;font-weight:400;">${escapeHtml(warnings)}</td></tr>` : ''}
     `;
 
     this.tableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-comp-idx]').forEach((tr) => {
@@ -6957,7 +6704,7 @@ export class IonZoomModal {
       ctx.textAlign = 'left';
       drawMathText(
         ctx,
-        `log₁₀ N = ${this.activeLogNTotal.toFixed(2)} cm⁻²   W_{r} = ${totalEwMa.toFixed(1)} mÅ   Comps = ${validComps.length}   Tracks: b = 10, 25, 50 km s⁻¹`,
+        `${this.logNCaption()}   W_{r} = ${totalEwMa.toFixed(1)} mÅ   Comps = ${validComps.length}   Tracks: b = 10, 25, 50 km s⁻¹`,
         plotX,
         h - 11,
         { align: 'left', color: pal.textMuted },
@@ -7167,7 +6914,7 @@ export class IonZoomModal {
         bEff,
       };
       const ewFmt = totalEwMa >= 10 ? totalEwMa.toFixed(1) : totalEwMa.toFixed(2);
-      const calloutText = `Total: logN ${this.activeLogNTotal.toFixed(2)}, W_r ${ewFmt} mÅ`;
+      const calloutText = `Total: logN ${this.formatActiveLogN()}, W_r ${ewFmt} mÅ`;
       ctx.save();
       ctx.font = `600 11.5px ${UI_MONO}`;
       const padX = 9;
@@ -7775,7 +7522,7 @@ export class IonZoomModal {
         : '';
       drawMathText(
         ctx,
-        `log₁₀ N = ${this.activeLogNTotal.toFixed(2)} cm⁻²   EW = ${this.activeEwMilliA.toFixed(1)} mÅ${kinSummary}   χ²_{ν} = ${this.globalChi2Red.toFixed(2)}`,
+        `${this.logNCaption()}   EW = ${this.activeEwMilliA.toFixed(1)} mÅ${kinSummary}   χ²_{ν} = ${this.globalChi2Red.toFixed(2)}`,
         plotX,
         h - 11,
         { align: 'left', color: pal.textMuted },
