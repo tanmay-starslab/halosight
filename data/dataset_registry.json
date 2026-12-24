@@ -142,7 +142,13 @@
       "element_abundances, ne_cm3, bfield_ug, sfr_msun_yr, dust_msun, stars, and BHs omitted (abundance_source='solar_scaled_Z')"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "The Well",
+    "kernel": "cube",
+    "radius": "unknown",
+    "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
+   }
   },
   {
    "id": "ism-the-well-turbulence-gravity-cooling",
@@ -315,7 +321,13 @@
       "element_abundances, ne_cm3, bfield_ug, sfr_msun_yr, dust_msun, stars, and BHs omitted (abundance_source='solar_scaled_Z')"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "The Well",
+    "kernel": "cube",
+    "radius": "unknown",
+    "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
+   }
   },
   {
    "id": "ism-wibking-krumholz-2023-mw-mhd",
@@ -976,7 +988,14 @@
       "star particles and the gravitational potential are not ingested (gas only)"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "Athena",
+    "kernel": "cube",
+    "radius": "cell_side",
+    "lattice": "centred_box",
+    "source": "native Athena cells, hsml = dx (scripts/convert_tigress_ism.py)"
+   }
   },
   {
    "id": "ism-starforge",
@@ -1609,7 +1628,24 @@
       "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
      ]
     }
-   ]
+   ],
+   "gas_kernel": {
+    "code": "FLASH",
+    "kernel": "cube",
+    "radius": "cell_side",
+    "lattice": "centred_box",
+    "source": "native FLASH leaf cells, hsml = (dx dy dz)^(1/3) (scripts/convert_silcc_ism.py)"
+   },
+   "object_overrides": {
+    "ism-silcc_s100_swrc_s2000": {
+     "gas_kernel": {
+      "code": "FLASH",
+      "kernel": "cube",
+      "radius": "unknown",
+      "source": "the cells are 0.03 percent shorter in z than in x and y"
+     }
+    }
+   }
   },
   {
    "id": "ism-fire2",

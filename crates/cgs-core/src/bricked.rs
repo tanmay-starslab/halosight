@@ -619,7 +619,7 @@ impl BrickedPack {
         let mut got: BTreeMap<usize, Arc<Vec<u8>>> = BTreeMap::new();
         let empty = self.assemble(&got)?;
         let est = index0.resolve_estimator(&empty, estimator, spec.step_kpc.is_some());
-        if let Some(gas) = est.gas_kernel.as_ref().filter(|_| est.is_kernel()) {
+        if let Some(gas) = est.gas_kernel.as_ref().filter(|_| est.uses_tree()) {
             let to_h = gas.radius_per_hsml() * (1.0 + 1e-6);
             let reach = |i: usize| self.meta.brick_max_size_kpc[i] as f64 * to_h;
             let need = self.corridor_by(spec.origin_kpc, dir, spec.length_kpc, reach);
@@ -906,6 +906,7 @@ pub(crate) mod tests {
                 radius,
                 neighbour_number: n_ngb,
                 sampling_factor: 1.0,
+                lattice: None,
                 source: "test".into(),
             });
             let dir = std::env::temp_dir().join(format!("cgsb_kernel_{}_{radius:?}", std::process::id()));

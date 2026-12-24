@@ -454,9 +454,9 @@ struct CatalogHfEntry {
     cells_url: Option<String>,
 }
 
-/// Smoothing-kernel record of a hosted bundle or pack, by its URL. The files do not carry one, so
-/// it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
-/// moving-mesh and grid cells have none.
+/// Smoothing-kernel or grid-cell record of a hosted bundle or pack, by its URL. The files do not
+/// carry one, so it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
+/// moving-mesh cells have none.
 pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
     type Records = std::collections::HashMap<String, cgs_core::kernel_ray::GasKernel>;
     static BY_ID: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
@@ -469,10 +469,18 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
         scale: String,
         suite: String,
         gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+        #[serde(default)]
+        object_overrides: std::collections::HashMap<String, Override>,
+    }
+    /// An object whose record differs from the rest of its suite.
+    #[derive(Deserialize)]
+    struct Override {
+        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Object {
+        id: String,
         scale: String,
         suite: String,
         raw_id: String,
@@ -482,14 +490,15 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
             .expect("embedded dataset_registry.json must be valid JSON");
         let objects: Vec<Object> = serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
             .expect("embedded catalog_901.json must be valid JSON");
-        let kernels: std::collections::HashMap<_, _> = registry
-            .datasets
-            .into_iter()
-            .filter_map(|d| Some(((d.scale, d.suite), d.gas_kernel?)))
-            .collect();
+        let mut own = Records::new();
+        let mut kernels = std::collections::HashMap::new();
+        for d in registry.datasets {
+            own.extend(d.object_overrides.into_iter().filter_map(|(id, o)| Some((id, o.gas_kernel?))));
+            kernels.extend(d.gas_kernel.map(|k| ((d.scale, d.suite), k)));
+        }
         objects
             .into_iter()
-            .filter_map(|o| Some((o.raw_id, kernels.get(&(o.scale, o.suite))?.clone())))
+            .filter_map(|o| Some((o.raw_id, own.remove(&o.id).or_else(|| kernels.get(&(o.scale, o.suite)).cloned())?)))
             .collect()
     });
     let folder = url.trim_end_matches('/');
@@ -1176,7 +1185,7 @@ async fn load_or_fetch_hosted_bundle(
         })
         .await;
         let est = match probe {
-            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.is_usable())),
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.has_tree())),
             Ok(Err((is_corrupt, e))) => {
                 let msg = format!("{url}: {e}");
                 if is_corrupt {
@@ -2399,14 +2408,14 @@ mod tests {
             cgs_core::bricked::INDEX_FILE,
             cgs_core::bricked::META_FILE,
         ] {
-            for id in ["111", "m11i"] {
+            for id in ["111", "m11i", "tigress_r8_4pc_s0280_midplane"] {
                 files.insert(
                     format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/{f}"),
                     Arc::new(std::fs::read(packdir.join(f)).unwrap()),
                 );
             }
         }
-        for id in ["222", "m11e"] {
+        for id in ["222", "m11e", "tigress_r8_4pc_s0240_midplane"] {
             files.insert(
                 format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/gas.cgs1"),
                 Arc::new(snap.to_cgs1_bytes().unwrap()),
@@ -2487,6 +2496,18 @@ mod tests {
             assert_eq!(reply["estimator"]["id"], "kernel_integral", "{reply}");
             assert_eq!(reply["provenance"]["column_estimator"], "kernel_integral");
         }
+        assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
+        let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
+        assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");
+
+        // Grid suites are recorded as cubic cells; the brick corridor must hold every box the ray crosses.
+        let (_, full) = post_json(&app, "/api/hosted/raycast", ask("tigress_r8_4pc_s0240_midplane")).await;
+        let (_, pack) = post_json(&app, "/api/hosted/raycast", ask("tigress_r8_4pc_s0280_midplane")).await;
+        assert_eq!(pack["cache_status"], "BRICKED", "{pack}");
+        for reply in [&full, &pack] {
+            assert_eq!(reply["estimator"]["id"], "grid_cell_intersection", "{reply}");
+        }
+        assert!(full["num_cells_intersected"].as_u64().unwrap() > 0);
         assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
         let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
         assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");
