@@ -34,6 +34,8 @@ class Server {
   hold: Promise<void> | null = null;
   refuse = 0;
   unit = 'log10(cm^-2)';
+  /** What the server says it mapped, when that is not the open object. */
+  snapshot = '';
   renders: MapRenderBody[] = [];
   posts: Array<{ url: string; body: Record<string, unknown> }> = [];
   install(): void {
@@ -53,7 +55,7 @@ class Server {
       const half = body.fov_unit === 'kpc' ? body.fov_width / 2 : (body.width_rvir ?? 2) * 60;
       return json({
         width: n, height: n, values: Array.from({ length: n * n }, (_, i) => 18 + (i % 7) / 7), unit: this.unit, log: true,
-        snapshot_name: store.get().activeObject.name, half_extent_kpc: half, rvir_kpc: 120, depth_kpc: 20, model: 'c23-fg20', projection: 'ortho', simcode: 'GIZMO/FIRE',
+        snapshot_name: this.snapshot || store.get().activeObject.name, half_extent_kpc: half, rvir_kpc: 120, depth_kpc: 20, model: 'c23-fg20', projection: 'ortho', simcode: 'GIZMO/FIRE',
       });
     }) as typeof fetch;
   }
@@ -218,6 +220,69 @@ describe('2D Maps: the map on screen belongs to the object on screen', () => {
     });
   });
 
+  it('a restarted server that lost the file: its demo halo is not shown, the page says what to do', async () => {
+    await mount(async (fw, s) => {
+      await until(() => shown(fw) !== null);
+      s.snapshot = 'demo-cgm (Milky Way Halo)';
+      await change(q<HTMLSelectElement>(fw, 'field-select'), 'T');
+      await until(() => !q(fw, 'fits-empty-state').hidden);
+      assert.equal(shown(fw), null);
+      assert.equal(text(fw, 'fits-empty-desc'), 'The server no longer has this file open. Open it again with File, Open Snapshot.');
+      // the demo itself, opened by hand, is shown
+      pickObject('demo-cgm (Milky Way Halo)');
+      await until(() => shown(fw) !== null);
+    });
+  });
+
+  it('the picture and the saved PNG name the object and the field, the PNG its settings too', async () => {
+    await mount(async (fw) => {
+      await until(() => shown(fw) !== null);
+      const words: string[] = [];
+      const proto = HTMLCanvasElement.prototype as unknown as { getContext: (...a: unknown[]) => unknown };
+      const stub = proto.getContext;
+      proto.getContext = function (...a: unknown[]) {
+        const ctx = stub.apply(this, a) as Record<string, unknown> | null;
+        if (ctx && a[0] === '2d') ctx.fillText = (t: string) => void words.push(t);
+        return ctx;
+      };
+      try {
+        const box = HTMLCanvasElement.prototype.getBoundingClientRect;
+        HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 900, bottom: 700, width: 900, height: 700 }) as DOMRect;
+        try {
+          fw.redrawCanvas();
+        } finally {
+          HTMLCanvasElement.prototype.getBoundingClientRect = box;
+        }
+        assert.ok(words.some((w) => /^Alpha .*Column/.test(w)), words.join(' / '));
+        words.length = 0;
+        btn(fw, 'export-png').click();
+        assert.ok(words.some((w) => /Alpha.*Column/.test(w)), words.join(' / '));
+        assert.ok(words.some((w) => /^Method Column, Width 240 kpc, Depth 20 kpc, Pixels 256 by 256/.test(w)), words.join(' / '));
+      } finally {
+        proto.getContext = stub;
+      }
+    });
+  });
+
+  it('Blink on the map of another object leaves the sightline of this one out', async () => {
+    await mount(async (fw) => {
+      await until(() => shown(fw) !== null);
+      pickObject('Beta');
+      await until(() => shown(fw) !== null);
+      const p = fw as unknown as { blinkFrameIdx: number; drawSightlineOverlay: (ctx: unknown, r: unknown) => void };
+      const strokes = (): number => {
+        let n = 0;
+        const ctx = new Proxy({}, { get: (_t, k) => (k === 'stroke' ? () => n++ : k === 'measureText' ? () => ({ width: 10 }) : k === 'font' ? '' : () => {}), set: () => true });
+        p.drawSightlineOverlay(ctx, { x: 0, y: 0, w: 400, h: 400 });
+        return n;
+      };
+      assert.ok(strokes() > 0);
+      priv(fw).inspector.isBlinking = () => true;
+      p.blinkFrameIdx = 1;
+      assert.equal(strokes(), 0);
+    });
+  });
+
   it('Cancel before the first map leaves a plain state, not "Loading"', async () => {
     await mount(async (fw) => {
       await tick(80);
@@ -374,6 +439,10 @@ describe('2D Maps: typed values', () => {
       await change(hi, '40');
       assert.deepEqual(fw.getVminVmax(), [30, 40]);
       assert.equal(text(fw, 'range-note'), '');
+      await change(lo, '50');
+      assert.match(text(fw, 'range-note'), /below vmax/);
+      q<HTMLButtonElement>(fw, 'auto-reset').click();
+      assert.equal(text(fw, 'range-note'), '', 'an automatic range takes the refusal away');
     });
   });
 
@@ -390,6 +459,9 @@ describe('2D Maps: typed values', () => {
       assert.equal(s.renders.length, n);
       await change(w, '3');
       assert.equal(text(fw, 'width-note'), '');
+      await change(w, '0');
+      await change(q<HTMLSelectElement>(fw, 'unit-select'), 'kpc');
+      assert.equal(text(fw, 'width-note'), '', 'a new unit takes the old refusal away');
     });
   });
 

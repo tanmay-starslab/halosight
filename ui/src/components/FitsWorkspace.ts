@@ -659,9 +659,9 @@ function mapHttpErrorOf(status: number, body: unknown, retryAfter?: string | nul
   return new MapHttpError(describeMapHttpError(status, body, retryAfter), info?.action ?? null);
 }
 
-/** No server behind the request: the connection failed, or something else answered in its place. */
 const sig4 = (n: number): string => String(Number(n.toPrecision(4)));
 
+/** No server behind the request: the connection failed, or something else answered in its place. */
 const isNoAnswer = (err: unknown): boolean => err instanceof TypeError || err instanceof SyntaxError;
 
 /** Settings a server map was made with, in words, for its PNG and FITS. */
@@ -4375,9 +4375,10 @@ export class FitsWorkspace {
       const identity = hostedProv
         ? { displayObjectName: obj.name, dataSource: 'live-backend' as const, snapshotName: null }
         : resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
-      if (identity.dataSource === 'backend-demo' && !isLocalSnapshot && !this.prefs.serverDemo) {
-        // The server only has its built-in demo snapshot: never show it as this catalog object.
-        this.showNoMap(obj, meta.label);
+      const askedDemo = isLocalSnapshot ? /^demo-/i.test(obj.name) || /^demo-/i.test(obj.hdf5Path ?? '') : this.prefs.serverDemo;
+      if (identity.dataSource === 'backend-demo' && !askedDemo) {
+        // The server only has its built-in demo snapshot: never show it in place of this object.
+        this.showNoMap(obj, meta.label, isLocalSnapshot ? 'The server no longer has this file open. Open it again with File, Open Snapshot' : '');
         return;
       }
       const backendModeTag = METHOD_TAGS[reqBody.method] ?? 'Column';
@@ -5077,6 +5078,8 @@ export class FitsWorkspace {
     const clip = clipRect ?? mapRect;
     if (!this.prefs.showSightline || (this.shownProjection !== 'ortho' && this.lastRenderBody !== null)) return;
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap || this.viewTilted()) return;
+    // Blink may show the map of another object: this sightline is not on it.
+    if (this.getDisplayMap() !== this.currentMap) return;
     const st = store.get();
     const obj = st.activeObject;
     // The map on screen may still be the previous axis while the new one loads.
@@ -5595,6 +5598,7 @@ export class FitsWorkspace {
     const desc = this.getDisplayMap();
     this.prefs = { ...this.prefs, autoRange: mode };
     saveMaps2DPrefs(this.prefs);
+    this.settingsEl.querySelector('[data-slot="range-note"]')!.textContent = '';
     if (desc) {
       this.manualLimits.delete(this.limitKey());
       const [lo, hi] = autoRangeBounds(desc.values, mode, Boolean(desc.diverging));
@@ -5716,6 +5720,7 @@ export class FitsWorkspace {
         this.syncSettingsColumn();
         return;
       }
+      q('width-note').textContent = '';
       this.commitPrefs({ fovUnit: unit, fovWidth: width }, true);
       q<HTMLInputElement>('width-input').value = String(width);
     }, { signal: sig });
