@@ -153,8 +153,10 @@ describe('vizload decode workers', () => {
     const PIX = (await mod.decodeAtlas(blobs(), N, 'stars')).raw as Uint8Array;
     assert.equal(made.length, 0, 'importing the module starts nothing: it is loaded under more than one address');
     const opts = { manifest: manifest(PIX), base: 'https://example.org/', cache: false };
-    const a = mod.makeLoader(opts), b = mod.makeLoader(opts);
-    assert.equal(made.length, 2);
+    const a = mod.makeLoader(opts);
+    assert.equal(made.length, 2, 'both with the first loader');
+    const b = mod.makeLoader(opts);
+    assert.equal(made.length, 2, 'a second loader shares them');
     assert.ok(made.every((w) => String(w.url).endsWith('/decode_worker.js')));
     g.fetch = async (u: string) => new Response(/part\d/.exec(u)![0]);
     await Promise.all([a.load('stars', null, 'S1'), b.load('stars', null, 'S1'), a.load('stars', null, 'S1')]);
