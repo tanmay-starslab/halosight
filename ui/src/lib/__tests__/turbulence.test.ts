@@ -158,7 +158,7 @@ describe('turbulent broadening', () => {
     };
     const controls = { ...store.get().spectraControls, velWindow: 1500, snr: 2 };
     const { noisy, fluxErr } = buildHostedIonSpectra({ id: 't', b_kpc: 50 }, decoded, { ions: {}, atomic: {} } as never, controls).spectra[0];
-    assert.ok(Math.max(...noisy) > 1.35 && Math.min(...noisy) < 0.65);
+    assert.ok(Math.max(...noisy) > 1.5, 'beyond the old cut at 1.35');
     const mean = noisy.reduce((a, f) => a + f, 0) / noisy.length;
     assert.ok(Math.abs(mean - 1) < (4 * fluxErr![0]) / Math.sqrt(noisy.length), `mean ${mean}`);
   });

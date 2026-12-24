@@ -4390,8 +4390,8 @@ export class SpectraPane {
                   <div class="field-group-label">Sightline Ray</div>
                   <div class="obs-popover-row">
                     <select class="obs-select" data-spectra-estimator aria-label="Sightline estimator" data-tip-title="Sightline estimator" data-tip="Particle codes: each particle adds the line integral of its smoothing kernel. Moving-mesh and grid codes: the nearest cell at every point.">
-                      <option value="">Kernel for particles, cells otherwise</option>
-                      <option value="nearest_cell">Nearest cell</option>
+                      <option value="">Estimator: kernel, or nearest cell</option>
+                      <option value="nearest_cell">Estimator: nearest cell</option>
                     </select>
                   </div>
                   <div class="spectra-sliders-grid">
