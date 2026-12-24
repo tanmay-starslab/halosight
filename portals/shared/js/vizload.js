@@ -190,12 +190,40 @@ export async function imageData(blob) {
     bmp?.close?.();
   }
 }
-/* 4 WebP part blobs -> {raw, sha} (decode + atlasToRaw + sha256), on the calling thread */
-export async function decodeAtlas(blobs, n, kind) {
+/* The same bytes from ImageDecoder, which hands the decoded pixels over without the GL upload and readback of imageData.
+   Throws when the browser cannot do it for this file (the caller then uses imageData). */
+async function decoderData(blob) {
+  const dec = new ImageDecoder({data: await blob.arrayBuffer(), type: "image/webp", colorSpaceConversion: "none"});
+  let f = null;
+  try {
+    f = (await dec.decode()).image;
+    const fmt = f.format, {width: w, height: h} = f.visibleRect;
+    if (!/^(RGB|BGR)[AX]$/.test(fmt)) throw new Error(`decoderData: pixel format ${fmt}`);
+    const out = new Uint8Array(w * h * 4);
+    await f.copyTo(out, {layout: [{offset: 0, stride: w * 4}]});      // copies visibleRect only, rows packed
+    const bgr = fmt[0] === "B", opaque = fmt[3] === "X" ? 0xff000000 : 0;
+    if (bgr || opaque) {
+      const u = new Uint32Array(out.buffer);                          // little-endian: 0xAABBGGRR
+      for (let i = 0; i < u.length; i++) { const v = u[i]; u[i] = (bgr ? (v & 0xff00ff00) | ((v & 0xff) << 16) | ((v >>> 16) & 0xff) : v) | opaque; }
+    }
+    return out;
+  } finally { f?.close(); dec.close(); }
+}
+/* asked once per thread: does this browser's ImageDecoder keep the colour under alpha = 0? One that premultiplies would fail
+   the hash of every star cube and so decode each of them twice. The probe is one lossless WebP pixel, (251, 247, 238, 0). */
+const PROBE = "UklGRhwAAABXRUJQVlA4TBAAAAAvAAAAEAfQ++7XPQIR0f8A"; let decoderOk = null;
+const decoderLossless = () => decoderOk ??= (async () => {
+  try { return String(await decoderData(new Blob([Uint8Array.from(atob(PROBE), c => c.charCodeAt(0))]))) === "251,247,238,0"; }
+  catch { return false; }
+})();
+/* 4 WebP part blobs -> {raw, sha} (decode + atlasToRaw + sha256), on the calling thread. shipped = true: never ImageDecoder */
+export async function decodeAtlas(blobs, n, kind, shipped = false) {
   if (!Array.isArray(blobs) || blobs.length !== 4) throw new Error("decodeAtlas: expected 4 blobs");
   if (!Number.isInteger(n) || n < 1) throw new RangeError(`decodeAtlas: invalid dimension ${n}`);
-  const parts = await Promise.all(blobs.map(imageData));
-  const raw = atlasToRaw(parts, n, kind);
+  const decode = async fn => atlasToRaw(await Promise.all(blobs.map(b => fn(b))), n, kind);
+  let raw = null;
+  if (!shipped && typeof ImageDecoder === "function" && await decoderLossless()) try { raw = await decode(decoderData); } catch { /* imageData below */ }
+  raw ??= await decode(imageData);
   return {raw, sha: await sha256Hex(raw)};
 }
 /* FE-10: the same in a 2-worker pool (decode_worker.js), so gas and star cubes decode in parallel off the main thread;
@@ -389,9 +417,10 @@ export function makeLoader(opts = {}) {
     let r;
     try { r = await decodeOffThread(got.map(g => g.blob), n, kind); } catch (x) { throw Object.assign(x, {cached}); }
     if (signal?.aborted) throw Object.assign(new Error("webp: cancelled"), {cancelled: true});
-    /* the worker may have no WebGL (WKWebView) and so decoded through the lossy 2D canvas: retry once on this thread, where GL exists */
+    /* the worker may have no WebGL (WKWebView) and so decoded through the lossy 2D canvas, or its ImageDecoder gave other bytes:
+       retry once on this thread, where GL exists, without ImageDecoder */
     if (r.sha !== cube.raw_sha256 && typeof document !== "undefined") {
-      try { const m = await decodeAtlas(got.map(g => g.blob), n, kind); if (m.sha === cube.raw_sha256) r = m; else if (m.raw?.length === cube.raw_bytes) r = m; } catch { /* keep the worker result */ }
+      try { const m = await decodeAtlas(got.map(g => g.blob), n, kind, true); if (m.sha === cube.raw_sha256) r = m; else if (m.raw?.length === cube.raw_bytes) r = m; } catch { /* keep the worker result */ }
     }
     if (r.sha !== cube.raw_sha256) {
       const gotSha = typeof r?.sha === "string" ? r.sha.slice(0, 12) : "missing";
