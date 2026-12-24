@@ -275,6 +275,11 @@ class AmrCellsFromYtTest(unittest.TestCase):
         k = (arrays["x_kpc"] - at["origin_kpc"][0]) / side - 0.5
         np.testing.assert_allclose(k, np.rint(k), atol=1e-4)
         self.assertNotIn("sampling_factor", rec)
+        # A crop about a point that is not a whole number of cells from the domain corner.
+        crop, cut, _, _ = bridge.amr_cells_from_yt(ds, code_type=6, center_kpc=(33.3, 41.7, 38.1), radius_kpc=30.0)
+        for ax, lo in zip("xyz", crop["gas_kernel"]["lattice"]["at"]["origin_kpc"]):
+            k = (cut[f"{ax}_kpc"] - lo) / (cut["hsml_kpc"] / bridge.SPHERE_DIAMETER_PER_SIDE) - 0.5
+            np.testing.assert_allclose(k, np.rint(k), atol=1e-4)
         strided = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=100)[0]["gas_kernel"]
         self.assertGreater(strided["sampling_factor"], 1.0)
 
