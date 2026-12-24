@@ -1514,6 +1514,13 @@ export function ensureFitsWorkspaceStyles(): void {
         grid-template-columns: 208px minmax(0, 1fr);
         grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
       }
+      /* Room for "Clear (1)" beside the widest active tool, so the row never wraps when a region is drawn. */
+      .cgs-fits-workspace .obs2d-toolbar {
+        padding: 5px 6px;
+      }
+      .cgs-fits-body:has(> .obs2d-pv-panel.visible) {
+        grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
+      }
       .cgs-fits-body > .cgs-fits-settings {
         grid-row: 1;
       }
