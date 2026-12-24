@@ -12,6 +12,7 @@ import {
   ApertureHistory,
   cloneRegion,
   cloneRegions,
+  rescaleRegion,
   hitTestApertureRegions,
   matchApertureShortcut,
   resizeRegion,
@@ -175,6 +176,14 @@ export interface Map2DDescriptor {
   diverging?: boolean;
   chMin?: number;
   chMax?: number;
+  /** Object, field and settings the map was made with; they go into its files. `label` is used when absent. */
+  objectName?: string;
+  fieldName?: string;
+  settings?: string[];
+  /** Simulation code or suite, for the FITS header. */
+  simcode?: string;
+  /** Where the map centre lies from the object centre, right and up in kpc (default 0, 0). */
+  centerKpc?: [number, number];
   /** Optional 2D projection axis ('xy' | 'xz' | 'yz') for snapshot-derived 2D maps. */
   projectionAxis?: 'xy' | 'xz' | 'yz';
   /** Optional `yt`-style volume render mode when derived from a 3D simulation volume cube. */
@@ -205,6 +214,35 @@ export interface Map2DDescriptor {
     demoScale?: string;
     halfExtentKpc: number;
   };
+}
+
+export const isLogUnit = (unit: string | undefined): boolean => /^log/i.test(unit ?? '');
+
+/** Flux, sky and S/N make sense on an image in linear units, not on a simulated map. */
+const hasPhotometry = (map: Map2DDescriptor): boolean => !map.projectionAxis && !isLogUnit(map.unit);
+
+interface MapGrid {
+  w: number;
+  h: number;
+  pxPerKpc: number;
+  cx: number;
+  cy: number;
+}
+
+/** Null for a map with no kpc scale (a sky map, or an image that states none). */
+function gridOf(map: Map2DDescriptor): MapGrid | null {
+  if (!(map.width > 0 && map.height > 0 && map.halfExtentKpc > 0) || !Number.isFinite(map.halfExtentKpc)) return null;
+  const [cx, cy] = map.centerKpc ?? [0, 0];
+  return { w: map.width, h: map.height, pxPerKpc: map.width / (2 * map.halfExtentKpc), cx, cy };
+}
+
+/** How a region moves from one grid to the other, or null when they are the same. */
+function gridChange(a: MapGrid, b: MapGrid): ((r: Region2D) => Region2D) | null {
+  if (a.w === b.w && a.h === b.h && a.pxPerKpc === b.pxPerKpc && a.cx === b.cx && a.cy === b.cy) return null;
+  const s = b.pxPerKpc / a.pxPerKpc;
+  const ox = b.w / 2 - (s * a.w) / 2 + (a.cx - b.cx) * b.pxPerKpc;
+  const oy = b.h / 2 - (s * a.h) / 2 + (a.cy - b.cy) * b.pxPerKpc;
+  return (r) => rescaleRegion(r, s, ox, oy);
 }
 
 export interface StretchContext {
@@ -1014,17 +1052,18 @@ export class Observatory2DInspector {
     return this.lastPhotometry;
   }
 
-  resolveMapWcs(map: Map2DDescriptor): WcsParams {
+  /** Null for a map with no sky position: a simulated map has none, and none is made up for it. */
+  resolveMapWcs(map: Map2DDescriptor): WcsParams | null {
     if (map.wcs) {
       const projection = this.wcsProjectionOverride ?? map.wcs.projection;
       return { ...map.wcs, projection };
     }
+    const { raDeg, decDeg } = map;
+    if (typeof raDeg !== 'number' || !Number.isFinite(raDeg) || typeof decDeg !== 'number' || !Number.isFinite(decDeg)) return null;
     const halfKpc =
       Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0 ? Math.max(1e-3, map.halfExtentKpc) : 1;
     const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
     const halfArcsec = halfKpc / Math.max(1e-6, kpcPerArcsec);
-    const raDeg = typeof map.raDeg === 'number' && Number.isFinite(map.raDeg) ? map.raDeg : 187.70593;
-    const decDeg = typeof map.decDeg === 'number' && Number.isFinite(map.decDeg) ? map.decDeg : 12.39112;
     return buildTangentWcs({
       width: Number.isFinite(map.width) && map.width > 0 ? map.width : 1,
       height: Number.isFinite(map.height) && map.height > 0 ? map.height : 1,
@@ -1046,7 +1085,7 @@ export class Observatory2DInspector {
   }
 
   private computeActivePhotometry(map: Map2DDescriptor | null, region: Region2D | null): AperturePhotometryResult | null {
-    if (!map || !region || !Number.isFinite(map.width) || !Number.isFinite(map.height) || map.width <= 0 || map.height <= 0) {
+    if (!map || !hasPhotometry(map) || !region || !Number.isFinite(map.width) || !Number.isFinite(map.height) || map.width <= 0 || map.height <= 0) {
       return null;
     }
     if (region.kind === 'circle') {
@@ -1346,9 +1385,26 @@ export class Observatory2DInspector {
     this.opts.onRedraw();
   }
 
+  /** Pixel grid the regions are stored on. */
+  private regionGrid: MapGrid | null = null;
+
+  /** Moves the regions, and their undo history, onto a new map's pixels: they keep their place and size in kpc. */
+  private moveRegionsTo(map: Map2DDescriptor | null): void {
+    const next = map && gridOf(map);
+    if (!next) return;
+    const to = this.regionGrid && gridChange(this.regionGrid, next);
+    this.regionGrid = next;
+    if (!to) return;
+    this.cancelActivePointerEdit?.();
+    this.regions = this.regions.map(to);
+    this.apertureHistory?.mapRegions(to);
+  }
+
   /** Notify inspector when the underlying map changes (e.g., new band/source/slab). */
   onMapDataUpdated(): void {
     const activeMap = this.opts.getActiveMap();
+    this.moveRegionsTo(activeMap);
+    if (activeMap) gateControl(this.wcsBtnEl, this.resolveMapWcs(activeMap) ? null : 'This map has no sky position');
     if (activeMap?.wcs && activeMap.wcs !== this.lastExplicitWcs) {
       this.lastExplicitWcs = activeMap.wcs;
       this.wcsProjectionOverride = null;
@@ -1832,12 +1888,15 @@ export class Observatory2DInspector {
     const scaleX = w / Math.max(1, map.width);
     const scaleY = h / Math.max(1, map.height);
 
-    this.regions.forEach((reg, idx) => {
+    const grid = gridOf(map);
+    const toShown = grid && this.regionGrid ? gridChange(this.regionGrid, grid) : null;
+    this.regions.forEach((stored, idx) => {
+      const reg = toShown ? toShown(stored) : stored;
       const isActive = idx === this.activeRegionIdx;
       const strokeColor = reg.exclude ? '#f87171' : isActive ? '#34d399' : '#60a5fa';
       this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, strokeColor, Boolean(reg.exclude), isLight);
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
-        const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
+        const phot = (toShown ? null : this.lastPhotometry) ?? this.computeActivePhotometry(map, reg);
         if (phot) {
           this.drawAperturePhotometryOverlay(ctx, clip, reg, phot, toCanvas, scaleX, scaleY, isLight);
         }
@@ -1952,6 +2011,7 @@ export class Observatory2DInspector {
       Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0 ? Math.max(1e-3, map.halfExtentKpc) : 1;
     const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
     const wcs = this.resolveMapWcs(map);
+    if (!wcs) return;
     const gridLines = computeWcsGridLines(wcs, map.width, map.height, 4);
 
     const toCanvas = (px0: number, py0: number): [number, number] => {
@@ -3049,7 +3109,7 @@ export class Observatory2DInspector {
     const curVal = map.values[target.iy * map.width + target.ix];
     const valStr = curVal !== null && Number.isFinite(curVal) ? fmtCompact(curVal, 2) : 'masked';
     const wcs = this.resolveMapWcs(map);
-    const sky = pixelToSky(wcs, target.ix, target.iy);
+    const sky = wcs ? pixelToSky(wcs, target.ix, target.iy) : null;
     const skyStr = sky ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)}` : '';
     setInlineParts(this.profMetaEl, [skyStr, `(${target.ix}, ${target.iy}) = ${valStr}`, this.frozen && 'Frozen']);
 
@@ -3279,6 +3339,24 @@ export class Observatory2DInspector {
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">S/N</span><span class="obs2d-kpi-val">${snrStr}</span></div>
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Ap / Sky px</span><span class="obs2d-kpi-val">${phot.aperturePixels} / ${phot.skyPixels}</span></div>
       `;
+      this.drawHistogram(st);
+      return;
+    }
+    const map = this.opts.getActiveMap();
+    if (map && !hasPhotometry(map)) {
+      // A simulated or logarithmic map: no flux, sky or S/N, and a sum of logarithms means nothing.
+      const v = (x: number | undefined): string => (x !== undefined && Number.isFinite(x) ? fmtCompact(x, 2) : '--');
+      const cells: Array<[string, string]> = [
+        ['Pixels', st && Number.isFinite(st.finite_count) ? String(st.finite_count) : '--'],
+        [isLogUnit(map.unit) ? 'Mean of log' : 'Mean', v(st?.mean)],
+        ['Median', v(st?.median)],
+        ['Scatter', v(st?.mad_rms)],
+        ['Min', v(st?.min)],
+        ['Max', v(st?.max)],
+      ];
+      this.statsKpiEl.innerHTML = cells
+        .map(([l, x]) => `<div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">${l}</span><span class="obs2d-kpi-val">${x}</span></div>`)
+        .join('');
       this.drawHistogram(st);
       return;
     }
@@ -3860,8 +3938,10 @@ export class Observatory2DInspector {
         headers: { 'Content-Type': 'application/json' },
         signal: exportCtrl.signal,
         body: JSON.stringify({
-          field: map.label || this.opts.scopeId,
-          object_label: map.label || `CGS-${this.opts.scopeId}`,
+          field: map.fieldName || map.label || this.opts.scopeId,
+          object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
+          simcode: map.simcode,
+          notes: map.settings,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
           ...directFitsSkyFields(map),
@@ -3888,7 +3968,7 @@ export class Observatory2DInspector {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
-        .slice(0, 28) || 'map';
+        .slice(0, 64) || 'map';
       const filename = `halosight_${slug}_2d.fits`;
       if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
         throw new Error('Download unavailable in this environment');
@@ -4221,7 +4301,14 @@ export class Observatory2DInspector {
 
   private refreshDs9ExportText(): void {
     const map = this.opts.getActiveMap();
-    const wcs = map ? this.resolveMapWcs(map) : undefined;
+    const wcs = (map && this.resolveMapWcs(map)) ?? undefined;
+    this.ds9FrameSelectEl.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
+      o.disabled = !wcs && (o.value === 'fk5' || o.value === 'icrs');
+    });
+    if (!wcs && (this.ds9CoordFrame === 'fk5' || this.ds9CoordFrame === 'icrs')) {
+      this.ds9CoordFrame = 'image';
+      this.ds9FrameSelectEl.value = 'image';
+    }
     const text =
       this.ds9CoordFrame === 'physical'
         ? serializeDs9RegionFile(this.toDs9RegionItems(), { frame: 'physical' })
@@ -4272,7 +4359,7 @@ export class Observatory2DInspector {
       return false;
     }
     const map = this.opts.getActiveMap();
-    const wcs = map ? this.resolveMapWcs(map) : undefined;
+    const wcs = (map && this.resolveMapWcs(map)) ?? undefined;
     const strictParsed = parseDs9RegionFile(raw);
     const imported: Region2D[] = [];
     let missingWcsCount = 0;

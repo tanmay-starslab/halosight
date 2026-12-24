@@ -562,9 +562,9 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
 
   it('gives FitsWorkspace PV panel and canvas wrapper non-zero heights across desktop and compact viewports', async () => {
     for (const [width, height, expectedH, expectedMinH] of [
-      [900, 900, '168px', '136px'],
-      [900, 720, '136px', '112px'],
-      [900, 640, '112px', '96px'],
+      [700, 900, '168px', '136px'],
+      [700, 720, '136px', '112px'],
+      [700, 640, '112px', '96px'],
     ] as const) {
       await withDom(
         ({ document }) => {

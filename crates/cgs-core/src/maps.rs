@@ -123,14 +123,14 @@ impl MapField {
     fn weighted_unit(&self) -> &'static str {
         match self {
             Self::Cell(f) => f.units(),
-            Self::XraySoftSb | Self::XrayHardSb => "erg s^-1 cm^-3",
+            Self::XraySoftSb | Self::XrayHardSb => "log10(erg s^-1 cm^-3)",
             Self::GasMass { cgs: false } => "log10(Msun kpc^-3)",
             Self::GasMass { cgs: true } => "log10(g cm^-3)",
             Self::Particle(q) => match q {
                 crate::particle_maps::PartQty::Age => "Gyr",
                 crate::particle_maps::PartQty::Metallicity => "log10(Zsun)",
-                crate::particle_maps::PartQty::Mass => "Msun kpc^-3",
-                crate::particle_maps::PartQty::Luminosity => "i-band luminosity kpc^-3 (snapshot units)",
+                crate::particle_maps::PartQty::Mass => "log10(Msun kpc^-3)",
+                crate::particle_maps::PartQty::Luminosity => "log10(i-band luminosity kpc^-3, snapshot units)",
             },
             _ => "km/s",
         }

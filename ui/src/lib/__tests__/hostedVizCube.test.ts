@@ -183,7 +183,7 @@ describe('one sightline for 2D Maps and Spectra', () => {
 
   it('2D overlay uses the store-selected hosted entry and the cube frame', () => {
     const overlay = method(src('src/components/FitsWorkspace.ts'), 'drawSightlineOverlay');
-    assert.match(overlay, /hostedCubeFrame\.get\(this\.activeVolumeCube\)/);
+    assert.match(overlay, /this\.hostedRows\?\.objId === obj\.id \? this\.hostedRows\.rows/);
     assert.match(overlay, /projectHostedRayTo2D\(entry\.p0, entry\.p1, rows/);
     assert.match(method(src('src/components/FitsWorkspace.ts'), 'resolveHostedRayEntry'), /store\.getSelectedSightlineId\(\)/);
   });

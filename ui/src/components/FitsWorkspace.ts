@@ -47,7 +47,6 @@ import {
 import { arrowField, contourLevels, contourSegments, VIEW_PLANE_FIELDS, type Arrow } from '../lib/maps2dOverlays';
 import '../styles/fits-workspace-tactile.css';
 import { sanitizeErrorMessage } from './ErrorBoundary';
-import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
   fetchHostedCatalog,
@@ -96,6 +95,7 @@ import {
   formatIon2DProvenanceTag,
   formatMapUnitUnicode,
   getVolume2DUnit,
+  mapQuantityLabel,
   isIon2DField,
   isMap2DAxisId,
   isMap2DFieldId,
@@ -621,6 +621,10 @@ interface BackendFieldMapResponse {
   width: number;
   height: number;
   half_extent_kpc?: number;
+  rvir_kpc?: number;
+  /** Null when every loaded cell along the line of sight counts. */
+  depth_kpc?: number | null;
+  simcode?: string;
   p5?: number;
   p99?: number;
   values: ArrayLike<number | null>;
@@ -641,6 +645,8 @@ class MapHttpError extends Error {
     message: string,
     /** Button that goes with the message: retry the request, or switch to the Fast kernel. */
     readonly action: 'retry' | 'fast' | null = null,
+    /** The server did not answer at all, so it may come back. */
+    readonly offline = false,
   ) {
     super(message);
   }
@@ -651,6 +657,27 @@ function mapHttpErrorOf(status: number, body: unknown, retryAfter?: string | nul
   const coded = errorCodeOf(body);
   const info = coded ? hostedErrorInfo(coded.code, coded.detail) : null;
   return new MapHttpError(describeMapHttpError(status, body, retryAfter), info?.action ?? null);
+}
+
+/** No server behind the request: the connection failed, or something else answered in its place. */
+const sig4 = (n: number): string => String(Number(n.toPrecision(4)));
+
+const isNoAnswer = (err: unknown): boolean => err instanceof TypeError || err instanceof SyntaxError;
+
+/** Settings a server map was made with, in words, for its PNG and FITS. */
+function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method: string, half: number, source: string): string[] {
+  return [
+    `Method ${method}`,
+    b.method === 'weighted' || b.method === 'slice' ? `Weight ${b.weight}` : '',
+    half > 0 ? `Width ${sig4(2 * half)} kpc` : `Projection ${r.projection}`,
+    r.depth_kpc ? `Depth ${sig4(r.depth_kpc)} kpc` : 'Depth all loaded cells',
+    `Pixels ${r.width} by ${r.height}`,
+    b.deposition ? `Kernel ${b.deposition.replace('_', ' ')}` : '',
+    b.smooth_fwhm_kpc ? `Smoothed ${sig4(b.smooth_fwhm_kpc)} kpc FWHM` : '',
+    b.inclination_deg || b.azimuth_deg ? `Tilt ${b.inclination_deg ?? 0} turn ${b.azimuth_deg ?? 0} deg` : '',
+    b.center_shift_kpc ? `Centre moved ${b.center_shift_kpc.join(' ')} kpc` : '',
+    source,
+  ].filter(Boolean);
 }
 
 const FITS_WORKSPACE_STYLE_ID = 'cgs-fits-workspace-styles';
@@ -900,6 +927,7 @@ export function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
     .cgs-fits-chip:disabled { opacity: 0.4; cursor: not-allowed; }
+    .cgs-fits-set-note[data-slot="est-note"] { min-height: 3.9em; }
     .cgs-fits-set-note { margin: 0; min-height: 1.3em; font-size: 11px; opacity: 0.75; }
     .cgs-fits-check { display: flex; align-items: center; gap: 6px; }
     .cgs-fits-hist { width: 100%; height: 64px; display: block; }
@@ -916,7 +944,18 @@ export function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-field[hidden] { display: flex; visibility: hidden; }
     .cgs-fits-field > .cgs-fits-num { width: 100%; box-sizing: border-box; }
     .cgs-fits-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
-    .cgs-fits-status.is-on { position: static; }
+    /* Kept in view at the foot of the settings, so a message never moves the controls above it. */
+    .cgs-fits-status.is-on {
+      flex-wrap: wrap;
+      position: sticky;
+      bottom: -6px;
+      z-index: 1;
+      order: 99;
+      margin-top: auto;
+      padding: 6px 0;
+      background: var(--bg-canvas);
+      border-top: 1px solid var(--border-subtle);
+    }
     .cgs-fits-status:not(.is-on) {
       position: absolute;
       top: 0;
@@ -1380,9 +1419,14 @@ export function ensureFitsWorkspaceStyles(): void {
         width: 54px;
       }
     }
-    /* Desktop (>= 1024px): dock inspector & PV panel in a collapsible right rail so the
+    /* Phones: the settings scroll in their own share, the map keeps the rest. */
+    @media (max-width: 719.98px) {
+      .cgs-fits-body > .cgs-fits-settings { max-height: 40%; }
+      .cgs-fits-body > .cgs-fits-canvas-stage { min-height: 40%; }
+    }
+    /* From 720px (a 1024px screen at 125 percent zoom is 819px): dock inspector & PV panel in a collapsible right rail so the
        2D map canvas claims full vertical height and eliminates wasted left/right whitespace. */
-    @media (min-width: 1024px) {
+    @media (min-width: 720px) {
       .cgs-fits-body {
         display: grid;
         grid-template-columns: clamp(208px, 17vw, 300px) minmax(0, 1fr) clamp(264px, 21vw, 360px);
@@ -1461,6 +1505,41 @@ export function ensureFitsWorkspaceStyles(): void {
         border-top: none;
       }
     }
+    /* Under 1280px a third column would halve the map: the inspector shares the settings column, the PV
+       panel sits under the map. */
+    @media (min-width: 720px) and (max-width: 1279.98px) {
+      .cgs-fits-body,
+      .cgs-fits-body.is-rail-collapsed,
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
+        grid-template-columns: 208px minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+      }
+      .cgs-fits-body > .cgs-fits-settings {
+        grid-row: 1;
+      }
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed) > .cgs-fits-settings {
+        grid-row: 1 / -1;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        grid-column: 1;
+        grid-row: 2;
+        border-left: none;
+        border-right: 1px solid var(--border-subtle);
+        border-top: 1px solid var(--border-subtle);
+      }
+      .cgs-fits-body:has(> .obs2d-pv-panel.visible) > .cgs-fits-canvas-stage {
+        grid-row: 1;
+      }
+      .cgs-fits-body > .obs2d-pv-panel.visible,
+      .cgs-fits-body:has(> .obs2d-drawer.collapsed) > .obs2d-pv-panel.visible {
+        grid-column: 2;
+        grid-row: 2;
+        height: auto;
+        min-height: 0;
+        border-left: none;
+        border-top: 1px solid var(--border-subtle);
+      }
+    }
   
     @media (prefers-reduced-motion: reduce) {
       .cgs-fits-select,
@@ -1478,118 +1557,6 @@ export function ensureFitsWorkspaceStyles(): void {
   document.head.appendChild(style);
 }
 
-
-function buildHaloProjectionMap(
-  obj: CosmicObject,
-  field: Map2DFieldId,
-  axis: Map2DAxisId,
-): Map2DDescriptor {
-  const size = 192;
-  const values = new Float32Array(size * size);
-  const seed = hashSeed(`${obj.id}:${field}:${axis}`);
-  const rng = (idx: number) => {
-    const x = Math.sin(seed * 0.0001 + idx * 12.9898) * 43758.5453;
-    return x - Math.floor(x);
-  };
-
-  const clumps: Array<{ cx: number; cy: number; sig: number; amp: number }> = [];
-  for (let k = 0; k < 14; k++) {
-    const angle = rng(k * 4 + 1) * Math.PI * 2;
-    const rad = 0.08 + rng(k * 4 + 2) * 0.42;
-    clumps.push({
-      cx: Math.cos(angle) * rad,
-      cy: Math.sin(angle) * rad,
-      sig: 0.04 + rng(k * 4 + 3) * 0.11,
-      amp: 0.35 + rng(k * 4 + 4) * 1.15,
-    });
-  }
-
-  const phiFil = rng(99) * Math.PI;
-  const cosF = Math.cos(phiFil);
-  const sinF = Math.sin(phiFil);
-  const axisFlattenY = axis === 'xz' ? 2.15 : axis === 'yz' ? 1.65 : 1.0;
-
-  for (let iy = 0; iy < size; iy++) {
-    const y = (iy / (size - 1)) * 2 - 1;
-    for (let ix = 0; ix < size; ix++) {
-      const x = (ix / (size - 1)) * 2 - 1;
-      const ys = y * axisFlattenY;
-      const r2 = x * x + ys * ys;
-      const r = Math.sqrt(r2);
-
-      // Core halo + filamentary inflows + satellite clumps
-      const core = Math.exp(-r / 0.28) * 2.4 + Math.exp(-r2 / 0.55) * 0.8;
-      const uRot = x * cosF + y * sinF;
-      const vRot = -x * sinF + y * cosF;
-      const filament =
-        Math.exp(-(vRot * vRot) / (0.018 + 0.02 * Math.abs(uRot))) *
-        Math.exp(-r2 / 0.9) *
-        0.55;
-
-      let clumpSum = 0;
-      for (let k = 0; k < clumps.length; k++) {
-        const c = clumps[k];
-        const dx = x - c.cx;
-        const dy = y - c.cy;
-        clumpSum += c.amp * Math.exp(-(dx * dx + dy * dy) / (2 * c.sig * c.sig));
-      }
-
-      let val: number;
-      if (field === 'T') {
-        val = 4.6 + 1.55 * Math.exp(-r2 / 0.42) + 0.45 * filament - 0.35 * Math.min(1.5, clumpSum);
-      } else if (field === 'Z') {
-        val = -1.6 + 1.4 * Math.exp(-r / 0.35) + 0.35 * clumpSum;
-      } else if (field === 'Pth') {
-        val = 1.4 + 2.3 * Math.exp(-r / 0.30) + 0.4 * filament + 0.35 * clumpSum;
-      } else if (field === 'K') {
-        val = 1.2 + 1.8 * Math.min(1.4, r) - 0.4 * clumpSum;
-      } else if (field === 'vel_los') {
-        const rot = 185 * (x / (0.24 + r)) * Math.exp(-r2 / 1.1);
-        const inflow = 42 * Math.sin(uRot * 3.1) * filament;
-        val = rot + inflow;
-      } else if (field === 'velsigma_los') {
-        val = 38 + 95 * Math.exp(-r2 / 0.38) + 28 * filament + 18 * clumpSum;
-      } else if (field === 'OVI' || field === 'CIV') {
-        const shell = Math.exp(-Math.pow((r - 0.34) / 0.22, 2)) * 1.35;
-        val = 12.6 + shell + 0.7 * filament + 0.38 * clumpSum;
-      } else if (field === 'OVII' || field === 'OVIII') {
-        val = 13.8 + 1.9 * Math.exp(-r2 / 0.35) + 0.35 * filament;
-      } else if (field === 'HI' || field === 'MgII') {
-        val = 14.2 + 2.5 * core + 1.1 * filament + 1.25 * clumpSum;
-      } else {
-        val = 18.4 + 1.45 * core + 0.65 * filament + 0.7 * clumpSum;
-      }
-      values[iy * size + ix] = val;
-    }
-  }
-
-  const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
-  const halfExtentKpc = Math.max(10, obj.boxSize * 0.5);
-  const demoScale: 'cgm' | 'icm' = obj.scale === 'ICM' ? 'icm' : 'cgm';
-  return {
-    width: size,
-    height: size,
-    values,
-    yUp: true,
-    unit: meta.unit,
-    label: `${obj.name}\u2003${meta.label} (${axis.toUpperCase()})`,
-    halfExtentKpc,
-    redshift: obj.redshift,
-    raDeg: 185.0 + (seed % 40) * 0.15,
-    decDeg: 12.0 + ((seed >> 8) % 30) * 0.12,
-    diverging: meta.signed,
-    projectionAxis: axis,
-    pvSource: 'snapshot',
-    pvSnapshot: {
-      view: axis,
-      field,
-      scale: obj.scale,
-      demoScale,
-      halfExtentKpc,
-    },
-  };
-}
-
 export const PV_NONE_STARS = 'No PV diagram for a star map: the server cuts the gas. Set Particles to Gas';
 export const PV_NONE_HOSTED = 'No PV diagram for this object: its hosted pack has no cell-level velocities';
 
@@ -1601,7 +1568,8 @@ export class FitsWorkspace {
   private loadedFits: ParsedSimpleFits2D | null = null;
   private currentMap: Map2DDescriptor | null = null;
   private referenceMap: Map2DDescriptor | null = null;
-  private currentMapReal = false;
+  /** Object, field and axis of what is on the canvas (a map, or the note in its place). */
+  private shownKey = '';
   private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
   private bodyEl!: HTMLElement;
@@ -1649,6 +1617,10 @@ export class FitsWorkspace {
   private limits: MapsLimits = LEGACY_MAP_LIMITS;
   /** The real-cell map on screen: which object and what the server said about it; null when the map is anything else. */
   private cellMap: { objId: string; prov: HostedProvenance } | null = null;
+  /** Disk frame of the hosted object: its cube and its real cells share it. */
+  private hostedRows: { objId: string; rows: NonNullable<ReturnType<typeof hostedCubeFrame.get>> } | null = null;
+  /** Virial radius the server used for the shown object [kpc]. */
+  private rvirKpc: { objId: string; kpc: number } | null = null;
   /** Cube of the preview now on screen, for its label. */
   private cubePreview: { dim: number; voxelKpc: number } | null = null;
   private hostedBusy = false;
@@ -1670,6 +1642,10 @@ export class FitsWorkspace {
   private vectorAbort: AbortController | null = null;
   /** Plain text of the last refused or failed map request; empty when the last one worked. */
   private mapError = '';
+  /** The last request got no answer from the server; asked again until it does. */
+  private offline = false;
+  private serverTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverCheckMs = 5000;
   /** Projection of the shown server map, `ortho` for everything else. */
   private shownProjection = 'ortho';
   private renderStartedAt = 0;
@@ -1968,14 +1944,15 @@ export class FitsWorkspace {
               <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" hidden aria-hidden="true" tabindex="-1" disabled data-tooltip="Stop this request">Cancel</button>
               <button type="button" class="cgs-fits-chip" data-slot="hosted-act" hidden aria-hidden="true" tabindex="-1" disabled data-tooltip="Real cells of this object">Start</button>
             </div>
+            <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true" hidden><i data-slot="job-fill"></i></div>
           </div>
-          <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true" hidden><i data-slot="job-fill"></i></div>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Color scale</summary>
             <div class="cgs-fits-set-pair">
-              <label class="cgs-fits-field"><span>vmin</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmin" aria-label="Colorbar minimum value (vmin)" data-tooltip="Lowest value on the color scale, recolors at once" /></label>
-              <label class="cgs-fits-field"><span>vmax</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmax" aria-label="Colorbar maximum value (vmax)" data-tooltip="Highest value on the color scale, recolors at once" /></label>
+              <label class="cgs-fits-field"><span>vmin</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmin" aria-label="Colorbar minimum value (vmin)" data-tooltip="Lowest value on the color scale. Enter applies it" /></label>
+              <label class="cgs-fits-field"><span>vmax</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmax" aria-label="Colorbar maximum value (vmax)" data-tooltip="Highest value on the color scale. Enter applies it" /></label>
             </div>
+            <p class="cgs-fits-set-note is-error" data-slot="range-note" role="status" aria-live="polite"></p>
             <div class="cgs-fits-set-pair">
               <select class="cgs-fits-select" data-slot="auto-select" aria-label="Auto range" data-tooltip="Auto range from the shown map, in percentiles, or min and max. 15 to 99.5 is the temet default">
                 <option value="p1_99">1 to 99</option>
@@ -2075,6 +2052,7 @@ export class FitsWorkspace {
                 <option value="arcmin">arcmin</option>
               </select>
             </div>
+            <p class="cgs-fits-set-note is-error" data-slot="width-note" role="status" aria-live="polite"></p>
             <div class="cgs-fits-set-trio">
               <label class="cgs-fits-field"><span>Right kpc</span><input type="number" class="cgs-fits-num" data-slot="shift-x-input" step="any" aria-label="Shift right in kpc" data-tooltip="Move the centre right, kpc" /></label>
               <label class="cgs-fits-field"><span>Up kpc</span><input type="number" class="cgs-fits-num" data-slot="shift-y-input" step="any" aria-label="Shift up in kpc" data-tooltip="Move the centre up, kpc" /></label>
@@ -2610,7 +2588,7 @@ export class FitsWorkspace {
     const snap = this.syncCtrl.getSnapshot();
     const map = this.currentMap;
     return maps2DControlRules({
-      hasRealMap: map !== null && snap.dataSource !== 'procedural-fallback',
+      hasRealMap: map !== null,
       loadedFits: snap.loadedFitsPath !== null,
       pvSource: map?.pvSource ?? null,
       pvNoneReason: map?.pvNoneReason ?? null,
@@ -2635,10 +2613,11 @@ export class FitsWorkspace {
       // The first request waits for the server's limits, so it already carries every option.
       const wantsRefresh = (): boolean => {
         const objId = store.get().activeObject.id;
-        const hasHostedHold = Boolean(this.mapError) || this.hostedAsk?.objId === objId;
+        const hasHostedHold = (Boolean(this.mapError) && !this.offline) || this.hostedAsk?.objId === objId;
         return (
           (this.syncCtrl.isLiveSynced() &&
             (this.needsRefresh ||
+              this.offline ||
               (!this.currentMap && !hasHostedHold) ||
               (this.hostedCellsOn() && this.cellMap?.objId !== objId && !hasHostedHold))) ||
           (!this.currentMap && !this.loadedFits && !hasHostedHold)
@@ -2770,6 +2749,12 @@ export class FitsWorkspace {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.fillText(`HaloSight 2D FITS Map: ${desc.label || '2D Map'}`, 24, 16);
+
+      if (desc.settings) {
+        ctx.fillStyle = muted;
+        ctx.font = '11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+        ctx.fillText(desc.settings.join(', '), 24, 36, baseW - 48);
+      }
 
       // Plot geometry (leaving margins for coordinate axes and right colorbar)
       const padL = 76;
@@ -2939,7 +2924,7 @@ export class FitsWorkspace {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
-        .slice(0, 36) || '2d_map';
+        .slice(0, 64) || '2d_map';
       const filename = `halosight_${slug}_2x.png`;
       const a = document.createElement('a');
       a.href = dataUrl;
@@ -3017,7 +3002,8 @@ export class FitsWorkspace {
         typeof parsed.redshift === 'number' && Number.isFinite(parsed.redshift) && parsed.redshift >= 0
           ? parsed.redshift
           : 0;
-      let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
+      // 0 turns the kpc scale off: a file that states no scale, or an angle without a redshift, has none.
+      let halfExtentKpc = 0;
       if (
         typeof parsed.pixScaleKpc === 'number' &&
         Number.isFinite(parsed.pixScaleKpc) &&
@@ -3030,7 +3016,7 @@ export class FitsWorkspace {
         Number.isFinite(parsed.pixScaleArcsec) &&
         parsed.pixScaleArcsec > 0
       ) {
-        const kpcPerArcsec = planck18KpcPerArcsec(fitsRedshift, 20);
+        const kpcPerArcsec = fitsRedshift > 1e-4 ? planck18KpcPerArcsec(fitsRedshift, 0) : NaN;
         const nextHalf =
           Number.isFinite(kpcPerArcsec) && kpcPerArcsec > 0
             ? Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleArcsec * kpcPerArcsec
@@ -3054,7 +3040,7 @@ export class FitsWorkspace {
         decDeg,
         pvSource: 'none',
         wcs: parsed.wcs,
-      });
+      }, '');
       this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
@@ -3840,6 +3826,7 @@ export class FitsWorkspace {
     this.mapError = 'Stopped';
     // A stopped real-cell download keeps its part on the server; one click picks it up again.
     if (hosted) this.hostedAct = { label: 'Retry', run: () => this.refreshFromActiveObject() };
+    if (!this.currentMap) this.showNoMap(store.get().activeObject, this.shownFieldMeta(this.syncCtrl.getSnapshot().field).label, 'Stopped');
     this.syncSettingsColumn();
   }
 
@@ -4072,6 +4059,7 @@ export class FitsWorkspace {
     );
     const provenance = joinInlineParts([baseProvenance, ionTag]);
     const unitLabel = getVolume2DUnit(field, this.ytMode);
+    const fieldName = mapQuantityLabel(meta.label, unitLabel);
     const modeTag =
       this.ytMode === 'slice'
         ? `Slice k=${res.sliceIndex}`
@@ -4081,6 +4069,8 @@ export class FitsWorkspace {
             ? 'Max'
             : 'Column';
 
+    const rows = hostedCubeFrame.get(cube);
+    if (rows) this.hostedRows = { objId: obj.id, rows };
     this.activeVolumeCube = cube;
     this.cellMap = null;
     this.cubePreview = { dim, voxelKpc };
@@ -4153,7 +4143,11 @@ export class FitsWorkspace {
       values: res.values,
       yUp: true,
       unit: unitLabel,
-      label: `${obj.name}\u2003${meta.label} (${axis.toUpperCase()} ${modeTag})`,
+      label: `${obj.name}\u2003${fieldName} (${axis.toUpperCase()} ${modeTag})`,
+      objectName: obj.name,
+      fieldName,
+      simcode: obj.suite,
+      settings: [`Method ${modeTag}`, `Width ${sig4(boxKpc)} kpc`, `Depth ${sig4(mode === 'slice' ? voxelKpc : boxKpc)} kpc`, `Pixels ${res.width} by ${res.height}`, provenance],
       halfExtentKpc,
       redshift: obj.redshift,
       diverging: meta.signed,
@@ -4162,7 +4156,7 @@ export class FitsWorkspace {
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
       ...pvFields,
-    });
+    }, this.mapKey(obj, field, axis));
     this.syncToolbarUi();
     this.updateHeaderMeta();
     this.inspector.onMapDataUpdated();
@@ -4240,17 +4234,12 @@ export class FitsWorkspace {
       this.syncToolbarUi();
     }
 
-    // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
-    // (but keep an honest empty state intact until a cube preview or real map replaces it).
-    if (!this.currentMap && this.noMapText === null) {
-      this.syncCtrl.setDataSource('procedural-fallback');
-      this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
-      this.syncToolbarUi();
-      this.updateHeaderMeta();
-      this.inspector.onMapDataUpdated();
-      if (this.active) {
-        this.redrawCanvas();
-      }
+    // Another object's map never stays up under this object's name. A map of the same object stays, under
+    // its own title, until the new one replaces it.
+    const wantKey = this.mapKey(obj, field, axis);
+    const sameObject = this.shownKey.startsWith(`${this.dataKey(obj)}|`);
+    if (!sameObject || (!this.currentMap && this.shownKey !== wantKey)) {
+      this.dropMap(obj, meta.label, `Loading ${obj.name}`);
     }
 
     const gen = ++this.fetchGen;
@@ -4268,6 +4257,9 @@ export class FitsWorkspace {
     const hostedOn = this.hostedCellsOn();
     const hadMapError = Boolean(this.mapError);
     this.mapError = '';
+    this.offline = false;
+    if (this.serverTimer !== null) clearTimeout(this.serverTimer);
+    this.serverTimer = null;
     this.hostedAsk = null;
     this.hostedAct = null;
     if (hostedOn || hadMapError) this.syncSettingsColumn();
@@ -4363,6 +4355,8 @@ export class FitsWorkspace {
       this.shownProjection = typeof resp.projection === 'string' ? resp.projection : 'ortho';
       this.lastServerNote = reqH === null ? '' : pixelMismatchNote(reqW, w, h, reqH);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
+      const fieldName = mapQuantityLabel(meta.label, unitLabel);
+      if (resp.rvir_kpc && resp.rvir_kpc > 0) this.rvirKpc = { objId: obj.id, kpc: resp.rvir_kpc };
       const identity = hostedProv
         ? { displayObjectName: obj.name, dataSource: 'live-backend' as const, snapshotName: null }
         : resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
@@ -4400,7 +4394,12 @@ export class FitsWorkspace {
         values: resp.values,
         yUp: true,
         unit: unitLabel,
-        label: `${identity.displayObjectName}\u2003${meta.label} (${axis.toUpperCase()} ${backendModeTag})`,
+        label: `${identity.displayObjectName}\u2003${fieldName} (${axis.toUpperCase()} ${backendModeTag})`,
+        objectName: identity.displayObjectName,
+        fieldName,
+        simcode: hostedProv ? obj.suite : resp.simcode,
+        settings: serverMapSettings(reqBody, resp, backendModeTag, halfExtent, backendProvenance ?? baseBadge),
+        centerKpc: [reqBody.center_shift_kpc?.[0] ?? 0, reqBody.center_shift_kpc?.[1] ?? 0],
         halfExtentKpc: halfExtent,
         redshift: obj.redshift,
         diverging: meta.signed,
@@ -4421,7 +4420,7 @@ export class FitsWorkspace {
                 halfExtentKpc: halfExtent,
               },
             }),
-      });
+      }, wantKey);
       this.lastRenderBody = reqBody;
       this.cellMap = hostedProv ? { objId: obj.id, prov: hostedProv } : null;
       this.contourCache = null;
@@ -4546,7 +4545,8 @@ export class FitsWorkspace {
       } catch (err) {
         if (err instanceof MapHttpError || ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         // A failed real-cell request never swaps the preview for a stand-in map.
-        throw new MapHttpError(err instanceof TypeError || err instanceof SyntaxError ? mapErrorText(err) : err instanceof Error ? err.message : String(err));
+        const offline = isNoAnswer(err);
+        throw new MapHttpError(offline ? mapErrorText(err) : err instanceof Error ? err.message : String(err), offline ? 'retry' : null, offline);
       }
     };
 
@@ -4560,32 +4560,23 @@ export class FitsWorkspace {
     void runPipeline()
       .catch((err: unknown) => {
         if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
-        if (err instanceof MapHttpError) {
-          // The server said why: keep the map on screen and show the reason, never a stand-in map.
-          this.mapError = err.message;
-          this.hostedAct = err.action
-            ? { label: err.action === 'fast' ? 'Use Fast' : 'Retry', run: () => (err.action === 'fast' ? this.commitPrefs({ deposition: 'fast' }, true) : this.refreshFromActiveObject()) }
-            : null;
-          this.syncSettingsColumn();
-          return;
-        }
-        this.activeVolumeCube = null;
-        this.activeWeightCube = null;
-        this.activeSigmaCube = null;
-        this.activeVolumeMeta = null;
-        this.syncCtrl.setDataSource('procedural-fallback');
-        this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
-        this.syncToolbarUi();
-        this.updateHeaderMeta();
-        this.inspector.onMapDataUpdated();
-        if (this.active) {
-          this.redrawCanvas();
-          this.inspector.redrawInspectorCanvases();
-        }
+        const info = err instanceof MapHttpError ? err : new MapHttpError(mapErrorText(err), 'retry', isNoAnswer(err));
+        this.mapError = info.message;
+        this.offline = info.offline;
+        this.hostedAct = info.action
+          ? { label: info.action === 'fast' ? 'Use Fast' : 'Retry', run: () => (info.action === 'fast' ? this.commitPrefs({ deposition: 'fast' }, true) : this.refreshFromActiveObject()) }
+          : null;
+        // A map of what was asked for (the preview, or the last settings) stays. Any other map goes.
+        if (!this.currentMap || this.shownKey !== wantKey) this.showNoMap(obj, meta.label, info.message);
+        this.syncSettingsColumn();
+        if (info.offline) this.watchServer();
       })
       .finally(() => {
         if (gen === this.fetchGen) {
           this.fetching = false;
+          if (!this.destroyed && !this.currentMap && this.hostedAsk && this.emptyStateEl.hidden) {
+            this.showNoMap(obj, meta.label, downloadLine(this.hostedAsk.bytes));
+          }
           if (this.destroyed) {
             if (this.progressTimer !== null) {
               clearInterval(this.progressTimer);
@@ -4628,7 +4619,38 @@ export class FitsWorkspace {
     this.refreshFromActiveObject();
   }
 
-  private showNoMap(obj: CosmicObject, fieldLabel: string): void {
+  /** The server gave no answer: look for it every few seconds while the tab is open, then ask for the map again. */
+  private watchServer(): void {
+    if (this.serverTimer !== null) clearTimeout(this.serverTimer);
+    this.serverTimer = setTimeout(() => {
+      this.serverTimer = null;
+      if (this.destroyed || !this.active || !this.offline || this.loadedFits) return;
+      void fetch(`${API_BASE}/api/maps/limits`)
+        .then(() => true, () => false)
+        .then((up) => {
+          if (this.destroyed || !this.active || !this.offline || this.loadedFits) return;
+          if (!up) this.watchServer();
+          else void this.retryAfterOffline();
+        });
+    }, this.serverCheckMs);
+  }
+
+  /** What the server offers may have been asked while it was away, so ask that again first. */
+  private async retryAfterOffline(): Promise<void> {
+    this.limitsRequested = null;
+    await this.requestMapLimits();
+    if (!this.destroyed && this.active && this.offline && !this.loadedFits) this.refreshFromActiveObject();
+  }
+
+  private mapKey(obj: CosmicObject, field: Map2DFieldId, axis: Map2DAxisId): string {
+    return `${this.dataKey(obj)}|${this.activeParticle() === 'star' ? `star:${this.prefs.particleField}` : field}|${axis}`;
+  }
+
+  /** Takes the map off the screen, with its cuts, histogram, region numbers and exports; `text` stands in its place. */
+  private dropMap(obj: CosmicObject, fieldLabel: string, text: string): void {
+    const snap = this.syncCtrl.getSnapshot();
+    this.shownKey = this.mapKey(obj, snap.field, snap.axis);
+    if (this.currentMap) this.referenceMap = this.currentMap;
     this.lastRenderBody = null;
     this.cellMap = null;
     this.activeVolumeCube = null;
@@ -4637,18 +4659,31 @@ export class FitsWorkspace {
     this.activeVolumeMeta = null;
     this.hostedLevels = null;
     this.resetViewport(false);
-    this.syncCtrl.setDataSource('backend-demo');
     this.currentMap = null;
-    this.noMapText = `No ${fieldLabel} map for this object`;
+    this.rasterCache = null;
+    this.noMapText = text;
     setInlineParts(this.titleEl, [obj.name, fieldLabel]);
     this.metaEl.textContent = '';
+    this.emptyStateEl.hidden = true;
+    this.syncToolbarUi();
+    this.syncColorbarStudioUi();
+    this.inspector.onMapDataUpdated();
+    if (this.active) this.redrawCanvas();
+  }
+
+  /** No map to show: says so in place of one, with `reason` when the request failed and what to do next. */
+  private showNoMap(obj: CosmicObject, fieldLabel: string, reason = ''): void {
+    // The card carries the words; the canvas under it stays empty.
+    this.dropMap(obj, fieldLabel, ' ');
     if (this.emptyStateEl) {
       const hasHostedPack = Boolean(obj && typeof obj.id === 'string' && hasHostedVizPack(obj));
       const serverCellsKnownOff =
         Boolean(this.limitsLoaded) && (!this.limits?.hostedCells || !hasCap(this.limits, 'hosted_cells'));
-      const canOfferHostedCells = hasHostedPack && !serverCellsKnownOff;
+      const canOfferHostedCells = hasHostedPack && !serverCellsKnownOff && (!reason || this.hostedAsk !== null);
       this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
-      this.emptyDescEl.textContent = canOfferHostedCells
+      this.emptyDescEl.textContent = reason
+        ? `${reason}.${this.offline ? ' Trying again until it answers.' : ''}`
+        : canOfferHostedCells
         ? 'Load the hosted real-cell gas map for this object, switch to another example, or open a local FITS file.'
         : hasHostedPack
           ? 'Hosted real-cell maps need the HaloSight server or desktop app. Try another example or open a local FITS file.'
@@ -4663,19 +4698,18 @@ export class FitsWorkspace {
       this.emptySwitchNhBtn.hidden = this.syncCtrl.getSnapshot().field === 'nH';
       this.emptyStateEl.hidden = false;
     }
-    this.syncToolbarUi();
-    this.inspector.onMapDataUpdated();
-    if (this.active) this.redrawCanvas();
   }
 
-  private setActiveMap(next: Map2DDescriptor): void {
+  /** `key` is the `mapKey` of what the map was made for; a local file has none. */
+  private setActiveMap(next: Map2DDescriptor, key: string): void {
+    this.shownKey = key;
     this.noMapText = null;
     this.lastRenderBody = null;
     this.cellMap = null;
     if (this.emptyStateEl) {
       this.emptyStateEl.hidden = true;
     }
-    if (this.currentMap && this.currentMapReal && this.currentMap.label !== next.label) {
+    if (this.currentMap && this.currentMap.label !== next.label) {
       this.referenceMap = this.currentMap;
     }
     if (!this.currentMap || this.currentMap.label !== next.label) {
@@ -4683,16 +4717,15 @@ export class FitsWorkspace {
       this.customLimits = this.manualLimits.get(this.limitKey()) ?? null;
     }
     this.currentMap = next;
-    // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
-    this.currentMapReal = this.syncCtrl.getSnapshot().dataSource !== 'procedural-fallback';
   }
 
-  /** The previous real map; never a procedural stand-in (Blink must compare real data). */
+  /** The previous map. */
   private getBlinkReferenceMap(): Map2DDescriptor | null {
     return this.referenceMap;
   }
 
   private getDisplayMap(): Map2DDescriptor | null {
+    if (!this.currentMap) return null;
     if (this.blinkFrameIdx === 1 && this.inspector?.isBlinking()) {
       return this.getBlinkReferenceMap() ?? this.currentMap;
     }
@@ -4740,7 +4773,7 @@ export class FitsWorkspace {
     }
     if (snap.dataSource === 'live-backend') return desc.volumeProvenance ?? 'Live Backend Projection';
     if (snap.dataSource === 'backend-demo') return desc.volumeProvenance ?? 'Backend Demo Projection';
-    return 'Procedural Projection';
+    return desc.volumeProvenance ?? '';
   }
 
   private updateHeaderMeta(): void {
@@ -4775,14 +4808,17 @@ export class FitsWorkspace {
     layout: FitsCanvasHudLayout,
     provenanceText: string,
     isLight: boolean,
+    names: string[] = [],
   ): void {
-    if (!provenanceText || typeof ctx.fillText !== 'function' || typeof ctx.measureText !== 'function') return;
+    if (!(provenanceText || names.length) || typeof ctx.fillText !== 'function' || typeof ctx.measureText !== 'function') return;
     const { provenanceRect, compact } = layout;
     ctx.save();
     ctx.font = `600 ${compact ? 9.5 : 10}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     const padX = compact ? 6 : 8;
     const maxTextW = Math.max(24, provenanceRect.w - padX * 2);
-    let label = provenanceText;
+    // The longest name that leaves the provenance whole; the object's own name always.
+    const texts = names.map((n) => joinInlineParts([n, provenanceText]));
+    let label = texts.find((t) => ctx.measureText(t).width <= maxTextW) ?? texts[texts.length - 1] ?? provenanceText;
     if (ctx.measureText(label).width > maxTextW) {
       while (label.length > 4 && ctx.measureText(`${label}...`).width > maxTextW) {
         label = label.slice(0, -1);
@@ -5009,6 +5045,11 @@ export class FitsWorkspace {
     return null;
   }
 
+  /** The shown map is tilted or turned from the base view, which the sightline is known in. */
+  private viewTilted(): boolean {
+    return Boolean(this.lastRenderBody?.inclination_deg || this.lastRenderBody?.azimuth_deg);
+  }
+
   private drawSightlineOverlay(
     ctx: CanvasRenderingContext2D,
     mapRect: { x: number; y: number; w: number; h: number },
@@ -5016,10 +5057,11 @@ export class FitsWorkspace {
   ): void {
     const clip = clipRect ?? mapRect;
     if (!this.prefs.showSightline || (this.shownProjection !== 'ortho' && this.lastRenderBody !== null)) return;
-    if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
+    if (!this.syncCtrl.isLiveSynced() || !this.currentMap || this.viewTilted()) return;
     const st = store.get();
     const obj = st.activeObject;
-    const axis = this.syncCtrl.getSnapshot().axis;
+    // The map on screen may still be the previous axis while the new one loads.
+    const axis = this.currentMap.projectionAxis ?? this.syncCtrl.getSnapshot().axis;
     const bounds = getPhysicalRayBounds(obj);
     const mapHalfExtentKpc = this.currentMap.halfExtentKpc;
     let proj: ProjectedRay2D;
@@ -5027,11 +5069,9 @@ export class FitsWorkspace {
     let bProjText: string;
     const customRay = customRayFor(obj.id, store.getSelectedSightlineId());
     if (hasHostedVizPack(obj)) {
-      // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube, or nothing.
-      const rows =
-        this.activeVolumeCube && this.activeVolumeMeta?.objId === obj.id
-          ? hostedCubeFrame.get(this.activeVolumeCube)
-          : undefined;
+      // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube or cells, or nothing.
+      const own = this.activeVolumeMeta?.objId === obj.id || this.cellMap?.objId === obj.id;
+      const rows = own && this.hostedRows?.objId === obj.id ? this.hostedRows.rows : undefined;
       const entry = rows ? this.resolveHostedRayEntry(obj) : null;
       if (!rows || !entry?.p0 || !entry.p1) return;
       proj = projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
@@ -5050,12 +5090,15 @@ export class FitsWorkspace {
         proj.bNorm > 1e-4 ? formatPhysicalLength(bPhys * (proj.bProjNorm / proj.bNorm), bounds.unit, true) : bText;
     }
 
-    const cx = mapRect.x + mapRect.w * 0.5;
-    const cy = mapRect.y + mapRect.h * 0.5;
+    // Pixels are square, so one scale serves both axes; the object centre moves with a shifted view.
     const halfW = mapRect.w * 0.5;
-    const halfH = mapRect.h * 0.5;
+    const halfH = halfW;
+    const [shiftX, shiftY] = this.currentMap.centerKpc ?? [0, 0];
+    const cx = mapRect.x + mapRect.w * 0.5 - (shiftX / mapHalfExtentKpc) * halfW;
+    const cy = mapRect.y + mapRect.h * 0.5 + (shiftY / mapHalfExtentKpc) * halfW;
     const rx = cx + proj.nx * halfW;
     const ry = cy - proj.ny * halfH;
+    const inBounds = rx >= mapRect.x && rx <= mapRect.x + mapRect.w && ry >= mapRect.y && ry <= mapRect.y + mapRect.h;
     // Use the 2D projected impact-parameter distance so the dashed ring always agrees with the reticle
     const ringRadius = Math.hypot(rx - cx, ry - cy);
     const sx = cx + proj.startNx * halfW;
@@ -5116,7 +5159,7 @@ export class FitsWorkspace {
     ctx.stroke();
 
     // High-contrast sightline crosshair reticle (only when piercing point is within map bounds)
-    if (proj.inBounds) {
+    if (inBounds) {
       ctx.strokeStyle = 'rgba(6, 9, 17, 0.85)';
       ctx.lineWidth = 3.2;
       ctx.beginPath();
@@ -5143,7 +5186,7 @@ export class FitsWorkspace {
     const tagName = rayLabels(store.get().activeObject.scale).mapTag;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     const reticleVisible =
-      proj.inBounds &&
+      inBounds &&
       rx >= clip.x &&
       rx <= clip.x + clip.w &&
       ry >= clip.y &&
@@ -5637,6 +5680,7 @@ export class FitsWorkspace {
     q<HTMLInputElement>('width-input').addEventListener('change', (e) => {
       const el = e.target as HTMLInputElement;
       const w = parseFovWidth(el.value, this.prefs.fovUnit);
+      q('width-note').textContent = w === null ? 'Width must be above 0' : '';
       if (w === null) {
         el.value = String(this.prefs.fovWidth);
         return;
@@ -5646,8 +5690,11 @@ export class FitsWorkspace {
     }, { signal: sig });
     q<HTMLSelectElement>('unit-select').addEventListener('change', (e) => {
       const unit = (e.target as HTMLSelectElement).value as MapFovUnit;
-      const start: Record<MapFovUnit, number> = { rvir: 2, kpc: 400, pc: 4e5, arcsec: 120, arcmin: 2 };
-      this.commitPrefs({ fovUnit: unit, fovWidth: start[unit] }, true);
+      const from = this.kpcPer(this.prefs.fovUnit);
+      const to = this.kpcPer(unit);
+      const width = from && to ? parseFovWidth(((this.prefs.fovWidth * from) / to).toPrecision(6), unit) : null;
+      if (width === null) this.syncSettingsColumn();
+      else this.commitPrefs({ fovUnit: unit, fovWidth: width }, true);
     }, { signal: sig });
     numberInput('shift-x-input', parseShift, 'shiftX', 0);
     numberInput('shift-y-input', parseShift, 'shiftY', 0);
@@ -5697,20 +5744,20 @@ export class FitsWorkspace {
     // Color scale: typed bounds recolor from the cached map, no request.
     const lo = q<HTMLInputElement>('set-vmin');
     const hi = q<HTMLInputElement>('set-vmax');
-    const commitRange = (): boolean => {
+    const commitRange = (): void => {
       const r = parseRange(lo.value, hi.value);
       for (const el of [lo, hi]) {
         if (r) el.removeAttribute('aria-invalid');
         else el.setAttribute('aria-invalid', 'true');
       }
+      q('range-note').textContent = r ? '' : 'vmin must be a number below vmax';
       if (r) this.setVminVmax(r[0], r[1]);
-      return r !== null;
     };
     for (const el of [lo, hi]) {
-      el.addEventListener('input', () => void commitRange(), { signal: sig });
-      el.addEventListener('change', () => void commitRange(), { signal: sig });
-      // A refused entry stays flagged until the box loses focus, then the active range comes back.
-      el.addEventListener('blur', () => {
+      el.addEventListener('change', commitRange, { signal: sig });
+      // A refused entry stays while the other box is filled in; leaving both brings the active range back.
+      el.addEventListener('blur', (ev) => {
+        if (ev.relatedTarget === lo || ev.relatedTarget === hi) return;
         lo.removeAttribute('aria-invalid');
         hi.removeAttribute('aria-invalid');
         this.syncColorbarStudioUi();
@@ -5747,6 +5794,18 @@ export class FitsWorkspace {
     q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap(), { signal: sig });
     q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender(), { signal: sig });
     q<HTMLButtonElement>('hosted-act').addEventListener('click', () => this.hostedAct?.run(), { signal: sig });
+  }
+
+  /** One width unit in kpc for this object; null when it has none (no virial radius, no angle at redshift 0). */
+  private kpcPer(unit: MapFovUnit): number | null {
+    const obj = store.get().activeObject;
+    if (unit === 'kpc') return 1;
+    if (unit === 'pc') return 1e-3;
+    if (unit === 'rvir') {
+      const r = this.rvirKpc?.objId === obj.id ? this.rvirKpc.kpc : obj.r200c;
+      return r && r > 0 ? r : null;
+    }
+    return obj.redshift > 1e-4 ? planck18KpcPerArcsec(obj.redshift, 0) * (unit === 'arcmin' ? 60 : 1) : null;
   }
 
   private particleObjId = '';
@@ -5976,9 +6035,10 @@ export class FitsWorkspace {
     const fovWhy = ap.fov ? null : 'Sky maps show the whole sky';
     gate('width-input', fovWhy, 'Width of the field of view');
     val('width-input', String(p.fovWidth));
-    gate('unit-select', fovWhy ?? legacyWhy('fov_units'), 'Unit of the width');
+    const rvir = this.kpcPer('rvir');
+    gate('unit-select', fovWhy ?? legacyWhy('fov_units'), `Unit of the width.${rvir ? ` 1 Rvir is ${sig4(rvir)} kpc.` : ''} Angles need a redshift above 0`);
     q<HTMLSelectElement>('unit-select')?.querySelectorAll('option').forEach((o) => {
-      o.disabled = !lim.fovUnits.includes(o.value);
+      o.disabled = !lim.fovUnits.includes(o.value) || (o.value !== p.fovUnit && this.kpcPer(o.value as MapFovUnit) === null);
     });
     val('unit-select', p.fovUnit);
     for (const [slot, key, tip] of [
@@ -6010,7 +6070,7 @@ export class FitsWorkspace {
     if (sl) {
       sl.checked = p.showSightline && !fits;
       sl.disabled = fits;
-      sl.parentElement?.setAttribute('data-tooltip', fits ? 'A local FITS file has no sightline' : sky ? 'The sightline is not drawn on a sky map' : 'Show the sightline on the map');
+      sl.parentElement?.setAttribute('data-tooltip', fits ? 'A local FITS file has no sightline' : sky ? 'The sightline is not drawn on a sky map' : this.viewTilted() ? 'The sightline is not drawn on a tilted view' : 'Show the sightline on the map');
     }
 
     // Particle type: only what the server says the snapshot holds
@@ -6486,6 +6546,8 @@ export class FitsWorkspace {
     if (!desc) {
       this.valuesLoInput.value = '';
       this.valuesHiInput.value = '';
+      this.valuesReadoutEl.textContent = '';
+      for (const c of [this.valuesHistCanvas, this.valuesProfileCanvas]) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
       return;
     }
     if (document.activeElement !== this.valuesLoInput) this.valuesLoInput.value = this.formatScaleInputVal(lo);
@@ -6707,8 +6769,6 @@ export class FitsWorkspace {
 
     this.vminInputEl.addEventListener('change', onNumericChange, { signal: sig });
     this.vmaxInputEl.addEventListener('change', onNumericChange, { signal: sig });
-    this.vminInputEl.addEventListener('input', onNumericCommit, { signal: sig });
-    this.vmaxInputEl.addEventListener('input', onNumericCommit, { signal: sig });
 
     bar.querySelector('[data-action="scale-auto-p1-99"]')?.addEventListener('click', () => {
       uisfx.play('select');
@@ -6772,6 +6832,9 @@ export class FitsWorkspace {
     this.syncSettingsColumn();
     if (!desc) {
       this.syncValuesCard(null, 0, 0);
+      for (const el of [this.vminInputEl, this.vmaxInputEl, this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmin"]'), this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmax"]')]) {
+        if (el) el.value = '';
+      }
       return;
     }
     const raw = computeDataRange(desc.values);
@@ -7088,7 +7151,9 @@ export class FitsWorkspace {
       this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch, cmapInverted);
       this.syncColorbarStudioUi();
       this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
-      this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight);
+      const mapTitle = String(desc.label ?? '').replace('\u2003', ' ');
+      const names = desc.objectName ? [mapTitle, `${desc.objectName} ${desc.fieldName ?? ''}`.trim(), desc.objectName] : [mapTitle];
+      this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight, names.filter(Boolean));
     } finally {
       ctx.restore();
     }
@@ -7100,6 +7165,8 @@ export class FitsWorkspace {
     this.progressTimer = null;
     if (this.estimateTimer !== null) clearTimeout(this.estimateTimer);
     this.estimateTimer = null;
+    if (this.serverTimer !== null) clearTimeout(this.serverTimer);
+    this.serverTimer = null;
     for (const timer of this.exportRevokeTimers) {
       clearTimeout(timer);
     }

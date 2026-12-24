@@ -242,6 +242,12 @@ pub struct FitsExport2DRequest {
     /// Optional explicit object / map title (`OBJECT`) when exporting client-supplied 2D arrays.
     #[serde(default)]
     pub object_label: Option<String>,
+    /// Simulation code or suite (`SIMCODE`) of client-supplied 2D arrays; no card when absent.
+    #[serde(default)]
+    pub simcode: Option<String>,
+    /// How a client-supplied 2D array was made (method, depth, width, ...), one `COMMENT` each.
+    #[serde(default)]
+    pub notes: Vec<String>,
     /// Optional celestial Right Ascension [deg] for TAN WCS export of client-supplied 2D arrays.
     #[serde(default)]
     pub ra_deg: Option<f64>,
@@ -613,6 +619,12 @@ pub async fn export_fits_2d_handler(
             .map(sanitize_fits_ascii)
             .filter(|s| !s.trim().is_empty());
         let slug = sanitize_slug(&layer_raw);
+        let simcode = req
+            .simcode
+            .as_deref()
+            .map(sanitize_fits_ascii)
+            .filter(|s| !s.trim().is_empty());
+        let notes: Vec<String> = req.notes.iter().take(32).map(|n| sanitize_fits_ascii(n)).collect();
 
         let res = tokio::task::spawn_blocking(move || {
             let mut pixels = Vec::with_capacity(raw_vals.len());
@@ -628,7 +640,7 @@ pub async fn export_fits_2d_handler(
                 object_label,
                 layer_raw,
                 bunit,
-                "CosmicGasStudio",
+                "",
                 nx,
                 ny,
                 half_x,
@@ -637,8 +649,10 @@ pub async fn export_fits_2d_handler(
                 axis_ctypes,
                 redshift.unwrap_or(0.0),
             );
-            // REDSHIFT is written only when the caller knows it.
+            // REDSHIFT and SIMCODE are written only when the caller knows them.
             meta.redshift = redshift;
+            meta.simcode = simcode;
+            meta.comments.extend(notes);
             if let (Some((ra_deg, dec_deg)), Some((transform, note))) = (celestial_wcs, sky_scale) {
                 meta.ctype = [
                     format!("RA---{wcs_proj_code}"),
@@ -1375,6 +1389,8 @@ mod tests {
         let hdr_xz = inspect_fits_header(&bytes_xz).expect("valid XZ direct FITS");
         assert!(hdr_xz.bunit.is_ascii(), "BUNIT must be 7-bit ASCII");
         assert_eq!(hdr_xz.bunit, "log10(cm^-2)");
+        let cards_xz = String::from_utf8_lossy(&bytes_xz[..5760]).to_string();
+        assert!(!cards_xz.contains("SIMCODE") && !cards_xz.contains("CosmicGasStudio"), "no code was stated, so none is written");
         assert_eq!(hdr_xz.ctype[0], "X-KPC");
         assert_eq!(hdr_xz.ctype[1], "Z-KPC");
 
@@ -1390,6 +1406,8 @@ mod tests {
                         serde_json::json!({
                             "field": "NGC 4258",
                             "object_label": "NGC 4258",
+                            "simcode": "GIZMO/FIRE",
+                            "notes": ["Method Density-Weighted", "Depth 20 kpc"],
                             "bunit": "log₁₀(Z/Z☉)",
                             "nx": 8,
                             "ny": 8,
@@ -1409,6 +1427,10 @@ mod tests {
         let bytes_sky = resp_sky.into_body().collect().await.unwrap().to_bytes();
         let hdr_sky = inspect_fits_header(&bytes_sky).expect("valid celestial direct FITS");
         assert_eq!(hdr_sky.bunit, "log10(Z/Zsun)");
+        let cards_sky = String::from_utf8_lossy(&bytes_sky[..5760]).to_string();
+        for want in ["SIMCODE = 'GIZMO/FIRE'", "COMMENT Method Density-Weighted", "COMMENT Depth 20 kpc"] {
+            assert!(cards_sky.contains(want), "{want}");
+        }
         assert_eq!(hdr_sky.ctype[0], "RA---TAN");
         assert_eq!(hdr_sky.ctype[1], "DEC--TAN");
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
@@ -2188,6 +2210,8 @@ mod tests {
             ]),
             bunit: Some("erg's\r\nNAXIS   = 0".into()),
             object_label: Some("Halo'0\r\nEND     \0\x1b".into()),
+            simcode: Some("\x07".into()),
+            notes: vec!["Method\r\nEND     ".into(); 40],
             ra_deg: None,
             dec_deg: None,
             ra_increases_with_x: true,
