@@ -48,7 +48,7 @@ Turn the halo, switch the gas field, and add starlight and, where the object has
 
 Pick a sightline and see twelve lines at once, from H I 1216 to O VII 21.6, each with a Voigt fit. Set the resolving power and the S/N per resolution element. Lines that HST/COS cannot reach at the object's redshift are dimmed.
 
-The engine computes 16 ions, from H I to Fe XVII. A tabulated HST/COS line spread function is included for G130M/1291 and G160M/1611 at lifetime position 4. Outside their wavelength range the profile is a Gaussian.
+The engine computes 16 ions by default, from H I to Fe XVII. On a ray through real gas cells the line picker can also generate 272 of the 320 lines in its cited list. A fit that cannot measure a column gives a lower limit instead. A tabulated HST/COS line spread function is included for G130M/1291 and G160M/1611 at lifetime position 4. Outside their wavelength range the profile is a Gaussian.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/spectra-dark.jpg">
@@ -96,7 +96,7 @@ Draw a circle, an annulus, a box or a polygon on a map and read its aperture sta
 
 HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
 
-HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Set the cell budget to Unlimited before you measure.
+HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that can only be thinned in blocks is not rescaled, and the map says so.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -218,12 +218,12 @@ make dev     # serve on http://127.0.0.1:8790
 
 - Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
-- At each step a sightline takes the nearest gas cell or particle. For particle codes this is not the smoothing kernel.
+- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In moving-mesh and grid data each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
 - Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [docs/LINE_WIDTHS.md](docs/LINE_WIDTHS.md).
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
-- On matched TNG50-1 cells, column densities agree with the published SALSA spectra to within 0.063 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
+- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.063 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
 
 <details>
 <summary>Architecture and benchmarks</summary>
