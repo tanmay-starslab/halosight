@@ -492,7 +492,7 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
         "halox_toolkit_api.rs": "show_package_values",
         "linetools_toolkit_api.rs": "upstream_spec_worker.py",
         "voigtfit_toolkit_api.rs": "show_voigtfit",
-        "lib.rs": "upstream_eazy_sextractor_worker.py",
+        "lib.rs": "show_package_values",
     }
     for filename, marker in expected_wiring.items():
         text = (server_src / filename).read_text(encoding="utf-8")
