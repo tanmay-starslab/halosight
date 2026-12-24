@@ -187,7 +187,10 @@ const PANEL_SELECTOR =
 
 function findHost(doc: Document): HTMLElement | null {
   const active = doc.activeElement as HTMLElement | null;
-  const all = doc.querySelectorAll<HTMLElement>('[role="dialog"]');
+  // Closed labs stay in the page: without focus to go by, only a dialog on screen can have started the run.
+  const all = Array.from(doc.querySelectorAll<HTMLElement>('[role="dialog"]')).filter(
+    (d) => d.checkVisibility?.({ visibilityProperty: true }) ?? true,
+  );
   const near = (active?.closest?.(HOST_SELECTOR) as HTMLElement | null) ?? (all.length ? all[all.length - 1] : null);
   // Some labs rebuild their dialog on every render; the backdrop around it stays.
   return (near?.parentElement?.closest?.(BACKDROP_SELECTOR) as HTMLElement | null) ?? near;
@@ -206,6 +209,40 @@ function panelOf(host: HTMLElement): HTMLElement {
     : dialog;
 }
 
+const FAILED_CLASS = 'hs-last-run-failed';
+const FAILED_TEXT = 'The last run failed. What is still shown is from an earlier run, so it cannot be saved.';
+/** Buttons that save or copy a result: "Export CSV", "JSON", "Copy", "run_galax.py", "inlist & Scripts". */
+const SAVES_RESULT = /export|download|copy|csv|json|latex|scripts?\b|\.[a-z]\w{1,6}\b/i;
+/** Newest run per lab: a slow, replaced run must not mark the result that came after it. */
+const latestRun = new WeakMap<HTMLElement, symbol>();
+
+/** A lab keeps its last good result when a run fails. Say so, and dim it (studio.css). */
+function markRunFailed(host: HTMLElement): void {
+  const line = host.querySelector<HTMLElement>(`.${PROVENANCE_LINE_CLASS}`);
+  if (!line) return; // no result yet: the lab shows its own error
+  host.classList.add(FAILED_CLASS);
+  line.textContent = FAILED_TEXT;
+  line.dataset.tooltip = FAILED_TEXT;
+  // After the lab has drawn its own error. Files are named after the new settings but hold the old numbers.
+  setTimeout(() => {
+    if (!host.classList.contains(FAILED_CLASS)) return;
+    host.querySelectorAll<HTMLButtonElement>('button:not([role="tab"]):not(:disabled)').forEach((btn) => {
+      const text = btn.textContent ?? '';
+      if (!SAVES_RESULT.test(text) || /upload/i.test(text)) return;
+      btn.disabled = true;
+      btn.dataset.heldByFailedRun = '';
+    });
+  }, 0);
+}
+
+function clearRunFailed(host: HTMLElement): void {
+  host.classList.remove(FAILED_CLASS);
+  host.querySelectorAll<HTMLButtonElement>('button[data-held-by-failed-run]').forEach((btn) => {
+    btn.disabled = false;
+    delete btn.dataset.heldByFailedRun;
+  });
+}
+
 const watched = new WeakMap<HTMLElement, MutationObserver>();
 
 /** Labs that rebuild their markup drop the line with it: put it back while the lab is open. */
@@ -217,6 +254,7 @@ function keepLine(host: HTMLElement, rec: EngineProvenanceRecord): void {
       obs.disconnect();
     } else if (!host.querySelector(`.${PROVENANCE_LINE_CLASS}`)) {
       mountProvenanceLine(host, rec);
+      if (host.classList.contains(FAILED_CLASS)) markRunFailed(host);
       keepLine(host, rec);
     }
   });
@@ -359,7 +397,19 @@ export function installProvenanceLineHook(win: Window & typeof globalThis = wind
     const m = runMatch ?? jobMatch ?? ACTION_URL.exec(pathname);
     const isJob = jobMatch !== null;
     const host = m && win.document ? findHost(win.document) : null;
-    const resp = await inner(input, init);
+    const run = Symbol('run');
+    if (runMatch && host) latestRun.set(host, run);
+    const failed = (): void => {
+      if (runMatch && host && latestRun.get(host) === run) markRunFailed(host);
+    };
+    let resp: Response;
+    try {
+      resp = await inner(input, init);
+    } catch (err) {
+      if ((err as Error | null)?.name !== 'AbortError') failed();
+      throw err;
+    }
+    if (resp && !resp.ok) failed();
     if (m && resp?.ok) {
       try {
         const body: unknown = await resp.clone().json();
@@ -369,6 +419,7 @@ export function installProvenanceLineHook(win: Window & typeof globalThis = wind
             ? body.engine_provenance
             : null;
         if (host?.isConnected && isEngineProvenanceRecord(rec)) {
+          if (latestRun.get(host) === run || !runMatch) clearRunFailed(host);
           mountProvenanceLine(host, rec);
           keepLine(host, rec);
         }

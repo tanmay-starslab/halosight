@@ -2478,6 +2478,11 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* A lab whose last run failed still shows the run before it (engineProvenanceLine.ts). */
+.hs-last-run-failed :is(canvas, table, [class*='kpi']:not([class*='kpi'] *)):not(.is-out-of-date *) {
+  opacity: 0.35;
+}
+
 /* Widths where one header row holds everything but the search shortcut chip (and, below 980 px, the name). */
 @media (min-width: 1181px) and (max-width: 1230px) {
   .top-header .crumb-kbd {

@@ -415,4 +415,76 @@ describe('engine provenance line', () => {
       other.remove();
     });
   });
+
+  it('puts the line in the lab on screen, not in a closed one, when nothing has focus', async () => {
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      w.fetch = (async () => new Response(JSON.stringify({ engine_provenance: pre('lenstronomy', null) }))) as typeof fetch;
+      installProvenanceLineHook(w);
+      const [open, closed] = [true, false].map((shown) => {
+        const d = document.createElement('div');
+        d.setAttribute('role', 'dialog');
+        d.checkVisibility = () => shown;
+        return document.body.appendChild(d);
+      });
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      await w.fetch('/api/toolkits/lenstronomy/run', { method: 'POST' });
+      assert.ok(open.querySelector('.hs-prov-line'));
+      assert.equal(closed.querySelector('.hs-prov-line'), null);
+      open.remove();
+      closed.remove();
+    });
+  });
+
+  it('says a kept result is old when a run fails, until a run works again', async () => {
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      const answers: Array<() => Promise<Response>> = [];
+      w.fetch = (() => answers.shift()!()) as typeof fetch;
+      const good = async () => new Response(JSON.stringify({ engine_provenance: pre('lenstronomy', null) }), { status: 200 });
+      const lost = async (): Promise<Response> => { throw new TypeError('Failed to fetch'); };
+      installProvenanceLineHook(w);
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      dlg.innerHTML = '<button>Run</button><button>Export CSV</button><button>run_x.py</button><button>Upload CSV</button><button role="tab">Export</button><button disabled>Copy</button>';
+      const held = () => Array.from(dlg.querySelectorAll('button')).filter((b) => b.disabled).map((b) => b.textContent);
+      document.body.appendChild(dlg);
+      dlg.querySelector('button')!.focus();
+      const run = (answer: () => Promise<Response>) => {
+        answers.push(answer);
+        return w.fetch('/api/toolkits/lenstronomy/run', { method: 'POST' }).catch(() => null);
+      };
+      const old = () => dlg.classList.contains('hs-last-run-failed');
+      const text = () => dlg.querySelector('.hs-prov-line')?.textContent ?? '';
+
+      await run(lost);
+      assert.equal(old(), false, 'nothing shown yet, nothing to mark');
+      await run(good);
+      assert.match(text(), /^Preview/);
+      await run(lost);
+      assert.equal(old(), true);
+      assert.match(text(), /last run failed.*earlier run, so it cannot be saved/);
+      await new Promise((r) => setTimeout(r, 5));
+      assert.deepEqual(held(), ['Export CSV', 'run_x.py', 'Copy']);
+      dlg.querySelector('.hs-prov-line')!.remove(); // the lab redraws itself
+      await new Promise((r) => setTimeout(r, 20));
+      assert.match(text(), /last run failed/, 'the redraw does not bring the good line back');
+      await run(good);
+      assert.deepEqual(held(), ['Copy'], 'only the buttons held here come back');
+      assert.equal(old(), false);
+      assert.match(text(), /^Preview/);
+      await run(async () => new Response('{}', { status: 400 }));
+      assert.equal(old(), true, 'refused by the server');
+      await run(good);
+      await run(async () => { throw Object.assign(new Error('x'), { name: 'AbortError' }); });
+      assert.equal(old(), false, 'a replaced run is not a failed run');
+      let drop = (): void => undefined;
+      const slow = run(() => new Promise((_, no) => { drop = () => no(new TypeError('late')); }));
+      await run(good);
+      drop();
+      await slow;
+      assert.equal(old(), false, 'a late failure does not mark the newer result');
+      dlg.remove();
+    });
+  });
 });
