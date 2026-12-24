@@ -434,7 +434,7 @@ curl -sI -H "Accept-Encoding: gzip" "http://127.0.0.1:8790/api/backends/status?r
         </section>
 
         <!-- SECTION 1B: OFFLINE-FIRST PACKS (CGSPACK1) & GOOGLE-EARTH PROGRESSIVE LOD -->
-        <section id="offline-packs-lod" class="doc-section" data-keywords="offline packs cgspack1 cgs-pack progressive lod google-earth tier 1 tier 2 tier 3 instant prior 64^3 15 mb preview pack 256^3 local cache hugging face streaming crc32 zero-copy">
+        <section id="offline-packs-lod" class="doc-section" data-keywords="offline packs cgspack1 cgs-pack progressive lod google-earth tier 1 tier 2 tier 3 64^3 15 mb preview pack 256^3 local cache hugging face streaming crc32 zero-copy">
           <h2>Offline-First Packs (<code>CGSPACK1</code>) &amp; Google-Earth Progressive LOD</h2>
           <p>
             HaloSight is engineered for <strong>instant, offline-first scientific exploration</strong> even on airplanes,
@@ -443,7 +443,7 @@ curl -sI -H "Accept-Encoding: gzip" "http://127.0.0.1:8790/api/backends/status?r
             <code>CGSPACK1</code> binary packfiles.
           </p>
 
-          <h3 id="lod-tier-architecture" data-keywords="tier 1 tier 2 tier 3 progressive lod google-earth instant prior 64^3 256^3 hugging face streaming">3-Tier Google-Earth Progressive LOD Architecture</h3>
+          <h3 id="lod-tier-architecture" data-keywords="tier 1 tier 2 tier 3 progressive lod google-earth 64^3 256^3 hugging face streaming">3-Tier Google-Earth Progressive LOD Architecture</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -456,9 +456,9 @@ curl -sI -H "Accept-Encoding: gzip" "http://127.0.0.1:8790/api/backends/status?r
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>Tier 1: Instant Prior + Preview Pack</strong></td>
-                  <td><code>&lt;1 ms</code> prior + <code>~15 MB</code> pack</td>
-                  <td>Analytic halo prior on frame 0, immediately refined by the bundled <code>64&sup3;</code> quantized preview pack.</td>
+                  <td><strong>Tier 1: Preview Pack</strong></td>
+                  <td><code>~15 MB</code> pack</td>
+                  <td>The bundled <code>64&sup3;</code> quantized preview pack. The view stays empty until simulation data is in.</td>
                   <td>Always available locally with zero network requests; supports immediate 3D orbit, slicing, and sightline raycasting.</td>
                 </tr>
                 <tr>
@@ -500,7 +500,7 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
           </div>
           <div class="callout">
             <strong>Seamless Zoom Refinement:</strong> As you orbit or zoom from cosmological filaments into a galaxy disk,
-            HaloSight renders the Tier 1 <code>&lt;1 ms</code> prior and <code>64&sup3;</code> preview immediately, swaps in
+            HaloSight renders the Tier 1 <code>64&sup3;</code> preview first, swaps in
             Tier 2 local <code>256&sup3;</code> <code>.cgs-pack</code> bricks from SSD, and only reaches out to Tier 3
             Hugging Face streaming when a requested region is not yet cached locally.
           </div>
