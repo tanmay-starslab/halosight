@@ -1340,7 +1340,9 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
     if (docEl?.dataset) {
       docEl.dataset.viewportEmpty = "1";
     }
-    const existingMsg = root?.querySelector?.(".v3d-msg")?.textContent?.trim() || "";
+    const rawMsg = root?.querySelector?.(".v3d-msg")?.textContent?.trim() || "";
+    // 409: the server holds no opened file (it was restarted since)
+    const existingMsg = mode === "local" && /HTTP 409/.test(rawMsg) ? "This file is no longer open. Open it again." : rawMsg;
     const body =
       existingMsg ||
       (isEmbeddedStudio
