@@ -1581,6 +1581,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
+        getSelectedSpectrum: () => spectra.getSelectedSpectrum(),
         onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
@@ -3961,7 +3962,8 @@ function bootstrap(): () => void {
   };
 
   openVoigtLab = () => {
-    void voigtLabModal.open('demo_cos_ovi');
+    const spec = spectra.getSelectedSpectrum();
+    void voigtLabModal.openWith((m) => (spec ? m.openWithIonSpectrum(spec) : m.open()));
   };
 
   openVoigtfitToolkit = (opts?: { popout?: boolean }) => {

@@ -2248,6 +2248,12 @@ export class SpectraPane {
     this.analysisView?.setLosProfile(profile);
   }
 
+  /** The panel picked in the grid, or the first one shown. */
+  getSelectedSpectrum(): IonSpectrum | null {
+    const visible = this.getVisibleSpectra();
+    return visible.find((s) => s.ionId === this.selectedIonId) ?? visible[0] ?? null;
+  }
+
   getActiveSpectra(): IonSpectrum[] {
     return this.spectra;
   }

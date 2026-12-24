@@ -115,8 +115,16 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
 
 export type VoigtLabSourceId = 'demo_cos_ovi' | 'demo_hires_mgii' | 'active_ion' | 'uploaded';
 
+const DEMO_NAME = 'Demo spectrum, not an observation';
+/** cgs-core `MAX_VOIGT_COMPONENTS`. */
+const MAX_COMPONENTS = 12;
+/** A column known to no better than this [dex] is not a measurement (as `LOOSE_DEX` in sightlineFit). */
+const LOOSE_DEX = 1;
+
 export interface VoigtLabModalOptions {
   getActiveSpectra?: () => IonSpectrum[];
+  /** The line picked in Spectra. */
+  getSelectedSpectrum?: () => IonSpectrum | null;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
@@ -451,6 +459,11 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+/** A fitted component whose column error says the data do not measure it. */
+function isLoose(c: { fixed: boolean; log_n_err_dex: number | null }): boolean {
+  return !c.fixed && c.log_n_err_dex !== null && !(c.log_n_err_dex > 0 && c.log_n_err_dex <= LOOSE_DEX);
+}
+
 export class VoigtLabModal {
   readonly el: HTMLElement;
   private readonly opts: VoigtLabModalOptions;
@@ -458,6 +471,9 @@ export class VoigtLabModal {
   private openState = false;
   private destroyed = false;
   private resolvingPower: number | null = 18000;
+  /** The Spectra panel now in the lab: opening the lab on it again keeps the components and the fit. */
+  private sourceSpec: IonSpectrum | null = null;
+  private isDemo = false;
   private jointDoublet = true;
   private clickToPlace = false;
   private fitting = false;
@@ -603,9 +619,9 @@ export class VoigtLabModal {
 
           <div class="vl-header-controls">
             <select class="vl-select" data-slot="vl-source" data-cursor="pointer" aria-label="Spectrum source">
-              <option value="demo_cos_ovi" selected>Demo: HST/COS O VI Doublet</option>
+              <option value="active_ion" selected>Active Sightline Ion</option>
+              <option value="demo_cos_ovi">Demo: HST/COS O VI Doublet</option>
               <option value="demo_hires_mgii">Demo: Keck/HIRES Mg II Doublet</option>
-              <option value="active_ion">Active Sightline Ion</option>
               <option value="uploaded" disabled>Uploaded 1D Spectrum</option>
             </select>
 
@@ -1054,7 +1070,7 @@ export class VoigtLabModal {
     this.endAsyncTask?.('aod');
   }
 
-  open(initialSource: VoigtLabSourceId = 'demo_cos_ovi'): void {
+  open(initialSource: VoigtLabSourceId = 'active_ion'): void {
     if (this.destroyed) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -1095,13 +1111,8 @@ export class VoigtLabModal {
     const matchingActive = activeSpecs.find(
       (s) => s.ionId.toLowerCase() === cleanIon || s.label.toLowerCase().includes(cleanIon),
     );
-    const initialSource: VoigtLabSourceId =
-      cleanIon === 'mgii'
-        ? 'demo_hires_mgii'
-        : matchingActive
-          ? 'active_ion'
-          : 'demo_cos_ovi';
-    this.open(initialSource);
+    if (matchingActive) this.openWithIonSpectrum(matchingActive);
+    else this.open('active_ion');
   }
 
   /** Open the Voigt Lab directly from IonZoomModal with the active sightline ion spectrum. */
@@ -1114,9 +1125,11 @@ export class VoigtLabModal {
     uisfx.play('popover-open');
 
     if (this.sourceSelEl) this.sourceSelEl.value = 'active_ion';
-    this.abortFit();
-    this.abortAod();
-    this.ingestIonSpectrum(spec, state);
+    if (spec !== this.sourceSpec) {
+      this.abortFit();
+      this.abortAod();
+      this.ingestIonSpectrum(spec, state);
+    }
     this.cancelOpenRaf();
     this.openRafId = requestAnimationFrame(() => {
       this.openRafId = null;
@@ -1238,7 +1251,8 @@ export class VoigtLabModal {
       if (!isPlainRecord(raw) || (!Array.isArray(raw.vel_kms) && typeof raw.object_name !== 'string')) {
         throw new Error('Malformed spectrum response payload');
       }
-      const data = raw as unknown as LoadedSpectrumData;
+      // The demos are computed profiles that carry a real quasar's name.
+      const data = { ...(raw as unknown as LoadedSpectrumData), object_name: DEMO_NAME };
       this.applyLoadedSpectrum(data);
       this.setStatus(`Loaded ${data.object_name}`, 'ok');
     } catch (err) {
@@ -1262,17 +1276,26 @@ export class VoigtLabModal {
     this.spectrumReqSeq = (this.spectrumReqSeq ?? 0) + 1;
     this.endAsyncTask('spectrum');
     const list = this.opts.getActiveSpectra?.() ?? [];
-    if (list.length === 0) {
-      this.opts.onNotify?.('No active sightline spectrum', 'Loaded HST/COS O VI demo instead');
-      if (this.sourceSelEl) this.sourceSelEl.value = 'demo_cos_ovi';
-      void this.loadDemoPreset('demo_cos_ovi');
+    const picked = this.opts.getSelectedSpectrum?.() ?? list.find((s) => s.ewMilliA > 15) ?? list[0];
+    if (!picked) {
+      this.clearSpectrum();
+      this.setStatus('No sightline spectrum. Open one in Spectra, upload a file or choose a demo', 'warn');
       return;
     }
-    const preferred =
-      list.find((s) => s.ionId.includes('OVI') && s.ewMilliA > 15) ??
-      list.find((s) => s.ewMilliA > 15) ??
-      list[0];
-    this.ingestIonSpectrum(preferred, store.get());
+    this.ingestIonSpectrum(picked, store.get());
+  }
+
+  private clearSpectrum(): void {
+    this.sourceSpec = null;
+    this.spectrum = null;
+    this.fitResult = null;
+    this.aodResult = null;
+    this.components = [];
+    if (this.canvasTitleEl) this.canvasTitleEl.textContent = '';
+    if (this.metricsStripEl) this.metricsStripEl.textContent = '';
+    this.renderComponentTable();
+    this.renderSummary();
+    this.drawCanvas();
   }
 
   private ingestIonSpectrum(spec: IonSpectrum, state?: StudioState): void {
@@ -1303,7 +1326,7 @@ export class VoigtLabModal {
     const comps = Array.isArray(spec.components) ? spec.components : [];
     const initComps =
       comps.length > 0
-        ? comps.slice(0, 6).map((c) => ({
+        ? comps.slice(0, MAX_COMPONENTS).map((c) => ({
             v_center_kms: clampNumber(c.vCenter, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
             log10_n_cm2: clampNumber(c.logN, MIN_LOG_N, MAX_LOG_N, 14.0),
             b_kms: clampNumber(c.bDoppler, MIN_B_KMS, MAX_B_KMS, 20.0),
@@ -1320,7 +1343,7 @@ export class VoigtLabModal {
     const waveA = Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : 1031.93;
     const data: LoadedSpectrumData = {
       format: 'sightline',
-      object_name: `${st.activeObject.name} (${spec.label})`,
+      object_name: st.activeObject.name,
       line_id: spec.ionId,
       label: spec.label,
       lambda_rest_a: waveA,
@@ -1344,10 +1367,18 @@ export class VoigtLabModal {
       initial_components: initComps,
     };
     this.applyLoadedSpectrum(data);
-    this.setStatus(`Loaded ${spec.label} from active sightline`, 'ok');
+    this.sourceSpec = spec;
+    this.setStatus(
+      comps.length > MAX_COMPONENTS
+        ? `Loaded ${spec.label} with ${MAX_COMPONENTS} of its ${comps.length} components`
+        : `Loaded ${spec.label} from active sightline`,
+      comps.length > MAX_COMPONENTS ? 'warn' : 'ok',
+    );
   }
 
   private applyLoadedSpectrum(data: LoadedSpectrumData): void {
+    this.sourceSpec = null;
+    this.isDemo = data.object_name === DEMO_NAME;
     const safeVel = Array.isArray(data.vel_kms) ? data.vel_kms : [];
     const safeFluxRaw = Array.isArray(data.flux_raw) ? data.flux_raw : [];
     const safeFluxNorm = Array.isArray(data.flux_norm) ? data.flux_norm : safeFluxRaw;
@@ -1385,11 +1416,7 @@ export class VoigtLabModal {
 
     if (typeof normalized.resolving_power === 'number' && Number.isFinite(normalized.resolving_power) && normalized.resolving_power > 10) {
       this.resolvingPower = normalized.resolving_power;
-      const presetVals = [18000, 45000, 60000];
-      const nearest = presetVals.reduce((best, v) =>
-        Math.abs(v - normalized.resolving_power!) < Math.abs(best - normalized.resolving_power!) ? v : best,
-      );
-      if (this.rSelEl) this.rSelEl.value = String(nearest);
+      this.showResolvingPower(this.resolvingPower);
     }
 
     this.jointDoublet = Boolean(normalized.doublet_partner);
@@ -1408,11 +1435,7 @@ export class VoigtLabModal {
       this.pendingMacroParams = null;
       if (typeof mp.resolvingPower === 'number' && Number.isFinite(mp.resolvingPower) && mp.resolvingPower > 10) {
         this.resolvingPower = mp.resolvingPower;
-        const presetVals = [18000, 45000, 60000];
-        const nearest = presetVals.reduce((best, v) =>
-          Math.abs(v - mp.resolvingPower!) < Math.abs(best - mp.resolvingPower!) ? v : best,
-        );
-        if (this.rSelEl) this.rSelEl.value = String(nearest);
+        this.showResolvingPower(this.resolvingPower);
       }
       if (typeof mp.tiedKinematics === 'boolean') {
         this.jointDoublet = mp.tiedKinematics;
@@ -1460,13 +1483,29 @@ export class VoigtLabModal {
     void this.runAod();
   }
 
+  /** The menu names the resolution the fit uses; one that no preset has gets its own entry. */
+  private showResolvingPower(r: number): void {
+    if (!this.rSelEl) return;
+    const own = this.rSelEl.querySelector('option[data-own]');
+    own?.remove();
+    const value = String(r);
+    if (![...this.rSelEl.options].some((o) => o.value === value)) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.dataset.own = '';
+      opt.textContent = `Spectrum (R ${Math.round(r).toLocaleString('en-US')})`;
+      this.rSelEl.prepend(opt);
+    }
+    this.rSelEl.value = value;
+  }
+
   private updateCanvasHeader(): void {
     if (!this.spectrum) return;
     const titleStr =
       this.jointDoublet && this.spectrum.doublet_partner
         ? `${this.spectrum.label} + ${this.spectrum.doublet_partner.label} Å`
         : `${this.spectrum.label} Å`;
-    if (this.canvasTitleEl) this.canvasTitleEl.innerHTML = formatMathHtml(titleStr);
+    if (this.canvasTitleEl) this.canvasTitleEl.innerHTML = `${this.isDemo ? 'Demo ' : ''}${formatMathHtml(titleStr)}`;
 
     const chips: string[] = [];
     if (this.fitResult) {
@@ -1603,12 +1642,8 @@ export class VoigtLabModal {
         typeof fit.elapsed_ms === 'number' && Number.isFinite(fit.elapsed_ms)
           ? ` (${fit.elapsed_ms.toFixed(1)} ms)`
           : '';
-      this.setStatus(
-        fit.converged
-          ? `Converged in ${fit.iterations} iters${ms}`
-          : `Did not converge after ${fit.iterations} iters${ms}`,
-        fit.converged ? 'ok' : 'warn',
-      );
+      const problem = this.fitProblem();
+      this.setStatus(problem ?? `Converged in ${fit.iterations} iters${ms}`, problem ? 'warn' : 'ok');
       uisfx.play('select');
       this.updateCanvasHeader();
       this.renderComponentTable();
@@ -1969,8 +2004,8 @@ export class VoigtLabModal {
   }
 
   private addComponentAt(velKms: number): void {
-    if (this.components.length >= 8) {
-      this.opts.onNotify?.('Maximum 8 components reached');
+    if (this.components.length >= MAX_COMPONENTS) {
+      this.opts.onNotify?.(`Maximum ${MAX_COMPONENTS} components reached`);
       return;
     }
     const safeVel = clampNumber(velKms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0);
@@ -2022,23 +2057,30 @@ export class VoigtLabModal {
         const vCenter = finiteOr(c.v_center_kms, 0);
         const logN = clampNumber(c.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0);
         const bKms = clampNumber(c.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0);
+        const loose = isLoose(c);
         const vErrStr =
           c.v_err_kms !== null && Number.isFinite(c.v_err_kms)
             ? c.fixed
               ? 'fixed'
-              : `± ${c.v_err_kms.toFixed(2)}`
+              : loose
+                ? ''
+                : `± ${c.v_err_kms.toFixed(2)}`
             : 'unfitted';
         const nErrStr =
           c.log_n_err_dex !== null && Number.isFinite(c.log_n_err_dex)
             ? c.fixed
               ? 'fixed'
-              : `± ${c.log_n_err_dex.toFixed(3)}`
+              : loose
+                ? 'not constrained'
+                : `± ${c.log_n_err_dex.toFixed(3)}`
             : 'unfitted';
         const bErrStr =
           c.b_err_kms !== null && Number.isFinite(c.b_err_kms)
             ? c.fixed
               ? 'fixed'
-              : `± ${c.b_err_kms.toFixed(2)}`
+              : loose
+                ? ''
+                : `± ${c.b_err_kms.toFixed(2)}`
             : 'unfitted';
         const errCls = c.log_n_err_dex !== null && !c.fixed ? 'vl-err-sub has-fit' : 'vl-err-sub';
         const badgeFg = badgeForegroundForHex(color);
@@ -2123,6 +2165,17 @@ export class VoigtLabModal {
     });
   }
 
+  /** Why the last fit is not a result, in one sentence; null when it is one. */
+  private fitProblem(): string | null {
+    const fit = this.fitResult;
+    if (!fit) return null;
+    if (!fit.converged) return `Did not converge after ${fit.iterations} iters`;
+    const loose = this.components.flatMap((c, i) => (isLoose(c) ? [`C${i + 1}`] : []));
+    if (loose.length > 0) return `Not constrained by the data: ${loose.join(', ')}. Remove or fix and fit again`;
+    if (!(fit.log10_n_total_err <= LOOSE_DEX)) return 'Total log N is not constrained by the data';
+    return null;
+  }
+
   private renderSummary(): void {
     if (!this.summaryGridEl) return;
     const sumN = this.components.reduce(
@@ -2133,7 +2186,9 @@ export class VoigtLabModal {
       this.fitResult &&
       Number.isFinite(this.fitResult.log10_n_total) &&
       Number.isFinite(this.fitResult.log10_n_total_err)
-        ? `${this.fitResult.log10_n_total.toFixed(3)} ± ${this.fitResult.log10_n_total_err.toFixed(3)}`
+        ? this.fitProblem()
+          ? 'not constrained'
+          : `${this.fitResult.log10_n_total.toFixed(3)} ± ${this.fitResult.log10_n_total_err.toFixed(3)}`
         : this.components.length > 0 && Number.isFinite(sumN) && sumN > 0
           ? Math.log10(sumN).toFixed(2)
           : '--';
@@ -2149,7 +2204,9 @@ export class VoigtLabModal {
       this.aodResult &&
       Number.isFinite(this.aodResult.strong?.log10_n_a) &&
       Number.isFinite(this.aodResult.strong?.log10_n_a_err)
-        ? `${this.aodResult.strong.log10_n_a.toFixed(2)} ± ${this.aodResult.strong.log10_n_a_err.toFixed(2)}`
+        ? this.aodResult.strong.saturated_pixels > 0 || this.aodResult.hidden_saturation
+          ? `&gt; ${this.aodResult.strong.log10_n_a.toFixed(2)} saturated`
+          : `${this.aodResult.strong.log10_n_a.toFixed(2)} ± ${this.aodResult.strong.log10_n_a_err.toFixed(2)}`
         : '--';
 
     this.summaryGridEl.innerHTML = `
@@ -2169,7 +2226,7 @@ export class VoigtLabModal {
         <span class="vl-kpi-label">${formatMathHtml('AOD $\\log N_a$ (Strong)')}</span>
         <span class="vl-kpi-val">${aodStr}</span>
       </div>
-      <div data-slot="fit-warnings" role="status" style="grid-column:1/-1;height:30px;overflow-y:auto;font-size:11px;line-height:15px;color:var(--accent-warn, #e8a33d);">${(this.fitResult?.warnings ?? []).map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>
+      <div data-slot="fit-warnings" role="status" style="grid-column:1/-1;min-height:30px;font-size:11px;line-height:15px;color:var(--text-secondary);">${(this.fitResult?.warnings ?? []).map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>
     `;
   }
 
@@ -2181,6 +2238,11 @@ export class VoigtLabModal {
     }
     if (!this.fitResult || typeof this.fitResult.apj_latex !== 'string' || !this.fitResult.apj_latex) {
       this.setStatus('No ApJ LaTeX table available', 'warn');
+      return;
+    }
+    const problem = this.fitProblem();
+    if (problem) {
+      this.setStatus(`LaTeX not copied. ${problem}`, 'warn');
       return;
     }
     const ok = await copyTextSafe(this.fitResult.apj_latex);
@@ -2203,7 +2265,7 @@ export class VoigtLabModal {
       ].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const rawId = (this.spectrum?.line_id ?? 'spectrum').toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-    const filename = sanitizeExportFilename(`voigt_fit_${rawId || 'spectrum'}.csv`, 'voigt_fit.csv');
+    const filename = sanitizeExportFilename(`voigt_fit_${this.isDemo ? 'demo_' : ''}${rawId || 'spectrum'}.csv`, 'voigt_fit.csv');
     triggerBlobDownload(blob, filename);
     uisfx.play('select');
     this.opts.onNotify?.('Exported Voigt fit CSV', filename);

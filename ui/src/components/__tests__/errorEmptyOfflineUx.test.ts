@@ -187,8 +187,8 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       const req2 = deferred<Response>();
       let idx = 0;
       let appliedName = '';
-      modal.applyLoadedSpectrum = (d: { object_name: string }) => {
-        appliedName = d.object_name;
+      modal.applyLoadedSpectrum = (d: { label: string }) => {
+        appliedName = d.label;
       };
       globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
         if (init?.signal) signals.push(init.signal);
@@ -201,11 +201,11 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       assert.equal(signals[0].aborted, true);
       assert.equal(signals[1].aborted, false);
 
-      req1.resolve(makeJsonResponse({ object_name: 'Stale O VI' }));
+      req1.resolve(makeJsonResponse({ object_name: 'J1133+0327', label: 'Stale O VI' }));
       await p1;
       assert.equal(appliedName, '', 'stale preset must not apply');
 
-      req2.resolve(makeJsonResponse({ object_name: 'Fresh Mg II' }));
+      req2.resolve(makeJsonResponse({ object_name: 'J1133+0327', label: 'Fresh Mg II' }));
       await p2;
       assert.equal(appliedName, 'Fresh Mg II');
     } finally {
