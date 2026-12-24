@@ -33,7 +33,12 @@
   min-height: 44px;
   margin-bottom: -16px;
   padding-bottom: 8px;
-  background: var(--bg-surface-1);
+  background: var(--bg-elevated);
+}
+
+.hdf5-feedback.is-pinned .hdf5-load-warn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hdf5-feedback.is-error {

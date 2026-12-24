@@ -3505,8 +3505,9 @@ if "--inspect-daemon" in sys.argv:
                 radius_kpc: None,
                 max_cells: Some(2000),
             },
-            None, None,
-)
+            None,
+            None,
+        )
         .expect("full preset open");
         let cropped = open_simulation_blocking(
             &state,
@@ -3516,8 +3517,9 @@ if "--inspect-daemon" in sys.argv:
                 radius_kpc: None,
                 max_cells: Some(2000),
             },
-            Some([-30.0, -30.0, -30.0, 30.0, 30.0, 30.0]), None,
-)
+            Some([-30.0, -30.0, -30.0, 30.0, 30.0, 30.0]),
+            None,
+        )
         .expect("bbox preset open");
         assert!(
             cropped.meta.num_cells < full.meta.num_cells,
@@ -3535,8 +3537,9 @@ if "--inspect-daemon" in sys.argv:
             &state,
             cgs_path.to_string_lossy().into_owned(),
             SubvolumeFilter::default(),
-            Some([-25.0, -25.0, -25.0, 25.0, 25.0, 25.0]), None,
-)
+            Some([-25.0, -25.0, -25.0, 25.0, 25.0, 25.0]),
+            None,
+        )
         .expect("bbox cgs1 open");
         assert!(
             cropped_cgs.meta.num_cells < 1000 && cropped_cgs.meta.num_cells > 0,
@@ -3544,6 +3547,28 @@ if "--inspect-daemon" in sys.argv:
             cropped_cgs.meta.num_cells
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A load the user closed used to finish anyway and replace the snapshot behind the name on screen.
+    #[test]
+    fn a_stopped_load_leaves_the_open_snapshot_alone() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-open-stopped");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let open = |cells: usize, control: Option<&LoadControl>| {
+            let path = tmp_dir.join(format!("halo_{cells}.cgs-snap"));
+            std::fs::write(&path, GasSnapshot::generate_synthetic_cgm(cells, 17).to_cgs1_bytes().unwrap()).unwrap();
+            let path = path.to_string_lossy().into_owned();
+            open_simulation_blocking(&state, path, SubvolumeFilter::default(), None, control)
+        };
+        let shown = || state.loaded.read().unwrap().as_ref().unwrap().snapshot.len();
+        open(1000, None).unwrap();
+        let control = LoadControl { cancel: Arc::new(AtomicBool::new(true)), on_progress: Box::new(|_| {}) };
+        assert_eq!(open(500, Some(&control)).unwrap_err(), crate::bridge_worker::LOAD_STOPPED);
+        assert_eq!(shown(), 1000);
+        open(500, None).unwrap();
+        assert_eq!(shown(), 500);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -3615,8 +3640,9 @@ if "--inspect-daemon" in sys.argv:
             out_dir.to_string_lossy().into_owned(),
             SubvolumeFilter::default(),
             None,
-            &roots, None,
-)
+            &roots,
+            None,
+        )
         .unwrap_err();
         assert!(err_open.contains("outside allowed data roots"), "{err_open}");
 
@@ -3993,8 +4019,9 @@ with h5py.File(sf_path, "w") as f:
                 bad_target.to_string_lossy().into_owned(),
                 SubvolumeFilter::default(),
                 None,
-                &roots, None,
-)
+                &roots,
+            None,
+        )
             .expect_err("escaping shard/sidecar symlink must be rejected by open");
             assert!(
                 open_err.contains("outside allowed data roots"),
