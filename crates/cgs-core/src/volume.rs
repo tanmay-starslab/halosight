@@ -858,11 +858,17 @@ pub fn cell_volume_and_h_kpc_pub(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> 
 /// length `h_gas [kpc]` (eliminates redundant density/volume division per active cell).
 #[inline]
 pub(crate) fn cell_volume_and_h_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (f64, f64) {
+    cell_volume_and_h_kpc_xh(mass_msun, nh_cm3, hsml_kpc, crate::ionization::X_H_DEFAULT)
+}
+
+/// [`cell_volume_and_h_kpc`] for a cell with hydrogen mass fraction `x_h`: `V = m X_H / (n_H m_p)`.
+#[inline]
+pub(crate) fn cell_volume_and_h_kpc_xh(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64) -> (f64, f64) {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let vol_kpc3 = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH;
+        let vol_kpc3 = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH * (x_h / crate::ionization::X_H_DEFAULT);
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             let h_gas = 2.0 * (vol_kpc3 * H_GAS_VOL_SCALE).cbrt();
             let h = if h_gas.is_finite() && h_gas > 0.0 {

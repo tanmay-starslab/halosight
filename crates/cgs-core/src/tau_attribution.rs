@@ -462,60 +462,66 @@ mod tests {
             slab(ion, 5, 90.0, 480.0, 5.0e4, 1e-3, 3.0e-9),
             slab(ion, 6, 10.0, 0.0, 1.0e4, 1e-3, 0.0), // zero ion density
         ];
-        let cfg = SynthesisConfig {
+        let coarse = SynthesisConfig {
             num_pixels: 151,
             b_turb_kms: 0.0,
             ..SynthesisConfig::default()
         };
-        let cell_cfg = SynthesisConfig {
-            resolving_power: None,
-            resolving_power_euv: None,
-            resolving_power_xray: None,
-            snr: None,
-            run_voigt_fit: false,
-            ..cfg.sanitized()
-        };
-        let grid = synthesize_ion_spectrum(ion, &[], &cell_cfg).velocity_kms;
-        let k = oversample_factor(ion, &samples, &cell_cfg);
-        assert!(k > 1, "expected oversampling k > 1 for cold MgII");
+        // Above MAX_SYNTHESIS_PIXELS fine points a strong line is split into a core and a wing.
+        let split = SynthesisConfig { v_min_kms: -5000.0, v_max_kms: 5000.0, num_pixels: 5500, ..coarse.clone() };
+        assert!(oversample_factor(ion, &samples, &split) * 5500 > crate::voigt::MAX_SYNTHESIS_PIXELS);
+        // The wing is evaluated one point at a time there, by the scalar profile (equal to about 1e-12).
+        for (cfg, tol) in [(coarse, 1e-12), (split, 1e-11)] {
+            let cell_cfg = SynthesisConfig {
+                resolving_power: None,
+                resolving_power_euv: None,
+                resolving_power_xray: None,
+                snr: None,
+                run_voigt_fit: false,
+                ..cfg.sanitized()
+            };
+            let grid = synthesize_ion_spectrum(ion, &[], &cell_cfg).velocity_kms;
+            let k = oversample_factor(ion, &samples, &cell_cfg);
+            assert!(k > 1, "expected oversampling k > 1 for cold MgII");
 
-        for (v_lo, v_hi) in [(-600.0, 600.0), (-60.0, 60.0), (200.0, 300.0)] {
-            let actual = attribute_tau(ion, &samples, &cfg, v_lo, v_hi);
-            let pix: Vec<usize> = (0..grid.len())
-                .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
-                .collect();
-            let mut ref_tau = vec![0.0; pix.len()];
-            let mut ref_wt = vec![0.0; pix.len()];
-            for cell in &samples {
-                if cell.ion_densities[ion.index()] <= 0.0 {
-                    continue;
+            for (v_lo, v_hi) in [(-600.0, 600.0), (-60.0, 60.0), (200.0, 300.0)] {
+                let actual = attribute_tau(ion, &samples, &cfg, v_lo, v_hi);
+                let pix: Vec<usize> = (0..grid.len())
+                    .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
+                    .collect();
+                let mut ref_tau = vec![0.0; pix.len()];
+                let mut ref_wt = vec![0.0; pix.len()];
+                for cell in &samples {
+                    if cell.ion_densities[ion.index()] <= 0.0 {
+                        continue;
+                    }
+                    let t_c =
+                        synthesize_ion_spectrum_with_k(ion, std::slice::from_ref(cell), &cell_cfg, k)
+                            .tau;
+                    let lt = cell.temp_k.max(1.0).log10();
+                    for (i, &p) in pix.iter().enumerate() {
+                        ref_tau[i] += t_c[p];
+                        ref_wt[i] += t_c[p] * lt;
+                    }
                 }
-                let t_c =
-                    synthesize_ion_spectrum_with_k(ion, std::slice::from_ref(cell), &cell_cfg, k)
-                        .tau;
-                let lt = cell.temp_k.max(1.0).log10();
-                for (i, &p) in pix.iter().enumerate() {
-                    ref_tau[i] += t_c[p];
-                    ref_wt[i] += t_c[p] * lt;
-                }
-            }
-            assert_eq!(actual.tau.len(), ref_tau.len());
-            for i in 0..ref_tau.len() {
-                assert!(
-                    (actual.tau[i] - ref_tau[i]).abs() <= 1e-12 * ref_tau[i].abs().max(1e-30),
-                    "window=({v_lo},{v_hi}) pix={i}: {} vs {}",
-                    actual.tau[i],
-                    ref_tau[i]
-                );
-                if ref_tau[i] > 0.0 {
-                    let exp_lt = ref_wt[i] / ref_tau[i];
-                    let act_lt = actual.log_t[i].unwrap();
+                assert_eq!(actual.tau.len(), ref_tau.len());
+                for i in 0..ref_tau.len() {
                     assert!(
-                        (act_lt - exp_lt).abs() <= 1e-12 * exp_lt.abs().max(1.0),
-                        "window=({v_lo},{v_hi}) log_t pix={i}: {act_lt} vs {exp_lt}"
+                        (actual.tau[i] - ref_tau[i]).abs() <= tol * ref_tau[i].abs().max(1e-30),
+                        "window=({v_lo},{v_hi}) pix={i}: {} vs {}",
+                        actual.tau[i],
+                        ref_tau[i]
                     );
-                } else {
-                    assert!(actual.log_t[i].is_none());
+                    if ref_tau[i] > 0.0 {
+                        let exp_lt = ref_wt[i] / ref_tau[i];
+                        let act_lt = actual.log_t[i].unwrap();
+                        assert!(
+                            (act_lt - exp_lt).abs() <= tol * exp_lt.abs().max(1.0),
+                            "window=({v_lo},{v_hi}) log_t pix={i}: {act_lt} vs {exp_lt}"
+                        );
+                    } else {
+                        assert!(actual.log_t[i].is_none());
+                    }
                 }
             }
         }

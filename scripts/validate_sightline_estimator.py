@@ -7,22 +7,27 @@ Every number comes from a running cgs-server and from an independent numpy sum o
   hosted   25 rays per hosted FIRE-2 / STARFORGE bundle: columns against the numpy kernel integral,
            the Shepard-normalised estimator, equivalent widths with both estimators
   volume   hosted FIRE-2 and SIMBA galaxies, whose support radius follows from the cell volume
+  suites   the same for any hosted suite with its own kernel, 25 random directions per object
   sizes    whether the stored size of those bundles really is volume-equivalent, every hosted object
   yt       rays through public yt sample snapshots against yt's SPH ray, particle by particle
   map      a small map pixel against the ray through its centre
-  mesh     moving-mesh and grid snapshots: this server against a server built before the change
+  mesh     moving-mesh and grid snapshots: this server against a server built before the change, at 5 km/s
   density  which kernel and neighbour number reproduce the stored densities, by object id or snapshot file
   radius   (4 pi / 3) H^3 rho / m in raw GIZMO snapshots, the relation behind `from_volume`
 
+`tables` takes no server: it writes the equivalent-width tables of docs/SIGHTLINE_ESTIMATORS.md from the
+JSON files of `hosted`, `volume` and `suites` given to it.
+
 Equivalent widths cover -600 to 600 km/s. H I through a disc patch absorbs all of that window, so its width there
 is a lower limit; use the galaxies of `volume` for H I.
-The turbulent broadening is sent explicitly (5 km/s), so a change of its default does not move the widths.
+The turbulent broadening is sent explicitly and written to the JSON, so a change of its default does not move the widths.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 import sys
 import time
@@ -34,7 +39,7 @@ import numpy as np
 
 KPC, MSUN, M_P = 3.0856775814913673e21, 1.988409870698051e33, 1.67262192369e-24
 IONS = {"HI": 0, "CIV": None, "OVI": None}
-B_TURB = 5.0
+B_TURB = 0.0  # the default, DEFAULT_B_TURB_KMS in crates/cgs-core/src/voigt.rs
 SYNTHESIS = {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 1201, "b_turb_kms": B_TURB, "resolving_power": 20000.0,
              "snr": 30.0, "noise_seed": 1, "run_voigt_fit": False}
 
@@ -51,6 +56,20 @@ def post(url: str, body: dict, timeout: float = 900.0) -> dict:
 # ---------------------------------------------------------------- independent kernel integral
 def cubic(q):
     return 8 / np.pi * np.where(q < 0.5, 1 - 6 * q**2 + 6 * q**3, 2 * np.clip(1 - q, 0, None) ** 3)
+
+
+def _p(q, edge, n):
+    return np.clip(edge - q, 0, None) ** n
+
+
+KERNELS = {
+    "cubic_spline": lambda q: 16 / np.pi * (_p(q, 1, 3) - 4 * _p(q, 0.5, 3)),
+    "quartic_spline": lambda q: 15625 / (512 * np.pi) * (_p(q, 1, 4) - 5 * _p(q, 0.6, 4) + 10 * _p(q, 0.2, 4)),
+    "quintic_spline": lambda q: 2187 / (40 * np.pi) * (_p(q, 1, 5) - 6 * _p(q, 2 / 3, 5) + 15 * _p(q, 1 / 3, 5)),
+    "wendland_c2": lambda q: 21 / (2 * np.pi) * _p(q, 1, 4) * (1 + 4 * q),
+    "wendland_c4": lambda q: 495 / (32 * np.pi) * _p(q, 1, 6) * (1 + 6 * q + 35 / 3 * q**2),
+    "wendland_c6": lambda q: 1365 / (64 * np.pi) * _p(q, 1, 8) * (1 + 8 * q + 25 * q**2 + 32 * q**3),
+}
 
 
 def column_table(w=cubic, n=4001):
@@ -79,14 +98,14 @@ def crossing(pos, h, o, d):
     return i, s[i], b[i] / h[i]
 
 
-def kernel_column(pos, h, mass_h_g, o, d, length=np.inf):
+def kernel_column(pos, h, mass_h_g, o, d, length=np.inf, w3=cubic, tab=TAB):
     """Column from `o` to `o + length d`; kernels cut by an end are integrated step by step."""
     i, s, q = crossing(pos, h, o, d)
-    f = np.interp(q, *TAB)
+    f = np.interp(q, *tab)
     half = h[i] * np.sqrt(1 - q**2)
     for j in np.flatnonzero((s - half < 0) | (s + half > length)):
         z = np.linspace(max(-s[j], -half[j]), min(length - s[j], half[j]), 4001) / h[i[j]]
-        w = cubic(np.sqrt(q[j] ** 2 + z**2))
+        w = w3(np.sqrt(q[j] ** 2 + z**2))
         f[j] = max(np.sum(0.5 * (w[1:] + w[:-1]) * np.diff(z)), 0.0) if z[-1] > z[0] else 0.0
     return float(np.sum(mass_h_g[i] * f / (h[i] * KPC) ** 2) / M_P)
 
@@ -135,7 +154,7 @@ def column(reply, name):
 
 
 def ew_change(rows):
-    out = {}
+    out = {"b_turb_kms": B_TURB}
     for k in IONS:
         old, new = (np.array([r[f][k] for r in rows]) for f in ("ew_ma_nearest", "ew_ma_kernel"))
         use = old > 1.0
@@ -239,16 +258,49 @@ def sizes(a):
     return out
 
 
-def map_minus_ray(a, oid, base_url, samples, x_h, y, z, n_ngb):
-    """Column of a small map pixel minus the ray through it [dex], at the map's default support radius and at the ray's.
-
-    The map takes X_H = 0.76 for every cell volume, so the ray is put on that footing first."""
-    ray = np.log10(sum(s["nh_cm3"] * s["dl_kpc"] * 0.76 / x_h[s["cell_index"]] for s in samples) * KPC)
-    body = {"source": "hosted_cells", "object_id": oid, "base_url": base_url, "field": "nH", "method": "column", "deposition": "exact_cubic",
+def map_minus_ray(a, oid, base_url, samples, y, z):
+    """Column of a small map pixel minus the ray through it [dex]: with the map's default support radius, and with two cell radii."""
+    ray = np.log10(sum(s["nh_cm3"] * s["dl_kpc"] for s in samples) * KPC)
+    body = {"source": "hosted_cells", "object_id": oid, "base_url": base_url, "field": "nH", "method": "column",
             "n_pix": 65, "half_extent_kpc": 65 * 0.01 / 2, "view": "yz", "center_shift_kpc": [y, z]}
     out = {}
-    for name, fac in (("map_default_minus_ray", 1.0), ("map_scaled_minus_ray", 0.5 * n_ngb ** (1 / 3))):
-        out[name] = float(post(f"{a.server}/api/maps/render", body | {"hsml_fac": fac})["values"][65 * 32 + 32] - ray)
+    for name, preset in (("map_default_minus_ray", None), ("map_two_cell_radii_minus_ray", "halosight")):
+        m = post(f"{a.server}/api/maps/render", body | {"smoothing_preset": preset})
+        out[name] = float(m["values"][65 * 32 + 32] - ray)
+    return out
+
+
+def mapchange(a):
+    """Default maps of a server (--server) against one built before a change (--before): every pixel, and the total."""
+    repo = Path(__file__).resolve().parents[1]
+    catalog = {o["id"]: o for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text())}
+    out = {}
+    for what in a.paths:
+        if what in catalog:
+            where = {"source": "hosted_cells", "object_id": what, "base_url": catalog[what]["baseUrl"]}
+            ray = {"origin_kpc": [-1.0, 0.0, 0.0], "direction": [1.0, 0.0, 0.0], "length_kpc": 2.0}
+            for server in (a.server, a.before):  # a ray downloads the bundle; the map then renders at once
+                body = {"object_id": what, "scale": catalog[what]["scale"], "suite": catalog[what]["suite"], "base_url": catalog[what]["baseUrl"], "ray": ray, "synthesis": SYNTHESIS}
+                post(f"{server}/api/hosted/raycast", body)
+        else:
+            where = {}
+            for server in (a.server, a.before):
+                post(f"{server}/api/simulation/open", {"path": what})
+        row = {}
+        for field, method in (("nH", "column"), ("HI", "column"), ("sigma_gas", "column"), ("T", "weighted")):
+            body = where | {"field": field, "method": method, "n_pix": 256, "view": "xy", "width_rvir": 2.0}
+            new, old = (post(f"{server}/api/maps/render", body) for server in (a.server, a.before))
+            n, o = (np.array([np.nan if v is None else v for v in m["values"]], float) for m in (new, old))
+            both = np.isfinite(n) & np.isfinite(o)
+            d = np.abs(n - o)[both]
+            row[f"{field} {method}"] = {
+                "smoothing": [old.get("smoothing_preset"), new.get("smoothing_preset")],
+                "abs_change_dex": dict(zip(("median", "p84", "p99", "max"), np.percentile(d, [50, 84, 99, 100]).round(4).tolist())) if d.size else None,
+                "pixels_filled": [int(np.isfinite(o).sum()), int(np.isfinite(n).sum())],
+                "total_ratio": float(np.nansum(10**n) / np.nansum(10**o)) if method == "column" else None,
+            }
+        out[Path(what).name] = row
+        print(Path(what).name, json.dumps(row), flush=True)
     return out
 
 
@@ -274,19 +326,21 @@ def volume(a):
         pos, rows = c[:3].T, []
         r50 = float(np.median(np.linalg.norm(pos, axis=1)))
         reach = float(np.abs(pos).max())
+        far = reach + float(h.max())  # past every kernel: a map counts them whole
         for y, z in np.random.default_rng(4).uniform(-r50, r50, (25, 2)):
             o, d = np.array([-reach, y, z]), np.array([1.0, 0.0, 0.0])
             body = {"object_id": oid, "scale": o_["scale"], "base_url": o_["baseUrl"], "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": 2 * reach}, "synthesis": SYNTHESIS, "include_samples": True}
             new, old = (post(f"{a.server}/api/hosted/raycast", body | e) for e in ({}, {"estimator": "nearest_cell"}))
+            whole = post(f"{a.server}/api/hosted/raycast", body | {"ray": {"origin_kpc": [-far, y, z], "direction": d.tolist(), "length_kpc": 2 * far}})
             rows.append({"y_kpc": y, "z_kpc": z, "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"], "N_H_numpy": kernel_column(pos, h, mass_h, o, d, 2 * reach),
-                         **map_minus_ray(a, oid, o_["baseUrl"], new["samples"], x_h, float(y), float(z), rec["neighbour_number"]),
+                         **map_minus_ray(a, oid, o_["baseUrl"], whole["samples"], float(y), float(z)),
                          "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS}})
         k, near, ref = (np.array([r[f] for r in rows]) for f in ("N_H_kernel", "N_H_nearest", "N_H_numpy"))
         out[oid] = {"particles": n, "record": new["estimator"]["gas_kernel"], "kernel_over_numpy": stats(k / ref), "nearest_over_numpy": stats(near / ref),
                     "volume_over_mass_over_density": dict(zip(("p1", "median", "p99"), np.percentile(volume_ratio, [1, 50, 99]).tolist())),
-                    **{k: {"median_dex": float(np.median([r[k] for r in rows])), "max_abs_dex": float(np.max(np.abs([r[k] for r in rows])))} for k in ("map_default_minus_ray", "map_scaled_minus_ray")},
+                    **{k: {"median_dex": float(np.median([r[k] for r in rows])), "max_abs_dex": float(np.max(np.abs([r[k] for r in rows])))} for k in ("map_default_minus_ray", "map_two_cell_radii_minus_ray")},
                     "rays": rows} | ew_change(rows)
-        print(oid, {k: out[oid][k] for k in ("volume_over_mass_over_density", "map_default_minus_ray", "map_scaled_minus_ray")}, out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], flush=True)
+        print(oid, {k: out[oid][k] for k in ("volume_over_mass_over_density", "map_default_minus_ray", "map_two_cell_radii_minus_ray")}, out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], flush=True)
     return out
 
 
@@ -392,7 +446,6 @@ def map_pixel(a):
             ray = post(f"{a.server}/api/ray/cast", {"ray": {"origin_kpc": [-reach, y, z], "direction": [1, 0, 0], "length_kpc": 2 * reach}, "synthesis": SYNTHESIS})
             row = {"y_kpc": y, "z_kpc": z, "log_N_H_ray": float(np.log10(ray["total_nh_cm2"]))}
             # The map takes X_H = 0.76 for every cell volume, the ray the cell's own X_H: compare like with like.
-            row["log_N_H_ray_x076"] = float(np.log10(sum(s["nh_cm3"] * s["dl_kpc"] * (0.76 / float(x_h[s["cell_index"]]) if x_h is not None else 1.0) for s in ray["samples"]) * KPC))
             for pix in a.pixels_pc:
                 m = post(f"{a.server}/api/maps/render", {"field": "nH", "method": "column", "deposition": "exact_cubic", "n_pix": 65, "half_extent_kpc": 65 * pix / 2000.0,
                                                        "view": "yz", "center_shift_kpc": [y, z]})
@@ -411,9 +464,12 @@ def mesh(a):
         post(f"{a.before}/api/simulation/open", {"path": path})
         same, n, rec = True, 0, None
         for o, d, length in ray_set(arr, 8):
-            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": SYNTHESIS}
+            # At 5 km/s, the default of servers built before it became 0.
+            body = {"ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": SYNTHESIS | {"b_turb_kms": 5.0}}
             new, old = post(f"{a.server}/api/ray/cast", body), post(f"{a.before}/api/ray/cast", body)
             rec = new["estimator"]
+            if "b_turb_kms" not in old["spectra"][0]:  # an older server does not record it
+                assert {sp.pop("b_turb_kms") for sp in new["spectra"]} == {5.0}
             keys = ("total_nh_cm2", "column_densities_cm2", "samples", "los_profile", "multi_messenger", "spectra")
             same &= all(new[k] == old[k] for k in keys)
             n += len(new["samples"])
@@ -436,23 +492,86 @@ def radius(a):
     return out
 
 
+def suites(a):
+    """Columns against the numpy integral of the suite's own recorded kernel, and equivalent widths."""
+    repo = Path(__file__).resolve().parents[1]
+    records = {(d["scale"], d["suite"]): d.get("gas_kernel") for d in json.loads((repo / "data/dataset_registry.json").read_text())["datasets"]}
+    catalog = {o["id"]: o for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text())}
+    head = struct.Struct("<4sIQddddddII")
+    rng, out = np.random.default_rng(6), {}
+    for oid in a.paths:
+        o_ = catalog[oid]
+        raw = urllib.request.urlopen(o_["baseUrl"].rstrip("/") + "/gas.cgs1", timeout=600).read()
+        n = head.unpack_from(raw)[2]
+        c = np.frombuffer(raw, "<f4", 12 * n, head.size).reshape(12, n).astype(float)
+        rec = records[(o_["scale"], o_["suite"])]
+        w3 = KERNELS[rec["kernel"]]
+        tab = column_table(w3)
+        pos, h = c[:3].T, 0.5 * c[9] * rec["neighbour_number"] ** (1 / 3)
+        mass_h = c[6] * M_P * 4 / 3 * np.pi * (0.5 * c[9] * KPC) ** 3
+        r50, length, rows = float(np.median(np.linalg.norm(pos, axis=1))), 4 * float(np.abs(pos).max()), []
+        for _ in range(25):
+            d = rng.normal(size=3)
+            d /= np.linalg.norm(d)
+            o = rng.normal(0, 0.6 * r50, 3) - d * length / 2
+            body = {"object_id": oid, "scale": o_["scale"], "ray": {"origin_kpc": o.tolist(), "direction": d.tolist(), "length_kpc": length}, "synthesis": SYNTHESIS}
+            try:
+                new = post(f"{a.server}/api/hosted/raycast", body)
+            except RuntimeError as e:
+                if "out_of_coverage" in str(e):
+                    continue
+                raise
+            old = post(f"{a.server}/api/hosted/raycast", body | {"estimator": "nearest_cell"})
+            assert new["estimator"]["id"] == "kernel_integral" and old["estimator"]["id"] == "nearest_cell"
+            rows.append({"origin_kpc": o.tolist(), "direction": d.tolist(), "N_H_kernel": new["total_nh_cm2"], "N_H_nearest": old["total_nh_cm2"],
+                         "N_H_numpy": kernel_column(pos, h, mass_h, o, d, length, w3, tab),
+                         "ew_ma_kernel": {k: ew(new, k) for k in IONS}, "ew_ma_nearest": {k: ew(old, k) for k in IONS}})
+        k, near, ref = (np.array([r[f] for r in rows]) for f in ("N_H_kernel", "N_H_nearest", "N_H_numpy"))
+        out[oid] = {"particles": n, "record": new["estimator"]["gas_kernel"], "kernel_over_numpy": stats(k / ref), "nearest_over_numpy": stats(near / ref),
+                    "rays": rows} | ew_change(rows)
+        print(oid, len(rows), out[oid]["kernel_over_numpy"], out[oid]["nearest_over_numpy"], {k: out[oid][f"ew_{k}"] for k in IONS}, flush=True)
+    return out
+
+
+def tables(paths):
+    """Replace the two equivalent-width tables of docs/SIGHTLINE_ESTIMATORS.md with what the JSON files hold."""
+    doc = Path(__file__).resolve().parents[1] / "docs/SIGHTLINE_ESTIMATORS.md"
+    text = doc.read_text()
+
+    def replace(header, rows):
+        nonlocal text
+        text, n = re.subn(re.escape(header) + r"\n(\|[-| ]+\|)\n(?:\|.*\n)+", lambda m: "\n".join([header, m[1], *rows]) + "\n", text)
+        assert n == 1, header
+
+    def change(e):
+        if e["median_before_ma"] > 1000:
+            return "window filled"
+        ratio = f"x{e['after_over_before']['median']:.2f}, " if e["rays_above_1mA"] else ""
+        return f"{e['median_before_ma']:.1f} to {e['median_after_ma']:.1f} ({ratio}{e['rays_above_1mA']} rays)"
+
+    data = {}
+    for path in paths:
+        data |= json.loads(Path(path).read_text())
+    assert {v["b_turb_kms"] for v in data.values()} == {B_TURB}, "every file must hold widths at the same turbulence"
+    random_rays = {k: v for k, v in data.items() if "direction" in v["rays"][0]}
+    grid = {k: v for k, v in data.items() if k not in random_rays and not k.startswith("starforge")}
+    grid = dict(sorted(grid.items(), key=lambda kv: kv[0].startswith("fire2")))  # galaxies first
+    replace("| Object | H I 1216 | C IV 1548 | O VI 1032 |", [f"| `{k}` | " + " | ".join(change(v[f"ew_{i}"]) for i in IONS) + " |" for k, v in grid.items()])
+    rows = []
+    for k, v in random_rays.items():
+        near = v["nearest_over_numpy"]
+        pairs = [[v[f"ew_{i}"][m] for m in ("median_before_ma", "median_after_ma")] for i in IONS]
+        cells = [", ".join(f"{x:.0f}" if min(p) >= 20 else f"{x:.1f}" for x in p) for p in pairs]
+        rows.append(f"| `{k}` | {near['median']:.2f} ({near['p16']:.2f} to {near['p84']:.2f}) | " + " | ".join(cells) + " |")
+    replace("| Object | nearest cell | H I 1216 | C IV 1548 | O VI 1032 |", rows)
+    doc.write_text(text)
+
+
 def density(a):
     """The kernel behind the data, measured: rho_i = sum_j m_j W(r_ij, H_i) (SPH) or m_i sum_j W(r_ij, H_i) (MFM).
     Only the right kernel with the right H gives the stored density of every particle."""
     from scipy.spatial import cKDTree
 
-    def p(q, edge, n):
-        return np.clip(edge - q, 0, None) ** n
-
-    pi = np.pi
-    kernels = {
-        "cubic_spline": lambda q: 16 / pi * (p(q, 1, 3) - 4 * p(q, 0.5, 3)),
-        "quartic_spline": lambda q: 15625 / (512 * pi) * (p(q, 1, 4) - 5 * p(q, 0.6, 4) + 10 * p(q, 0.2, 4)),
-        "quintic_spline": lambda q: 2187 / (40 * pi) * (p(q, 1, 5) - 6 * p(q, 2 / 3, 5) + 15 * p(q, 1 / 3, 5)),
-        "wendland_c2": lambda q: 21 / (2 * pi) * p(q, 1, 4) * (1 + 4 * q),
-        "wendland_c4": lambda q: 495 / (32 * pi) * p(q, 1, 6) * (1 + 6 * q + 35 / 3 * q**2),
-        "wendland_c6": lambda q: 1365 / (64 * pi) * p(q, 1, 8) * (1 + 8 * q + 25 * q**2 + 32 * q**3),
-    }
     repo = Path(__file__).resolve().parents[1]
     records = {(d["scale"], d["suite"]): d.get("gas_kernel") for d in json.loads((repo / "data/dataset_registry.json").read_text())["datasets"]}
     catalog = {o["id"]: o for o in json.loads((repo / "ui/src/data/catalog_901.json").read_text())}
@@ -485,7 +604,7 @@ def density(a):
             ok = np.flatnonzero((r < np.percentile(r, 60)) & (pos - pos.min(0) > h[:, None]).all(1) & (pos.max(0) - pos > h[:, None]).all(1))
             use = np.random.default_rng(2).choice(ok, min(500, len(ok)), replace=False)
             near = tree.query_ball_point(pos[use], h[use])
-            for kernel, w in kernels.items():
+            for kernel, w in KERNELS.items():
                 ww = [w(np.linalg.norm(pos[b] - pos[i], axis=1) / h[i]) / h[i] ** 3 for i, b in zip(use, near)]
                 for form, est in (("SPH", [(mass[b] * k).sum() for b, k in zip(near, ww)]), ("MFM", [mass[i] * k.sum() for i, k in zip(use, ww)])):
                     q = np.array(est) / rho[use]
@@ -501,16 +620,20 @@ def density(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["hosted", "volume", "sizes", "yt", "map", "mesh", "density", "radius"])
-    p.add_argument("paths", nargs="*", help="(sizes takes none) bundle folders (hosted), catalogue ids (volume) or snapshot files")
+    p.add_argument("what", choices=["hosted", "volume", "suites", "tables", "sizes", "yt", "map", "mapchange", "mesh", "density", "radius"])
+    p.add_argument("paths", nargs="*", help="(sizes takes none) bundle folders (hosted), catalogue ids (volume, suites, mapchange), JSON files (tables) or snapshot files")
     p.add_argument("--server", default="http://127.0.0.1:8811")
-    p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh)")
+    p.add_argument("--before", default="http://127.0.0.1:8812", help="server built before the change (mesh, mapchange)")
     p.add_argument("--yt-ray", action="store_true", help="also build yt's own ray object (slow on large files)")
     p.add_argument("--pixels-pc", type=float, nargs="+", default=[1000, 100, 10])
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", help="JSON file to write (all but tables)")
     a = p.parse_args()
+    if a.what == "tables":
+        return tables(a.paths)
+    if not a.out:
+        p.error("--out is required")
     a.bundles = a.snapshots = a.paths
-    run = {"hosted": hosted, "volume": volume, "sizes": sizes, "yt": yt_rays, "map": map_pixel, "mesh": mesh, "density": density, "radius": radius}[a.what]
+    run = {"hosted": hosted, "volume": volume, "suites": suites, "sizes": sizes, "yt": yt_rays, "map": map_pixel, "mapchange": mapchange, "mesh": mesh, "density": density, "radius": radius}[a.what]
     Path(a.out).write_text(json.dumps(run(a), indent=1) + "\n")
 
 

@@ -2,13 +2,18 @@
 //! codes integrate the smoothing kernel (`docs/SIGHTLINE_ESTIMATORS.md`).
 
 use cgs_core::kernel_ray::{EstimatorRecord, GasKernel, KernelRadius, RayEstimator, SmoothingKernel};
-use cgs_core::maps::{render_field_map_opts, MapField, MapMethod, MapOpts, MapRequest, MapWeight};
+use cgs_core::maps::{
+    render_field_map, render_field_map_opts, render_panel_grid, MapField, MapMethod, MapOpts, MapRequest, MapWeight,
+    PanelGridItem, PanelGridRequest, PanelKind,
+};
+use cgs_core::maps_support::SupportRule;
 use cgs_core::projections::ProjectionCamera;
 use cgs_core::raycast::{cast_compound_periodic_ray, RayCastResult, RaySpec};
-use cgs_core::snapshot::{GasSnapshot, HiModel, SimFormat};
+use cgs_core::snapshot::{ElementAbundances, GasSnapshot, HiModel, SimFormat};
 use cgs_core::sph_deposit::{Deposition, SphKernel};
+use cgs_core::voigt::{synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig, AMU_G, SQRT_PI_E2_OVER_MEC};
 use cgs_core::volume::VolumeField;
-use cgs_core::SpatialIndex;
+use cgs_core::{IonId, SpatialIndex};
 use std::f64::consts::PI;
 
 /// Deterministic uniform numbers in [0, 1): integer arithmetic only, so every platform agrees.
@@ -288,6 +293,60 @@ fn mean_column_over_a_ray_grid_equals_the_mass() {
     assert!(rel(got, mass_h(&s)) < 2e-3, "{got} vs {}", mass_h(&s));
 }
 
+/// Every particle a kernel ray meets is one line. With no turbulence those lines are far narrower than a
+/// pixel: the optical depth over the spectrum must still give the ion column of the ray, and the
+/// equivalent width that of the same lines summed on a grid that resolves them.
+#[test]
+fn kernel_ray_spectra_keep_their_column_and_equivalent_width_below_the_pixel() {
+    let ion = IonId::FeII;
+    let atom = ion.spec();
+    let lam = atom.lambda_a * 1e-8;
+    let s = particles(3000, 50.0, SmoothingKernel::CubicSpline, 11);
+    let index = SpatialIndex::build(&s);
+    let mut worst = (0.0_f64, 0.0_f64);
+    for (r, spec) in rays(50.0, 3, 21).iter().enumerate() {
+        let rc = index.cast_ray(&s, spec);
+        assert!(rc.estimator.is_kernel() && rc.samples.len() > 30, "{}", rc.samples.len());
+        for b in [0.5, 1.7, 3.0, 5.0, 10.0] {
+            for log_n in [13.0, 15.5] {
+                // The path elements of the ray, with gas whose thermal width is b and whose Fe II column is given.
+                let mut gas = rc.samples.clone();
+                for g in &mut gas {
+                    g.temp_k = atom.mass_amu * AMU_G * (b * 1e5_f64).powi(2) / (2.0 * 1.380649e-16);
+                    g.ion_densities[ion.index()] = g.nh_cm3 / rc.total_nh_cm2 * 10f64.powf(log_n);
+                }
+                // Reference: every line, with its whole damping wing, on a grid of b / 8.
+                let (half, dv) = (400.0, b / 8.0);
+                assert!(gas.iter().all(|g| g.v_los_kms.abs() < half - 20.0));
+                let mut tau = vec![0.0; (2.0 * half / dv) as usize];
+                let v_of = |i: usize| -half + (i as f64 + 0.5) * dv;
+                let a = atom.gamma_s * lam / (4.0 * PI * b * 1e5);
+                for g in &gas {
+                    let tau0 = SQRT_PI_E2_OVER_MEC * atom.f_osc * lam * g.ion_densities[ion.index()] * g.dl_kpc * KPC_CM / (b * 1e5);
+                    for (i, t) in tau.iter_mut().enumerate() {
+                        *t += tau0 * voigt_profile_scalar((v_of(i) - g.v_los_kms) / b, a);
+                    }
+                }
+                let want = tau.iter().map(|t| -(-t).exp_m1()).sum::<f64>() * dv;
+                for (half, n) in [(600.0, 241), (600.0, 601), (1500.0, 241), (5000.0, 4096)] {
+                    let cfg = SynthesisConfig {
+                        v_min_kms: -half, v_max_kms: half, num_pixels: n, resolving_power: None, snr: None, ..SynthesisConfig::default()
+                    };
+                    let sp = synthesize_ion_spectrum(ion, &gas, &cfg);
+                    let at = format!("ray {r}, b = {b}, log N = {log_n}, {n} px over +-{half} km/s");
+                    let dv = 2.0 * half / (n - 1) as f64;
+                    let column = sp.tau.iter().sum::<f64>() * dv * 1e5 / (SQRT_PI_E2_OVER_MEC * PI.sqrt() * atom.f_osc * lam);
+                    assert!(rel(column, 10f64.powf(log_n)) < 2e-4, "{at}: log N {}", column.log10());
+                    let ew = sp.ew_angstrom * 299_792.458 / atom.lambda_a;
+                    assert!(rel(ew, want) < 1e-3, "{at}: EW {ew} against {want} km/s");
+                    worst = (worst.0.max(rel(column, 10f64.powf(log_n))), worst.1.max(rel(ew, want)));
+                }
+            }
+        }
+    }
+    println!("largest relative deviation: column {:.1e}, equivalent width {:.1e}", worst.0, worst.1);
+}
+
 /// Periodic box: images across the faces contribute, whether or not the ray itself wraps, and the
 /// compound ray gives the same columns.
 #[test]
@@ -356,6 +415,118 @@ fn ray_column_equals_the_map_column_of_a_small_pixel() {
     };
     let (coarse, fine) = (worst(2.0), worst(0.05));
     assert!(fine < 5e-4 && fine < coarse, "coarse {coarse} dex, fine {fine} dex");
+}
+
+/// Every kernel record of the hosted particle suites, stored as those bundles store it (twice the
+/// volume-equivalent radius), with and without the data's own hydrogen fraction: a small map pixel
+/// holds the column of the ray through its centre, and the whole map holds the hydrogen of the gas.
+#[test]
+fn a_map_pixel_and_a_ray_agree_to_a_hundredth_of_a_dex_on_particle_data() {
+    let camera = ProjectionCamera { right: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], los: [1.0, 0.0, 0.0], view_label: "test" };
+    let mut worst_cell_rule = 0.0_f64;
+    for (k, (kernel, n_ngb)) in [
+        (SmoothingKernel::CubicSpline, 32.0),
+        (SmoothingKernel::CubicSpline, 64.0),
+        (SmoothingKernel::WendlandC4, 120.0),
+        (SmoothingKernel::QuinticSpline, 113.1),
+        (SmoothingKernel::WendlandC2, 57.27),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = particles(1500, 30.0, kernel, 60 + k as u64);
+        if k % 2 == 1 {
+            let x_h: Vec<f32> = (0..s.len()).map(|i| 0.55 + 0.2 * (i % 7) as f32 / 6.0).collect();
+            for (m, x) in s.mass_msun.iter_mut().zip(&x_h) {
+                *m *= 0.76 / x; // same n_H and V, less hydrogen per unit mass
+            }
+            let none = vec![0.0; s.len()];
+            s.element_abundances = Some(ElementAbundances {
+                c_frac: none.clone(), n_frac: none.clone(), o_frac: none.clone(), ne_frac: none.clone(),
+                mg_frac: none.clone(), si_frac: none.clone(), fe_frac: none, h_frac: x_h,
+            });
+        }
+        for h in &mut s.hsml_kpc {
+            *h = (2.0 * *h as f64 / 32f64.cbrt()) as f32;
+        }
+        s.meta.gas_kernel = Some(gas_kernel(kernel, KernelRadius::FromVolume, Some(n_ngb)));
+        let index = SpatialIndex::build(&s);
+        let request = |half_extent_kpc: f64, n_pix: usize| MapRequest {
+            field: MapField::Cell(VolumeField::NH),
+            weight: MapWeight::Mass,
+            method: MapMethod::Column,
+            camera,
+            half_extent_kpc,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix,
+            deposition: Deposition::Fast,
+            model: Default::default(),
+        };
+        for q in 0..10 {
+            let (y, z) = (-15.0 + 2.7 * q as f64, 9.0 - 1.9 * q as f64);
+            let ray = index.cast_ray(&s, &along([-200.0, y, z], [1.0, 0.0, 0.0], 400.0)).total_nh_cm2.log10();
+            let pixel = |support: SupportRule| {
+                let opts = MapOpts { center_kpc: Some([0.0, y, z]), support, ..MapOpts::default() };
+                render_field_map_opts(&s, &request(0.85, 17), &opts).unwrap().values[8 * 17 + 8] as f64
+            };
+            let d = pixel(SupportRule::Auto) - ray;
+            assert!(d.abs() < 0.01, "{kernel:?} {n_ngb}: map minus ray {d} dex at ({y}, {z})");
+            worst_cell_rule = worst_cell_rule.max((pixel(SupportRule::Cell) - ray).abs());
+        }
+        let req = request(90.0, 256);
+        let map = render_field_map(&s, &req).unwrap();
+        let panel = PanelGridRequest {
+            panels: vec![PanelKind::Field { field: req.field, weight: req.weight, method: req.method }],
+            camera, half_extent_kpc: 90.0, box_rvir: None, depth_kpc: None, resolution: 256,
+            deposition: req.deposition, model: req.model,
+        };
+        let grid = render_panel_grid(&s, &panel).unwrap();
+        let PanelGridItem::Field(panel) = &grid.panels[0] else { panic!("a field panel") };
+        let apart = map.values.iter().zip(&panel.values).filter(|(a, _)| a.is_finite()).map(|(a, b)| (a - b).abs());
+        assert!(apart.fold(0.0, f32::max) < 1e-3, "{kernel:?}: the panel grid uses the kernel of the map");
+        let area = (180.0 * KPC_CM / 256.0).powi(2);
+        let mapped: f64 = map.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * area).sum();
+        let gas: f64 = (0..s.len())
+            .map(|i| s.nh_cm3[i] as f64 * s.meta.gas_kernel.as_ref().unwrap().radius_and_volume(&s, i).unwrap().1 * KPC_CM.powi(3))
+            .sum();
+        assert!(rel(mapped, gas) < 1e-4, "{kernel:?}: mapped over gas {}", mapped / gas);
+    }
+    assert!(worst_cell_rule > 0.1, "two cell radii must miss the ray on this data ({worst_cell_rule} dex)");
+}
+
+/// Mesh cells that store their hydrogen fraction: the mapped hydrogen is `X_H m / m_p`, not `0.76 m / m_p`.
+#[test]
+fn mesh_maps_use_the_stored_hydrogen_fraction() {
+    let mut s = cloud(4000, 50.0, SimFormat::ArepoTng, 5);
+    let field = |f: MapField| MapRequest {
+        field: f,
+        weight: MapWeight::Mass,
+        method: MapMethod::Column,
+        camera: ProjectionCamera::from_view_name(&s, "xy"),
+        half_extent_kpc: 400.0,
+        box_rvir: None,
+        depth_kpc: None,
+        n_pix: 128,
+        deposition: Deposition::Fast,
+        model: Default::default(),
+    };
+    let (nh, gas) = (field(MapField::Cell(VolumeField::NH)), field(MapField::GasMass { cgs: false }));
+    let rho = MapRequest { method: MapMethod::MaxIp, ..field(MapField::Cell(VolumeField::Rho)) };
+    let densest = |s: &GasSnapshot| render_field_map(s, &rho).unwrap().values.iter().copied().filter(|v| v.is_finite()).fold(f32::MIN, f32::max);
+    let total = |s: &GasSnapshot, req: &MapRequest| -> f64 {
+        render_field_map(s, req).unwrap().values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64)).sum()
+    };
+    let (nh_076, gas_076, rho_076) = (total(&s, &nh), total(&s, &gas), densest(&s));
+    let none = vec![0.0; s.len()];
+    s.element_abundances = Some(ElementAbundances {
+        c_frac: none.clone(), n_frac: none.clone(), o_frac: none.clone(), ne_frac: none.clone(),
+        mg_frac: none.clone(), si_frac: none.clone(), fe_frac: none, h_frac: vec![0.57; s.len()],
+    });
+    assert!(rel(total(&s, &nh) / nh_076, 0.75) < 1e-4, "hydrogen follows X_H");
+    assert!(rel(total(&s, &gas), gas_076) < 1e-4, "gas mass is the cell mass whatever X_H is");
+    let gain = 10f64.powf((densest(&s) - rho_076) as f64);
+    assert!(rel(gain, 0.76 / 0.57) < 1e-4, "less hydrogen at the same n_H is denser gas: {gain}");
 }
 
 /// Stored radius without X_H, volume-equivalent radius and a strided load give one physical answer.

@@ -12,6 +12,7 @@ import {
   FRAME_REST_ONLY_REASON,
   HOSTED_COS_REASON,
   LSF_GAUSSIAN_REASON,
+  LIBRARY_TURB_REASON,
   LSF_OFF_REASON,
   NO_MAP_REASON,
   NOISE_OFF_REASON,
@@ -131,13 +132,19 @@ describe('2D Maps rule table (audit c4 edge-2d-spectra)', () => {
 describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   it('the default live cast leaves every control on', () => {
     const r = spectraControlRules(spectra({ zObs: 0.1 }));
-    for (const k of ['preset', 'uvLsf', 'estimator', 'rUV', 'rEUV', 'rXray', 'snr', 'frame', 'uvLsf:cos_g130m_lp4']) {
+    for (const k of ['preset', 'uvLsf', 'estimator', 'rUV', 'rEUV', 'rXray', 'snr', 'bTurb', 'frame', 'uvLsf:cos_g130m_lp4']) {
       assert.equal(r[k], null, k);
     }
   });
 
-  it('a library ray keeps its estimator, and the shown name is the one the server used', () => {
+  it('turbulence is off on a library ray until a generated line that uses it is shown', () => {
+    assert.equal(spectraControlRules(spectra({ hosted: true })).bTurb, LIBRARY_TURB_REASON);
+    assert.equal(spectraControlRules(spectra({ hosted: true, generatedLines: true })).bTurb, null);
+  });
+
+  it('a library ray keeps its estimator until a generated line that uses it is shown; the shown name is the one the server used', () => {
     assert.equal(spectraControlRules(spectra({ hosted: true })).estimator, LIBRARY_RAY_REASON);
+    assert.equal(spectraControlRules(spectra({ hosted: true, generatedLines: true })).estimator, null);
     assert.equal(estimatorLabel('kernel_integral'), 'Kernel integral');
     assert.equal(estimatorLabel('nearest_cell'), 'Nearest cell');
     assert.equal(estimatorLabel('nearest_cell_fixed_step'), 'Nearest cell');

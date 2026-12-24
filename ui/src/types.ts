@@ -238,6 +238,8 @@ export interface IonSpectrum {
   noisy: Float32Array;
   voigtFit: Float32Array;
   logNTotal: number;
+  /** Column of the simulated gas; absent when `logNTotal` is measured from the spectrum. */
+  gasLogN?: number;
   ewMilliA: number;
   components: VoigtComponent[];
   /** 1 sigma per pixel that `noisy` was drawn with (the automatic Voigt fit uses it). */
@@ -248,6 +250,8 @@ export interface IonSpectrum {
   estimator?: string;
   /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
   line?: import('./lib/lineCatalog').LineProvenance;
+  /** Turbulent broadening the spectrum was made with [km/s], as its source records it. */
+  bTurbKms?: number;
 }
 
 export interface RayGeometry {
@@ -263,6 +267,8 @@ export interface SpectraControls {
   rXray: number;     // 300..150000
   snr: number;       // 2..100
   velWindow: number; // 200..1500 km/s
+  /** Turbulent broadening of new spectra, 0..500 km/s; absent means DEFAULT_B_TURB_KMS. */
+  bTurbKms?: number;
   showIntrinsic: boolean;
   showNoise: boolean;
   showVoigtFit: boolean;

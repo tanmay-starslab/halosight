@@ -203,3 +203,68 @@ async fn http_rt_bridges_execute_mock_binaries_with_honest_provenance() {
             .starts_with("Real Upstream (cloudy"));
     }
 }
+
+/// A worker that needs 16 s to start, as Python does on a busy host, is an answer and not a 504.
+#[tokio::test]
+async fn slow_python_worker_starts_are_waited_for() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("slow-worker");
+    let app = build_router(AppState::new(work.path().join("ui"), work.path().join("cache")));
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let slow = |name: &str| {
+        let real = scripts.join(name);
+        let path = work.path().join(name);
+        let body = format!("import runpy, time\ntime.sleep(16)\nrunpy.run_path({real:?}, run_name='__main__')\n");
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let _dynamics = EnvGuard::set("CGS_UPSTREAM_DYNAMICS_WORKER", slow("upstream_dynamics_worker.py"));
+    let _rt = EnvGuard::set("CGS_UPSTREAM_RT_WORKER_SCRIPT", slow("upstream_rt_worker.py"));
+    let _spec = EnvGuard::set("CGS_UPSTREAM_SPEC_WORKER", slow("upstream_spec_worker.py"));
+    let status = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let resp = app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+            assert!(started.elapsed().as_secs() >= 16, "GET {uri} did not run the slow worker");
+        }
+    };
+    tokio::join!(
+        status("/api/upstream-dynamics/status"),
+        status("/api/upstream-rt/status"),
+        status("/api/upstream-spec/status"),
+    );
+}
+
+/// Python that takes 5 s to start is still reported as available.
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_python_is_not_reported_as_missing() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("slow-python");
+    let app = build_router(AppState::new(work.path().join("ui"), work.path().join("cache")));
+    let python = write_mock_binary(work.path(), "slow_python", "sleep 5\nexec python3 \"$@\"", "");
+    let _python = EnvGuard::set("CGS_PYTHON", &python);
+    let resp = app
+        .oneshot(Request::get("/api/toolkit-engines?slug=radex").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["toolkits"][0]["python_available"], true, "{v}");
+}
+
+/// Unit tests run without the server's request limit, so its default and override are checked here.
+#[tokio::test]
+async fn the_server_limits_requests_to_300_s_unless_told_otherwise() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("request-limit");
+    let limit = || AppState::new(work.path().join("ui"), work.path().join("cache")).http_request_timeout;
+    let key = "CGS_HTTP_REQUEST_TIMEOUT_SECS";
+    for (raw, secs) in [("", Some(300)), ("7", Some(7)), ("0", None)] {
+        let _env = EnvGuard::set(key, raw);
+        assert_eq!(limit(), secs.map(std::time::Duration::from_secs), "{key}={raw:?}");
+    }
+}

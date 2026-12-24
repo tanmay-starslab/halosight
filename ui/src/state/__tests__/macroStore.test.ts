@@ -133,6 +133,17 @@ describe('MacroStore.importBundle validation', () => {
     assert.equal(store.get().title, 'Valid Pipeline');
   });
 
+  it('a sightline step keeps its turbulence and estimator, and a bad value is refused', () => {
+    const store = new MacroStore();
+    const cast = {
+      type: 'cast_sightline' as const, impact_kpc: 45, azimuth_deg: 0, inclination_deg: 60, ion: 'OVI', resolving_power: 18000, snr: 20,
+    };
+    const step = store.recordStep('Cast', { ...cast, b_turb_kms: 5, estimator: 'nearest_cell' }, { force: true });
+    assert.ok(step?.kind.type === 'cast_sightline');
+    assert.deepEqual([step.kind.b_turb_kms, step.kind.estimator], [5, 'nearest_cell']);
+    assert.equal(validateMacroStepKind({ ...cast, b_turb_kms: 'fast' }).ok, false);
+  });
+
   it('rejects non-object roots and malformed steps without mutating store state', () => {
     const store = new MacroStore();
     const initialSteps = store.get().steps.length;

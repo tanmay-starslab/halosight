@@ -157,8 +157,10 @@ fn current() -> String {
         resolving_power_xray: Some(1200.0),
         ..SynthesisConfig::default()
     };
+    // The fixture was written when the default was 5 km/s; the pin is the arithmetic, not the default.
     let clean = SynthesisConfig {
         snr: None,
+        b_turb_kms: 5.0,
         ..SynthesisConfig::default()
     };
     let (short, long) = (ray(48), ray(240));

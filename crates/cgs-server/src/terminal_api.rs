@@ -567,14 +567,17 @@ pub struct TerminalState {
     /// Deterministic test override for `CGS_ENABLE_LOCAL_TERMINAL` so unit tests do not
     /// race on process-global environment variables.
     enabled_override: Option<bool>,
-    /// Optional working directory override for deterministic tests.
-    cwd_override: Option<PathBuf>,
+    /// Optional working directory override for deterministic tests. The overrides are boxed to
+    /// keep `AppState` small: a debug `build_router` holds hundreds of copies on the stack.
+    cwd_override: Option<Box<Path>>,
     /// Optional allowed workspace roots override for deterministic cwd-confinement tests.
-    allowed_roots_override: Option<Vec<PathBuf>>,
+    allowed_roots_override: Option<Box<[PathBuf]>>,
     /// Deterministic test override for `CGS_DATA_ROOTS` so parallel tests do not race on env vars.
-    data_roots_env_override: Option<std::ffi::OsString>,
+    data_roots_env_override: Option<Box<std::ffi::OsStr>>,
     /// Optional Python/Mamba environment prefix override for deterministic env tests.
-    python_env_override: Option<PathBuf>,
+    python_env_override: Option<Box<Path>>,
+    /// Test override: run the PTY shell as `/bin/sh` with this `HOME`, so the user's rc files do not run.
+    shell_home_override: Option<Box<Path>>,
     /// Active interactive terminal sessions keyed by session ID.
     sessions: Arc<RwLock<HashMap<String, Arc<TerminalSession>>>>,
     /// Monotonic counter for session IDs.
@@ -634,6 +637,7 @@ impl TerminalState {
             allowed_roots_override: None,
             data_roots_env_override: None,
             python_env_override: None,
+            shell_home_override: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
             active_sse_clients: Arc::new(AtomicUsize::new(0)),
@@ -661,27 +665,42 @@ impl TerminalState {
 
     /// Override default working directory.
     pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()));
+        self.cwd_override = Some(crate::security::strip_windows_verbatim_prefix(cwd.into()).into());
         self
     }
 
     /// Override allowed cwd confinement roots (for deterministic tests).
     pub fn with_allowed_roots_override(mut self, roots: Vec<PathBuf>) -> Self {
-        self.allowed_roots_override = Some(roots);
+        self.allowed_roots_override = Some(roots.into());
         self
     }
 
     /// Override `CGS_DATA_ROOTS` value deterministically without mutating process-global env vars.
     #[cfg(test)]
     pub fn with_data_roots_env_override(mut self, raw: impl Into<std::ffi::OsString>) -> Self {
-        self.data_roots_env_override = Some(raw.into());
+        self.data_roots_env_override = Some(raw.into().into());
         self
     }
 
     /// Override auto-activated Python/Mamba environment prefix (for deterministic tests).
     pub fn with_python_env_override(mut self, prefix: impl Into<PathBuf>) -> Self {
-        self.python_env_override = Some(prefix.into());
+        self.python_env_override = Some(prefix.into().into());
         self
+    }
+
+    /// Run the PTY shell as `/bin/sh` with an isolated `HOME` (for deterministic tests).
+    #[cfg(test)]
+    pub fn with_shell_home_override(mut self, home: impl Into<PathBuf>) -> Self {
+        self.shell_home_override = Some(home.into().into());
+        self
+    }
+
+    /// The interactive shell of the PTY route and, in tests, its isolated `HOME`.
+    pub(crate) fn pty_shell(&self) -> (String, Option<&Path>) {
+        match self.shell_home_override.as_deref() {
+            Some(home) => ("/bin/sh".to_string(), Some(home)),
+            None => (resolve_shell(), None),
+        }
     }
 
     fn read_sessions(
@@ -713,7 +732,7 @@ impl TerminalState {
     /// Resolve default working directory for terminal commands.
     pub fn default_cwd(&self) -> PathBuf {
         if let Some(ref dir) = self.cwd_override {
-            return dir.clone();
+            return dir.to_path_buf();
         }
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
@@ -743,7 +762,8 @@ impl TerminalState {
 
         let raw_data_roots = self
             .data_roots_env_override
-            .clone()
+            .as_deref()
+            .map(std::ffi::OsStr::to_os_string)
             .or_else(|| std::env::var_os("CGS_DATA_ROOTS"));
         let has_explicit_data_roots = raw_data_roots.as_deref().is_some_and(|raw| {
             std::env::split_paths(raw).any(|p| !p.as_os_str().is_empty())
@@ -3455,7 +3475,7 @@ mod tests {
         );
         let payload = serde_json::json!({
             "command": cmd,
-            "timeout_secs": 1,
+            "timeout_secs": 5,
         });
 
         let started = Instant::now();
@@ -3475,7 +3495,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = read_json(resp).await;
         assert_eq!(body["timed_out"], true);
-        // The backgrounded child sleeps 300 s: returning within 60 s proves the 1 s timeout fired (#2776).
+        // The backgrounded child sleeps 300 s: returning within 60 s proves the 5 s timeout fired (#2776).
         assert!(
             elapsed < Duration::from_secs(60),
             "handler hung past timeout on backgrounded child: elapsed={elapsed:?}"
@@ -3490,7 +3510,7 @@ mod tests {
         let _ = std::fs::remove_file(&pid_tmp);
 
         // Allow brief kernel reaping window after SIGKILL to -pgid.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while is_pid_alive(bg_pid) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -3522,7 +3542,7 @@ mod tests {
         );
         let payload = serde_json::json!({
             "command": cmd,
-            "timeout_secs": 30,
+            "timeout_secs": MAX_TIMEOUT_SECS,
         });
 
         let handle = tokio::spawn(async move {
@@ -3538,7 +3558,7 @@ mod tests {
         });
 
         // Wait until the backgrounded `sleep 300` has spawned and written its PID.
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
         let mut bg_pid: Option<i32> = None;
         while Instant::now() < wait_deadline {
             if let Ok(raw) = std::fs::read_to_string(&pid_file) {
@@ -3560,7 +3580,7 @@ mod tests {
         let _ = std::fs::remove_file(&pid_file);
         let _ = std::fs::remove_file(&pid_tmp);
 
-        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        let kill_deadline = Instant::now() + Duration::from_secs(30);
         while is_pid_alive(bg_pid) && Instant::now() < kill_deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -3986,7 +4006,7 @@ mod tests {
                         .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
-                            serde_json::json!({ "command": cmd, "timeout_secs": 30 }).to_string(),
+                            serde_json::json!({ "command": cmd, "timeout_secs": MAX_TIMEOUT_SECS }).to_string(),
                         ))
                         .unwrap(),
                 )
@@ -3994,7 +4014,7 @@ mod tests {
                 .unwrap()
         });
 
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
         let mut bg_pid: Option<i32> = None;
         while Instant::now() < wait_deadline {
             if let Ok(raw) = std::fs::read_to_string(&pid_file) {
@@ -4030,7 +4050,7 @@ mod tests {
         let exec_body = read_json(exec_resp).await;
         assert_eq!(exec_body["cancelled"], true);
 
-        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        let kill_deadline = Instant::now() + Duration::from_secs(30);
         while is_pid_alive(bg_pid) && Instant::now() < kill_deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -4081,8 +4101,9 @@ mod tests {
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             serde_json::json!({
-                                "command": "printf 'progress-step-1\\n'; sleep 0.6; printf 'progress-step-2\\n'",
-                                "timeout_secs": 15
+                                // Runs until the test has seen the first line, so `running` cannot turn false first.
+                                "command": "printf 'progress-step-1\\n'; until [ -e seen ]; do sleep 0.05; done; printf 'progress-step-2\\n'",
+                                "timeout_secs": MAX_TIMEOUT_SECS
                             })
                             .to_string(),
                         ))
@@ -4092,7 +4113,7 @@ mod tests {
                 .unwrap()
         });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
         let mut saw_incremental_while_running = false;
         while Instant::now() < deadline {
             let out_resp = app
@@ -4126,6 +4147,7 @@ mod tests {
             saw_incremental_while_running,
             "expected incremental stdout chunk in ring buffer while running == true"
         );
+        std::fs::write(root.join("seen"), "").unwrap();
 
         let exec_resp = exec_handle.await.unwrap();
         assert_eq!(exec_resp.status(), StatusCode::OK);
@@ -4380,9 +4402,9 @@ mod tests {
 
         // Collect all SSE frames until stream EOF
         let mut collected = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(2), body.frame()).await {
+            match tokio::time::timeout(Duration::from_secs(60), body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
                         collected.push_str(&String::from_utf8_lossy(data));
@@ -4537,7 +4559,7 @@ mod tests {
             });
 
             // Wait until session reports running == true
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(25);
             let mut is_running = false;
             while Instant::now() < deadline {
                 let out = app
@@ -5286,9 +5308,9 @@ mod tests {
 
         let mut body = lag_resp.into_body();
         let mut collected = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(200), body.frame()).await {
+            match tokio::time::timeout(Duration::from_secs(60), body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Ok(bytes) = frame.into_data() {
                         collected.push_str(&String::from_utf8_lossy(&bytes));

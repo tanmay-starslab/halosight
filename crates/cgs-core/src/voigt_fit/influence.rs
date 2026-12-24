@@ -126,7 +126,7 @@ fn model_and_jacobian(trs: &[ResolvedTransition], comps: &[CompState]) -> ModelE
         }
         let flux_pad: Vec<f64> = tau.iter().map(|&t| (-t.min(500.0)).exp()).collect();
         let mut m_out = vec![0.0_f64; n];
-        tr.lsf_plan.convolve_padded_into(&flux_pad, &mut m_out);
+        tr.observe(&mut flux_pad.clone(), &mut m_out);
         let rows: Vec<usize> = (0..n).filter(|&i| tr.mask[i]).collect();
         model.extend(rows.iter().map(|&i| m_out[i]));
         let mut d_pad = vec![0.0_f64; n_m];
@@ -135,7 +135,7 @@ fn model_and_jacobian(trs: &[ResolvedTransition], comps: &[CompState]) -> ModelE
             for i in 0..n_m {
                 d_pad[i] = if tau[i] < 500.0 { -flux_pad[i] * dtau[q * n_m + i] } else { 0.0 };
             }
-            tr.lsf_plan.convolve_padded_into(&d_pad, &mut d_out);
+            tr.observe(&mut d_pad, &mut d_out);
             for (r, &i) in rows.iter().enumerate() {
                 jac[(row0 + r) * p + q] = d_out[i];
             }
@@ -285,12 +285,17 @@ fn prepare(req: &VoigtLmRequest) -> Result<Prepared, String> {
 }
 
 fn sensitivity_at(
-    pr: &Prepared,
+    pr: &mut Prepared,
     comps: &[CompState],
     full_hessian: bool,
 ) -> (FitSensitivity, Vec<f64>) {
     let p = 3 * comps.len();
     let nd = pr.y.len();
+    // The same sub-pixel grid as the fit that found `comps`.
+    let b_min = comps.iter().map(|c| c.b).fold(f64::INFINITY, f64::min).max(B_KMS_MIN);
+    for tr in &mut pr.trs {
+        tr.resolve_b(b_min);
+    }
     let me = model_and_jacobian(&pr.trs, comps);
     let resid: Vec<f64> = (0..nd).map(|i| pr.y[i] - me.model[i]).collect();
     let chi2: f64 = (0..nd).map(|i| (resid[i] / pr.sigma[i]).powi(2)).sum();
@@ -429,7 +434,7 @@ fn guesses_to_states(g: &[VoigtComponentGuess]) -> Vec<CompState> {
 
 /// Jacobian and Hessian of the Voigt fit; see [`FitSensitivity`].
 pub fn fit_sensitivity(req: &VoigtSensitivityRequest) -> Result<FitSensitivity, String> {
-    let pr = prepare(&req.fit)?;
+    let mut pr = prepare(&req.fit)?;
     let comps: Vec<CompState> = if req.refit || req.fit.initial_components.is_empty() {
         let res = fit_voigt_lm_converged(&req.fit, None, 1e-9, 8)?;
         res.components
@@ -439,7 +444,7 @@ pub fn fit_sensitivity(req: &VoigtSensitivityRequest) -> Result<FitSensitivity, 
     } else {
         guesses_to_states(&req.fit.initial_components)
     };
-    Ok(sensitivity_at(&pr, &comps, req.full_hessian).0)
+    Ok(sensitivity_at(&mut pr, &comps, req.full_hessian).0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -727,7 +732,7 @@ impl InfluenceSession {
         let n_pix = spec.velocity_kms.len();
         let base_req =
             fit_request_for(ion, &spec, &cfg, &spec.flux_observed, components.unwrap_or_default());
-        let pr = prepare(&base_req)?;
+        let mut pr = prepare(&base_req)?;
         let mut fitted = fit_voigt_lm_converged(&base_req, None, 1e-9, 8)?;
         // Optional greedy growth (chi2 gain > 30 per added component, as in a standard VPFIT-style
         // procedure) so the unedited fit is complete and an edit-induced new component is detectable.
@@ -770,7 +775,7 @@ impl InfluenceSession {
             .collect();
         let comps = guesses_to_states(&guesses);
         let p = 3 * comps.len();
-        let (sens, theta) = sensitivity_at(&pr, &comps, true);
+        let (sens, theta) = sensitivity_at(&mut pr, &comps, true);
         let solver_full = HessSolver::new(p, sens.hessian.as_deref().unwrap_or(&[]));
         let solver_gn = HessSolver::new(p, &sens.gauss_newton_hessian);
         let tr = &pr.trs[0];

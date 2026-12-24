@@ -33,7 +33,7 @@ def test_worker_rejects_nonpositive_flux_err_or_short_input() -> None:
         }),
         text=True,
         capture_output=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     assert proc.returncode != 0

@@ -727,16 +727,22 @@ describe('IonZoomModal hardening (offline)', () => {
         modal.update(makeZoomContext(civ, [hi, civ]));
         assert.equal((modal as unknown as { caliperKinematicsSS: unknown }).caliperKinematicsSS, null);
 
-        // exportCsv() catches URL.createObjectURL failures cleanly
+        // exportCsv() catches URL.createObjectURL failures cleanly; its rows say what made the spectrum
+        let csv: Blob | null = null;
+        modal.update(makeZoomContext({ ...civ, bTurbKms: 5, estimator: 'kernel_integral' }, [hi, civ]));
         Object.defineProperty(URL, 'createObjectURL', {
           configurable: true,
-          value: () => {
+          value: (blob: Blob) => {
+            csv = blob;
             throw new Error('blob blocked');
           },
         });
         assert.doesNotThrow(() => {
           modal.el.querySelector<HTMLButtonElement>('[data-action="export-csv"]')?.click();
         });
+        const [head, first] = (await csv!.text()).split('\n').map((l) => l.split(','));
+        assert.equal(first.length, head.length);
+        assert.deepEqual([first[head.indexOf('b_turb_kms')], first[head.indexOf('estimator')]], ['5', 'kernel_integral']);
 
         // syncThermalDecompWithRust() clears its 5s abort timer immediately on close() even if fetch never settles
         const clearedTimers = new Set<unknown>();

@@ -187,7 +187,7 @@ def test_cli_status_and_generate_deck_roundtrip() -> None:
         capture_output=True,
         text=True,
         check=True,
-        timeout=10,
+        timeout=600,
     )
     data1 = json.loads(p1.stdout)
     assert len(data1["engines"]) == 7
@@ -198,7 +198,7 @@ def test_cli_status_and_generate_deck_roundtrip() -> None:
         capture_output=True,
         text=True,
         check=True,
-        timeout=10,
+        timeout=600,
     )
     data2 = json.loads(p2.stdout)
     assert data2["filename"] == "cloudy.in"

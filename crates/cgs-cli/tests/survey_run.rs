@@ -139,7 +139,8 @@ fn end_to_end_demo_writes_every_output_with_schema_and_provenance() {
     for c in [
         "ray_key", "object_id", "provenance", "data_provenance", "b_kpc", "azimuth_deg", "inclination_deg", "noise_seed",
         "ion", "log_n_true", "ew_ma", "ew_err_ma", "ew_sigma", "log_n_aod", "dv90_kms", "fit_n_components",
-        "fit_reduced_chi2", "total_nh_cm2", "ionization_model",
+        "fit_reduced_chi2", "fit_log_n", "fit_column_status", "fit_log_n_limit", "fit_minus_gas_dex", "fit_warnings",
+        "total_nh_cm2", "ionization_model",
     ] {
         assert!(header.contains(&c), "rays.csv lacks column {c}: {header:?}");
     }
@@ -149,6 +150,11 @@ fn end_to_end_demo_writes_every_output_with_schema_and_provenance() {
     assert!(rows.iter().all(|r| r[pi] == "stand_in"));
     let fi = header.iter().position(|c| *c == "fit_n_components").unwrap();
     assert!(rows.iter().any(|r| r[fi].parse::<f64>().unwrap() >= 1.0), "no component was fitted");
+    // Every fitted ion says whether its column is a measurement.
+    let si = header.iter().position(|c| *c == "fit_column_status").unwrap();
+    for r in rows.iter().filter(|r| r[fi].parse::<f64>().unwrap() >= 1.0) {
+        assert!(["measured", "lower_limit", "not_detected"].contains(&r[si]), "{r:?}");
+    }
     // Fitted components are listed individually.
     let comps = String::from_utf8(read(out.join("components.csv"))).unwrap();
     assert!(comps.lines().count() > 1 && comps.starts_with("ray_key,"), "{comps}");
@@ -455,6 +461,8 @@ fn real_cell_rays_run_without_the_standin_flag_and_covering_matches_hand_arithme
     assert_eq!(m["data"]["objects"][0]["bundle_urls"][0], "https://huggingface.co/datasets/mock/gas.cgs1");
     assert_eq!(m["server"], mock.url);
     assert!(String::from_utf8(read(out.join("methods.tex"))).unwrap().starts_with("We cast 12 sightlines through 2 objects"));
+    assert!(String::from_utf8(read(out.join("methods.tex"))).unwrap().contains("no turbulent broadening was added"));
+    assert_eq!(m["settings"]["observation"]["b_turb_kms"], 0.0);
 
     // log N = 15 - b/10: b=10 -> 14.0, b=30 -> 12.0, b=80 -> 7.0. Threshold 13: only b=10 detects.
     // Bin [0,50): b=10 and b=30 for 2 objects x 2 azimuths = 8 rays, 4 detections. Bin [50,100]: 4 rays, 0 detections.

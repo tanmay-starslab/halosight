@@ -115,7 +115,7 @@ Azimuth is uniform in [0, 360).
 | `noise_seed` | 2026 | Base noise seed. |
 | `velocity_window_kms` | `[-300, 300]` | Spectral window. |
 | `num_pixels` | 601 | 16 to 4096. |
-| `b_turb_kms` | 5 | Microturbulent broadening. |
+| `b_turb_kms` | 0 | Turbulent broadening, km/s, added to the thermal width. See [LINE_WIDTHS.md](LINE_WIDTHS.md). |
 
 ### `[model]`, `[fit]`, `[attribution]`
 
@@ -283,7 +283,9 @@ client's token goes to the child process through `CGS_AUTH_TOKEN`, never the com
 ## Limits
 
 * Fits are the engine's automatic Voigt fitter on the synthetic spectrum. No fit is better than its
-  `fit_reduced_chi2` says; check it.
+  `fit_reduced_chi2` says; check it. `fit_log_n` is the summed fitted column. Use it only where
+  `fit_column_status` is `measured`; for `lower_limit` quote `fit_log_n_limit`, and `fit_warnings` says why.
+  `fit_minus_gas_dex` compares the fit with `log_n_true`. Rays cast before these columns existed leave them empty. Rules and error rates: [LINE_WIDTHS.md](LINE_WIDTHS.md).
 * The engine measures W_r, N_AOD, dv90 and the centroid on the noiseless, LSF-convolved spectrum and derives
   their errors from the S/N. The noise realization (seeded per ray) is in the saved `flux` and `flux_err` and
   in the Voigt fits, not in `ew_ma`, `log_n_aod` or `dv90_kms`. So `ew_sigma` is an expected significance, and

@@ -199,6 +199,9 @@ pub struct RayBundleResult {
     /// Sightline estimator of every ray in the bundle.
     #[serde(default)]
     pub estimator: crate::kernel_ray::EstimatorRecord,
+    /// Turbulent broadening of every spectrum in the bundle [km/s].
+    #[serde(default)]
+    pub b_turb_kms: f64,
     pub elapsed_ms: f64,
 }
 
@@ -866,6 +869,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
             ray_log_ns: Vec::new(),
             model: model.id().to_string(),
             estimator: index.resolve_estimator(snapshot, Default::default(), false),
+            b_turb_kms: cfg.sanitized().b_turb_kms,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     };
@@ -988,6 +992,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
         ray_log_ns,
         model: model.id().to_string(),
         estimator: index.resolve_estimator(snapshot, Default::default(), false),
+        b_turb_kms: cfg.sanitized().b_turb_kms,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
@@ -1291,6 +1296,7 @@ mod tests {
             &cfg,
         );
         assert_eq!(bundle.grid_n, 3);
+        assert_eq!((bundle.b_turb_kms, bundle.estimator.id.as_str()), (8.0, "nearest_cell"));
         assert_eq!(bundle.summary.n_rays, 9);
         assert_eq!(bundle.summary.ion_name, "CIV");
         assert!(bundle.summary.covering_fraction > 0.5);

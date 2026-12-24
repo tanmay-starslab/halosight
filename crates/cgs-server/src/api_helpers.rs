@@ -231,7 +231,9 @@ pub mod cosmo_igm_upstream {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    /// A probe that runs out of time reports Python as missing. It takes 0.3 s idle and took up to
+    /// 6.2 s with 8 busy processes per core.
+    pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
     const WORKER_TIMEOUT: Duration = Duration::from_secs(180); // cold import from a network filesystem takes over 60 s
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1481,6 +1483,11 @@ pub mod toolkit_guard {
 
     const MAX_WORKER_TIMEOUT_SECS: u64 = 3600;
 
+    /// Limit for a Python worker whose own work is short, so nearly all of it is interpreter start
+    /// and imports. A cold import from a network filesystem takes over 60 s; with 8 busy processes
+    /// per core a bare status probe took 6 s (0.3 s idle) and the `yt` imports 54 s (2.2 s idle).
+    pub const COLD_START_TIMEOUT_SECS: u64 = 180;
+
     fn parse_worker_timeout(raw: Option<&str>, default_secs: u64) -> Duration {
         let cap = MAX_WORKER_TIMEOUT_SECS.max(default_secs);
         let secs = raw
@@ -1495,6 +1502,8 @@ pub mod toolkit_guard {
     /// bounded to avoid misconfiguration creating unbounded waits.
     pub fn worker_timeout(default_secs: u64) -> Duration {
         let raw = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS").ok();
+        // Unit tests start real Python workers on hosts of any load, so there it is only a hang guard.
+        let default_secs = if cfg!(test) { MAX_WORKER_TIMEOUT_SECS } else { default_secs };
         parse_worker_timeout(raw.as_deref(), default_secs)
     }
 
@@ -2046,6 +2055,9 @@ pub mod toolkit_guard {
                 Duration::from_secs(MAX_WORKER_TIMEOUT_SECS)
             );
             assert_eq!(parse_worker_timeout(Some("0"), 180), Duration::from_secs(180));
+            // The measured starts behind these two are in their doc comments.
+            assert_eq!(COLD_START_TIMEOUT_SECS, 180);
+            assert_eq!(super::super::cosmo_igm_upstream::PROBE_TIMEOUT, Duration::from_secs(20));
             assert_eq!(parse_worker_timeout(Some("bad"), 180), Duration::from_secs(180));
             assert_eq!(parse_worker_timeout(Some("45"), 180), Duration::from_secs(45));
 

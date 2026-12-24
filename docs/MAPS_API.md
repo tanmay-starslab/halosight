@@ -14,6 +14,7 @@
 | `center_shift_kpc` | `[right, up]` or `[right, up, los]` shift of the view centre; the third entry moves the slice plane, the depth window, the Voronoi plane or the sky observer. A periodic box wraps about the shifted centre | 0 |
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
+| `smoothing_preset` | which support radius `hsml_fac` multiplies: `kernel`, `halosight` or `temet`, see [Smoothing presets](#smoothing-presets) | `kernel` for particle data with a kernel record, else `halosight` |
 | `cell_set` | `all`, `fof` or `subhalo`, see [Cell sets](#cell-sets) | `all` |
 | `smooth_fwhm_kpc` | Gaussian post-smoothing FWHM in kpc (temet `smoothFWHM`), 0 is off | 0 |
 | `particle` | `gas`, `star` or `dm`; see Particle types below | `gas` |
@@ -24,20 +25,32 @@
 
 `field: "sigma_gas"` (also `coldens_msunkpc2`, the default field of the TNG web tool) is the gas mass per area in
 `log10(Msun kpc^-2)`; `sigma_gas_cgs` is the same map in `log10(g cm^-2)`. `rho` with `method: "column"` gives
-`sigma_gas`. The `nH` column is this mass times a fixed hydrogen fraction of 0.76 over the proton mass.
+`sigma_gas`. The `nH` column is the hydrogen of the same cells: their mass times the cell's own hydrogen
+fraction where the data store one, else 0.76, over the proton mass.
 
 ## Smoothing presets
 
-The support of a cell is `hsml_fac` times `max(2 r_cell, hsml)`, with `r_cell` the radius of a sphere of the cell's volume.
+`smoothing_preset` names the support radius of a gas element, and `hsml_fac` multiplies it (default: the factor in the
+table). Without it, particle data with a kernel record use `kernel` and everything else uses `halosight`.
 
-| Preset | `hsml_fac` | Support of a gas cell |
+| Preset | Support of a gas element | `hsml_fac` |
 |---|---|---|
-| `halosight` | 1 | 2.0 cell radii |
-| `temet` | 1.25 | 2.5 cell radii, temet's gas default |
+| `kernel` | the simulation's own kernel shape and radius, the ones its sightlines use ([SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md)); 422 for data without a kernel record | 1 |
+| `halosight` | 2.0 cell radii, or the stored `hsml` of a cell where that is larger | 1 |
+| `temet` | 2.5 cell radii, temet's gas default | 1.25 |
+
+A cell radius is the radius of a sphere of the cell's volume, `V = m X_H / (n_H m_p)`, with the cell's own `X_H` where
+the data store one. On moving-mesh and grid data `hsml_fac: 1.25` alone still means `temet`. On particle data it
+multiplies the kernel radius and is reported as `custom`; ask for `smoothing_preset: "temet"` there.
+
+The kernel record gives the shape as well: cubic, quartic or quintic spline, Wendland C2, C4 or C6. `deposition:
+"exact_cubic"` and `"exact_wendland"` keep the shape they name and take only the radius. `/api/maps/panel-grid` and the
+dust screen of stellar composites follow the default rule. 3D cubes, spectral cubes, the X-ray and
+Sunyaev-Zel'dovich maps, VO cutouts and the quick FITS projection still use two cell radii at `X_H = 0.76`.
 
 Every map answer, `X-CGS-Map-Settings` and the FITS card `SMOOTHPR` say which one was used: `smoothing_preset` is
-`halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas; temet's own
-default for stars is a factor of 1.
+`kernel`, `halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas;
+temet's own default for stars is a factor 1.
 
 ## Cell sets
 
@@ -239,26 +252,27 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 
 ### Agreement with temet
 
-`scripts/validate_maps_vs_temet.py` maps the same cells with this server and with temet 0.9.3. TNG50-1 subhalo 488530,
+`scripts/validate_maps_vs_temet.py` maps the same cells with this server and with temet 0.9.2 (rerun of 2026-12-23). TNG50-1 subhalo 488530,
 619,251 cells in a 200 kpc view and depth, 256 pixels, HaloSight minus temet in dex
 (`benchmarks/results/maps_vs_temet_tng50_488530.json`, pinned by `scripts/tests/test_validate_maps_vs_temet.py`):
 
 | Map | median abs | 95 percent | 99 percent | worst pixel | total ratio |
 |---|---|---|---|---|---|
-| column, same support | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
-| column, both with the temet preset | 0.0010 | 0.0075 | 0.027 | 0.091 | 1.000001 |
-| column, each tool at its default | 0.010 | 0.032 | 0.043 | 0.133 | 0.997967 |
-| `sigma_gas` | 0.0014 | 0.013 | 0.033 | 0.108 | 1.000001 |
-| mass-weighted T, same support | 0.0009 | 0.012 | 0.032 | 0.104 |  |
+| column, same support | 0.0014 | 0.013 | 0.034 | 0.112 | 1.000001 |
+| column, both with the temet preset | 0.0010 | 0.0077 | 0.027 | 0.093 | 1.000001 |
+| column, each tool at its default | 0.010 | 0.032 | 0.043 | 0.121 | 0.997952 |
+| `sigma_gas` | 0.0014 | 0.013 | 0.034 | 0.111 | 1.000001 |
+| mass-weighted T, same support | 0.0009 | 0.013 | 0.032 | 0.112 |  |
 | `histo` N_H and T, with a depth | 0 | 0 | 0 | 0 | 1.000000 |
 | `histo_maxip` and `histo_minip` T | 0 | 0 | 0 | 0 |  |
 | `maxip_temet` T | 0 | 0 | 0 | 0 |  |
-| `minip_temet` T | 0 | 0 | 0 | 1.713 |  |
-| `maxip` T against temet's maximum | 0.151 | 0.365 | 0.481 | 0.901 |  |
-| `minip` T against temet's minimum | 1.437 | 2.265 | 2.615 | 3.578 |  |
+| `minip_temet` T | 0 | 0 | 0 | 0.790 |  |
+| `maxip` T against temet's maximum | 0.151 | 0.360 | 0.477 | 0.861 |  |
+| `minip` T against temet's minimum | 1.437 | 2.261 | 2.614 | 3.483 |  |
 
-`minip_temet` differs in 3 of 65,536 pixels: the lowest scores there come from the outer 0.3 percent of a kernel and
-swap order between float32 (temet) and float64 (HaloSight). Everywhere else both temet rules agree to rounding.
+`minip_temet` differs in 6 of 65,536 pixels: the lowest scores there come from the outer edge of a kernel and swap order
+between float32 (temet) and float64 (HaloSight). temet itself gives HaloSight's value in all 6 when the support radius
+changes by 3e-7. Everywhere else both temet rules agree to rounding.
 
 HaloSight samples the kernel projected along the line of sight, temet the unprojected spline at the projected radius;
 that is what is left in the first rows. The run raised `CGS_MAP_EXACT_BUDGET` to 900 s; the temet
@@ -271,14 +285,15 @@ Cell sets on TNG50-4 snapshot 91 with its group catalogue (`benchmarks/results/m
 |---|---|---|---|---|---|---|---|---|
 | FoF halo 2, centred on subhalo 504 | 187,410 | 187,410 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
 | Subhalo 504, centred on subhalo 504 | 181,044 | 181,044 | 0.99997 | 0.0006 | 0.0016 | 0.0022 | 0.0049 | 0 |
-| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0075 | 0.088 | 0 |
-| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.088 | 0 |
-| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0061 | 0.078 | 6.042 | 22 |
-| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 6.042 | 22 |
+| FoF halo 2, centred on subhalo 505 | 187,410 | 187,410 | 0.99997 | 0.0014 | 0.0046 | 0.0076 | 0.094 | 0 |
+| Subhalo 505, centred on subhalo 505 | 2,780 | 2,780 | 1.00000 | 0.0019 | 0.0072 | 0.017 | 0.095 | 0 |
+| FoF halo 104, centred on subhalo 2585 | 5,893 | 5,893 | 0.99979 | 0.0015 | 0.0062 | 0.078 | 3.378 | 24 |
+| Subhalo 2585, centred on subhalo 2585 | 3,727 | 3,727 | 1.00000 | 0.0017 | 0.0068 | 0.078 | 3.378 | 24 |
 
 The last halo ends inside the map. At its rim only the edge of one kernel is left, where temet samples the pixel centre of an
-unprojected spline: 945 of 65,421 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
-kernel gives the same picture (958 pixels, 14 filled only by HaloSight), so this is the kernel, not the choice of cells.
+unprojected spline: 944 of 65,419 pixels differ by more than 0.05 dex and together hold 3e-5 of the mass. The exact
+kernel gives the same picture (953 pixels, 15 filled only by HaloSight), so this is the kernel, not the choice of cells.
+Near the centre one pixel differs by 0.052 dex (three with the exact kernel, up to 0.064 dex).
 
 ## Wide cells
 

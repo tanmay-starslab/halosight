@@ -50,6 +50,7 @@ Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell
 `auto` integrates the smoothing kernel of each particle when the data records one and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
+Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
 
 ### Lines beyond the 16 ions
 
@@ -60,7 +61,7 @@ Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ES
 ```
 
 - `lines`: at most 64 line ids from `GET /api/lines`. `line_list`: `halosight-v1` (the default and the only list).
-- The instrument settings are the request's own `synthesis` block (velocity window, pixels, `resolving_power` per band or a tabulated COS `lsf`, `snr` per resolution element, `noise_seed`, `b_turb_kms`); the hosted route also takes its `instrument` and `snr` shorthands. Each line draws its noise from `noise_seed` plus a hash of its id, so a line's noise does not change when other lines are added.
+- The instrument settings are the request's own `synthesis` block (velocity window, pixels, `resolving_power` per band or a tabulated COS `lsf`, `snr` per resolution element, `noise_seed`, `b_turb_kms`, 0 when left out: [LINE_WIDTHS.md](LINE_WIDTHS.md)); the hosted route also takes its `instrument`, `snr` and `b_turb_kms` shorthands. Every spectrum in a response carries the `b_turb_kms` it was made with. Each line draws its noise from `noise_seed` plus a hash of its id, so a line's noise does not change when other lines are added.
 - The response gains `line_spectra`, one entry per id in request order, with the arrays of a 16-ion spectrum (`velocity_kms`, `tau`, `flux_true`, `flux_lsf`, `flux_observed`, `flux_err`, `log10_n_cm2`, `ew_angstrom`, `v_centroid_kms`, `dv90_kms`) and its provenance:
 
 | Field | Meaning |

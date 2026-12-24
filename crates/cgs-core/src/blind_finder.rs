@@ -1961,6 +1961,10 @@ pub struct AutoDeblendRequest {
     /// Defaults to `true` so blind/automated invocations do not force a Voigt component onto noise.
     #[serde(default = "default_null_test")]
     pub null_test: bool,
+    /// Weaker lines of the same ion, weakest first, that test the fitted column for hidden
+    /// saturation ([`crate::voigt_fit::fit_check`]). They are not fitted.
+    #[serde(default)]
+    pub weaker_lines: Vec<TransitionSpectrumInput>,
 }
 
 fn default_v_window() -> f64 {
@@ -2033,6 +2037,12 @@ pub struct AutoDeblendResult {
     pub bic_null: Option<f64>,
     pub components: Vec<DeblendedComponent>,
     pub transitions: Vec<TransitionFitOutput>,
+    /// What the fit could not establish; includes the reasons of `column`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Whether the summed column is a measurement or a lower limit; absent without components.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<crate::voigt_fit::fit_check::ColumnCheck>,
     pub elapsed_ms: f64,
 }
 
@@ -2153,6 +2163,30 @@ fn sort_spectrum_ascending(
     let ys = order.iter().map(|&i| y[i]).collect();
     let es = order.iter().map(|&i| err[i]).collect();
     (xs, ys, es)
+}
+
+/// [`crate::voigt_fit::fit_check`] on the weakest fitted transition: a joint fit has already met the others.
+fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendRequest) -> Option<crate::voigt_fit::fit_check::ColumnCheck> {
+    let t = best.transitions.iter().min_by(|a, b| (a.f_osc * a.lambda_rest_a).total_cmp(&(b.f_osc * b.lambda_rest_a)))?;
+    // resolving power and LSF of this line as the caller sent them
+    let sent = req.transitions.iter().find(|i| {
+        i.line_id.as_deref() == Some(t.line_id.as_str()) || i.lambda_rest_a.is_some_and(|l| (l - t.lambda_rest_a).abs() < 1e-6)
+    });
+    let line = TransitionSpectrumInput {
+        line_id: Some(t.line_id.clone()),
+        label: Some(t.label.clone()),
+        lambda_rest_a: Some(t.lambda_rest_a),
+        f_osc: Some(t.f_osc),
+        gamma_s: Some(t.gamma_s),
+        vel_kms: t.vel_kms.clone(),
+        flux: t.flux_obs.clone(),
+        flux_err: t.flux_err.clone(),
+        resolving_power: sent.and_then(|i| i.resolving_power).or(best.resolving_power),
+        lsf: sent.and_then(|i| i.lsf).or(best.lsf),
+        redshift: Some(req.redshift),
+    };
+    let components: Vec<_> = best.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+    Some(crate::voigt_fit::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
 }
 
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
@@ -2514,6 +2548,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             bic_null,
             components: Vec::new(),
             transitions,
+            warnings: Vec::new(),
+            column: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
@@ -2651,6 +2687,10 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         });
     }
 
+    let column = check_deblend(best, req);
+    let reasons = column.iter().flat_map(|c| &c.reasons);
+    let warnings = reasons.chain(&best.warnings).cloned().collect();
+
     Ok(AutoDeblendResult {
         object_name: obj_default,
         ion: primary_ion,
@@ -2671,6 +2711,8 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         bic_null,
         components: deblended_comps,
         transitions: best.transitions.clone(),
+        warnings,
+        column,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -3230,6 +3272,7 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
     let top_deblend = if req.auto_deblend_top {
         if let Some(top_sys) = systems.first() {
             auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a: wave_a.clone(),
                 flux_norm: continuum.flux_norm.clone(),
                 flux_norm_err: continuum.flux_norm_err.clone(),
@@ -3524,8 +3567,9 @@ pub fn synthesize_active_sightline_spectrum(
     let syn_cfg = SynthesisConfig {
         v_min_kms: -400.0,
         v_max_kms: 400.0,
-        num_pixels: 401,
-        b_turb_kms: 12.0,
+        // 0.25 km/s: the 23 km/s output pixels below average exp(-tau) over this grid.
+        num_pixels: 3201,
+        b_turb_kms: crate::voigt::DEFAULT_B_TURB_KMS,
         resolving_power: Some(r),
         lsf: None,
         redshift: z,
@@ -3551,7 +3595,8 @@ pub fn synthesize_active_sightline_spectrum(
         })
         .collect();
 
-    let mut tau_total = vec![0.0_f64; n_pix];
+    let mut flux_norm = vec![1.0_f64; n_pix];
+    let half_pix = 0.5 * C_KMS * d_ln;
     let ion_pairs: &[(IonId, &[(&str, f64)])] = &[
         (IonId::OVI, &[("OVI_1032", 1.0), ("OVI_1038", 0.5)]),
         (IonId::CIV, &[("CIV_1548", 1.0), ("CIV_1551", 0.5)]),
@@ -3577,20 +3622,16 @@ pub fn synthesize_active_sightline_spectrum(
             let hi = wave_a.partition_point(|&w| w <= lam_c + half_w);
             for k in lo..hi {
                 let v = C_KMS * (wave_a[k] - lam_c) / lam_c;
-                let pos = (v - syn_cfg.v_min_kms)
-                    / (syn_cfg.v_max_kms - syn_cfg.v_min_kms)
-                    * ((spec.tau.len() - 1) as f64);
-                if pos >= 0.0 && pos < (spec.tau.len() - 1) as f64 {
-                    let i0 = pos.floor() as usize;
-                    let frac = pos - (i0 as f64);
-                    let tau_v = spec.tau[i0] * (1.0 - frac) + spec.tau[i0 + 1] * frac;
-                    tau_total[k] += tau_v * f_scale;
+                let a = spec.velocity_kms.partition_point(|&x| x < v - half_pix);
+                let b = spec.velocity_kms.partition_point(|&x| x < v + half_pix);
+                if a < b {
+                    let sum: f64 = spec.tau[a..b].iter().map(|t| (-(t * f_scale).min(500.0)).exp()).sum();
+                    flux_norm[k] *= sum / (b - a) as f64;
                 }
             }
         }
     }
 
-    let mut flux_norm: Vec<f64> = tau_total.iter().map(|&t| (-t.min(500.0)).exp()).collect();
     if !any_strong {
         // Ensure a physically meaningful CGM detection if snapshot sightline had zero column
         let fallback = [(-22.0, 14.05, 22.0), (28.0, 13.82, 26.0)];
@@ -4332,6 +4373,42 @@ mod tests {
         assert!(top.score.is_finite() && top.score > 50.0);
     }
 
+    /// The 23 km/s output pixels are wider than most lines, so each must hold the mean flux over
+    /// itself: the finder's spectrum then has the equivalent width of the ray's own spectrum.
+    #[test]
+    fn active_sightline_lines_keep_their_equivalent_width() {
+        use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
+        let snap = crate::snapshot::GasSnapshot::generate_synthetic_cgm(20_000, 7);
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let z = 0.25;
+        let b = synthesize_active_sightline_spectrum(&snap, &idx, z, 100.0, 20_000.0);
+        let r_vir = snap.meta.rvir_kpc.max(50.0);
+        let ray = crate::raycast::RaySpec {
+            origin_kpc: [0.25 * r_vir, 0.0, -1.5 * r_vir],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 3.0 * r_vir,
+            step_kpc: None,
+            num_samples: Some(256),
+            redshift: Some(z),
+            hubble_flow: false,
+        };
+        let samples = idx.cast_ray(&snap, &ray).samples;
+        // Not C IV: its doublet partner is 500 km/s away and falls in the same window.
+        for (ion, line_id) in [(crate::ionization::IonId::SiIV, "SiIV_1394"), (crate::ionization::IonId::OVI, "OVI_1032")] {
+            let cfg = SynthesisConfig { v_min_kms: -400.0, v_max_kms: 400.0, snr: None, ..SynthesisConfig::default() };
+            let want = synthesize_ion_spectrum(ion, &samples, &cfg).ew_angstrom;
+            let lam = lookup_line(line_id).unwrap().lambda_rest_a;
+            let got: f64 = (1..b.wave_a.len())
+                .filter(|&k| (C_KMS * (b.wave_a[k] / (lam * (1.0 + z)) - 1.0)).abs() < 400.0)
+                .map(|k| (1.0 - b.flux_raw[k] / b.true_continuum[k]) * (b.wave_a[k] - b.wave_a[k - 1]))
+                .sum::<f64>()
+                / (1.0 + z);
+            println!("active sightline {line_id}: EW {got:.4} A, ray {want:.4} A");
+            assert!(want > 0.05, "{line_id} must absorb: {want}");
+            assert!((got / want - 1.0).abs() < 0.06, "{line_id}: EW {got} A vs {want} A");
+        }
+    }
+
     #[test]
     fn active_sightline_snr_is_per_resolution_element() {
         // R = 5000: FWHM 60 km/s is wider than the ~23.5 km/s log pixel, so the per-pixel
@@ -4376,6 +4453,7 @@ mod tests {
             let (wave_a, flux_raw, flux_err) =
                 synthesize_flat_noise_spectrum(1900.0, 1980.0, 1200, 25.0, seed);
             let deb = auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a,
                 flux_norm: flux_raw,
                 flux_norm_err: flux_err,
@@ -4508,6 +4586,7 @@ mod tests {
         let flux_err = vec![0.02; n];
 
         let deb_full = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: wave_a.clone(),
             flux_norm: flux_norm.clone(),
             flux_norm_err: flux_err.clone(),
@@ -4539,6 +4618,7 @@ mod tests {
         }
         assert_eq!(masked, 20);
         let deb_gapped = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a,
             flux_norm: flux_gapped,
             flux_norm_err: flux_err,
@@ -4584,6 +4664,7 @@ mod tests {
             *f += rng.next_gaussian() * sig_pix;
         }
         let deb_sat = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: wave_mg,
             flux_norm: flux_mg,
             flux_norm_err: err_mg,
@@ -5158,6 +5239,7 @@ mod tests {
 
         // 8. auto_deblend_voigt rejects empty/single-pixel/invalid redshift and handles all-continuum
         assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: Vec::new(),
             flux_norm: Vec::new(),
             flux_norm_err: Vec::new(),
@@ -5175,6 +5257,7 @@ mod tests {
         })
         .is_err());
         assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: vec![1857.8],
             flux_norm: vec![1.0],
             flux_norm_err: vec![0.02],
@@ -5193,6 +5276,7 @@ mod tests {
         .is_err());
         for bad_z in [f64::NAN, f64::INFINITY, -1.0, -2.0] {
             assert!(auto_deblend_voigt(&AutoDeblendRequest {
+                weaker_lines: Vec::new(),
                 wave_a: w_sat.clone(),
                 flux_norm: vec![1.0; n_sat],
                 flux_norm_err: vec![0.02; n_sat],
@@ -5213,6 +5297,7 @@ mod tests {
         // All-continuum spectrum with zero errors returns null model (k = 0) with finite fields
         let w_civ: Vec<f64> = (0..200).map(|i| 1850.0 + 0.08 * i as f64).collect();
         let deb_cont = auto_deblend_voigt(&AutoDeblendRequest {
+            weaker_lines: Vec::new(),
             wave_a: w_civ.clone(),
             flux_norm: vec![1.0; 200],
             flux_norm_err: vec![0.0; 200],

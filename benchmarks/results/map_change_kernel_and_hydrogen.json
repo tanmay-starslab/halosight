@@ -1,0 +1,1892 @@
+{
+ "cgm-m11i": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0092,
+    "p84": 0.0182,
+    "p99": 0.0339,
+    "max": 0.0786
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9698704292819291
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0131,
+    "p84": 0.032,
+    "p99": 0.0933,
+    "max": 0.369
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.959605562500555
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0059,
+    "p84": 0.0127,
+    "p99": 0.0262,
+    "max": 0.0625
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9999503144056724
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0059,
+    "p84": 0.0188,
+    "p99": 0.1449,
+    "max": 0.3592
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-m11e": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0081,
+    "p84": 0.0156,
+    "p99": 0.0281,
+    "max": 0.0541
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9756121507346178
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0115,
+    "p84": 0.0265,
+    "p99": 0.1151,
+    "max": 0.7335
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.963821499401692
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0052,
+    "p84": 0.0114,
+    "p99": 0.0232,
+    "max": 0.0509
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9999720892386629
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0029,
+    "p84": 0.0072,
+    "p99": 0.0249,
+    "max": 0.1797
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-simba25_g6": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0215,
+    "p84": 0.0501,
+    "p99": 1.4953,
+    "max": 8.9976
+   },
+   "pixels_filled": [
+    59810,
+    62064
+   ],
+   "total_ratio": 0.9593276275063116
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.2315,
+    "p84": 0.6979,
+    "p99": 2.4891,
+    "max": 10.0827
+   },
+   "pixels_filled": [
+    59810,
+    62064
+   ],
+   "total_ratio": 0.8953868624974577
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0189,
+    "p84": 0.0458,
+    "p99": 1.5044,
+    "max": 9.013
+   },
+   "pixels_filled": [
+    59810,
+    62064
+   ],
+   "total_ratio": 0.9992637690510267
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.011,
+    "p84": 0.0323,
+    "p99": 0.1088,
+    "max": 0.3162
+   },
+   "pixels_filled": [
+    59810,
+    62064
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-simba100_g723": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.029,
+    "p84": 0.0612,
+    "p99": 0.1352,
+    "max": 0.6601
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9356752491781101
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.1334,
+    "p84": 0.541,
+    "p99": 2.0524,
+    "max": 5.4442
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9006465170652653
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0257,
+    "p84": 0.0565,
+    "p99": 0.1308,
+    "max": 0.674
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9965121550687934
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0233,
+    "p84": 0.0726,
+    "p99": 0.2026,
+    "max": 0.7675
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_simba_mw30": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0563,
+    "p84": 0.1214,
+    "p99": 0.2638,
+    "max": 0.9965
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9103227113952101
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.2948,
+    "p84": 0.8257,
+    "p99": 1.8731,
+    "max": 5.0278
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.8866546775170492
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0512,
+    "p84": 0.1138,
+    "p99": 0.2538,
+    "max": 1.0591
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9951632015870878
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.063,
+    "p84": 0.1723,
+    "p99": 0.4525,
+    "max": 0.9334
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_crocodile_mw29": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0189,
+    "p84": 0.0399,
+    "p99": 0.0766,
+    "max": 0.2727
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9945079568351728
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.1019,
+    "p84": 0.5752,
+    "p99": 1.4615,
+    "max": 5.2218
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9385228590049531
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0189,
+    "p84": 0.0399,
+    "p99": 0.0768,
+    "max": 0.266
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9976671984174615
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0118,
+    "p84": 0.0293,
+    "p99": 0.0784,
+    "max": 0.2796
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_astrid_mw26": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0236,
+    "p84": 0.0499,
+    "p99": 0.105,
+    "max": 0.2262
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9985373534550341
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0929,
+    "p84": 0.3153,
+    "p99": 1.6525,
+    "max": 4.3626
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9999853705408727
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0236,
+    "p84": 0.0499,
+    "p99": 0.105,
+    "max": 0.2262
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9985516607188243
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.017,
+    "p84": 0.0398,
+    "p99": 0.0977,
+    "max": 0.2777
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_eagle_mw27": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0239,
+    "p84": 0.0519,
+    "p99": 0.1371,
+    "max": 0.3884
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.978022832548127
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0708,
+    "p84": 0.4789,
+    "p99": 2.0502,
+    "max": 4.1499
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9229685289726084
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0232,
+    "p84": 0.0513,
+    "p99": 0.1379,
+    "max": 0.4116
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9981906428453083
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0226,
+    "p84": 0.0551,
+    "p99": 0.1452,
+    "max": 0.3318
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "ism-fire2_m12i_solar_circle": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0454,
+    "p84": 0.0562,
+    "p99": 0.0634,
+    "max": 0.0738
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.894492843514683
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0456,
+    "p84": 0.0562,
+    "p99": 0.0635,
+    "max": 0.0737
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.8942549463939984
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "ism-starforge_m2e4_r10_s0600": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0262,
+    "p84": 0.0262,
+    "p99": 0.0262,
+    "max": 0.0264
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9416110932576192
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0262,
+    "p84": 0.0262,
+    "p99": 0.0262,
+    "max": 0.0264
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.941532352782947
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-488530": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0065,
+    "p84": 0.0094,
+    "p99": 0.0136,
+    "max": 0.0433
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9759041494785706
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0091,
+    "p84": 0.0155,
+    "p99": 0.0375,
+    "max": 0.1695
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9685682296911906
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0004,
+    "p99": 0.0009,
+    "max": 0.0024
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0000002395656276
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0001,
+    "p84": 0.0003,
+    "p99": 0.0009,
+    "max": 0.0038
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-tng100_sub363736": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0038,
+    "p84": 0.0049,
+    "p99": 0.0195,
+    "max": 2.22
+   },
+   "pixels_filled": [
+    59810,
+    59798
+   ],
+   "total_ratio": 0.9902677916698315
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0038,
+    "p84": 0.0061,
+    "p99": 0.0272,
+    "max": 2.22
+   },
+   "pixels_filled": [
+    59810,
+    59798
+   ],
+   "total_ratio": 0.9807779878037889
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0004,
+    "p99": 0.0148,
+    "max": 2.2131
+   },
+   "pixels_filled": [
+    59810,
+    59798
+   ],
+   "total_ratio": 1.000001155612317
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0001,
+    "p84": 0.0002,
+    "p99": 0.0007,
+    "max": 0.0081
+   },
+   "pixels_filled": [
+    59810,
+    59798
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-tng300_sub1338052": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0022,
+    "p84": 0.0043,
+    "p99": 0.0182,
+    "max": 1.4416
+   },
+   "pixels_filled": [
+    63528,
+    63523
+   ],
+   "total_ratio": 0.9832842976136084
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0023,
+    "p84": 0.0045,
+    "p99": 0.0345,
+    "max": 1.4416
+   },
+   "pixels_filled": [
+    63528,
+    63523
+   ],
+   "total_ratio": 0.968160287847281
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0005,
+    "p99": 0.005,
+    "max": 1.4379
+   },
+   "pixels_filled": [
+    63528,
+    63523
+   ],
+   "total_ratio": 1.0000021341873764
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0002,
+    "p99": 0.0019,
+    "max": 0.0132
+   },
+   "pixels_filled": [
+    63528,
+    63523
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-illustris1_sub330938": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0059,
+    "p84": 0.0099,
+    "p99": 0.0307,
+    "max": 0.0624
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9449126698611335
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0062,
+    "p84": 0.0153,
+    "p99": 0.0553,
+    "max": 0.2852
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9421954758653414
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0003,
+    "p84": 0.0009,
+    "p99": 0.0035,
+    "max": 0.0261
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.000001740273076
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0006,
+    "p99": 0.0029,
+    "max": 0.0098
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_tng_mw25": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.002,
+    "p84": 0.0035,
+    "p99": 0.0058,
+    "max": 0.009
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9934346127865512
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.002,
+    "p84": 0.0044,
+    "p99": 0.0206,
+    "max": 0.2299
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.989260072842058
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0001,
+    "p84": 0.0003,
+    "p99": 0.0008,
+    "max": 0.0029
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0000044131628731
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0001,
+    "p84": 0.0003,
+    "p99": 0.0009,
+    "max": 0.0042
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-agora_arepo_mw": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0013,
+    "p84": 0.0018,
+    "p99": 0.0037,
+    "max": 0.026
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.994985979665366
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0012,
+    "p84": 0.0018,
+    "p99": 0.0044,
+    "max": 0.03
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9884704983479551
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0001,
+    "p99": 0.0001,
+    "max": 0.0004
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0000000178470059
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0001,
+    "max": 0.0002
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-Au3": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0067,
+    "p84": 0.0146,
+    "p99": 0.0376,
+    "max": 0.0938
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.948005748987304
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0081,
+    "p84": 0.0265,
+    "p99": 0.0483,
+    "max": 0.1266
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9240761484246448
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0005,
+    "p99": 0.0013,
+    "max": 0.0031
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.000000110907211
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0001,
+    "p84": 0.0004,
+    "p99": 0.0014,
+    "max": 0.0036
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "cgm-camels_gz28_0": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0077,
+    "p84": 0.0093,
+    "p99": 0.0562,
+    "max": 2.8094
+   },
+   "pixels_filled": [
+    8927,
+    8925
+   ],
+   "total_ratio": 0.9771406795748357
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0076,
+    "p84": 0.0094,
+    "p99": 0.064,
+    "max": 2.904
+   },
+   "pixels_filled": [
+    8927,
+    8925
+   ],
+   "total_ratio": 0.9535386619301224
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0002,
+    "p84": 0.0005,
+    "p99": 0.047,
+    "max": 2.8002
+   },
+   "pixels_filled": [
+    8927,
+    8925
+   ],
+   "total_ratio": 1.0000000001300908
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0001,
+    "p99": 0.0003,
+    "max": 0.0456
+   },
+   "pixels_filled": [
+    8927,
+    8925
+   ],
+   "total_ratio": null
+  }
+ },
+ "ism-tigress_r8_4pc_s0240_midplane": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "ism-silcc_s10_ks_rand_s0500": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "snapshot_600.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.006,
+    "p84": 0.0062,
+    "p99": 0.0129,
+    "max": 0.0246
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9765748578354799
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0059,
+    "p84": 0.0062,
+    "p99": 0.0195,
+    "max": 0.0325
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9677195195286372
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "snap_N64L16_127.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0057,
+    "p84": 0.0057,
+    "p99": 0.0059,
+    "max": 0.0128
+   },
+   "pixels_filled": [
+    53541,
+    53541
+   ],
+   "total_ratio": 0.9863657650001557
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0057,
+    "p84": 0.0057,
+    "p99": 0.0081,
+    "max": 0.062
+   },
+   "pixels_filled": [
+    53541,
+    53541
+   ],
+   "total_ratio": 0.9801462338237126
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    53541,
+    53541
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    53541,
+    53541
+   ],
+   "total_ratio": null
+  }
+ },
+ "snapshot_200.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0074,
+    "p84": 0.01,
+    "p99": 0.041,
+    "max": 0.0986
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.960359697372566
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0066,
+    "p84": 0.0209,
+    "p99": 0.09,
+    "max": 0.2394
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 0.9213617767645564
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "eagle_0005.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    59102,
+    59102
+   ],
+   "total_ratio": 1.000030230018457
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    59102,
+    59102
+   ],
+   "total_ratio": 1.0000302864440995
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    59102,
+    59102
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "kernel"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    59102,
+    59102
+   ],
+   "total_ratio": null
+  }
+ },
+ "halo_59.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0017,
+    "p84": 0.0026,
+    "p99": 0.0055,
+    "max": 0.5222
+   },
+   "pixels_filled": [
+    18961,
+    18961
+   ],
+   "total_ratio": 0.9944031358226882
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0018,
+    "p84": 0.0028,
+    "p99": 0.0103,
+    "max": 0.5222
+   },
+   "pixels_filled": [
+    18961,
+    18961
+   ],
+   "total_ratio": 0.9818709418682207
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0031,
+    "max": 0.5191
+   },
+   "pixels_filled": [
+    18961,
+    18961
+   ],
+   "total_ratio": 1.0000000014795638
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0001,
+    "max": 0.0202
+   },
+   "pixels_filled": [
+    18961,
+    18961
+   ],
+   "total_ratio": null
+  }
+ },
+ "snapshot_150.hdf5": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ },
+ "galaxy0030": {
+  "nH column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "HI column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "sigma_gas column": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": 1.0
+  },
+  "T weighted": {
+   "smoothing": [
+    "halosight",
+    "halosight"
+   ],
+   "abs_change_dex": {
+    "median": 0.0,
+    "p84": 0.0,
+    "p99": 0.0,
+    "max": 0.0
+   },
+   "pixels_filled": [
+    65536,
+    65536
+   ],
+   "total_ratio": null
+  }
+ }
+}

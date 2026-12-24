@@ -287,6 +287,7 @@ export function cloneIonSpectra(spectra: IonSpectrum[]): IonSpectrum[] {
     ...(s.fluxErr ? { fluxErr: new Float32Array(s.fluxErr) } : {}),
     ...(s.atom ? { atom: { ...s.atom } } : {}),
     ...(s.line ? { line: s.line } : {}),
+    ...(s.bTurbKms !== undefined ? { bTurbKms: s.bTurbKms } : {}),
     components: Array.isArray(s.components) ? s.components.map((c) => ({ ...c })) : [],
   }));
 }

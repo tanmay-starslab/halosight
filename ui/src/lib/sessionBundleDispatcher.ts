@@ -2,6 +2,7 @@ import { unitToKpcFactor } from '../api/coreClient';
 import {
   APP_VERSION,
   CATALOG_OBJECTS,
+  DEFAULT_B_TURB_KMS,
   EMISSION_LINE_MAP,
   ensureFullCatalogLoaded,
 } from '../data/catalog';
@@ -15,7 +16,7 @@ import type { Viewport3D, ViewportCameraPoseInput, ViewportCameraState } from '.
 import type { CgsProjectBundle } from '../components/ProjectBundleModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { SplitPane } from '../components/SplitPane';
-import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode, UiMode } from '../types';
+import type { CosmicObject, LayoutMode, ScaleId, SpectraControls, SpectraViewMode, ThemeMode, UiMode } from '../types';
 import {
   sanitizeLayersImport,
   sanitizeProjectBundleRay,
@@ -184,7 +185,11 @@ export async function handleImportSessionAction(
     }
   }
 
-  const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
+  // A session that stored no turbulence or estimator opens with the defaults, not with what is set now.
+  const safeSpectraControls: Partial<SpectraControls> = {
+    ...(isPlainRecord(session.spectraControls) ? { bTurbKms: DEFAULT_B_TURB_KMS, estimator: undefined } : {}),
+    ...sanitizeSpectraControlsImport(session.spectraControls),
+  };
   if (Object.keys(safeSpectraControls).length > 0) {
     store.updateSpectraControls(safeSpectraControls);
   }
@@ -730,6 +735,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     theme: st.theme,
     rUV: st.spectraControls.rUV,
     snr: st.spectraControls.snr,
+    bTurbKms: st.spectraControls.bTurbKms,
     azimuthDeg: st.ray.azimuthDeg,
     inclinationDeg: st.ray.inclinationDeg,
     capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),
@@ -773,7 +779,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
         ray: { ...cur.ray },
         selectedSightlineId: store.getSelectedSightlineId(),
         customRayActive: store.isCustomRayActive(),
-        spectraControls: { ...cur.spectraControls },
+        spectraControls: { ...cur.spectraControls, estimator: cur.spectraControls.estimator ?? 'auto' },
         layers: { ...cur.layers },
         transfer: { ...cur.transfer },
         activeField: cur.activeField,

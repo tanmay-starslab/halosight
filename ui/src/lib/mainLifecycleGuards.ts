@@ -446,6 +446,10 @@ export function sanitizeSpectraControlsImport(raw: unknown): Partial<SpectraCont
     const velWindow = clampFinite(obj.velWindow, 50, 5000);
     if (velWindow !== null) out.velWindow = velWindow;
   }
+  if (hasOwn(obj, 'bTurbKms')) {
+    const bTurbKms = clampFinite(obj.bTurbKms, 0, 500);
+    if (bTurbKms !== null) out.bTurbKms = bTurbKms;
+  }
 
   if (hasOwn(obj, 'uvLsf')) {
     if (typeof obj.uvLsf === 'string' && VALID_UV_LSFS.has(obj.uvLsf)) {

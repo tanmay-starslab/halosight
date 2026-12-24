@@ -219,7 +219,7 @@ make dev     # serve on http://127.0.0.1:8790
 - Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
 - At each step a sightline takes the nearest gas cell or particle. For particle codes this is not the smoothing kernel.
-- A new spectrum adds 5 km/s of turbulent broadening to every line by default. Set `b_turb_kms` to change it.
+- Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [docs/LINE_WIDTHS.md](docs/LINE_WIDTHS.md).
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.

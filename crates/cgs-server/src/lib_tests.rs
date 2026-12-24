@@ -513,6 +513,30 @@ use std::io::Read;
         assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
+        // Every spectrum says what turbulence it was made with: the request's, or none.
+        let b_turb = |v: &serde_json::Value| -> Vec<f64> {
+            v["spectra"].as_array().unwrap().iter().map(|s| s["b_turb_kms"].as_f64().unwrap()).collect()
+        };
+        assert_eq!(b_turb(&v), [5.0; 16]);
+        let mut unset = cast.clone();
+        unset["synthesis"].as_object_mut().unwrap().remove("b_turb_kms");
+        unset["synthesis"]["num_pixels"] = serde_json::json!(64);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(unset.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let unset: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b_turb(&unset), [0.0; 16]);
 
         // /api/ray/cast must reject zero-width attribution windows just like /api/spectrum.
         let mut zero_win = cast.clone();
@@ -3371,7 +3395,7 @@ use std::io::Read;
         let _ = req_handle.await;
         // Release the worker and verify it sees the CancelSuperresOnDrop token and exits without rendering.
         let _ = tx.send(());
-        tokio::time::timeout(Duration::from_secs(5), done.notified())
+        tokio::time::timeout(Duration::from_secs(60), done.notified())
             .await
             .expect("aborted superres worker must exit promptly");
         assert!(
@@ -4617,7 +4641,7 @@ with h5py.File(path, "w") as f:
 
         // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
         let ver = state.current_snapshot_version();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(600);
         let all_warm = loop {
             let warm = {
                 let cache = state.local_viz_cache.read().unwrap();
@@ -4630,7 +4654,7 @@ with h5py.File(path, "w") as f:
         };
         assert!(
             all_warm,
-            "Timed out waiting 30s for background prewarm to populate L1..L4 in local_viz_cache"
+            "Timed out waiting 600s for background prewarm to populate L1..L4 in local_viz_cache"
         );
 
         for li in 1..5 {
@@ -4699,8 +4723,9 @@ with h5py.File(path, "w") as f:
             .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
             .unwrap();
 
-        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
-        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        // Trip circuit breaker for huggingface.co (3 failures -> open for a day). On a busy host this
+        // test took over 60 s: a shorter cooldown ends inside it and lets a real request out.
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(86_400));
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");

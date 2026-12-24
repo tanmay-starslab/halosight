@@ -91,6 +91,9 @@ pub struct HostedRayCastRequest {
     /// Optional S/N shorthand override applied to `synthesis.snr`.
     #[serde(default)]
     pub snr: Option<f64>,
+    /// Optional turbulent broadening [km/s], a shorthand for `synthesis.b_turb_kms`.
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
     #[serde(default)]
     pub synthesis: Option<SynthesisConfig>,
     #[serde(default)]
@@ -1341,6 +1344,9 @@ pub(crate) async fn hosted_raycast_handler(
         }
         synthesis.snr = Some(snr);
     }
+    if let Some(b) = req.b_turb_kms {
+        synthesis.b_turb_kms = b;
+    }
     apply_instrument_shorthand(&mut synthesis, req.instrument.as_deref(), synthesis_was_omitted);
     if let Err(msg) = validate_synthesis_config(&synthesis) {
         return bad(msg);
@@ -1869,6 +1875,13 @@ mod tests {
         let (status, plain) = post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({}))).await;
         assert_eq!(status, StatusCode::OK, "{plain}");
         assert!(plain.get("line_spectra").is_none());
+        assert_eq!(plain["spectra"][0]["b_turb_kms"], 0.0);
+        let (_, turbulent) =
+            post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({ "b_turb_kms": 5.0, "lines": ["OVI_1037"] }))).await;
+        assert_eq!(turbulent["spectra"][0]["b_turb_kms"], 5.0);
+        assert_eq!(turbulent["line_spectra"][0]["b_turb_kms"], 5.0);
+        let (status, _) = post_json(&app, "/api/hosted/raycast", payload(serde_json::json!({ "b_turb_kms": -1.0 }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = post_json(
             &app,

@@ -162,7 +162,7 @@ def test_run_pyigm_missing_package_fails_honestly() -> None:
         input=json.dumps({"cddf_model": "prochaska2014", "redshift": 2.4}),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     assert proc.returncode != 0

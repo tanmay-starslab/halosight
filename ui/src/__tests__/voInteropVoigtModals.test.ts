@@ -554,6 +554,25 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         await (modal as unknown as { restoreFromFile: (f: File) => Promise<void> }).restoreFromFile(hugeSess);
         assert.equal(sessTextCalled, 0);
 
+        // Rows sent to the server name what the spectra on screen were made with, not the settings; the session stores both settings.
+        const inner = modal as unknown as {
+          opts: { getContext: () => VoInteropContext };
+          buildVotableRequestBody: (kind: string, format: string) => Record<string, unknown>;
+          buildSessionStatePayload: () => { instrument: Record<string, unknown> };
+          normalizeBundleToFlatSession: (state: Record<string, unknown>) => { spectraControls: Record<string, unknown> };
+        };
+        const realContext = inner.opts.getContext;
+        inner.opts.getContext = () => makeVoContext({ getActiveSpectra: () => [makeMockSpectrum({ bTurbKms: 5, estimator: 'kernel_integral' })] });
+        for (const kind of ['components', 'absorber_summary']) {
+          const body = inner.buildVotableRequestBody(kind, 'json');
+          assert.deepEqual([body.b_turb_kms, body.estimator], [5, 'kernel_integral'], kind);
+        }
+        const { instrument } = inner.buildSessionStatePayload();
+        assert.deepEqual([instrument.b_turb_kms, instrument.estimator], [0, 'auto']);
+        const restored = inner.normalizeBundleToFlatSession({ instrument: { ...instrument, b_turb_kms: 5, estimator: 'nearest_cell' } }).spectraControls;
+        assert.deepEqual([restored.bTurbKms, restored.estimator], [5, 'nearest_cell']);
+        inner.opts.getContext = realContext;
+
         // Validation tolerates missing computed_sha256
         await (
           modal as unknown as { validateAndRestoreJsonText: (t: string, label: string) => Promise<void> }
@@ -851,7 +870,7 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         const bInp = modal.el.querySelector<HTMLInputElement>('[data-comp-field="b"]')!;
         assert.equal(vInp.value, '0.0');
         assert.equal(nInp.value, '22.50');
-        assert.equal(bInp.value, '1.0');
+        assert.equal(bInp.value, '0.5');
 
         // Editing component input clamps bounds and rejects NaN/empty
         vInp.value = '9999999';

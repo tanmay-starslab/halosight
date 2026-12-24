@@ -75,6 +75,7 @@ fn main() -> Result<(), String> {
                 half_depth_kpc: depth.map_or(f64::INFINITY, |d| 0.5 * d),
                 pix_kpc: 2.0 * half / n_pix as f64,
                 hsml_fac: 1.0,
+                support: Default::default(),
                 sky: false,
                 voronoi_slice: false,
             };

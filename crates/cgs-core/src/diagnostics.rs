@@ -988,6 +988,7 @@ mod tests {
             label: spec.label.to_string(),
             band: spec.band().to_string(),
             lambda_a: spec.lambda_a,
+            b_turb_kms: None,
             velocity_kms: vec![-100.0, 0.0, 100.0],
             tau: vec![0.0, tau_peak, 0.0],
             flux_true: vec![1.0, (-tau_peak).exp(), 1.0],
@@ -1006,6 +1007,7 @@ mod tests {
                 }],
                 model_flux: vec![1.0, (-tau_peak).exp(), 1.0],
                 reduced_chi2: c,
+                ..Default::default()
             }),
             lsf_warning: None,
         }

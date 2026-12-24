@@ -522,6 +522,16 @@ describe('R6 T5 PR B: sessionBundleDispatcher hardening', () => {
       });
       assert.equal(toasts[toasts.length - 1].msg, 'Restored research session');
       assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+      // A stored turbulence and estimator are kept; a session that stored none opens with the defaults, whatever is set now.
+      const open = (spectraControls: Record<string, unknown>) =>
+        handleImportSessionAction(host, { schema: 'cgs-session', schemaVersion: 1, spectraControls });
+      await open({ snr: 20, bTurbKms: 5, estimator: 'nearest_cell' });
+      assert.equal(store.get().spectraControls.bTurbKms, 5);
+      assert.equal(store.get().spectraControls.estimator, 'nearest_cell');
+      await open({ snr: 20 });
+      assert.equal(store.get().spectraControls.bTurbKms, 0);
+      assert.equal(store.get().spectraControls.estimator, undefined);
     });
   });
 

@@ -47,6 +47,10 @@ describe('Spectra fit readout reserves its row height', () => {
         }
         assert.ok(row, 'fit-readout row not found');
         assert.equal(row.style.minHeight, '28px');
+        // the column row (total, gas, warnings) is there at full height before the fit arrives
+        const column = pane.el.querySelector<HTMLElement>('[data-slot="fit-column"]');
+        assert.ok(column, 'fit-column row not found');
+        assert.deepEqual([column.style.height, column.style.overflow, column.textContent?.trim()], ['16px', 'hidden', '']);
       } finally {
         store.updateSpectraControls({ showFitComponents: prevFit });
         pane.destroy();

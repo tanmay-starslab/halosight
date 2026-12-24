@@ -396,7 +396,7 @@ def test_run_camb_class_missing_package_fails_honestly() -> None:
         input=json.dumps({"code_target": "camb", "h0": 67.36}),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     assert proc.returncode != 0

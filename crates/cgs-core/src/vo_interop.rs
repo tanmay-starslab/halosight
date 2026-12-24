@@ -835,6 +835,16 @@ pub struct VoigtComponentRow {
     pub log_n_total_cm2: f64,
     pub reduced_chi2: f64,
     pub impact_b_kpc: f64,
+    /// Verdict on the summed fitted column of the ion ([`crate::voigt_fit::fit_check::ColumnStatus`]); empty
+    /// when no fit was judged.
+    #[serde(default)]
+    pub column_status: String,
+    /// Lower limit of the ion's column when it is not a measurement [log cm^-2].
+    #[serde(default)]
+    pub log_n_limit_cm2: Option<f64>,
+    /// What the fit could not establish.
+    #[serde(default)]
+    pub fit_warnings: String,
 }
 
 /// Build an IVOA VOTable 1.4 document for active sightline Voigt components & column densities.
@@ -944,6 +954,33 @@ pub fn build_voigt_components_votable(
             arraysize: None,
             description: Some("Projected sightline impact parameter in physical kpc".into()),
         },
+        VotableField {
+            id: "column_status".into(),
+            name: "column_status".into(),
+            datatype: VotableDatatype::Char,
+            ucd: Some("meta.code.qual".into()),
+            unit: None,
+            arraysize: Some("*".into()),
+            description: Some("measured, lower_limit or not_detected: the summed fitted column of the ion, judged from the spectra alone".into()),
+        },
+        VotableField {
+            id: "log_n_limit_cm2".into(),
+            name: "log_n_limit_cm2".into(),
+            datatype: VotableDatatype::Double,
+            ucd: Some("phys.columnDensity;stat.min".into()),
+            unit: Some("cm-2".into()),
+            arraysize: None,
+            description: Some("Lower limit of the ion's log10 column density when it is not a measurement".into()),
+        },
+        VotableField {
+            id: "fit_warnings".into(),
+            name: "fit_warnings".into(),
+            datatype: VotableDatatype::Char,
+            ucd: Some("meta.note".into()),
+            unit: None,
+            arraysize: Some("*".into()),
+            description: Some("What the fit could not establish".into()),
+        },
     ];
 
     let rows = rows_data
@@ -961,6 +998,9 @@ pub fn build_voigt_components_votable(
                 format_float_cell(r.log_n_total_cm2, 4),
                 format_float_cell(r.reduced_chi2, 4),
                 format_float_cell(r.impact_b_kpc, 3),
+                r.column_status.clone(),
+                r.log_n_limit_cm2.map_or(String::new(), |v| format_float_cell(v, 4)),
+                r.fit_warnings.clone(),
             ]
         })
         .collect();
@@ -1019,6 +1059,9 @@ pub fn voigt_rows_from_spectra(
         let ew_ma = spec.ew_angstrom * 1000.0;
         let comps = spec.voigt_fit.as_ref().map(|f| f.components.as_slice());
         let chi2 = spec.voigt_fit.as_ref().map_or(1.0, |f| f.reduced_chi2);
+        let column = spec.voigt_fit.as_ref().and_then(|f| f.column.as_ref());
+        let status = column.map_or("", |c| c.status.id());
+        let warnings = spec.voigt_fit.as_ref().map_or(String::new(), |f| f.warnings.join(" "));
         match comps {
             Some(list) if !list.is_empty() => {
                 for (idx, comp) in list.iter().enumerate() {
@@ -1034,6 +1077,9 @@ pub fn voigt_rows_from_spectra(
                         log_n_total_cm2: spec.log10_n_cm2,
                         reduced_chi2: chi2,
                         impact_b_kpc,
+                        column_status: status.to_string(),
+                        log_n_limit_cm2: column.and_then(|c| c.log10_n_limit),
+                        fit_warnings: warnings.clone(),
                     });
                 }
             }
@@ -1050,6 +1096,9 @@ pub fn voigt_rows_from_spectra(
                     log_n_total_cm2: spec.log10_n_cm2,
                     reduced_chi2: chi2,
                     impact_b_kpc,
+                    column_status: status.to_string(),
+                    log_n_limit_cm2: None,
+                    fit_warnings: warnings,
                 });
             }
         }
@@ -2342,6 +2391,13 @@ pub struct SessionInstrumentState {
     pub snr: f64,
     #[serde(default = "default_vel_window")]
     pub vel_window_kms: f64,
+    /// Turbulent broadening [km/s]; absent in a bundle saved before it was stored, which leaves the
+    /// fingerprint of that bundle unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_turb_kms: Option<f64>,
+    /// Requested sightline estimator (`auto`, `kernel`, `nearest_cell`); absent in an older bundle, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimator: Option<String>,
     #[serde(default = "default_cloudy_model")]
     pub cloudy_model: String,
     #[serde(default = "default_true")]
@@ -2384,6 +2440,8 @@ impl Default for SessionInstrumentState {
             r_xray: default_rxray(),
             snr: default_snr(),
             vel_window_kms: default_vel_window(),
+            b_turb_kms: None,
+            estimator: None,
             cloudy_model: default_cloudy_model(),
             show_intrinsic: true,
             show_noise: true,
@@ -2727,6 +2785,8 @@ pub fn validate_session_bundle(raw: &Value) -> SessionValidationReport {
                 .and_then(|s| s.get("velWindow"))
                 .and_then(Value::as_f64)
                 .unwrap_or(600.0),
+            b_turb_kms: sc.and_then(|s| s.get("bTurbKms")).and_then(Value::as_f64),
+            estimator: sc.and_then(|s| s.get("estimator")).and_then(Value::as_str).map(String::from),
             cloudy_model: obj
                 .get("analysis")
                 .and_then(|a| a.get("cloudyModel"))
@@ -3421,6 +3481,9 @@ mod tests {
                 log_n_total_cm2: 14.48,
                 reduced_chi2: 1.04,
                 impact_b_kpc: 62.5,
+                column_status: "lower_limit".into(),
+                log_n_limit_cm2: Some(14.1),
+                fit_warnings: "The line is saturated.".into(),
             },
             VoigtComponentRow {
                 sightline_id: "ray_001 <edge&test>".into(),
@@ -3434,6 +3497,9 @@ mod tests {
                 log_n_total_cm2: 13.85,
                 reduced_chi2: 0.98,
                 impact_b_kpc: 62.5,
+                column_status: String::new(),
+                log_n_limit_cm2: None,
+                fit_warnings: String::new(),
             },
         ];
 
@@ -3456,6 +3522,8 @@ mod tests {
         assert_eq!(parsed.rows.len(), 2);
         assert_eq!(parsed.rows[0][0], "ray_001 <edge&test>");
         assert_eq!(parsed.rows[0][1], "OVI");
+        assert_eq!(parsed.rows[0][11..], ["lower_limit", "14.1000", "The line is saturated."].map(String::from));
+        assert_eq!(parsed.rows[1][11..], ["", "", ""].map(String::from));
         assert_eq!(parsed.params.len(), 3);
         assert_eq!(parsed.coosys.system, "ICRS");
     }
@@ -3528,6 +3596,31 @@ mod tests {
         };
         assert_eq!(model_of(serde_json::json!({ "cloudyModel": "c23-fg20" })), "c23-fg20");
         assert_eq!(model_of(serde_json::json!({})), "c17-fg11");
+    }
+
+    /// Both session formats keep a stored turbulence and estimator; a bundle without one hashes as it always did.
+    #[test]
+    fn session_keeps_the_turbulence_and_estimator_it_stored() {
+        let state = |instrument: Value| -> SessionStatePayload {
+            serde_json::from_value(serde_json::json!({
+                "scale": "CGM", "object_id": "o", "galaxy_label": "g", "suite": "s", "redshift": 0.0,
+                "active_field": "OVI", "render_mode": "absorption", "theme": "dark",
+                "layout_mode": "split", "active_tab": "spectra", "instrument": instrument
+            }))
+            .unwrap()
+        };
+        let b = serde_json::to_value(export_session_bundle(state(serde_json::json!({ "b_turb_kms": 5.0, "estimator": "nearest_cell" })), "t")).unwrap();
+        assert_eq!(b["state"]["instrument"]["b_turb_kms"], 5.0);
+        let back = validate_session_bundle(&b);
+        assert!(back.integrity_verified);
+        let kept = back.normalized_bundle.unwrap().state.instrument;
+        assert_eq!((kept.b_turb_kms, kept.estimator.as_deref()), (Some(5.0), Some("nearest_cell")));
+        let old = serde_json::to_value(export_session_bundle(state(serde_json::json!({})), "t")).unwrap();
+        assert!(["b_turb_kms", "estimator"].iter().all(|k| old["state"]["instrument"].get(*k).is_none()));
+        let flat = serde_json::json!({ "schema": "cgs-session", "schemaVersion": 1, "scale": "CGM", "spectraControls": { "bTurbKms": 5, "estimator": "nearest_cell" } });
+        let bundle = validate_session_bundle(&flat).normalized_bundle.expect("normalized bundle");
+        assert_eq!(bundle.state.instrument.b_turb_kms, Some(5.0));
+        assert_eq!(bundle.state.instrument.estimator.as_deref(), Some("nearest_cell"));
     }
 
     #[test]
@@ -3787,6 +3880,9 @@ mod tests {
             log_n_total_cm2: 14.35,
             reduced_chi2: 1.04,
             impact_b_kpc: 55.0,
+            column_status: String::new(),
+            log_n_limit_cm2: None,
+            fit_warnings: String::new(),
         }];
         let doc = build_voigt_components_votable("NGC 1234 & <CGM>", "TNG50-1", 0.25, &rows);
         let xml = write_votable_xml(&doc);

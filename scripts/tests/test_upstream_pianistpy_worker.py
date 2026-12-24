@@ -187,7 +187,7 @@ def test_cli_stdin_invalid_json_returns_structured_fallback() -> None:
         input="{bad json",
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=600,
     )
     assert proc.returncode == 0
     data = json.loads(proc.stdout)

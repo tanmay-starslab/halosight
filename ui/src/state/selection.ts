@@ -137,6 +137,7 @@ export interface EvaluateContext {
   losParcels?: LosParcelPayload[];
   velWindowKms?: number;
   profilePixels?: number;
+  bTurbKms?: number;
 }
 
 export interface CatalogBrushSelection {
@@ -837,6 +838,7 @@ class SelectionStore {
       box_size_kpc: this.lastContext.boxSizeKpc,
       vel_window_kms: this.lastContext.velWindowKms,
       profile_pixels: this.lastContext.profilePixels,
+      b_turb_kms: this.lastContext.bTurbKms,
     };
 
     try {

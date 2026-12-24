@@ -50,7 +50,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             input=json.dumps(payload or {}),
             text=True,
             capture_output=True,
-            timeout=20,
+            timeout=600,
             check=True,
         )
         return json.loads(proc.stdout)

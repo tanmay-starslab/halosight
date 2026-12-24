@@ -1200,7 +1200,8 @@ use std::time::Duration;
 fn fuzz_app() -> Router {
     let tmp = std::env::temp_dir().join(format!("cgs-fuzz-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
-    build_router(AppState::new(tmp.join("no-ui"), tmp.clone()))
+    // `fuzz_call` has its own limit; the server's 300 s one is not under test here.
+    build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_http_request_timeout(None))
 }
 
 async fn fuzz_call(app: &Router, method: Method, uri: &str, body: Option<String>) -> (StatusCode, Value) {
@@ -1211,7 +1212,8 @@ async fn fuzz_call(app: &Router, method: Method, uri: &str, body: Option<String>
         .body(Body::from(body.unwrap_or_default()))
         .unwrap();
     let fut = app.clone().oneshot(req);
-    match tokio::time::timeout(Duration::from_secs(40), fut).await {
+    // Hang guard: the engines route probes 46 toolkits and took over 40 s with 4 busy processes per core.
+    match tokio::time::timeout(Duration::from_secs(600), fut).await {
         Err(_) => (StatusCode::GATEWAY_TIMEOUT, json!({"error": "fuzz timeout"})),
         Ok(resp) => {
             let resp = resp.unwrap();

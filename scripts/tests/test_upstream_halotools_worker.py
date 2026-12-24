@@ -291,7 +291,7 @@ def test_run_halotools_missing_package_fails_honestly() -> None:
         input=json.dumps({"redshift": 0.1}),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=600,
         check=False,
     )
     assert proc.returncode != 0

@@ -926,6 +926,8 @@ fn build_default_reproduce_script(obj: &ProvenanceObject, redshift: Option<f64>)
         "SNR = None".to_string(),
         "# Sightline estimator: None is the server default (auto); kernel and nearest_cell are the others.".to_string(),
         "ESTIMATOR = None".to_string(),
+        "# Turbulent broadening added to the thermal line widths [km/s]; 0 adds none.".to_string(),
+        format!("B_TURB_KMS = {:?}", cgs_core::voigt::DEFAULT_B_TURB_KMS),
         String::new(),
         "BASE_URL = os.environ.get(\"HALOSIGHT_URL\", \"http://127.0.0.1:8790\")".to_string(),
         String::new(),
@@ -947,6 +949,7 @@ fn build_default_reproduce_script(obj: &ProvenanceObject, redshift: Option<f64>)
         "            resolving_power=RESOLVING_POWER,".to_string(),
         "            snr=SNR,".to_string(),
         "            estimator=ESTIMATOR,".to_string(),
+        "            b_turb_kms=B_TURB_KMS,".to_string(),
         "        )".to_string(),
         "        for spec in ray.get(\"spectra\", []):".to_string(),
         "            print(spec.get(\"label\"), spec.get(\"log10_n_cm2\"), spec.get(\"ew_angstrom\"))".to_string(),
@@ -1778,6 +1781,8 @@ mod tests {
         let unknown = build(None, None);
         assert!(unknown.contains("IMPACT_B_KPC = None\nR_VIR_KPC = None\n"), "{unknown}");
         assert!(unknown.contains("REDSHIFT = None\n"), "{unknown}");
+        assert!(unknown.contains("ESTIMATOR = None\n") && unknown.contains("B_TURB_KMS = 0.0\n"), "{unknown}");
+        assert!(unknown.contains("estimator=ESTIMATOR") && unknown.contains("b_turb_kms=B_TURB_KMS"), "{unknown}");
         assert!(!unknown.contains("20000") && !unknown.contains("snr=30"), "{unknown}");
         let after_def = unknown.split("def main() -> None:\n").nth(1).unwrap();
         assert!(after_def.starts_with("    if "), "body must be indented: {after_def}");
