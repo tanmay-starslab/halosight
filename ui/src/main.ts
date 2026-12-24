@@ -345,6 +345,7 @@ function installWindowHdf5DropOverlay(
     showToast('Loading simulation…', fileLabel);
     try {
       const res = await openNativeSnapshot(fullPath);
+      res.object.openedWith = {};
       const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
       store.patch({
         engineMode: 'rust-local',
@@ -856,11 +857,18 @@ function bootstrap(): () => void {
     const example = pickExample(store.get().activeObject.id);
     if (example) store.selectObject(example);
   };
-  if (showWelcome) {
+  if (showWelcome && store.get().uiMode !== 'explorer') {
     const welcome = new WelcomeCard({
       onOpenGalaxy: () => rail.openBrowse(),
-      onLoadFile: () => void localDataBrowserModal.open(),
-      onTryExample: () => tryExample(),
+      onLoadFile: () => void hdf5Modal.open(),
+      onTakeTour: () => {
+        void ensureExplorerHudMounted()
+          .then((hud) => {
+            setUiMode('explorer', { silentToast: true });
+            hud.startTour();
+          })
+          .catch(() => showToast('The tour could not be loaded', 'The server cannot be reached'));
+      },
     });
     viewport.el.appendChild(welcome.el);
     disposers.push(() => welcome.destroy());
@@ -929,8 +937,10 @@ function bootstrap(): () => void {
     },
   });
 
+  // Read at start, not with the first message: that message may be that the server is gone.
+  const toastCss = import('./styles/cgs-toast.css').catch(() => null);
   const showToast = createToastController(root, {
-    loadCss: () => import('./styles/cgs-toast.css'),
+    loadCss: () => toastCss.then((css) => css ?? import('./styles/cgs-toast.css')),
   });
   disposers.push(() => showToast.dispose());
   // An old link or Recent entry named a retired ISM preset: say so once, plainly.
@@ -941,6 +951,14 @@ function bootstrap(): () => void {
   window.addEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote);
   disposers.push(() => window.removeEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote));
   flushRetiredPresetNote();
+  store.setSnapshotOpener(async (obj) => {
+    if (!obj.hdf5Path || !obj.openedWith) throw new Error('Open the file again with File, Open Snapshot');
+    showToast('Loading simulation…', obj.name);
+    const res = await openNativeSnapshot(obj.hdf5Path, obj, obj.openedWith);
+    showToast(`Loaded ${obj.name}`);
+    return res.object;
+  });
+  disposers.push(() => store.setSnapshotOpener(null));
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -960,14 +978,9 @@ function bootstrap(): () => void {
 
   const copyShareableLink = async () => {
     const url = store.getShareableUrl();
-    const hash = store.getShareableHash();
     const ok = await copyTextReliable(url);
     uisfx.play(ok ? 'select' : 'click');
-    if (ok) {
-      showToast('Copied workspace link', hash);
-    } else {
-      showToast('Deep-link ready in address bar', hash);
-    }
+    showToast(ok ? 'Copied workspace link' : 'Deep-link ready in address bar');
   };
 
   const handleResize = () => {
@@ -2230,6 +2243,8 @@ function bootstrap(): () => void {
     if (!target || signal?.aborted) return false;
     const changed = target.id !== store.get().activeObject.id;
     store.selectObject(target);
+    await store.objectReady();
+    if (store.get().activeObject.id !== target.id) return false;
     if (changed) {
       const ready = await viewport.waitForReady(8000, signal);
       if (!ready) return false;
@@ -3210,8 +3225,10 @@ function bootstrap(): () => void {
         applyPaletteFromParam,
         openLabByDeepLinkId,
         activateWorkspace,
+        getExplorerLayer: () => explorerHudInstance?.getActiveLayer() ?? null,
       });
       return new m.ProjectBundleModal({
+        onSavePicture: () => viewport.exportSnapshotPng(),
         captureCurrentBundle: handlers.captureCurrentBundle,
         applyProjectBundle: handlers.applyProjectBundle,
         captureWorkspaceSession: handlers.captureWorkspaceSession,
@@ -3516,6 +3533,7 @@ function bootstrap(): () => void {
         openUniversalImporter: () => openUniversalImporter(),
         openVoInterop: (tab) => openVoInterop(tab),
         openSettingsModal: () => openSettingsModal(),
+        activateWorkspace: (ws) => activateWorkspace(ws),
         openScalingExplorer: (mode) => openScalingExplorer(mode),
         openMergerHistory: () => openMergerHistory(),
         toggleNotebookConsole: (tabHint) => toggleNotebookConsole(tabHint),
@@ -4186,6 +4204,7 @@ function bootstrap(): () => void {
         null;
       if (targetObj && targetObj.id !== st.activeObject.id) {
         store.selectObject(targetObj);
+        await store.objectReady();
       } else if (entry.scale !== st.activeScale) {
         jumpToScale(entry.scale);
       }
@@ -4260,6 +4279,7 @@ function bootstrap(): () => void {
           null;
         if (targetObj && targetObj.id !== st.activeObject.id) {
           store.selectObject(targetObj);
+          await store.objectReady();
         } else if (snap.scale !== st.activeScale) {
           jumpToScale(snap.scale);
         }
@@ -5399,13 +5419,37 @@ function bootstrap(): () => void {
         })
         .catch((err) => {
           fitsWorkspacePromise = null;
-          const msg = err instanceof Error ? err.message : String(err);
-          showToast('Failed to load 2D Maps workspace', msg);
+          showFitsLoadError();
           throw err;
         });
     }
     return fitsWorkspacePromise;
   };
+
+  /** 2D Maps could not be read from the server: say so in its place, and load it when the network is back. */
+  const showFitsLoadError = () => {
+    const note = document.createElement('div');
+    note.className = 'rail-empty-state';
+    note.setAttribute('role', 'alert');
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'mini-pill-btn';
+    retry.textContent = 'Retry';
+    retry.addEventListener('click', () => activateWorkspace('fits', { updateUrl: false }));
+    note.append('2D Maps could not be loaded. The server cannot be reached. ', retry);
+    fitsPanelPlaceholder.replaceChildren(note);
+    fitsPanelPlaceholder.style.flex = '1';
+    syncFitsPlaceholder(workspaceRouter.getActive() === 'fits');
+  };
+  const syncFitsPlaceholder = (visible: boolean) => {
+    const show = visible && fitsPanelPlaceholder.childElementCount > 0;
+    fitsPanelPlaceholder.hidden = !show;
+    fitsPanelPlaceholder.setAttribute('aria-hidden', String(!show));
+    fitsPanelPlaceholder.style.display = show ? '' : 'none';
+  };
+  listenWindow('online', () => {
+    if (!fitsWorkspaceInstance && workspaceRouter.getActive() === 'fits') activateWorkspace('fits', { updateUrl: false });
+  });
 
   let studioWorkspaceInstance: import('./components/StudioWorkspace').StudioWorkspace | null = null;
   let studioWorkspacePromise: Promise<import('./components/StudioWorkspace').StudioWorkspace> | null = null;
@@ -5477,11 +5521,12 @@ function bootstrap(): () => void {
             requestAnimationFrame(() => handleResize());
           })
           .catch(() => {
-            // Toast already emitted inside ensureFitsWorkspaceLoaded
+            // Shown in place by ensureFitsWorkspaceLoaded
           });
       }
     } else {
       fitsWorkspaceInstance?.setActive(false);
+      syncFitsPlaceholder(false);
     }
 
     if (ws === 'studio') {
@@ -5689,6 +5734,13 @@ function bootstrap(): () => void {
     onReturnToMain: () => returnToMainWindow(),
   });
 
+  const activeRaySync = () => ({
+    ray: { ...store.get().ray },
+    rayObjectId: store.get().activeObject.id,
+    sightlineId: store.getSelectedSightlineId() ?? undefined,
+    customRay: store.isCustomRayActive(),
+  });
+
   // Live BroadcastChannel sync across popped-out workspace windows
   disposers.push(
     store.subscribe((state, changed) => {
@@ -5700,6 +5752,9 @@ function bootstrap(): () => void {
       theme?: typeof state.theme;
       colorblindSafe?: boolean;
       ray?: typeof state.ray;
+      rayObjectId?: string;
+      sightlineId?: string;
+      customRay?: boolean;
       fitsPath?: string;
     } = {};
     let shouldSend = false;
@@ -5710,9 +5765,8 @@ function bootstrap(): () => void {
     ) {
       payload.objectId = state.activeObject.id;
       payload.scale = state.activeScale;
-      if (state.nativeSnapshots.some((o) => o.id === state.activeObject.id)) {
-        payload.nativeSnapshot = { ...state.activeObject };
-      }
+      const held = store.heldFile();
+      if (held) payload.nativeSnapshot = { ...held };
       shouldSend = true;
     }
     if (changed.has('theme')) {
@@ -5724,7 +5778,7 @@ function bootstrap(): () => void {
       shouldSend = true;
     }
     if (changed.has('ray')) {
-      payload.ray = { ...state.ray };
+      Object.assign(payload, activeRaySync());
       shouldSend = true;
     }
     if (shouldSend) {
@@ -5787,14 +5841,18 @@ function bootstrap(): () => void {
     if (payload.scale && payload.scale !== afterObj.activeScale) {
       store.patch({ activeScale: payload.scale });
     }
-    if (payload.ray) {
-      const r = afterObj.ray;
-      if (
+    if (payload.ray && (payload.rayObjectId ?? afterObj.activeObject.id) === store.get().activeObject.id) {
+      const r = store.get().ray;
+      if (payload.sightlineId) {
+        if (payload.sightlineId !== store.getSelectedSightlineId()) {
+          store.selectSightline(payload.sightlineId, payload.ray);
+        }
+      } else if (
         Math.abs(r.impactB - payload.ray.impactB) > 1e-4 ||
         Math.abs(r.azimuthDeg - payload.ray.azimuthDeg) > 1e-3 ||
         Math.abs(r.inclinationDeg - payload.ray.inclinationDeg) > 1e-3
       ) {
-        store.patch({ ray: { ...payload.ray } });
+        store.updateRay(payload.customRay ? { ...payload.ray, custom: true } : { ...payload.ray });
       }
     }
   }),
@@ -5802,14 +5860,14 @@ function bootstrap(): () => void {
 
   workspaceRouter.setStateProvider(() => {
     const st = store.get();
-    const activeIsNative = st.nativeSnapshots.some((o) => o.id === st.activeObject.id);
+    const held = store.heldFile();
     return {
       objectId: st.activeObject.id,
-      ...(activeIsNative ? { nativeSnapshot: { ...st.activeObject } } : {}),
+      ...(held ? { nativeSnapshot: { ...held } } : {}),
       scale: st.activeScale,
       theme: st.theme,
       colorblindSafe: st.colorblindSafe,
-      ray: { ...st.ray },
+      ...activeRaySync(),
       ...(activeFitsPath ? { fitsPath: activeFitsPath } : {}),
     };
   });
@@ -6997,6 +7055,11 @@ function bootstrap(): () => void {
 
   requestAnimationFrame(handleResize);
   const idleWarmup = scheduleIdleWarmup();
+  // Saving the session is wanted most when the server has gone, so its window must already be here.
+  const saveWarmup = window.setTimeout(() => {
+    void Promise.all([import('./components/ExportModal'), import('./lib/sessionBundleDispatcher')]).catch(() => {});
+  }, 5000);
+  disposers.push(() => window.clearTimeout(saveWarmup));
   void Promise.all([import('./lib/autoUpdate'), import('./styles/cgs-update.css')])
     .then(([m]) => disposers.push(m.startAutoUpdate()))
     .catch(() => {});

@@ -24,6 +24,7 @@ import type {
 } from '../state/settingsStore';
 import { isTransferFunction2DPresetId, type TransferFunction2DPresetId } from './transferFunction2d';
 import type { WorkspaceId } from '../state/workspaceRouter';
+import { readViewParams, type LinkedView } from '../state/viewLink';
 
 export const WORKSPACE_SESSION_SCHEMA = 'halosight.workspace-session' as const;
 export const WORKSPACE_SESSION_VERSION = 1 as const;
@@ -83,6 +84,8 @@ export interface WorkspaceSessionBundleV1 {
   iconStyle: IconStyleId;
   brandLogo: BrandLogoId;
   sightline: WorkspaceSessionSightlineSpec;
+  /** Catalogue sightline or cast ray, R, S/N and observed redshift, written as in a link (`state/viewLink.ts`). */
+  view?: string;
   colormap: ColormapId;
   activeField?: FieldId;
   transferFunction2dPreset?: TransferFunction2DPresetId | null;
@@ -117,6 +120,7 @@ export interface WorkspaceSessionCaptureInput {
   brandLogo: BrandLogoId;
   sightlineEnabled: boolean;
   ray: RayGeometry;
+  view?: string;
   colormap: ColormapId;
   activeField?: FieldId;
   transferFunction2dPreset?: TransferFunction2DPresetId | null;
@@ -138,6 +142,7 @@ export interface WorkspaceSessionApplyAdapters {
   ) => void;
   setIconAndLogoStyle: (iconStyle: IconStyleId, brandLogo: BrandLogoId) => void;
   setSightline: (sightline: WorkspaceSessionSightlineSpec) => void;
+  setView?: (view: LinkedView) => void;
   setColormap: (colormap: ColormapId, activeField?: FieldId) => void;
   setTransferFunction2dPreset?: (presetId: TransferFunction2DPresetId | null) => void;
   setTfs?: (tfs: Record<string, string>) => void;
@@ -368,6 +373,7 @@ export function canonicalizeWorkspaceSession(
       azimuthDeg: roundFixed(Math.max(0, Math.min(360, bundle.sightline.azimuthDeg)), 2),
       inclinationDeg: roundFixed(Math.max(0, Math.min(180, bundle.sightline.inclinationDeg)), 2),
     },
+    ...(bundle.view ? { view: bundle.view } : {}),
     colormap: bundle.colormap,
     ...(bundle.activeField !== undefined ? { activeField: bundle.activeField } : {}),
     ...(bundle.transferFunction2dPreset !== undefined
@@ -468,6 +474,7 @@ export function captureWorkspaceSession(
       azimuthDeg: input.ray.azimuthDeg,
       inclinationDeg: input.ray.inclinationDeg,
     },
+    ...(input.view ? { view: input.view } : {}),
     colormap: input.colormap,
     activeField: input.activeField,
     ...(input.transferFunction2dPreset !== undefined
@@ -679,6 +686,13 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
     );
   }
 
+  if (
+    raw.view !== undefined &&
+    (typeof raw.view !== 'string' || raw.view.length > 1024 || !readViewParams(new URLSearchParams(raw.view)))
+  ) {
+    return fail('INVALID_FIELD', 'Field "view" must be link parameters for a sightline and instrument.');
+  }
+
   // 7. Active colormap & optional activeField
   if (typeof raw.colormap !== 'string' || !VALID_COLORMAPS.has(raw.colormap)) {
     return fail('INVALID_FIELD', 'Field "colormap" is not a recognized HaloSight colormap.');
@@ -839,6 +853,7 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
       azimuthDeg: raw.sightline.azimuthDeg,
       inclinationDeg: raw.sightline.inclinationDeg,
     },
+    ...(typeof raw.view === 'string' ? { view: raw.view } : {}),
     colormap: raw.colormap as ColormapId,
     ...(raw.activeField !== undefined ? { activeField: raw.activeField as FieldId } : {}),
     ...(raw.transferFunction2dPreset !== undefined
@@ -997,6 +1012,9 @@ export function applyWorkspaceSession(
 
   // 7. Active sightline & 3D camera
   adapters.setSightline({ ...safeSession.sightline });
+  // The sightline id belongs to its object; on a fallback object only the angles above apply.
+  const view = safeSession.view && objectMatched ? readViewParams(new URLSearchParams(safeSession.view)) : null;
+  if (view) adapters.setView?.(view);
   if (safeSession.camera) {
     adapters.setCamera?.({
       ...safeSession.camera,

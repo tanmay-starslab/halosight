@@ -217,7 +217,7 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { DEFAULT_B_TURB_KMS, IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { DEFAULT_B_TURB_KMS, IONS_16, queueOpenNote, SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   getLineCatalog,
   lineProvenanceText,
@@ -7518,7 +7518,10 @@ export class SpectraPane {
     const st = store.get();
     // Nearest-match mode follows later geometry-only ray updates; pinning a sid would end it.
     if (st.activeObject.id !== castObjectId || store.isCustomRayActive() || store.shouldMatchNearestSightline()) return;
-    if (store.getSelectedSightlineId() === hosted.sid) return;
+    const wanted = store.getSelectedSightlineId();
+    // Any other sightline of this library is a newer pick whose own cast is on its way.
+    if (wanted && hosted.entryIds.includes(wanted)) return;
+    if (wanted) queueOpenNote('That sightline is not in this library. Showing its default sightline');
     store.selectSightline(
       hosted.sid,
       hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg),

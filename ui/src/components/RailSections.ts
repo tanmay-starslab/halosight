@@ -3,7 +3,7 @@
  * leftover rail height and scroll inside; a collapsed one is a thin header. Open state persists.
  */
 import { API_BASE } from '../api/coreClient';
-import { findCatalogObjectAsync, resolveRetiredPreset } from '../data/catalog';
+import { findCatalogObjectAsync, queueOpenNote, resolveRetiredPreset } from '../data/catalog';
 import { gpuTierText } from '../lib/gpuTierInfo';
 import { shortSuiteLabel } from '../lib/objectFilter';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
@@ -254,6 +254,9 @@ export class RailSections {
       ?? (await findCatalogObjectAsync((o) => o.id === id).catch(() => null));
     if (this.destroyed || seq !== this.reopenSeq) return;
     if (obj) store.selectObject(obj);
+    else if (id.startsWith('native-')) {
+      queueOpenNote(`${this.recent.find((e) => e.id === id)?.name ?? 'This file'} is no longer open. Open it with File, Open Snapshot`);
+    } else queueOpenNote('This object is not in the catalogue, or the server cannot be reached');
   }
 
   private onKey(e: KeyboardEvent): void {

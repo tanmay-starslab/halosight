@@ -804,6 +804,11 @@ export class ScaleRail {
 
     // Two-stage Esc: 1st Esc clears active search text (keeping focus); 2nd Esc blurs input
     this.searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        void this.openFirstMatch();
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -1334,6 +1339,23 @@ export class ScaleRail {
       out.push(obj);
     }
     return out;
+  }
+
+  /** Enter in the search box: the object with exactly that number or name, else the first match in the list. */
+  private async openFirstMatch(): Promise<void> {
+    const typed = this.searchInput.value;
+    const q = typed.trim().toLowerCase();
+    if (!q) return;
+    await ensureFullCatalogLoaded().catch(() => undefined);
+    if (this.searchInput.value !== typed) return;
+    this.clearSearchDebounce();
+    store.patch({ searchQuery: typed });
+    const hit =
+      this.filteredObjects.find((o) => [o.id, o.rawId, o.name].some((v) => v?.toLowerCase() === q)) ??
+      this.filteredObjects[0];
+    if (!hit) return;
+    uisfx.play('select');
+    store.selectObject(hit);
   }
 
   /** Saved-toggle rule for controls synced outside the list view (the activity rail shows when collapsed). */

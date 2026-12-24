@@ -24,7 +24,7 @@ The kernel record (`GasKernel`) holds the code, the kernel, the meaning of the s
 Each cell the ray crosses contributes the chord through its own box, `dl = s_out - s_in`, from the intersection with its six faces in double precision. Until 0.9.4 grids used the nearest cell centre, which is the wrong cell beside a coarser neighbour: the plane halfway between two centres is not their common face when the cells differ in size.
 
 - **Which box.** The stored size is the cell side (`radius: cell_side`, hosted bundles) or the diameter of the sphere of the cell's volume (`cell_sphere`, native files; side = diameter times `(pi/6)^(1/3)`). It is never derived from mass and density.
-- **Where.** Positions are stored as f32, too coarse for the faces of a small cell far from the origin. The record's `lattice` (origin, and a length that is a whole number of sides of every cell) gives each cell back its exact faces. A cell that does not lie on that lattice to f32 rounding keeps its stored centre and side.
+- **Where.** Positions are stored as f32, too coarse for the faces of a small cell far from the origin. The record's `lattice` (origin, and a length that is a whole number of sides of every cell) gives each cell back its exact faces. A cell more than 0.1 percent of its side off that lattice keeps its stored centre and side.
 - **Faces, edges, corners.** A cell owns its lower faces and not its upper ones, so a ray along a face or an edge has one owner and no length counts twice.
 - **Gaps** (outside a cut-out, or a missing cell) carry no gas and shorten `covered_path_kpc`. The nearest-cell rule fills them from the neighbours.
 - **Overlaps.** Where recorded boxes overlap, the smaller cell owns the path.
@@ -337,6 +337,8 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 ## Limits
 
 - The nearest-cell path runs on past the outer faces of a cut-out by at least 0.05 kpc (the floor of the support pad), and that path carries the gas of the edge cells. In patches of 0.5 kpc and less this matters; it still applies to moving meshes and to grids without a usable record.
+- Recentring a loaded grid (`/api/simulation/recenter`, a crop of a CGS1 file about a new centre) moves the cells but not the lattice of their record, so faces are then as good as the stored f32 centres. On 60 rays each, `N_H` was off by up to 0.00015 dex on RAMSES `output_00080` (centre moved by 29 Mpc) and 0.000001 dex on Enzo `IsolatedGalaxy`, against 0.00000001 dex as opened. A move of less than 0.1 percent of the largest cell leaves the large cells in place: up to 0.002 dex in a synthetic octree.
+- The tree of grid cells takes 36 bytes per cell of memory. Opening FLASH `GasSloshing` (7.8 million cells) took 4.5 s instead of 3.9 s.
 - The 2D map method `voronoi_slice`, the Voronoi renderer and `ray.step_kpc` still take the nearest centre on grids, so near a change of resolution they can show the coarser or finer neighbour.
 - SPICE absorbers are found from path elements ordered by closest approach. Kernels overlap, so neighbours in that order can have different velocities, and `s_start` and `s_end` are positions of closest approach widened by half an element. The same holds for SALSA on yt SPH rays.
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
