@@ -25,6 +25,8 @@ export interface CatalogLine {
   band: SpectralBand;
   fOsc: number;
   gamma: number;
+  /** The server's caveats that hold on every ray. */
+  notes: string[];
   availability: Record<string, LineAvailabilityEntry>;
 }
 
@@ -97,6 +99,7 @@ export function parseLineCatalog(json: unknown, builtIn: readonly IonTransition[
       band: raw.band as SpectralBand,
       fOsc,
       gamma,
+      notes: Array.isArray(raw.notes) ? raw.notes.map(String) : [],
       availability,
     });
   }
@@ -147,10 +150,16 @@ const NOTE_TEXT: Record<string, string> = {
   density_follows_hi_source: 'H I density of the ray',
   no_dust_depletion: 'no dust depletion',
   strongly_depleted: 'real gas columns can be much lower',
+  below_chianti_warm_gas: 'warm dense gas 0.7 to 2.2 dex below CHIANTI',
   below_grid_T: 'some gas is colder than the ion table',
   gamma_lower_limit: 'damping constant is a lower limit',
   multiplet_mean: 'multiplet mean',
 };
+
+/** The caveats of a line in plain words. */
+export function lineNotesText(notes: readonly string[]): string {
+  return notes.map((n) => NOTE_TEXT[n] ?? n.replace(/_/g, ' ')).join(', ');
+}
 
 const MODEL_TEXT: Record<string, string> = {
   'c23-fg20': 'CLOUDY c23.01 FG20',
@@ -189,7 +198,7 @@ export function lineProvenanceText(line: LineProvenance, bTurbKms?: number): str
   return [
     lineTags(line, bTurbKms)[0],
     line.atomicSource,
-    ...line.notes.map((n) => NOTE_TEXT[n] ?? n.replace(/_/g, ' ')),
+    lineNotesText(line.notes),
   ]
     .filter(Boolean)
     .join(', ');

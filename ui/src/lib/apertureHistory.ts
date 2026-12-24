@@ -246,6 +246,23 @@ export function cloneRegion<T extends Region2D>(region: T): T {
   }
 }
 
+/** Same region on another pixel grid: centres go to `x * scale + ox`, `y * scale + oy`, sizes by `scale`. */
+export function rescaleRegion(region: Region2D, scale: number, ox: number, oy: number): Region2D {
+  const r = cloneRegion(region);
+  const at = (x: number, y: number): [number, number] => [x * scale + ox, y * scale + oy];
+  if (r.kind === 'polygon') return { ...r, vertices: r.vertices.map(([x, y]) => at(x, y)) };
+  if (r.kind === 'slit') {
+    const [x0, y0] = at(r.x0, r.y0);
+    const [x1, y1] = at(r.x1, r.y1);
+    return { ...r, x0, y0, x1, y1, width_px: r.width_px * scale };
+  }
+  const [cx, cy] = at(r.cx, r.cy);
+  if (r.kind === 'circle') return { ...r, cx, cy, r: r.r * scale };
+  if (r.kind === 'annulus') return { ...r, cx, cy, r_inner: r.r_inner * scale, r_outer: r.r_outer * scale };
+  if (r.kind === 'box') return { ...r, cx, cy, width: r.width * scale, height: r.height * scale };
+  return { ...r, cx, cy, rx: r.rx * scale, ry: r.ry * scale };
+}
+
 export function cloneRegions(regions: readonly Region2D[]): Region2D[] {
   if (!Array.isArray(regions)) return [];
   const out: Region2D[] = [];
@@ -512,6 +529,14 @@ export class ApertureHistory {
     }
     this.present = cloneSnapshot(next);
     return this.current();
+  }
+
+  /** Moves every recorded state to another pixel grid, so undo keeps sizes on the sky or in kpc. */
+  mapRegions(fn: (region: Region2D) => Region2D): void {
+    const conv = (s: ApertureSnapshot): ApertureSnapshot => ({ ...s, regions: s.regions.map(fn) });
+    this.present = conv(this.present);
+    this.undoStack = this.undoStack.map(conv);
+    this.redoStack = this.redoStack.map(conv);
   }
 
   /** Reset present state and clear both undo and redo stacks. */

@@ -3,8 +3,9 @@
 //! confined `DiskCache` + in-memory LRU caching and optional `CGS_ORACLE_RAYCAST_URL`
 //! upstream proxy support.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::{
@@ -454,9 +455,9 @@ struct CatalogHfEntry {
     cells_url: Option<String>,
 }
 
-/// Smoothing-kernel record of a hosted bundle or pack, by its URL. The files do not carry one, so
-/// it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
-/// moving-mesh and grid cells have none.
+/// Smoothing-kernel or grid-cell record of a hosted bundle or pack, by its URL. The files do not
+/// carry one, so it comes from the object's dataset in `data/dataset_registry.json` (`gas_kernel`); datasets of
+/// moving-mesh cells have none.
 pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKernel> {
     type Records = std::collections::HashMap<String, cgs_core::kernel_ray::GasKernel>;
     static BY_ID: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
@@ -469,10 +470,18 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
         scale: String,
         suite: String,
         gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
+        #[serde(default)]
+        object_overrides: std::collections::HashMap<String, Override>,
+    }
+    /// An object whose record differs from the rest of its suite.
+    #[derive(Deserialize)]
+    struct Override {
+        gas_kernel: Option<cgs_core::kernel_ray::GasKernel>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Object {
+        id: String,
         scale: String,
         suite: String,
         raw_id: String,
@@ -482,14 +491,15 @@ pub(crate) fn hosted_gas_kernel(url: &str) -> Option<cgs_core::kernel_ray::GasKe
             .expect("embedded dataset_registry.json must be valid JSON");
         let objects: Vec<Object> = serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
             .expect("embedded catalog_901.json must be valid JSON");
-        let kernels: std::collections::HashMap<_, _> = registry
-            .datasets
-            .into_iter()
-            .filter_map(|d| Some(((d.scale, d.suite), d.gas_kernel?)))
-            .collect();
+        let mut own = Records::new();
+        let mut kernels = std::collections::HashMap::new();
+        for d in registry.datasets {
+            own.extend(d.object_overrides.into_iter().filter_map(|(id, o)| Some((id, o.gas_kernel?))));
+            kernels.extend(d.gas_kernel.map(|k| ((d.scale, d.suite), k)));
+        }
         objects
             .into_iter()
-            .filter_map(|o| Some((o.raw_id, kernels.get(&(o.scale, o.suite))?.clone())))
+            .filter_map(|o| Some((o.raw_id, own.remove(&o.id).or_else(|| kernels.get(&(o.scale, o.suite)).cloned())?)))
             .collect()
     });
     let folder = url.trim_end_matches('/');
@@ -1041,6 +1051,20 @@ pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64, kernel_
 const BIG_LOAD_BYTES: u64 = 1024 * MIB as u64;
 static BIG_LOAD_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Lock that lets one request at a time load a given cached bundle, so rays that arrive together
+/// share one parsed copy instead of each holding their own.
+fn bundle_load_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 async fn load_or_fetch_hosted_bundle(
     state: &AppState,
     candidates: &[String],
@@ -1158,6 +1182,15 @@ async fn load_or_fetch_hosted_bundle(
             }
         };
 
+        let load_lock = bundle_load_lock(&cache_path);
+        let _one_load = load_lock.lock().await;
+        if let Ok(mut guard) = state.object_cache.write() {
+            if let Some(loaded) = guard.get(&mem_key) {
+                state.inc_object_cache_hit();
+                return Ok((Arc::clone(loaded), url.clone(), cache_header));
+            }
+        }
+
         // Refuse before allocating: the header gives the cell count, so a bundle whose parsed
         // size would blow the memory budget is a clear 413, not an OOM kill.
         let probe_root = cache_root.clone();
@@ -1176,7 +1209,7 @@ async fn load_or_fetch_hosted_bundle(
         })
         .await;
         let est = match probe {
-            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.is_usable())),
+            Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len, hosted_gas_kernel(url).is_some_and(|g| g.has_tree())),
             Ok(Err((is_corrupt, e))) => {
                 let msg = format!("{url}: {e}");
                 if is_corrupt {
@@ -1843,6 +1876,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rays_that_arrive_together_load_the_bundle_once() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-one-load");
+        let cache_dir = tmp.join("cache");
+        let f = cache_dir.join("hf/tng50-sub488530-viz/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, make_real_arepo_cgs1_bytes()).unwrap();
+        let state = AppState::new(tmp.join("ui"), cache_dir);
+        let app = crate::build_router(state.clone());
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let app = app.clone();
+            set.spawn(async move {
+                let x = 20.0 + i as f64;
+                let ray = serde_json::json!({"object_id": "cgm-488530", "p0": [x, -150.0, 0.0], "p1": [x, 150.0, 0.0],
+                                             "scale": "CGM", "suite": "TNG50-1", "prefer_local": true});
+                post_json(&app, "/api/hosted/raycast", ray).await
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            let (status, body) = r.unwrap();
+            assert_eq!(status, StatusCode::OK, "body={body}");
+        }
+        assert_eq!(state.counters.object_cache_misses.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn hosted_raycast_synthesises_requested_lines_and_refuses_what_the_model_lacks() {
         let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-lines");
         let cache_dir = tmp.join("cache");
@@ -2399,14 +2459,14 @@ mod tests {
             cgs_core::bricked::INDEX_FILE,
             cgs_core::bricked::META_FILE,
         ] {
-            for id in ["111", "m11i"] {
+            for id in ["111", "m11i", "tigress_r8_4pc_s0280_midplane"] {
                 files.insert(
                     format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/{f}"),
                     Arc::new(std::fs::read(packdir.join(f)).unwrap()),
                 );
             }
         }
-        for id in ["222", "m11e"] {
+        for id in ["222", "m11e", "tigress_r8_4pc_s0240_midplane"] {
             files.insert(
                 format!("/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/{id}/gas.cgs1"),
                 Arc::new(snap.to_cgs1_bytes().unwrap()),
@@ -2487,6 +2547,18 @@ mod tests {
             assert_eq!(reply["estimator"]["id"], "kernel_integral", "{reply}");
             assert_eq!(reply["provenance"]["column_estimator"], "kernel_integral");
         }
+        assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
+        let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
+        assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");
+
+        // Grid suites are recorded as cubic cells; the brick corridor must hold every box the ray crosses.
+        let (_, full) = post_json(&app, "/api/hosted/raycast", ask("tigress_r8_4pc_s0240_midplane")).await;
+        let (_, pack) = post_json(&app, "/api/hosted/raycast", ask("tigress_r8_4pc_s0280_midplane")).await;
+        assert_eq!(pack["cache_status"], "BRICKED", "{pack}");
+        for reply in [&full, &pack] {
+            assert_eq!(reply["estimator"]["id"], "grid_cell_intersection", "{reply}");
+        }
+        assert!(full["num_cells_intersected"].as_u64().unwrap() > 0);
         assert_eq!(full["num_cells_intersected"], pack["num_cells_intersected"]);
         let (a, b) = (full["total_nh_cm2"].as_f64().unwrap(), pack["total_nh_cm2"].as_f64().unwrap());
         assert!((a / b - 1.0).abs() < 1e-12, "{a} {b}");

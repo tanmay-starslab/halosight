@@ -29,12 +29,12 @@ describe('first-run welcome', () => {
     await withDom(async ({ document }) => {
       localStorage.clear();
       const hits: string[] = [];
-      for (const id of ['open-galaxy', 'load-file', 'try-example']) {
+      for (const id of ['open-galaxy', 'load-file', 'take-tour']) {
         localStorage.clear();
         const card = new WelcomeCard({
           onOpenGalaxy: () => hits.push('open-galaxy'),
           onLoadFile: () => hits.push('load-file'),
-          onTryExample: () => hits.push('try-example'),
+          onTakeTour: () => hits.push('take-tour'),
         });
         document.body.appendChild(card.el);
         assert.equal(card.el.querySelectorAll('.welcome-action').length, 3);
@@ -42,7 +42,7 @@ describe('first-run welcome', () => {
         assert.ok(!card.el.isConnected, 'card goes away');
         assert.equal(localStorage.getItem(WELCOME_KEY), 'dismissed');
       }
-      assert.deepEqual(hits, ['open-galaxy', 'load-file', 'try-example']);
+      assert.deepEqual(hits, ['open-galaxy', 'load-file', 'take-tour']);
     });
   });
 
@@ -50,7 +50,7 @@ describe('first-run welcome', () => {
     await withDom(async ({ document, window }) => {
       const make = () => {
         localStorage.clear();
-        const c = new WelcomeCard({ onOpenGalaxy: noop, onLoadFile: noop, onTryExample: noop });
+        const c = new WelcomeCard({ onOpenGalaxy: noop, onLoadFile: noop, onTakeTour: noop });
         document.body.appendChild(c.el);
         return c;
       };
@@ -169,7 +169,7 @@ describe('first-run welcome', () => {
 
   it('copy has no dot or pipe separators and no emoji', async () => {
     await withDom(async () => {
-      const text = new WelcomeCard({ onOpenGalaxy: noop, onLoadFile: noop, onTryExample: noop }).el.textContent ?? '';
+      const text = new WelcomeCard({ onOpenGalaxy: noop, onLoadFile: noop, onTakeTour: noop }).el.textContent ?? '';
       assert.ok(!new RegExp(`[|${String.fromCharCode(0xb7, 0x2022)}]`).test(text));
     });
   });

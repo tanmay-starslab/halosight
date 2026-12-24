@@ -193,13 +193,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
     except Exception:
         trident_version = str(getattr(trident, "__version__", "installed"))
 
+    # f_osc and gamma_s (Morton 2003, ApJS 149, 205) stand on the lines Trident's own lines.txt lacks.
     ion_catalog = {
         "H I": {"field": "H_p0_number_density", "line": "H I 1216", "rest_wave_a": 1215.6701, "log_t_peak": 4.2, "sigma_log_t": 0.65, "solar_abund_dex": 0.0, "max_ion_frac": 0.25},
         "O VI": {"field": "O_p5_number_density", "line": "O VI 1032", "rest_wave_a": 1031.9261, "log_t_peak": 5.45, "sigma_log_t": 0.30, "solar_abund_dex": -3.31, "max_ion_frac": 0.22},
         "C IV": {"field": "C_p3_number_density", "line": "C IV 1548", "rest_wave_a": 1548.2049, "log_t_peak": 5.05, "sigma_log_t": 0.32, "solar_abund_dex": -3.57, "max_ion_frac": 0.28},
-        "Mg II": {"field": "Mg_p1_number_density", "line": "Mg II 2796", "rest_wave_a": 2796.3543, "log_t_peak": 4.15, "sigma_log_t": 0.38, "solar_abund_dex": -4.40, "max_ion_frac": 0.45},
-        "Si III": {"field": "Si_p2_number_density", "line": "Si III 1207", "rest_wave_a": 1206.500, "log_t_peak": 4.55, "sigma_log_t": 0.35, "solar_abund_dex": -4.49, "max_ion_frac": 0.35},
-        "Si IV": {"field": "Si_p3_number_density", "line": "Si IV 1394", "rest_wave_a": 1393.755, "log_t_peak": 4.85, "sigma_log_t": 0.32, "solar_abund_dex": -4.49, "max_ion_frac": 0.28},
+        "Mg II": {"field": "Mg_p1_number_density", "line": "Mg II 2796", "rest_wave_a": 2796.3543, "log_t_peak": 4.15, "sigma_log_t": 0.38, "solar_abund_dex": -4.40, "max_ion_frac": 0.45, "f_osc": 0.6155, "gamma_s": 2.625e8},
+        "Si III": {"field": "Si_p2_number_density", "line": "Si III 1206", "rest_wave_a": 1206.500, "log_t_peak": 4.55, "sigma_log_t": 0.35, "solar_abund_dex": -4.49, "max_ion_frac": 0.35},
+        "Si IV": {"field": "Si_p3_number_density", "line": "Si IV 1394", "rest_wave_a": 1393.7602, "log_t_peak": 4.85, "sigma_log_t": 0.32, "solar_abund_dex": -4.49, "max_ion_frac": 0.28, "f_osc": 0.513, "gamma_s": 8.81e8},
         "N V": {"field": "N_p4_number_density", "line": "N V 1239", "rest_wave_a": 1238.821, "log_t_peak": 5.25, "sigma_log_t": 0.30, "solar_abund_dex": -4.17, "max_ion_frac": 0.20},
         "Ne VIII": {"field": "Ne_p7_number_density", "line": "Ne VIII 770", "rest_wave_a": 770.409, "log_t_peak": 5.80, "sigma_log_t": 0.32, "solar_abund_dex": -4.07, "max_ion_frac": 0.18},
     }
@@ -544,6 +545,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
                         redshift=active_z,
                     )
                     ldb = trident.LineDatabase("lines.txt")
+                    # Trident deposits nothing, and says nothing, for a line its list lacks.
+                    element, stage, label_wave = primary_meta["line"].split()
+                    if not ldb.select_lines(element, stage, label_wave):
+                        if "f_osc" not in primary_meta:
+                            raise ValueError(f"Trident's line list has no {primary_meta['line']}")
+                        ldb.add_line(
+                            element, stage, rest_wave, primary_meta["gamma_s"], primary_meta["f_osc"], identifier=primary_meta["line"]
+                        )
                     sg = trident.SpectrumGenerator(
                         lambda_min=w_lo,
                         lambda_max=w_hi,

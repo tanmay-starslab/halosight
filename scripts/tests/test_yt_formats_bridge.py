@@ -345,6 +345,11 @@ class YtFormatsTest(unittest.TestCase):
         np.testing.assert_allclose(meta["center_kpc"], clump, atol=0.2)
         peak = int(np.argmax(arrays["nh_cm3"]))
         self.assertLess(max(abs(float(arrays[f"{ax}_kpc"][peak])) for ax in "xyz"), 0.3)
+        # A region keeps that centre; around the domain centre it held one particle of the real galaxy.
+        crop, _, _, stats = bridge.amr_cells_from_yt(
+            ds, code_type=bridge.YT_GENERIC_CODE_TYPE, ptype="Gas", radius_kpc=5.0
+        )
+        self.assertEqual((crop["center_kpc"], stats["center_source"]), (meta["center_kpc"], "densest gas"))
         # A centre the user gives is kept.
         meta, _, _, _ = bridge.amr_cells_from_yt(
             ds, code_type=bridge.YT_GENERIC_CODE_TYPE, ptype="Gas", center_kpc=(1.0, 2.0, 3.0)

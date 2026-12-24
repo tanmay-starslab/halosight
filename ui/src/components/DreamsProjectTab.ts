@@ -35,6 +35,7 @@ let nextDreamsInstanceId = 0;
 export interface DreamsProjectTabOptions {
   onOpenLocalDestination?: (localPath: string) => void;
   onBrowseLocalFiles?: (localPath?: string) => void;
+  onShowHosted?: () => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -257,6 +258,7 @@ export class DreamsProjectTab {
             data-action="dreams-open-local-folder"
             data-tooltip="Switch to Local Files to open downloaded DREAMS HDF5 snapshots (snap_*.hdf5, .cgs1) or RAMSES outputs (output_*/info_*.txt)"
           >${iconSvg('folder', 13)} <span>Open Local DREAMS Folder</span></button>
+          <button type="button" class="mini-pill-btn" data-action="dreams-show-hosted" data-tooltip="Lists the hosted DREAMS galaxies in the CGM tab">Show the 12 galaxies</button>
           <span class="dreams-local-hint mono">Local Files: snap_*.hdf5, .cgs1, RAMSES output_*/info_*.txt</span>
         </div>
       </div>
@@ -398,6 +400,10 @@ export class DreamsProjectTab {
       if (this.destroyed) return;
       uisfx.play('click');
       if (this.lastPlan.local_destination) this.opts.onOpenLocalDestination?.(this.lastPlan.local_destination);
+    });
+
+    this.el.querySelector('[data-action="dreams-show-hosted"]')?.addEventListener('click', () => {
+      if (!this.destroyed) this.opts.onShowHosted?.();
     });
 
     this.openLocalFolderBtn.addEventListener('click', () => {

@@ -7,7 +7,6 @@ import {
   LOD_STAGE_PREVIEW_64,
   LOD_STAGE_FULL_256,
   LOD_STAGE_PARTIAL,
-  generateInstantHaloPrior,
   formatLodStatusDescriptor,
   lodProgressState,
   createLodQueue,
@@ -74,42 +73,16 @@ function makeQueue(par = 1) {
 const isCancelled = (e: unknown) => (e as { cancelled?: boolean }).cancelled === true;
 const cancelled = () => Object.assign(new Error('fetch cancelled'), { cancelled: true });
 
-describe('progressive LOD: placeholder generator', () => {
-  test('is field and scale aware and returns the requested grid', () => {
-    const gas = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'CGM', datasetId: 'a' });
-    const temp = generateInstantHaloPrior({ n: 32, field: 'T', scale: 'CGM', datasetId: 'a' });
-    const igm = generateInstantHaloPrior({ n: 32, field: 'nH', scale: 'IGM', datasetId: 'b' });
-    assert.equal(gas.gas.length, 32 ** 3);
-    assert.equal(gas.stars.length, 32 ** 3 * 4);
-    let dT = 0;
-    let dI = 0;
-    for (let i = 0; i < gas.gas.length; i += 17) {
-      if (gas.gas[i] !== temp.gas[i]) dT++;
-      if (gas.gas[i] !== igm.gas[i]) dI++;
-    }
-    assert.ok(dT > 20 && dI > 20);
-  });
-
-  test('the sources state the measured cost, not "<1 ms"', () => {
-    for (const f of ['portals/shared/js/progressive_lod.js', 'portals/cgm/js/viewer3d.js']) {
-      assert.ok(!readFileSync(resolve(REPO_ROOT, f), 'utf8').includes('<1 ms'), f);
-    }
-  });
-
-  test('clamps positive n to [16, 64] and falls back to 32 for invalid inputs', () => {
-    assert.equal(generateInstantHaloPrior({ n: 8, includeStars: false }).n, 16);
-    assert.equal(generateInstantHaloPrior({ n: 128, includeStars: false }).n, 64);
-    assert.equal(generateInstantHaloPrior({ n: 24.6, includeStars: false }).n, 25);
-    for (const bad of [undefined, null, '', '   ', 0, -16, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, true, false]) {
-      const prior = generateInstantHaloPrior({ n: bad as number, field: '  ', scale: '  ', includeStars: false });
-      assert.equal(prior.n, 32, `expected default 32 for n=${String(bad)}`);
-      assert.equal(prior.field, 'nH');
-      assert.equal(prior.scale, 'CGM');
-      assert.ok(Number.isFinite(prior.generatedMs) && prior.generatedMs >= 0);
-    }
-    const nullOpts = generateInstantHaloPrior(null as unknown as object);
-    assert.equal(nullOpts.n, 32);
-    assert.equal(nullOpts.gas.length, 32 ** 3);
+describe('progressive LOD: only simulation data is drawn', () => {
+  test('the viewer uploads no cube it made up while the first level loads', () => {
+    const src = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
+    const lod = readFileSync(resolve(REPO_ROOT, 'portals/shared/js/progressive_lod.js'), 'utf8');
+    assert.ok(!/HaloPrior|seedInstant|\.prior\b/.test(src + lod));
+    assert.ok(!/new Uint8Array\(/.test(lod), 'the loading helpers make no volume data');
+    // the field on screen, its range and its legend change together, once its own data is in
+    const load = src.slice(src.indexOf('const firstLoad = !hasRealTex(k1);'), src.indexOf('if (firstLoad && sOpts.nonBlocking)'));
+    assert.match(load, /if \(!hostPaused\) \{ draw\(true\);/, 'a hidden view draws nothing for a field picked elsewhere');
+    assert.ok(load.indexOf('await ensure()') < load.indexOf('species = k;') && load.indexOf('await ensure()') > 0);
   });
 });
 
@@ -132,9 +105,9 @@ describe('progressive LOD: HUD text comes from the bound level', () => {
     assert.equal(part.settled, true);
   });
 
-  test('the placeholder stage says it is not simulation data and claims no grid size', () => {
+  test('before the first level the text claims no grid size', () => {
     const d = formatLodStatusDescriptor(LOD_STAGE_INSTANT_PRIOR, { progress: 0.3 });
-    assert.match(d.tooltip, /not simulation data/);
+    assert.equal(d.tooltip, 'Loading the first level');
     assert.equal(d.resolution, 0);
     assert.equal(d.label, 'Loading 30%');
   });
@@ -489,18 +462,8 @@ describe('progressive LOD: viewer3d wiring', () => {
     assert.ok(src.includes('3D data not available'));
   });
 
-  test('the placeholder is dropped on success and unbound on failure, never shown as the field', () => {
-    assert.ok((src.match(/dropPriors\(\)/g) || []).length >= 2);
-    assert.ok(!src.includes('Showing coarse preview'));
-    // on failure the field shown before comes back with its own range, colour map, legend and level plan
-    assert.ok(src.includes('bindAll(); syncTfInputs(); applyTf();'));
-    // only a placeholder-backed field is reverted; a failure while a real field is shown leaves it alone
-    assert.ok(src.includes('if (fakeShown) {'));
-    assert.ok(src.includes('} else bindAll();'));
-    // whatever field survives a failure is re-planned, so the queue stops fetching the failed field's levels
+  test('a failed load leaves the field shown before in place and re-plans it', () => {
     assert.ok(src.includes('if (species) ensure().catch(() => {});'));
-    // without a placeholder (velocity, emission) the HUD never shows the placeholder text over the real field still shown
-    assert.ok(src.includes('if (seededPrior) updateLodHud(LOD_STAGE_INSTANT_PRIOR'));
     assert.ok(src.includes('function hideLodHud()'));
   });
 

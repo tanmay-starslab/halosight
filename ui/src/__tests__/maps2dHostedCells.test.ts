@@ -319,6 +319,34 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
     });
   });
 
+  it('the sightline is drawn on the real cells as on the preview, and not on a tilted view', async () => {
+    await mount({ cached: true }, async ({ fw }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      const p = fw as unknown as {
+        activeVolumeCube: unknown;
+        currentMap: { halfExtentKpc: number };
+        lastRenderBody: { inclination_deg?: number } | null;
+        resolveHostedRayEntry: () => unknown;
+        drawSightlineOverlay: (ctx: unknown, r: { x: number; y: number; w: number; h: number }) => void;
+      };
+      assert.equal(p.activeVolumeCube, null, 'the cube is gone once real cells are shown');
+      p.resolveHostedRayEntry = () => ({ id: 'r', b_kpc: 30, p0: [30, -150, 0], p1: [30, 150, 0] });
+      const lines = (): number[][] => {
+        const out: number[][] = [];
+        const ctx = new Proxy({}, {
+          get: (_t, k) => (k === 'lineTo' ? (x: number, y: number) => out.push([Math.round(x), Math.round(y)]) : k === 'measureText' ? () => ({ width: 10 }) : k === 'font' ? '' : () => {}),
+          set: () => true,
+        });
+        p.drawSightlineOverlay(ctx, { x: 0, y: 0, w: 400, h: 400 });
+        return out;
+      };
+      const at30kpc = 200 + (30 / p.currentMap.halfExtentKpc) * 200;
+      assert.ok(lines().some(([x]) => x === at30kpc), JSON.stringify(lines()));
+      p.lastRenderBody!.inclination_deg = 40;
+      assert.equal(lines().length, 0);
+    });
+  });
+
   it('says so when the server cut wide cells', async () => {
     await mount({ cached: true, prov: { finer_than_cells: false, support_capped_cells: 12 } }, async ({ fw }) => {
       await until(() => /^Real gas cells/.test(cellNote(fw)));
@@ -353,7 +381,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       assert.equal(statusBox.hidden, false);
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
-      assert.equal(win.getComputedStyle(statusBox).position, 'static');
+      assert.equal(win.getComputedStyle(statusBox).position, 'sticky');
       assert.equal(actions.hidden, false);
       assert.equal(win.getComputedStyle(actions).display, 'grid');
       assert.equal(cancel.hidden, true);
@@ -654,7 +682,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(statusBox.hidden, false);
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
-      assert.equal(win.getComputedStyle(statusBox).position, 'static');
+      assert.equal(win.getComputedStyle(statusBox).position, 'sticky');
       assert.equal(statusNote.getAttribute('role'), 'alert');
       assert.equal(statusNote.getAttribute('aria-live'), 'assertive');
       assert.equal(statusNote.classList.contains('is-error'), true);

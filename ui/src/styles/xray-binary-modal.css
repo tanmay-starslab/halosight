@@ -587,10 +587,6 @@
 }
 
 @media (max-width: 1120px) {
-  .xrb-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .xrb-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -599,5 +595,13 @@
   }
   .xrb-tall-wrap {
     height: 390px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .xrb-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

@@ -160,7 +160,8 @@ pub struct SpatialIndex {
     /// ... intersected with the bounding sphere about its midpoint (tight for spherical cutouts).
     support_center: [f64; 3],
     support_radius: f64,
-    /// Support spheres of the particles' kernels, when the snapshot records one.
+    /// Support spheres of the particles' kernels, or the boxes of cubic grid cells, when the snapshot
+    /// records either.
     kernel: Option<KernelIndex>,
 }
 
@@ -986,8 +987,9 @@ fn with_length(segments: PathElements) -> (PathElements, f64) {
 
 impl SpatialIndex {
     /// Trace a single 3D sightline through the gas with [`RayEstimator::Auto`]: particle data that
-    /// records its smoothing kernel is integrated kernel by kernel ([`crate::kernel_ray`]); every
-    /// other source is traced cell by cell as follows.
+    /// records its smoothing kernel is integrated kernel by kernel, and recorded cubic grid cells are
+    /// intersected box by box (both [`crate::kernel_ray`]); every other source is traced cell by
+    /// cell as follows.
     ///
     /// - When `spec.step_kpc` is `None` (default), uses **exact mesh-free Voronoi bisector
     ///   face-to-face ray-stepping** (SALSA; Nelson et al. 2025, arXiv:2510.19904, Appendix A),
@@ -1039,7 +1041,7 @@ impl SpatialIndex {
         // A usable record without a tree (attached after the index was built) cannot be integrated.
         let gas = match &self.kernel {
             Some(k) => Some(&k.gas),
-            None => snapshot.meta.gas_kernel.as_ref().filter(|g| !g.is_usable()),
+            None => snapshot.meta.gas_kernel.as_ref().filter(|g| !g.has_tree()),
         };
         EstimatorRecord::select(requested, gas, fixed_step)
             .or_else(|_| EstimatorRecord::select(RayEstimator::Auto, gas, fixed_step))
@@ -1059,7 +1061,7 @@ impl SpatialIndex {
         wrap: bool,
         period: Option<([f64; 3], f64)>,
     ) -> (PathElements, f64) {
-        let kernel = self.kernel.as_ref().filter(|_| estimator.is_kernel());
+        let kernel = self.kernel.as_ref().filter(|_| estimator.uses_tree());
         if wrap {
             return self.trace_periodic(snapshot, kernel, origin, dir, length_kpc, period);
         }
@@ -2817,7 +2819,7 @@ pub fn cast_compound_periodic_ray_cancellable(
                         if is_cancelled() {
                             return (Vec::new(), 0.0);
                         }
-                        let kernel = index.kernel.as_ref().filter(|_| estimator.is_kernel());
+                        let kernel = index.kernel.as_ref().filter(|_| estimator.uses_tree());
                         index.trace_box_segment(
                             snapshot,
                             kernel,

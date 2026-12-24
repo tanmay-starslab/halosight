@@ -5,6 +5,7 @@ import {
   MAP_2D_FIELDS,
   MAP_2D_FIELD_BY_ID,
   mapStoreFieldTo2DField,
+  mapQuantityLabel,
   type Map2DFieldId,
   type Map2DFieldMeta,
 } from './fitsFieldMeta';
@@ -13,6 +14,7 @@ export {
   MAP_2D_FIELDS,
   MAP_2D_FIELD_BY_ID,
   mapStoreFieldTo2DField,
+  mapQuantityLabel,
   type Map2DFieldId,
   type Map2DFieldMeta,
 };

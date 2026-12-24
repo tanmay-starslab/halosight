@@ -140,6 +140,20 @@ describe('CommandPalette ranking', () => {
     assert.ok(ascii.includes('Lyα 1216 Å Surface Brightness'));
   });
 
+  it('says nothing was found instead of offering scattered letters', () => {
+    const h = openPalette();
+    for (const q of ['zzzz', 'zzzzqq', 'what is a halo']) {
+      assert.deepEqual(h.search(q).titles, [], q);
+      assert.match(h.results.innerHTML, /No results/);
+    }
+  });
+
+  it('still forgives a letter left out of a title word', () => {
+    const h = openPalette();
+    assert.equal(h.search('setings').titles[0], 'Studio Settings & Preferences…');
+    assert.equal(h.search('thme').titles[0], 'Toggle dark/light theme');
+  });
+
   it('ranks a title match above a subtitle-only match', () => {
     const terms = mod.palette.paletteQueryTerms('Mg II 2796');
     assert.deepEqual(terms, [
@@ -300,11 +314,12 @@ describe('CommandPalette rebuild while open', () => {
   it('clamps the selection when a rebuild shortens the list', () => {
     const h = openPalette();
     mod.store.patch({ engineMode: 'rust-local' });
-    const n = h.search('center galaxy').titles.length;
+    const n = h.search('center').titles.length;
     h.key(h.input, 'ArrowUp'); // select the last row
     assert.equal(h.input.getAttribute('aria-activedescendant'), `cgs-palette-opt-${n - 1}`);
     mod.store.patch({ engineMode: 'hf-cloud' });
     const after = renderedResults(h.results).titles;
+    assert.ok(after.length > 0 && after.length < n);
     assert.ok(!after.includes('Center on Galaxy'));
     assert.equal(h.input.getAttribute('aria-activedescendant'), `cgs-palette-opt-${Math.max(0, Math.min(n - 1, after.length - 1))}`);
   });

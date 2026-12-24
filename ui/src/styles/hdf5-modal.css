@@ -22,6 +22,25 @@
   min-height: 18px;
 }
 
+/* Progress, Cancel and errors stay in view when the window has to scroll; the height never changes. */
+.hdf5-feedback.is-pinned {
+  position: sticky;
+  bottom: -16px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-bottom: -16px;
+  padding-bottom: 8px;
+  background: var(--bg-elevated);
+}
+
+.hdf5-feedback.is-pinned .hdf5-load-warn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .hdf5-feedback.is-error {
   color: #f87171;
 }

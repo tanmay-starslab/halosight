@@ -127,8 +127,13 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** Region and cell limit a local file was opened with; absent when it cannot be opened again the same way. */
+  openedWith?: { center_kpc?: [number, number, number]; radius_kpc?: number; max_cells?: number };
   /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
   reader?: string;
+  /** Centre of a local file's view in the file's own coordinates, and how it was chosen. */
+  centerKpc?: [number, number, number];
+  centerSource?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
   baseUrl?: string;
   /** Hosted gas-cell bundle or bricked pack base URL (when hosted separately from `baseUrl`). */
@@ -246,7 +251,7 @@ export interface IonSpectrum {
   fluxErr?: Float32Array;
   /** Atomic data the spectrum was synthesized with, when it differs from the app table. */
   atom?: { lam0_A: number; f: number; gamma_s: number };
-  /** Sightline estimator the server reports (`kernel_integral`, `nearest_cell`, ...). */
+  /** Sightline estimator the server reports (`kernel_integral`, `grid_cell_intersection`, `nearest_cell`, ...). */
   estimator?: string;
   /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
   line?: import('./lib/lineCatalog').LineProvenance;
@@ -277,7 +282,7 @@ export interface SpectraControls {
   bandFilter: 'ALL' | SpectralBand;
   /** Line ids to show (`lib/lineSelection.ts`). Absent or null shows every available line. */
   selectedLineIds?: string[] | null;
-  /** Unset: kernel integral for particle data that records its kernel, nearest cell otherwise. */
+  /** Unset: kernel integral for particle data that records its kernel, box intersection for recorded grid cells, nearest cell otherwise. */
   estimator?: 'nearest_cell';
 }
 

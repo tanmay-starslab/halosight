@@ -499,7 +499,7 @@ describe('2D maps controls: mounted workspace', () => {
       assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
-      assert.equal(win.getComputedStyle(statusBox).position, 'static');
+      assert.equal(win.getComputedStyle(statusBox).position, 'sticky');
 
       assert.equal(actions.hidden, true);
       assert.equal(actions.getAttribute('aria-hidden'), 'true');

@@ -247,9 +247,10 @@ export class LinePicker {
   private rowHtml(l: PickerLine): string {
     const id = escapeHtml(l.id);
     const label = escapeHtml(l.label);
+    const tip = l.reason || l.note;
     return `
       <div class="line-picker-row" data-lp-row="${id}">
-        <label class="line-picker-pick"${l.reason ? ` data-tooltip="${escapeHtml(l.reason)}"` : ''}>
+        <label class="line-picker-pick"${tip ? ` data-tooltip="${escapeHtml(tip)}"` : ''}>
           <input type="checkbox" data-lp-line="${id}" />
           <span class="line-picker-name">${label}</span>
           <span class="line-picker-num mono">${formatWavelength(l.wavelengthA)}</span>

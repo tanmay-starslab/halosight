@@ -5322,7 +5322,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=asinh")
+                    .uri("/api/local-viz/manifest_v2.json?object_id=cgm-488530&n=16&stretch=asinh")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5343,7 +5343,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16&stretch=asinh")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5365,7 +5365,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=zscale")
+                    .uri("/api/local-viz/manifest_v2.json?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5375,7 +5375,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5385,7 +5385,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L1/nH.u8.gz?n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5423,7 +5423,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/vx.u8.gz?n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -6375,6 +6375,7 @@ with h5py.File(path, "w") as f:
         }
         assert_eq!(entry("NeIX_13")["band"], "X-ray");
         assert_eq!(entry("CaII_3934")["notes"], serde_json::json!(["gamma_lower_limit", "no_dust_depletion", "strongly_depleted"]));
+        assert_eq!(entry("CrII_2056")["notes"], serde_json::json!(["no_dust_depletion", "strongly_depleted", "below_chianti_warm_gas"]));
         assert_eq!(entry("OVI_1037")["notes"], serde_json::json!([]));
         assert!(entry("NiII_1741")["availability"]["c23-fg20"]["reason"].as_str().unwrap().contains("charge exchange"));
         let resp = app.clone().oneshot(get("/api/lines?list=halosight-v1")).await.unwrap();
@@ -7410,6 +7411,7 @@ with h5py.File(path, "w") as f:
             radius,
             neighbour_number: Some(32.0),
             sampling_factor: 1.0,
+            lattice: None,
             source: "no neighbour number published".into(),
         };
         let post = |app: Router, uri: &'static str, body: serde_json::Value| async move {
@@ -7497,6 +7499,11 @@ with h5py.File(path, "w") as f:
         for o in &catalog {
             let id = o["rawId"].as_str().unwrap();
             let k = of(&format!("any/resolve/main/{id}/gas.cgs1"));
+            if id == "silcc_s100_swrc_s2000" {
+                // The one grid object whose cells are not cubes.
+                assert!(k.is_some_and(|k| k.radius == KernelRadius::Unknown && !k.has_tree() && k.source.contains("shorter in z")));
+                continue;
+            }
             let label = k.map(|k| (k.radius, k.neighbour_number, k.kernel));
             let suite = format!("{} {}", o["scale"].as_str().unwrap(), o["suite"].as_str().unwrap());
             assert_eq!(*seen.entry(suite.clone()).or_insert(label), label, "{suite} {id}");
@@ -7507,8 +7514,17 @@ with h5py.File(path, "w") as f:
         assert_eq!(seen["CGM CAMELS-CROCODILE"], from_volume(120.0, SmoothingKernel::WendlandC4));
         assert_eq!(seen["CGM CAMELS-Astrid"], from_volume(113.1, SmoothingKernel::QuinticSpline));
         assert_eq!(seen["CGM CAMELS-Swift-EAGLE"], from_volume(57.27, SmoothingKernel::WendlandC2));
-        for cells in ["CGM TNG50-1", "CGM Auriga", "CGM Illustris-1", "ICM TNG-Cluster", "CGM DREAMS-CDM_SB5", "CGM CAMELS-IllustrisTNG", "ISM TIGRESS-R8", "ISM SILCC"] {
+        for cells in ["CGM TNG50-1", "CGM Auriga", "CGM Illustris-1", "ICM TNG-Cluster", "CGM DREAMS-CDM_SB5", "CGM CAMELS-IllustrisTNG", "ISM Dhandha2024-AREPO-M57"] {
             assert_eq!(seen[cells], None, "{cells}");
+        }
+        for (grid, size) in [
+            ("ISM TIGRESS-R8", KernelRadius::CellSide),
+            ("ISM SILCC", KernelRadius::CellSide),
+            // Hosted with centres 1/63 of the box apart and sides of 1/64: boxes would leave gaps.
+            ("ISM TheWell-supernova_explosion_64", KernelRadius::Unknown),
+            ("ISM TheWell-turbulence_gravity_cooling", KernelRadius::Unknown),
+        ] {
+            assert_eq!(seen[grid], Some((size, None, SmoothingKernel::Cube)), "{grid}");
         }
     }
 

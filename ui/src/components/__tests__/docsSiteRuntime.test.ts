@@ -70,6 +70,19 @@ describe('docs-site runtime DOM integration (happy-dom against real docs-site/in
     assert.equal(haloHits[0].entry.id, 'overview');
     assert.notEqual(haloHits[0].entry.title, 'overview');
 
+    // A beginner's words lead to the word list and the first steps, not to developer pages.
+    for (const [query, id] of [
+      ['what is a sightline?', 'word-sightline'],
+      ['column density', 'word-column-density'],
+      ['cgm', 'word-cgm'],
+      ['glossary', 'words'],
+      ['tutorial', 'first-steps'],
+      ['save picture', 'first-steps'],
+    ]) {
+      assert.equal(api.search(query)[0]?.entry.id, id, query);
+    }
+    assert.ok(!/MCP|Subcommands|Speedup/.test(win.document.getElementById('overview')!.textContent!));
+
     // 3. Subsection text must not be duplicated into parent <section> entries
     const parentSdk = api.getIndex().find((e) => e.id === 'sdk-cli-mcp-api');
     assert.ok(parentSdk, 'expected #sdk-cli-mcp-api section entry');

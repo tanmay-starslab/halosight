@@ -331,7 +331,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     id: 'multisim-compare',
     actionKey: 'onOpenMultiSimCompare',
     title: 'Multi-Sim Compare',
-    description: 'Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles.',
+    description: 'Compare the gas of two hosted galaxies: maps, profiles and phase diagrams.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark'],

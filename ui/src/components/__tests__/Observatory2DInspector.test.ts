@@ -134,12 +134,12 @@ describe('Observatory2DInspector: Explicit WCS Projection Handling', () => {
     const { inspector, internals, setActiveMap } = createInspectorHarness(sinMap);
 
     // Must preserve explicit SIN instead of clobbering with default TAN
-    assert.equal(inspector.resolveMapWcs(sinMap).projection, 'SIN');
+    assert.equal(inspector.resolveMapWcs(sinMap)?.projection, 'SIN');
     assert.equal(inspector.getWcsProjection(), 'SIN');
 
     // Explicit user override takes effect
     inspector.setWcsProjection('TAN');
-    assert.equal(inspector.resolveMapWcs(sinMap).projection, 'TAN');
+    assert.equal(inspector.resolveMapWcs(sinMap)?.projection, 'TAN');
     assert.equal(inspector.getWcsProjection(), 'TAN');
     assert.equal(internals.wcsProjSelectEl.value, 'TAN');
 
@@ -147,7 +147,7 @@ describe('Observatory2DInspector: Explicit WCS Projection Handling', () => {
     const carMap = makeMap(carWcs);
     setActiveMap(carMap);
     inspector.onMapDataUpdated();
-    assert.equal(inspector.resolveMapWcs(carMap).projection, 'CAR');
+    assert.equal(inspector.resolveMapWcs(carMap)?.projection, 'CAR');
     assert.equal(inspector.getWcsProjection(), 'CAR');
     assert.equal(internals.wcsProjSelectEl.value, 'CAR');
   });

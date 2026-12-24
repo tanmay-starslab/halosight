@@ -47,7 +47,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 ### Sightline estimator
 
 Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`. `provenance.column_estimator` repeats the id.
-`auto` integrates the smoothing kernel of each particle when the data records one and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
+`auto` integrates the smoothing kernel of each particle when the data records one, crosses each cell's own box when it records cubic grid cells, and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
 Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
@@ -71,7 +71,7 @@ Every spectrum also carries the turbulent broadening it was made with as `b_turb
 | `ion_model` | Ionization model the densities come from (`c17-fg11` or `c23-fg20`): always the requested one. |
 | `density_source` | `engine_ion`: the line belongs to one of the 16 ions and uses the ray's own density of that ion, so O VI 1037 has the O VI 1032 column and the Lyman series follows `hi_model`. `stage_table`: `n_H (n_X / n_H) f_stage` from the all-stage CLOUDY c23.01 / FG20 table. |
 | `abundance_source` | `tracked` (the cell's own C, N, O, Ne, Mg, Si or Fe mass fraction), `solar_scaled` (GASS10 photospheric ratio times the cell metallicity: S, Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn, and every metal when the snapshot tracks no elements) or `hydrogen`. |
-| `notes` | Caveats on this line and ray: `density_follows_hi_source` (hydrogen lines: H I is the snapshot's own neutral fraction unless `hi_model` says otherwise, whatever the ion model; see the response's `hi_source`), `no_dust_depletion` (Mg, Si, Na, P, Ar, Zn and the next group: every atom is counted in the gas phase), `strongly_depleted` (Al, Ca, Ti, Cr, Mn, Fe: mostly in dust in cool gas, so real columns can be much lower), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
+| `notes` | Caveats on this line and ray: `density_follows_hi_source` (hydrogen lines: H I is the snapshot's own neutral fraction unless `hi_model` says otherwise, whatever the ion model; see the response's `hi_source`), `no_dust_depletion` (Mg, Si, Na, P, Ar, Zn and the next group: every atom is counted in the gas phase), `strongly_depleted` (Al, Ca, Ti, Cr, Mn, Fe: mostly in dust in cool gas, so real columns can be much lower), `below_chianti_warm_gas` (Ti II, Cr II and Zn II: near 10^4.5 K in dense gas the fraction is 0.7 to 2.2 dex below CHIANTI, cause not traced, so columns there may be too low; see [IONS_AND_LINES.md](IONS_AND_LINES.md)), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
 
 Rules:
 
@@ -131,7 +131,7 @@ Rules:
 | `/api/lensing/raytrace` | `POST` | Inverse ray-traced mock lensed background galaxy arcs. |
 | `/api/lensing/fits` | `POST` | Export lensing $\kappa$/$\gamma$/$\Sigma$ FITS maps. |
 | `/api/phase-space/analyze` | `POST` | Projected phase-space infall ($R/R_{200c}$ vs. $|v_{\mathrm{LOS}}|/\sigma_v$) with NFW escape caustics &amp; Rhee+17 infall zones (`cgs-core::phase_space`). |
-| `/api/compare/multisim` | `POST` | Virial- or physical-kpc matched Multi-Sim Comparison Studio (`cgs-core::multisim_compare`) returning maps, residual diffs, phase-space JSD, radial profiles &amp; ion covering fractions. |
+| `/api/compare/multisim` | `POST` | Virial- or physical-kpc matched Multi-Sim Comparison Studio (`cgs-core::multisim_compare`) of two hosted galaxies (their real gas cells) or the opened snapshot (`id: "active"`), returning maps, residual diffs, phase-space JSD, radial profiles &amp; ion covering fractions. |
 | `/api/regions/stats`, `/api/regions/pv-slice`, `/api/regions/ds9-io` | `POST` | CARTA/DS9 2D region statistics, Position-Velocity (PV) slit extraction, and DS9 `.reg` import/export (`cgs-core::regions`). |
 | `/api/selection/evaluate`, `/api/selection/mask-volume`, `/api/selection/export` | `POST` | GlueViz-style composable cross-view linked brushing &amp; lasso subsets, 3D mask voxelization, and CSV/JSON export (`cgs-core::selection`). |
 | `/api/remote/probe`, `/api/remote/connect`, `/api/remote/status` | `POST` / `GET` | Remote SSH &amp; HPC Cluster compute connector (Slurm / PBS / LSF / Direct SSH tunnel discovery, connect, live telemetry, and teardown). |
@@ -219,6 +219,7 @@ Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scrip
   - `set_camera` — updates projection (`perspective` / `ortho`), `fov`, `azimuth`, `elevation`, `distance`, or preset.
   - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes (`nx`, `ny`, optional `field`, `components`, `sequence`).
 - **Monotonic Ordering:** Passing `sequence` rejects stale out-of-order updates with JSON-RPC error `-32001` (`Superseded`).
+- **Own changes:** `sync_ui_state` and `set_field` take an optional `origin` (any short client id). The `state_updated` they cause carries it back in `params.origin`, so a client can tell its own change from someone else's.
 
 ```python
 from scripts.cgs_live_client import HaloSightLiveClient

@@ -190,6 +190,15 @@
   overflow-x: auto;
 }
 
+.emcee-dynesty-panels .ed-not-converged {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 12px;
+}
+
 .emcee-dynesty-panels .evidence-banner {
   margin-top: 10px;
   padding: 8px 12px;

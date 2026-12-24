@@ -1001,6 +1001,11 @@ export class SpectrumExplainerModal {
       uisfx.play('popover-close');
     }
 
+    // The opener may be gone or hidden (Labs Hub closes first). Focus left in the unseen frame would swallow every shortcut.
+    if (typeof document !== 'undefined' && this.el.contains(document.activeElement)) {
+      (document.activeElement as HTMLElement).blur();
+    }
+
     const target = this.previousFocus;
     this.previousFocus = null;
     if (target && target.isConnected && !this.disposed) {

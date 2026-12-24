@@ -63,11 +63,11 @@ describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill'
       const idx = (q: string) => sheet.findIndex((r) => mediaOf(r) === q);
       const max1320 = idx('(max-width: 1320px)');
       const max960 = idx('(max-width: 960px)');
-      const min1024 = idx('(min-width: 1024px)');
+      const docked = idx('(min-width: 720px)');
       assert.ok(max1320 >= 0 && max960 > max1320, 'Expected 1320px and 960px breakpoints in cascade order');
-      assert.ok(min1024 > max960, 'min-width 1024px docked-rail rules come after the max-width rules');
+      assert.ok(docked > max960, 'docked-rail rules come after the max-width rules');
 
-      const desktop = sheet[min1024].cssRules as unknown as Rule[];
+      const desktop = sheet[docked].cssRules as unknown as Rule[];
       const bodyRule = Array.from(desktop).find((r) => r.selectorText === '.cgs-fits-body')!;
       assert.equal(bodyRule.style!.display, 'grid');
       assert.equal(bodyRule.style!.gridTemplateColumns, 'clamp(208px, 17vw, 300px) minmax(0, 1fr) clamp(264px, 21vw, 360px)', 'settings column, canvas 1fr, compact right rail');

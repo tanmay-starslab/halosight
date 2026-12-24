@@ -26,7 +26,7 @@ import {
 } from './mainLifecycleGuards';
 import { normalizeDeepLinkLabId } from './deepLinks';
 import { isSupportedProjectSchemaVersion } from './projectBundle';
-import { setObservedRedshift } from './observatories';
+import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from './observatories';
 import { requestLayerResync } from './layerSync';
 import {
   applyWorkspaceSession,
@@ -163,6 +163,7 @@ export async function handleImportSessionAction(
   }
   if (targetObj && targetObj.id !== store.get().activeObject.id) {
     store.selectObject(targetObj);
+    await store.objectReady();
   }
 
   if (isPlainRecord(session.ray)) {
@@ -185,6 +186,12 @@ export async function handleImportSessionAction(
     }
   }
 
+  // Before R and S/N: choosing an observatory sets its own.
+  if (typeof session.observatoryId === 'string') setObservatoryPreset(session.observatoryId);
+  if (typeof session.observedRedshift === 'number') setObservedRedshift(session.observedRedshift);
+  if (session.spectraView === 'grid' || session.spectraView === 'stack') {
+    host.spectra.setSpectraViewMode(session.spectraView);
+  }
   // A session that stored no turbulence or estimator opens with the defaults, not with what is set now.
   const safeSpectraControls: Partial<SpectraControls> = {
     ...(isPlainRecord(session.spectraControls) ? { bTurbKms: DEFAULT_B_TURB_KMS, estimator: undefined } : {}),
@@ -275,6 +282,8 @@ export interface ProjectBundleDispatcherHost {
   spectra: SpectraPane;
   viewport?: Pick<Viewport3D, 'getCameraPose' | 'applyCameraPose'>;
   isAdaptiveLodOpen: () => boolean;
+  /** The Explorer layer on screen; Starlight and Magnetic Fields have no field of their own in the store. */
+  getExplorerLayer?: () => string | null;
   setAdaptiveLodOpen?: (open: boolean) => void;
   setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void;
   applyLayerFromParam: (rawLayer: string) => void;
@@ -359,7 +368,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
         redshift: obj.redshift,
       },
       viewport: {
-        layer: st.activeField,
+        layer: (st.uiMode === 'explorer' && host.getExplorerLayer?.()) || st.activeField,
         palette: st.transfer.colormap,
         stretch: st.transfer.stretch ?? 'log',
         azimuth_deg: camMetrics.azimuth_deg,
@@ -434,6 +443,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       }
       if (targetObj && targetObj.id !== store.get().activeObject.id) {
         store.selectObject(targetObj);
+        await store.objectReady();
       }
     }
 
@@ -579,6 +589,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       brandLogo: s.brandLogo,
       sightlineEnabled: st.layers.sightline,
       ray: st.ray,
+      view: store.getViewParams(),
       colormap: st.transfer.colormap,
       activeField: st.activeField,
       ...(host.getTransferFunction2dPreset
@@ -612,6 +623,11 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       } catch {
         // Proceed with scale fallback if deferred catalog hydration fails.
       }
+    }
+    const wanted = resolveSessionObject(session.object.id);
+    if (wanted && wanted.id !== store.get().activeObject.id) {
+      store.selectObject(wanted);
+      await store.objectReady();
     }
     return applyWorkspaceSession(session, {
       resolveObject: resolveSessionObject,
@@ -661,6 +677,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
           inclinationDeg: sightline.inclinationDeg,
         });
       },
+      setView: (view) => store.applyLinkedView(view),
       setColormap: (colormap, activeField) => {
         if (activeField) {
           host.applyLayerFromParam(activeField);
@@ -764,6 +781,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
       const cur = store.get();
       const pinned = getPinnedRef();
       const camPose = host.viewport.getCameraPose();
+      const observatory = getObservatoryState();
       return {
         schema: 'cgs-session',
         schemaVersion: 1,
@@ -780,6 +798,9 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
         selectedSightlineId: store.getSelectedSightlineId(),
         customRayActive: store.isCustomRayActive(),
         spectraControls: { ...cur.spectraControls, estimator: cur.spectraControls.estimator ?? 'auto' },
+        observatoryId: observatory.presetId,
+        observedRedshift: observatory.zObs,
+        spectraView: host.spectra.getSpectraViewMode(),
         layers: { ...cur.layers },
         transfer: { ...cur.transfer },
         activeField: cur.activeField,

@@ -810,6 +810,22 @@ fn a_run_killed_with_sigkill_resumes_to_byte_identical_outputs() {
 }
 
 #[test]
+fn an_in_process_run_is_not_throttled_by_the_servers_network_rate_limit() {
+    let d = tmp("ratelimit");
+    let spec = write_spec(&d, &DEMO.replace("[20, 60]", "[10, 20, 30, 40, 50, 60]"));
+    let out = d.join("o");
+    let o = Command::new(cgs_bin())
+        .args(["survey", "run", spec.to_str().unwrap(), "--out", out.to_str().unwrap(), "--allow-standin"])
+        .args(["--workers", "4"])
+        .env("CGS_HTTP_RATE_LIMIT_RPS", "0.01")
+        .env("CGS_HTTP_RATE_LIMIT_BURST", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(ray_files(&out), 6);
+}
+
+#[test]
 fn dry_run_counts_rays_and_writes_nothing() {
     let d = tmp("dry");
     let spec = write_spec(&d, DEMO);

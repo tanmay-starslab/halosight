@@ -201,6 +201,33 @@ describe('EmceeDynestyToolkitModal presets, formatting, and registration', () =>
     );
   });
 
+  it('says so when the chains have not converged, and says nothing when they have', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      try {
+        for (const converged of [false, true]) {
+          const res = makeMockNativeResponse();
+          res.summary.mcmc_converged = converged;
+          res.summary.mcmc_max_r_hat = converged ? 1.02 : 2.73;
+          globalThis.fetch = (async (input: RequestInfo | URL) =>
+            String(input).includes('/emcee-dynesty/run')
+              ? new Response(JSON.stringify(res), { status: 200 })
+              : new Response('{}', { status: 503 })) as typeof fetch;
+          const modal = new EmceeDynestyToolkitModal();
+          modal.open();
+          await new Promise((r) => setTimeout(r, 60));
+          const text = document.querySelector('[data-role="param-table"]')!.textContent!;
+          const rHat = document.querySelector('[data-kpi="rHat"]')!.textContent!;
+          assert.equal(/have not converged \(R-hat 2\.73/.test(text), !converged);
+          assert.equal(rHat, converged ? '1.020' : '2.730 not converged');
+          modal.destroy();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
   it('wires upload, upstream results, exports, Clear File/Rust reversion, and destroy abort in DOM', async () => {
     await withDom(async () => {
       const origFetch = globalThis.fetch;

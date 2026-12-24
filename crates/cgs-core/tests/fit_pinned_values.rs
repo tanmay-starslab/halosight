@@ -80,4 +80,33 @@ fn a_fit_does_not_depend_on_the_number_of_threads() {
         pool.install(|| serde_json::to_string(&cases()).unwrap())
     };
     assert_eq!(on(1), on(4));
+    assert_eq!(serde_json::to_string(&cases()).unwrap(), on(4), "outside any pool");
+}
+
+/// A fit called from outside the pool (`POST /api/voigt/fit`) must not wait for a map that fills the pool.
+#[test]
+fn a_fit_on_its_own_thread_does_not_wait_for_a_busy_pool() {
+    let n = rayon::current_num_threads();
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(n + 1));
+    for _ in 0..n {
+        let gate = gate.clone();
+        rayon::spawn(move || {
+            gate.wait();
+            gate.wait();
+        });
+    }
+    gate.wait(); // every thread of the pool is now taken
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(cases().len()));
+    let fitted = rx.recv_timeout(std::time::Duration::from_secs(120));
+    gate.wait();
+    assert_eq!(fitted, Ok(3));
+}
+
+/// The curve of a lone narrow line is the model itself, also in the pixels its window covers in part.
+#[test]
+fn a_lone_component_has_the_flux_of_the_model() {
+    let res = fit(&["FeII_2383"], &[(20.3, 12.9, 1.2)], 300.0);
+    assert_eq!(res.components.len(), 1);
+    assert_eq!(res.transitions[0].component_fluxes[0], res.transitions[0].model_flux);
 }

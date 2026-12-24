@@ -243,6 +243,25 @@ describe('LinePicker popover', () => {
     });
   });
 
+  it('shows on hover why a line cannot be picked, or its caveats', async () => {
+    await withDom(({ document }) => {
+      const picker = new LinePicker({ onChange: () => {} });
+      document.body.appendChild(picker.el);
+      const line = { ion: 'X', element: 'X', label: 'X', wavelengthA: 1, band: 'UV' as const };
+      picker.setLines(
+        [
+          { ...line, id: 'a', availability: 'unavailable', reason: 'why not' },
+          { ...line, id: 'b', availability: 'on-the-fly', note: 'a caveat' },
+          { ...line, id: 'c', availability: 'on-the-fly', note: '' },
+        ],
+        0,
+      );
+      const tip = (id: string) => box(picker.el, id).closest('label')?.getAttribute('data-tooltip') ?? null;
+      assert.deepEqual(['a', 'b', 'c'].map(tip), ['why not', 'a caveat', null]);
+      picker.destroy();
+    });
+  });
+
   it('escapes labels and tags that come from a server', async () => {
     await withDom(({ document }) => {
       const picker = new LinePicker({ onChange: () => {} });

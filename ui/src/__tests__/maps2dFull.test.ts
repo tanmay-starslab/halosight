@@ -146,14 +146,14 @@ describe('2D maps full options: request body', () => {
 
 describe('2D maps full options: parsing at the limits', () => {
   it('numbers are clamped and junk is refused', () => {
-    assert.equal(parseHsmlFac('0'), 0.01);
+    assert.equal(parseHsmlFac('0'), null);
     assert.equal(parseHsmlFac('1e9'), 100);
     assert.equal(parseSmoothFwhm('-3'), 0);
     assert.equal(parseDepthKpc('-1'), 0);
     assert.equal(parseAngle('720'), 360);
     assert.equal(parseAngle('-720'), -360);
     assert.equal(parseShift('1e12'), 1e6);
-    assert.equal(parseFovWidth('0', 'kpc'), 1e-6);
+    for (const bad of ['0', '-5']) assert.equal(parseFovWidth(bad, 'kpc'), null);
     assert.equal(parseFovWidth('99', 'rvir'), 20);
     for (const f of [parseHsmlFac, parseSmoothFwhm, parseDepthKpc, parseAngle, parseShift]) {
       for (const bad of ['', ' ', 'NaN', 'Infinity', 'abc']) assert.equal(f(bad), null, `${f.name} ${bad}`);
@@ -281,8 +281,8 @@ describe('2D maps full options: mounted workspace', () => {
       assert.equal(last().hsml_fac, 1.5);
       await setNum(fw, 'smooth-input', '2');
       assert.equal(last().smooth_fwhm_kpc, 2);
-      await setSel(fw, 'unit-select', 'arcsec');
-      assert.equal(last().fov_unit, 'arcsec');
+      await setSel(fw, 'unit-select', 'kpc');
+      assert.equal(last().fov_unit, 'kpc');
       await setNum(fw, 'width-input', '90');
       assert.equal(last().fov_width, 90);
       await setNum(fw, 'shift-x-input', '3');

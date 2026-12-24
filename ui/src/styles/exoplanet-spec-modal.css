@@ -556,9 +556,8 @@
 }
 
 @media (max-width: 1120px) {
-  .exospec-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
+  .exospec-header {
+    flex-wrap: wrap;
   }
   .exospec-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -566,5 +565,13 @@
   .exospec-split-grid,
   .exospec-dual-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .exospec-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

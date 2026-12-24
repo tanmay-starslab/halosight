@@ -80,7 +80,7 @@ def test_manifest_and_missing_env_preflight(tmp_path):
         f"import sys; sys.path.insert(0, {str(tmp_path)!r}); "
         f"import importlib.util; s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-        f"m.compute({str(DEMO)!r}, { _defaults(figure=False)!r })"
+        f"m.compute({str(DEMO)!r}, {_defaults(figure=False)!r})"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0

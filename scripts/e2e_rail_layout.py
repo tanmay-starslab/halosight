@@ -4,7 +4,8 @@
 Measures `.scale-rail`, its selects and the Customize button at 1024, 1080, 1081, 1180 and
 1280 px wide; fails when a control ends past the rail edge, its text is clipped, or the
 rail width jumps by more than 2 px between neighbouring widths (1080 to 1081, 1180 to 1280 are allowed to differ).
-Also checks that the Spectra absorber chip is at least 24 px high and hit-tests 1 px inside both edges (no clipping by the strip).
+Also checks that the Spectra absorber chip is at least 24 px high and hit-tests 1 px inside both edges (no clipping by the strip),
+and that 2D Maps keeps its picture on screen at 1024x768 with the browser zoomed to 100, 110 and 125 percent.
 
 Usage: python3 scripts/e2e_rail_layout.py --url http://127.0.0.1:8790
 Exit codes: 0 pass, 1 layout problem, 2 Playwright missing.
@@ -14,13 +15,20 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cgs_http_common import validate_base_url  # noqa: E402
 
 WIDTHS = (1024, 1080, 1081, 1180, 1280)
 EPS = 0.5
+# CSS pixels of a 1024x768 window at 100, 110 and 125 percent zoom.
+ZOOMED = ((1024, 768), (931, 698), (819, 614))
+MIN_MAP_PX = 250
+MAP_JS = """() => {
+  const r = document.querySelector('.cgs-fits-workspace.active .cgs-fits-canvas').getBoundingClientRect();
+  return { w: r.width, h: r.height, below: r.bottom - innerHeight };
+}"""
 # Widths that must share one rail width (no jump across the 1080/1081 breakpoint).
 SAME_RAIL = ((1024, 1080), (1080, 1081), (1081, 1180))
 
@@ -66,6 +74,17 @@ def find_problems(m: Dict[int, Dict]) -> List[str]:
     return out
 
 
+def find_map_problems(m: Dict[Tuple[int, int], Dict]) -> List[str]:
+    """Pure check of the 2D Maps canvas, unit-tested next to `find_problems`."""
+    out: List[str] = []
+    for (w, h), r in m.items():
+        if min(r["w"], r["h"]) < MIN_MAP_PX:
+            out.append(f"{w}x{h}: 2D map is {r['w']:.0f} by {r['h']:.0f}px, needs {MIN_MAP_PX}")
+        if r["below"] > EPS:
+            out.append(f"{w}x{h}: 2D map ends {r['below']:.0f}px below the page")
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--url", default="http://127.0.0.1:8790")
@@ -78,6 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("ERROR: playwright is required", file=sys.stderr)
         return 2
     m: Dict[int, Dict] = {}
+    maps: Dict[Tuple[int, int], Dict] = {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
@@ -90,9 +110,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 m[w] = page.evaluate(MEASURE_JS)
                 print(f"{w}px rail={m[w]['railW']:.0f} chip={m[w]['chip']['h']:.0f}", flush=True)
                 page.close()
+            for w, h in ZOOMED:
+                page = browser.new_page(viewport={"width": w, "height": h})
+                page.set_default_timeout(args.timeout_ms)
+                page.goto(f"{args.url.rstrip('/')}/?workspace=2dmaps", wait_until="domcontentloaded")
+                page.locator(".cgs-fits-workspace.active .cgs-fits-canvas").wait_for(state="attached")
+                page.wait_for_timeout(1000)
+                maps[(w, h)] = page.evaluate(MAP_JS)
+                print(f"{w}x{h} 2D map={maps[(w, h)]['w']:.0f}x{maps[(w, h)]['h']:.0f}", flush=True)
+                page.close()
         finally:
             browser.close()
-    probs = find_problems(m)
+    probs = find_problems(m) + find_map_problems(maps)
     for p in probs:
         print(f"  - {p}")
     print("FAIL" if probs else "PASS")

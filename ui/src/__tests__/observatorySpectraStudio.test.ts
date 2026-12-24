@@ -356,11 +356,8 @@ describe('Observatory2DInspector hardening', () => {
         biasInput.dispatchEvent(new Event('input'));
         assert.equal(insp.getBias(), 0.05);
 
-        // WCS fallback rejects NaN/Inf fields
-        const wcs = insp.resolveMapWcs(activeMap!);
-        assert.ok(Number.isFinite(wcs.crval1));
-        assert.ok(Number.isFinite(wcs.crval2));
-        assert.ok(Number.isFinite(wcs.cd1_1 ?? wcs.cdelt1));
+        // No finite sky position, no WCS: none is made up
+        assert.equal(insp.resolveMapWcs(activeMap!), null);
 
         // setHoverNorm ignores NaN coordinates safely
         insp.setHoverNorm({ nx: Number.NaN, ny: Infinity });

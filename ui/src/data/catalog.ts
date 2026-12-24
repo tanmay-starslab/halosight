@@ -738,10 +738,15 @@ export function resolveRetiredPreset(id: string | null | undefined): CosmicObjec
   if (!isRetiredPresetId(id)) return null;
   const obj = CATALOG_OBJECTS.find((o) => o.id === ISM_DEFAULT_ID) ?? null;
   if (obj) {
-    pendingRetiredPresetNote = `This preset was retired; showing ${obj.name}`;
-    if (typeof window !== 'undefined') window.dispatchEvent(new Event(RETIRED_PRESET_EVENT));
+    queueOpenNote(`This preset was retired; showing ${obj.name}`);
   }
   return obj;
+}
+
+/** Queue one plain sentence about what a link or a saved entry really opened (shown once, as a toast). */
+export function queueOpenNote(note: string): void {
+  pendingRetiredPresetNote = note;
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(RETIRED_PRESET_EVENT));
 }
 
 /** Read and clear the queued "preset was retired" note (shown once, as a toast). */

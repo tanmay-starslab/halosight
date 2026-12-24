@@ -36,12 +36,12 @@ describe('Wave 159 WCAG 2.2 AA keyboard, focus trap, aria-live & reduced-motion 
         assert.equal(meta.getAttribute('aria-atomic'), 'true');
 
         const input = palette.el.querySelector<HTMLInputElement>('.palette-input')!;
-        input.value = 'settings';
+        input.value = 'galaxy';
         input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
         assert.match(meta.textContent ?? '', /\d+\s+results?/);
 
         const rows = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row'));
-        assert.ok(rows.length >= 3, 'expected at least 3 matching rows for "settings"');
+        assert.ok(rows.length >= 3, 'expected at least 3 matching rows for "galaxy"');
 
         // Keyboard user tabs directly to the second option, then presses ArrowDown -> must advance to third option
         rows[1].focus();

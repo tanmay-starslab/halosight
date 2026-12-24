@@ -115,13 +115,13 @@ const FALLBACK_SNIPPETS: NotebookSnippetItem[] = [
   },
   {
     id: 'multisim_entropy_compare',
-    title: 'Compare TNG50 vs FIRE-2 Radial Entropy',
+    title: 'Compare TNG50 vs SIMBA-100 Radial Entropy',
     category: 'Cross-Suite Comparison',
     description:
-      'Compare TNG50-1 and FIRE-2 radial gas entropy profiles K(r/R₂₀₀c) with KS and Wasserstein-1 discrepancy metrics.',
+      'Compare TNG50-1 and SIMBA-100 radial gas entropy profiles K(r/R₂₀₀c) with KS and Wasserstein-1 discrepancy metrics.',
     produces_plot: true,
     code: [
-      '# Synchronized TNG50-1 vs FIRE-2 Multi-Simulation Entropy Comparison',
+      '# Synchronized TNG50-1 vs SIMBA-100 Multi-Simulation Entropy Comparison',
       'cmp_res = cgs.multisim_compare(field="K", grid_size=48, n_radial_bins=16)',
       'print("Metrics:", cmp_res.get("metrics", {}))',
     ].join('\n'),

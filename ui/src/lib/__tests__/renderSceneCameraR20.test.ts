@@ -629,6 +629,15 @@ describe('R20 #1868 render.scene.camera behavioral verification', () => {
     assert.ok(buildLatexCaption(orthoViewer).includes('100\\,\\mathrm{kpc}'));
     assert.ok(buildFigureVisualCaption(orthoViewer).includes('100 kpc'));
 
+    const withRay = (selectedSightline: string) => ({
+      ...orthoViewer,
+      getSceneSnapshot: () => ({ ...orthoViewer.getSceneSnapshot(), selectedSightline }),
+    });
+    for (const caption of [buildLatexCaption, buildFigureVisualCaption]) {
+      assert.ok(!caption(withRay('custom-ray')).includes('custom-ray'), "the viewer's own id is no name");
+      assert.ok(caption(withRay('s0042')).includes('s0042'));
+    }
+
     const link = buildDeepLink(orthoViewer);
     assert.ok(link.includes('proj=ortho') && link.includes('oz=2') && link.includes('ot=100') && link.includes('fov=35'));
 
