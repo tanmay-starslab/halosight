@@ -80,6 +80,8 @@ export interface LabEngineStatus {
   env_group?: string | null;
   env?: string | null;
   preflight?: LabPreflightCaveat | null;
+  /** False when the lab's plain Run stays on the built-in model although the package is installed. */
+  run_uses_upstream?: boolean;
 }
 
 export interface LabListEntry {

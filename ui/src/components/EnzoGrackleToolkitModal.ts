@@ -1229,7 +1229,7 @@ export class EnzoGrackleToolkitModal {
   }
 
   private markPreviewEdited(): void {
-    this.realToolsBar?.setAnalyticalPreviewMode();
+    this.realToolsBar?.clearUpstreamResult();
   }
 
   private buildRequestPayload(): Record<string, unknown> {
@@ -1472,7 +1472,7 @@ export class EnzoGrackleToolkitModal {
       }
       const result = (await resp.json()) as EnzoGrackleResponse;
       if (seq !== this.reqSeq || !this.openFlag) return;
-      this.realToolsBar?.setAnalyticalPreviewMode();
+      this.realToolsBar?.clearUpstreamResult();
       this.data = result;
       this.renderData();
       this.statusEl.textContent = `${result.preset_label}\u2003Regime: ${result.summary.collapse_regime}`;

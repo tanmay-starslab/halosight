@@ -346,17 +346,19 @@ pub async fn rebound_toolkit_run_handler(
     let choice = crate::toolkit_guard::choose_engine_for("rebound", backend_pref, &raw);
     let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let bridge_status = redact_rebound_bridge_status(probe_rebound_status(&state).await);
+    // As for PHOEBE: the 2.5 s look-up times out on a cold node, so an installed env goes straight to the worker.
+    let available = bridge_status.available || state.envs.managed_python_for_toolkit("rebound").is_some();
 
     let want_upstream = match choice {
         crate::toolkit_guard::EngineChoice::RequireUpstream => true,
         crate::toolkit_guard::EngineChoice::Preview => false,
-        crate::toolkit_guard::EngineChoice::TryUpstream => bridge_status.available,
+        crate::toolkit_guard::EngineChoice::TryUpstream => available,
     };
 
     let mut fallback_warning: Option<String> = None;
 
     if want_upstream {
-        if !bridge_status.available {
+        if !available {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({

@@ -440,7 +440,7 @@ mod tests {
             Some("upstream" | "analytical_preview")
         ));
 
-        // 3. engine_mode="upstream" in Auto mode is accepted and returns valid provenance
+        // 3. engine_mode="upstream" runs upstream or is an error, never a quiet preview
         let req_eng = Request::builder()
             .method("POST")
             .uri("/api/toolkits/pianistpy/run")
@@ -455,14 +455,15 @@ mod tests {
             ))
             .unwrap();
         let resp_eng = app.oneshot(req_eng).await.unwrap();
-        assert_eq!(resp_eng.status(), StatusCode::OK);
+        let eng_status = resp_eng.status();
         let val_eng: serde_json::Value =
             serde_json::from_slice(&resp_eng.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert!(matches!(
-            val_eng["engine_mode"].as_str(),
-            Some("upstream" | "analytical_preview")
-        ));
+        if eng_status == StatusCode::OK {
+            assert_eq!(val_eng["engine_provenance"]["kind"], "upstream", "{val_eng}");
+        } else {
+            assert!(eng_status.is_server_error() && val_eng["error"].is_string(), "{eng_status}: {val_eng}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

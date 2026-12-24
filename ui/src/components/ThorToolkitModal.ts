@@ -859,7 +859,7 @@ export class ThorToolkitModal {
               <span>Enable Core-Skipping Acceleration</span>
             </label>
 
-            <button type="button" class="thor-btn thor-btn-primary" data-cursor="pointer" data-thor-run>Run Voronoi MCRT</button>
+            <button type="button" class="thor-btn thor-btn-primary" data-cursor="pointer" data-thor-run>Run</button>
 
             <div class="thor-field">
               <div class="thor-field-row"><span>User Spectrum / Snapshot Data</span></div>
@@ -1444,7 +1444,7 @@ export class ThorToolkitModal {
       if (this.runAbortController === controller) {
         if (runBtn) {
           runBtn.disabled = false;
-          runBtn.textContent = 'Run Voronoi MCRT';
+          runBtn.textContent = 'Run';
         }
       }
     }

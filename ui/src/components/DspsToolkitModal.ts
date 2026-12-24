@@ -29,6 +29,7 @@ import {
   type SedPhotometryInputPoint,
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
 export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
 export type DspsTabId = 'sfh' | 'sed' | 'gradients' | 'lab';
@@ -895,7 +896,7 @@ export class DspsToolkitModal {
               <input id="dsps-ssp-file" type="text" class="dsps-select" data-dsps-ssp-file placeholder="Confined ssp_data.h5 path (optional)" />
             </div>
 
-            <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-cursor="pointer" data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
+            <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-cursor="pointer" data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run</button>
             <div class="dsps-export-row">
               <button type="button" class="dsps-btn" data-dsps-export="csv" data-cursor="pointer" data-tooltip="Download SED and analytic gradients as CSV">Export CSV</button>
               <button type="button" class="dsps-btn" data-dsps-export="json" data-cursor="pointer" data-tooltip="Download complete DSPS result payload as JSON">Export JSON</button>
@@ -1362,7 +1363,7 @@ export class DspsToolkitModal {
       const data = (await resp.json()) as DspsToolkitResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
       this.lastResult = data;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
       this.renderBridgeBadge();
       this.renderKpis(data);
       this.renderPhotometryTable(data);

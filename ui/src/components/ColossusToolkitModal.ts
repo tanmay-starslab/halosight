@@ -25,6 +25,7 @@ import {
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
 import { openPopoutWindow } from '../lib/popoutWindow';
+import { engineModeOf } from '../lib/engineProvenanceLine';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
@@ -1493,7 +1494,7 @@ export class ColossusToolkitModal {
       this.setRunStatus(null);
       this.lastResult = data;
       this.upstreamResult = null;
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
       this.renderBridgeBadge();
       this.renderUpstreamUploadedTable();
       if (this.pendingPresetId) {

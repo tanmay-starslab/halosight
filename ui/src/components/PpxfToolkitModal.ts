@@ -889,7 +889,7 @@ export class PpxfToolkitModal {
             </button>
             <button type="button" class="ppxf-btn ppxf-btn-primary" data-ppxf-run data-cursor="pointer">
               ${iconSvg('refresh', 14)}
-              <span>Fit Spectrum</span>
+              <span>Run</span>
             </button>
             <button type="button" class="ppxf-btn" data-ppxf-close data-cursor="pointer" aria-label="Close">
               ${iconSvg('close', 14)}

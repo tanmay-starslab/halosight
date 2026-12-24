@@ -13,6 +13,10 @@ export interface RealToolsModalCase {
   file: string;
   toolkit: string;
   group: string;
+  /** Run Upstream is disabled until a file is loaded. */
+  needsUpload?: boolean;
+  /** Lab route the window's own problem goes to; the bar's route below then only serves a loaded file. */
+  ownRun?: string;
   /** `/api/<family>/upstream-run` path the bar posts to. */
   runPath: string;
   create: (onNotify: (msg: string) => void) => { el?: HTMLElement; open?: () => void; close?: (o?: { silent?: boolean }) => void };
@@ -48,6 +52,7 @@ export async function mountRealToolsModal(
       }
       requests.push({ path, body });
       if (path === '/api/envs') return json({ uv: true, groups: [{ id: c.group, state: 'ready' }] });
+      if (path.endsWith('/inspect-upload')) return json({ filename: 'data.csv', format: 'csv', warnings: [] });
       if (path.endsWith('/upstream-run')) {
         return json({ engine_mode: 'upstream', upstream_available: true, env_group: c.group, packages: [], warnings: [], result: { engine: c.toolkit } });
       }
@@ -80,12 +85,37 @@ export async function mountRealToolsModal(
   });
 }
 
+/** Load a file in a real-tools bar, as the file picker does; the caller's fetch answers inspect-upload. */
+export async function uploadToBar(bar: HTMLElement, name = 'data.csv'): Promise<void> {
+  const input = bar.querySelector<HTMLInputElement>('[data-rt-file]')!;
+  Object.defineProperty(input, 'files', { configurable: true, value: [new File(['x,y\n1,2\n'], name)] });
+  input.dispatchEvent(new Event('change'));
+  await tick(30);
+}
+
 /** Shared assertions for every modal that hosts a real-tools bar. */
 export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void> {
   await mountRealToolsModal(c, async ({ root, bar, requests, notes, blobCount }) => {
     // refreshEnvStatus ran on open and resolved this modal's own env group
     assert.ok(requests.some((r) => r.path === '/api/envs'), `${c.file}: must refresh managed env status on open`);
     assert.match(bar.querySelector('[data-rt-env-meta]')?.textContent ?? '', new RegExp(`Managed ${c.group} env ready`));
+    // A lab that only reads files cannot run upstream before it has one, and says so
+    const run0 = bar.querySelector('[data-rt-run-upstream]') as HTMLButtonElement;
+    const need = bar.querySelector<HTMLElement>('[data-rt-need-file]');
+    assert.equal(run0.disabled, c.needsUpload === true, `${c.file}: Run Upstream without a file`);
+    if (need) assert.equal(need.hidden, !c.needsUpload);
+    if (c.needsUpload) {
+      await uploadToBar(bar);
+      assert.equal(run0.disabled, false, `${c.file}: Run Upstream after an upload`);
+      assert.equal(need!.hidden, true);
+    }
+    if (c.ownRun) {
+      run0.click();
+      await tick(30);
+      assert.equal(requests.filter((r) => r.path === c.ownRun).at(-1)?.body.engine_mode, 'upstream', `${c.file}: Run Upstream runs the window's problem`);
+      assert.equal(requests.some((r) => r.path === c.runPath), false);
+      await uploadToBar(bar);
+    }
     // Run Upstream posts this toolkit id
     (bar.querySelector('[data-rt-run-upstream]') as HTMLButtonElement).click();
     await tick(30);

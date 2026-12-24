@@ -26,6 +26,7 @@ import {
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
 import { openPopoutWindow } from '../lib/popoutWindow';
+import { engineModeOf, isEngineProvenanceRecord, markQuantities, quantityNote } from '../lib/engineProvenanceLine';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -879,6 +880,8 @@ export class RockstarToolkitModal {
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private envReady = false;
   private upstreamVersion: string | null = null;
+  /** The package the last run used, once there is one. */
+  private ranPackage: string | null = null;
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private uploadedRawBase64: string | null = null;
@@ -1127,7 +1130,7 @@ export class RockstarToolkitModal {
               </div>
             </div>
 
-            <button type="button" class="rockstar-tk-btn primary" data-action="run" data-cursor="pointer">Run 6D ROCKSTAR Finder</button>
+            <button type="button" class="rockstar-tk-btn primary" data-action="run" data-cursor="pointer">Run</button>
           </aside>
 
           <main class="rockstar-tk-main">
@@ -1148,12 +1151,12 @@ export class RockstarToolkitModal {
                 <div class="rockstar-tk-kpi-sub" data-kpi="cvir_peebles">c<sub>vir</sub> --</div>
               </div>
               <div class="rockstar-tk-kpi">
-                <div class="rockstar-tk-kpi-label">6D Halos vs 3D FOF</div>
+                <div class="rockstar-tk-kpi-label" data-quantity="halos">6D Halos vs 3D FOF</div>
                 <div class="rockstar-tk-kpi-value" data-kpi="halos_vs_3d">--</div>
                 <div class="rockstar-tk-kpi-sub" data-kpi="fsub">f<sub>sub</sub> --</div>
               </div>
               <div class="rockstar-tk-kpi">
-                <div class="rockstar-tk-kpi-label">Formation Redshift z<sub>50</sub></div>
+                <div class="rockstar-tk-kpi-label" data-quantity="mah_track">Formation Redshift z<sub>50</sub></div>
                 <div class="rockstar-tk-kpi-value" data-kpi="z50">--</div>
                 <div class="rockstar-tk-kpi-sub" data-kpi="mergers">Major mergers --</div>
               </div>
@@ -1163,8 +1166,8 @@ export class RockstarToolkitModal {
 
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase" data-cursor="pointer">6D Phase-Space Map</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-cursor="pointer">Subhalo Mass Function</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-cursor="pointer">Consistent-Trees MAH</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-cursor="pointer" data-quantity="shmf">Subhalo Mass Function</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-cursor="pointer" data-quantity="mah_track">Consistent-Trees MAH</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog" data-cursor="pointer">Catalog &amp; Exporters</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-lab" aria-controls="rockstar-panel-lab" aria-selected="false" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs Rockstar or consistent-trees analysis on your halo catalog">Your data</button>
             </div>
@@ -1454,7 +1457,7 @@ export class RockstarToolkitModal {
 
   private currentProvenance() {
     const s = this.status;
-    const pkgLabel = s?.rockstar_available
+    const pkgLabel = this.ranPackage ?? (s?.rockstar_available
       ? 'rockstar'
       : s?.ytree_available && s?.pynbody_available
         ? 'ytree + pynbody'
@@ -1464,7 +1467,7 @@ export class RockstarToolkitModal {
             ? 'pynbody'
             : this.envReady
               ? 'ytree + pynbody'
-              : 'rockstar / ytree';
+              : 'rockstar / ytree');
     const upstreamInstalled = Boolean(s?.external_bridge_ready || this.envReady);
     const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.pynbody_version ?? null;
     return formatEngineProvenance({
@@ -1700,6 +1703,7 @@ export class RockstarToolkitModal {
   }
 
   private async runUpstreamModel(): Promise<void> {
+    if (!this.uploadedRawBase64) return this.runSolve(undefined, true);
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (statusLine) {
       statusLine.innerHTML = '<span>Running upstream ROCKSTAR / ytree / pynbody analysis...</span><span>Managed cgm env</span>';
@@ -1737,6 +1741,7 @@ export class RockstarToolkitModal {
       this.upstreamResult = data as Record<string, unknown>;
       if (resp.ok && data.ok && data.engine_mode === 'upstream') {
         this.activeEngineMode = 'upstream';
+        this.ranPackage = data.package ?? null;
         this.upstreamVersion = data.version ?? this.status?.ytree_version ?? this.status?.pynbody_version ?? null;
         this.renderEngineBadge();
         this.renderUpstreamPanel();
@@ -1824,10 +1829,7 @@ export class RockstarToolkitModal {
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
       },
       this.params,
-      {
-        analytical_preview: this.result,
-        upstream: this.upstreamResult,
-      },
+      this.upstreamResult ? { result: this.result, upload_result: this.upstreamResult } : this.result,
     );
     this.opts.onNotify?.('Exported ROCKSTAR JSON', prov.badgeText);
   }
@@ -1852,7 +1854,7 @@ export class RockstarToolkitModal {
     }
   }
 
-  private async runSolve(applyPresetId?: string): Promise<void> {
+  private async runSolve(applyPresetId?: string, requireUpstream = false): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -1871,16 +1873,15 @@ export class RockstarToolkitModal {
       if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
         runBody.uploaded_rows = this.uploadedDataset.rows.slice(0, 250);
       }
+      if (requireUpstream) runBody.engine_mode = 'upstream';
       const resp = await fetch(`${API_BASE}/api/toolkits/rockstar/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(runBody),
         signal: ctrl.signal,
       });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-      const data = (await resp.json()) as RockstarToolkitResponse;
+      const data = (await resp.json()) as RockstarToolkitResponse & { error?: string; upstream_version?: string };
+      if (!resp.ok) throw new Error(data.error ?? `HTTP ${resp.status}`);
       if (gen !== this.requestGen) return;
 
       const appliedPreset = resolveAppliedPresetParams(data.presets, applyPresetId);
@@ -1893,9 +1894,11 @@ export class RockstarToolkitModal {
 
       this.result = data;
       this.params = { ...data.params };
-      this.activeEngineMode = 'analytical_preview';
+      this.activeEngineMode = engineModeOf(data);
+      const ran = (data as { engine_provenance?: unknown }).engine_provenance;
+      this.ranPackage = isEngineProvenanceRecord(ran) && ran.kind === 'upstream' ? ran.package : null;
       this.upstreamResult = null;
-      this.upstreamVersion = null;
+      this.upstreamVersion = data.upstream_version ?? null;
       this.renderEngineBadge();
       this.renderUpstreamPanel();
       this.syncControlsFromParams();
@@ -1928,7 +1931,7 @@ export class RockstarToolkitModal {
       `log₁₀ M<sub>200c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_200c_msun, 1)), 2))}, M<sub>500c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_500c_msun, 1)), 2))}`,
     );
     setKpi('vmax_spin', `${escapeHtml(formatFinite(h.v_max_kms, 1))} km s⁻¹, ${escapeHtml(formatFinite(h.spin_bullock, 3))}`);
-    setKpi('cvir_peebles', `c<sub>vir</sub> ${escapeHtml(formatFinite(h.c_vir, 1))}, λ<sub>P</sub> ${escapeHtml(formatFinite(h.spin_peebles, 3))}`);
+    setKpi('cvir_peebles', `c<sub>vir</sub> ${escapeHtml(formatFinite(h.c_vir, 1))}, λ<sub>P</sub> ${escapeHtml(formatFinite(h.spin_peebles, 3))}${quantityNote(r, 'host_halo.spin_peebles')}`);
     setKpi('halos_vs_3d', `${r.total_halos_found} vs ${r.fof_3d_group_count}`);
     setKpi('fsub', `${r.subhalo_count} subhalos (f<sub>sub</sub> ${escapeHtml(formatFinite(r.subhalo_mass_fraction * 100, 1))}%)`);
     setKpi('z50', `z = ${escapeHtml(formatFinite(r.trees_summary.z_half_mass, 2))}`);
@@ -1937,15 +1940,18 @@ export class RockstarToolkitModal {
       `${r.trees_summary.major_merger_count} major, ${r.trees_summary.phantom_steps_repaired} repaired`,
     );
 
+    markQuantities(this.backdrop, r);
+
     // Populate halo catalog table (including uploaded catalog rows when present)
     const tbody = this.backdrop.querySelector<HTMLElement>('[data-slot="catalog-rows"]');
     if (tbody) {
       const nativeRows = r.halos
         .slice(0, 24)
         .map((halo) => {
+          const note = halo.id === h.id ? '' : quantityNote(r, 'halos');
           const role = halo.is_subhalo ? `Subhalo #${halo.id} (host ${halo.parent_id ?? 0})` : `Host #${halo.id}`;
           return `<tr>
-            <td>${escapeHtml(role)}</td>
+            <td>${escapeHtml(role + note)}</td>
             <td>${halo.n_particles}</td>
             <td>${escapeHtml(formatFinite(halo.log_m_vir, 2))}</td>
             <td>${escapeHtml(formatFinite(halo.r_vir_kpc, 1))}</td>

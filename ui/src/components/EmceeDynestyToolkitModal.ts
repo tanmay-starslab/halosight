@@ -586,7 +586,7 @@ export class EmceeDynestyToolkitModal {
           </div>
 
           <div class="control-actions">
-            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run Inference</button>
+            <button type="button" class="btn-primary" data-action="run" data-cursor="pointer">Run</button>
             <button type="button" class="btn-secondary" data-action="reseed" data-cursor="pointer">New Seed</button>
           </div>
         </aside>
@@ -1020,18 +1020,21 @@ export class EmceeDynestyToolkitModal {
       const data = (await res.json()) as EmceeDynestyBridgeStatus;
       if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration) return;
       this.lastBridgeStatus = data;
-      const activeMode: EngineProvenanceMode =
-        this.lastUpstreamResult?.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
-      this.applyBridgePill(activeMode);
+      this.syncBridgePill();
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
     }
   }
 
+  /** The header says what the bar says: the engine of the result on screen. */
+  private syncBridgePill(): void {
+    this.applyBridgePill(this.realToolsBar?.getEngineMode() ?? 'analytical_preview', this.realToolsBar?.engineLabel());
+  }
+
   private applyBridgePill(mode: EngineProvenanceMode, label?: string): void {
     const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
     if (!pill) return;
-    if (mode === 'upstream' && this.lastUpstreamResult?.engine_mode === 'upstream') {
+    if (mode === 'upstream') {
       pill.textContent = label ?? 'Upstream (emcee + dynesty)';
       pill.removeAttribute('data-engine-detected');
       pill.dataset.tooltip = 'Real upstream Python emcee/dynesty results active';
@@ -1399,8 +1402,8 @@ export class EmceeDynestyToolkitModal {
       const data = (await res.json()) as EmceeDynestyResponse;
       if (!this.isOpen || gen !== this.runGeneration) return;
       this.lastUpstreamResult = null;
-      this.realToolsBar?.setAnalyticalPreviewMode();
-      this.applyBridgePill('analytical_preview');
+      this.realToolsBar?.clearUpstreamResult();
+      this.syncBridgePill();
       this.lastResponse = data;
       this.renderResults(data);
     } catch (err) {

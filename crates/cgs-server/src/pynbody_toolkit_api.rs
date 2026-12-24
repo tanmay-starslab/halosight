@@ -5,7 +5,7 @@
 //!   kinematic circularity j_z/j_circ decomposition, radial density/rotation-curve/Toomre-Q/SFR
 //!   profiles, Tangos merger-tree tracks, and canonical `run_pynbody_tangos.py` + BibTeX export.
 
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, show_package_values};
 use crate::{backends_api::BackendExecutionMode, resolve_python_executable, AppState};
 use axum::{
     extract::{Query, State},
@@ -92,52 +92,6 @@ pub async fn pynbody_status_handler(
     }
 }
 
-fn build_pynbody_worker_payload(req: &PynbodyToolkitRequest) -> serde_json::Value {
-    serde_json::json!({
-        "file_path": null,
-        "params": {
-            "halo_id": req.halo_id,
-            "alignment": req.alignment,
-            "align_radius_kpc": req.align_radius_kpc,
-            "log_m200_msun": req.log_m200_msun,
-            "concentration": req.concentration,
-            "log_mstar_msun": req.log_mstar_msun,
-            "bulge_fraction": req.bulge_fraction,
-            "disk_scale_kpc": req.disk_scale_kpc,
-            "gas_fraction": req.gas_fraction,
-            "sigma_gas_kms": req.sigma_gas_kms,
-            "redshift": req.redshift,
-            "n_radial_bins": req.n_radial_bins,
-            "r_max_kpc": req.r_max_kpc,
-            "n_tree_steps": req.n_tree_steps,
-        },
-    })
-}
-
-fn extract_pynbody_version(worker_out: &serde_json::Value) -> String {
-    if let Some(ver) = worker_out["result"]["pynbody_version"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ver.to_string();
-    }
-    if let Some(pkgs) = worker_out["packages"].as_array() {
-        for pkg in pkgs {
-            if pkg["name"].as_str() == Some("pynbody") {
-                if let Some(ver) = pkg["version"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return ver.to_string();
-                }
-            }
-        }
-    }
-    "installed".to_string()
-}
-
 fn attach_pynbody_preview_provenance(payload: &PynbodyToolkitResponse) -> Response {
     match serde_json::to_value(payload) {
         Ok(mut out_val) => {
@@ -155,42 +109,6 @@ fn attach_pynbody_preview_provenance(payload: &PynbodyToolkitResponse) -> Respon
         }
         Err(_) => (StatusCode::OK, Json(payload)).into_response(),
     }
-}
-
-fn attach_pynbody_upstream_provenance(
-    payload: &PynbodyToolkitResponse,
-    worker_out: &serde_json::Value,
-) -> Option<Response> {
-    let mut out_val = serde_json::to_value(payload).ok()?;
-    let obj = out_val.as_object_mut()?;
-    let eng = worker_out["result"]["engine"]
-        .as_str()
-        .unwrap_or("pynbody");
-    let ver = extract_pynbody_version(worker_out);
-    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-    obj.insert(
-        "engine_used".to_string(),
-        serde_json::json!(format!("upstream_{eng} ({ver})")),
-    );
-    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
-    obj.insert(
-        "upstream_result".to_string(),
-        worker_out["result"].clone(),
-    );
-    if let Some(eg) = worker_out.get("env_group") {
-        obj.insert("env_group".to_string(), eg.clone());
-    }
-    Some((StatusCode::OK, Json(out_val)).into_response())
-}
-
-fn pynbody_worker_error_reason(worker_out: &serde_json::Value) -> String {
-    worker_out["warnings"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| worker_out["error"].as_str())
-        .unwrap_or("pynbody is not installed in the managed 'cgm' environment")
-        .to_string()
 }
 
 /// `POST /api/toolkits/pynbody-tangos/run`
@@ -277,30 +195,14 @@ pub async fn pynbody_run_handler(
     };
 
     if want_upstream {
-        let worker_payload = build_pynbody_worker_payload(&req_for_worker);
-        let (status, worker_out) = run_managed_python_worker_value(
-            &state,
-            "pynbody-tangos",
-            "upstream_wave3d_worker.py",
-            &["--mode", "run", "--toolkit", "pynbody"],
-            worker_payload,
-        )
-        .await;
-        if status == StatusCode::OK
-            && worker_out.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            if let Some(resp) = attach_pynbody_upstream_provenance(&payload, &worker_out) {
-                return resp;
+        let input = cgs_core::pynbody_toolkit::upstream_input(&req_for_worker, &payload);
+        let mut answer = serde_json::json!(payload);
+        match show_package_values(&state, "pynbody-tangos", input, &mut answer).await {
+            Ok(()) => return (StatusCode::OK, Json(answer)).into_response(),
+            Err(why) if mode == BackendExecutionMode::Upstream => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": why }))).into_response();
             }
-        } else if mode == BackendExecutionMode::Upstream {
-            let reason = pynbody_worker_error_reason(&worker_out);
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": format!("Upstream pynbody execution did not succeed in 'upstream' mode: {reason}")
-                })),
-            )
-                .into_response();
+            Err(_) => {}
         }
     }
 
@@ -355,34 +257,20 @@ pub async fn pynbody_upstream_handler(
         }
     };
 
-    let worker_payload = build_pynbody_worker_payload(&req_for_worker);
-    let (status, worker_out) = run_managed_python_worker_value(
-        &state,
-        "pynbody-tangos",
-        "upstream_wave3d_worker.py",
-        &["--mode", "run", "--toolkit", "pynbody"],
-        worker_payload,
-    )
-    .await;
-
-    if status == StatusCode::OK
-        && worker_out.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-    {
-        if let Some(resp) = attach_pynbody_upstream_provenance(&payload, &worker_out) {
-            return resp;
-        }
+    let input = cgs_core::pynbody_toolkit::upstream_input(&req_for_worker, &payload);
+    let mut answer = serde_json::json!(payload);
+    match show_package_values(&state, "pynbody-tangos", input, &mut answer).await {
+        Ok(()) => (StatusCode::OK, Json(answer)).into_response(),
+        Err(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Upstream pynbody execution unavailable: {reason}"),
+                "engine_mode": "analytical_preview",
+                "upstream_available": false,
+            })),
+        )
+            .into_response(),
     }
-
-    let reason = pynbody_worker_error_reason(&worker_out);
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "error": format!("Upstream pynbody execution unavailable: {reason}"),
-            "engine_mode": "analytical_preview",
-            "upstream_available": false,
-        })),
-    )
-        .into_response()
 }
 
 #[cfg(test)]

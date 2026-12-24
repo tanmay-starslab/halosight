@@ -1269,7 +1269,7 @@ export class LinetoolsToolkitModal {
               </div>
             </div>
 
-            <button type="button" class="lt-tk-btn primary" data-act="run" data-cursor="pointer">Run linetools Analysis</button>
+            <button type="button" class="lt-tk-btn primary" data-act="run" data-cursor="pointer">Run</button>
 
             <div class="lt-tk-grid2">
               <button type="button" class="lt-tk-btn" data-act="csv" data-cursor="pointer" data-tooltip="Download AODM &amp; equivalent width table as CSV">Export CSV</button>

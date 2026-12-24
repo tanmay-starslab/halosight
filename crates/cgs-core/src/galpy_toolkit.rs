@@ -309,6 +309,14 @@ pub struct GalpyToolkitResult {
     pub elapsed_ms: f64,
 }
 
+/// The problem `run_galpy_toolkit` solved, for the package to solve again (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(req: &GalpyToolkitRequest, res: &GalpyToolkitResult) -> serde_json::Value {
+    let mut v = serde_json::json!(req);
+    v["r_grid_kpc"] = serde_json::json!(res.rotation_curve.iter().map(|p| p.r_kpc).collect::<Vec<_>>());
+    v["r_sun_kpc"] = serde_json::json!(8.0);
+    v
+}
+
 /// Return whether `preset_id` is a safe bounded ASCII identifier `[A-Za-z0-9_-]`.
 fn is_valid_preset_id(id: &str) -> bool {
     !id.is_empty()
@@ -1027,7 +1035,8 @@ const GL16_W: [f64; 16] = [
 /// with a precomputed `PreparedPotential`.
 fn estimate_staeckel_delta_prepared(pot: &PreparedPotential, r_cyl: f64, z: f64) -> f64 {
     let r = r_cyl.max(0.5);
-    let z_eval = z.abs().max(0.25 * r).min(20.0);
+    // At the orbit's own height: 0.05 kpc is the floor of the finite differences below.
+    let z_eval = z.abs().clamp(0.05, 20.0);
     let dr = (0.01 * r).max(0.02);
     let dz = (0.01 * z_eval).max(0.02);
     let r_m = (r - dr).max(0.05);
@@ -1336,10 +1345,11 @@ fn estimate_frequencies_prepared(
     let mut r_peak_count = 0usize;
     let mut r_peak_first = 0.0_f64;
     let mut r_peak_last = 0.0_f64;
-    for i in 1..orbit.len() - 1 {
-        let r_cur = orbit[i].r_cyl_kpc;
-        if r_cur > orbit[i - 1].r_cyl_kpc && r_cur >= orbit[i + 1].r_cyl_kpc {
-            let t = orbit[i].t_gyr;
+    // Spherical radius: the cylindrical one also peaks with the vertical oscillation of an inclined orbit.
+    for w in orbit.windows(3) {
+        let [r_prev, r_cur, r_next] = [&w[0], &w[1], &w[2]].map(|p| p.r_cyl_kpc.hypot(p.z_kpc));
+        if r_cur > r_prev && r_cur >= r_next {
+            let t = w[1].t_gyr;
             if r_peak_count == 0 {
                 r_peak_first = t;
             }
@@ -1489,7 +1499,7 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
 
     // 2. Pre-sample leading & trailing release states serially with rng for exact determinism
     for k in 0..n_pairs {
-        let idx = ((k as f64 / n_pairs as f64) * (n_substeps_total as f64 * 0.92)) as usize;
+        let idx = ((k as f64 / n_pairs as f64) * n_substeps_total as f64) as usize;
         let idx = idx.min(n_substeps_total.saturating_sub(1));
         let (t_rel, p, v) = prog_states[idx];
 
@@ -1542,13 +1552,12 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
 
         // Release both leading (-1: inner L1, lower angular momentum) and trailing (+1: outer L2, higher angular momentum)
         for &(sign, arm_label) in &[(-1.0_f64, "leading"), (1.0_f64, "trailing")] {
-            // Fardal, Huang & Weinberg (2015, MNRAS 452, 301, Table 1):
-            // Partial corotation gives Delta v_perp the same sign as Delta r (- at L1, + at L2).
-            let dr_off = sign * r_t * (2.0 + 0.5 * rng.normal()).clamp(0.5, 4.0);
+            // Fardal, Huang & Weinberg (2015, MNRAS 452, 301), with galpy's `fardal15spraydf` parameters:
+            // no radial kick, and Delta v_perp has the sign of Delta r (- at L1, + at L2).
+            let dr_off = sign * r_t * (2.0 + 0.4 * rng.normal());
             let dz_off = r_t * 0.5 * rng.normal();
-            let dv_r = v_scale * 0.4 * rng.normal();
             let dv_t = sign * v_scale * (0.3 + 0.4 * rng.normal());
-            let dv_z = v_scale * 0.4 * rng.normal();
+            let dv_z = v_scale * 0.5 * rng.normal();
 
             let sp = [
                 p[0] + dr_off * r_hat[0] + dz_off * z_hat[0],
@@ -1556,9 +1565,9 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
                 p[2] + dr_off * r_hat[2] + dz_off * z_hat[2],
             ];
             let sv = [
-                v[0] + dv_r * r_hat[0] + dv_t * t_hat[0] + dv_z * z_hat[0],
-                v[1] + dv_r * r_hat[1] + dv_t * t_hat[1] + dv_z * z_hat[1],
-                v[2] + dv_r * r_hat[2] + dv_t * t_hat[2] + dv_z * z_hat[2],
+                v[0] + dv_t * t_hat[0] + dv_z * z_hat[0],
+                v[1] + dv_t * t_hat[1] + dv_z * z_hat[1],
+                v[2] + dv_t * t_hat[2] + dv_z * z_hat[2],
             ];
 
             releases.push(StreamRelease {
@@ -2275,6 +2284,30 @@ pub fn run_galpy_toolkit(req: &GalpyToolkitRequest) -> Result<GalpyToolkitResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Values of galpy 1.12.2 for the same orbits (`scripts/upstream_lab_worker.py`).
+    #[test]
+    fn frequencies_focal_length_and_stream_follow_galpy() {
+        let near = |got: f64, want: f64| assert!((got / want - 1.0).abs() < 0.05, "{got}, galpy {want}");
+        let default = run_galpy_toolkit(&GalpyToolkitRequest::default()).unwrap();
+        near(default.actions.staeckel_delta_kpc, 5.7225);
+        near(default.actions.j_r_kpc_kms, 6.9805);
+        // An inclined orbit: its cylindrical radius peaks with the vertical oscillation too.
+        let gd1: GalpyToolkitRequest = serde_json::from_value(serde_json::json!({
+            "preset_id": "gd1_stream",
+            "potential": {"bulge_mass_1e10": 0.5, "bulge_a_kpc": 0.6, "disk_mass_1e10": 6.8, "disk_a_kpc": 3.0, "disk_b_kpc": 0.28,
+                          "halo_mass_1e10": 44.14, "halo_rs_kpc": 16.0, "halo_qy": 1.0, "halo_qz": 1.0, "include_bar": false},
+            "initial": {"x_kpc": -12.4, "y_kpc": 0.8, "z_kpc": 6.5, "vx_kms": -65.0, "vy_kms": -205.0, "vz_kms": -95.0},
+            "t_total_gyr": 2.5, "n_steps": 1500,
+            "stream": {"enabled": true, "progenitor_mass_msun": 20000.0, "n_particles": 140, "seed": 101},
+        }))
+        .unwrap();
+        let gd1 = run_galpy_toolkit(&gd1).unwrap();
+        near(gd1.actions.omega_r_gyr_inv, 15.796);
+        let last = gd1.stream_particles.iter().map(|p| p.release_t_gyr).fold(0.0, f64::max);
+        assert!(last > 0.9 * gd1.t_total_gyr, "stars leave over the whole run, last at {last} Gyr");
+    }
+
 
     #[test]
     fn mw_potential_2014_reproduces_solar_circular_velocity() {

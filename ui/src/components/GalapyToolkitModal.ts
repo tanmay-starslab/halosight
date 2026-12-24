@@ -1006,7 +1006,7 @@ export class GalapyToolkitModal {
                 ? `<button type="button" class="gp-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open GalaPy Studio in a dedicated window">Pop Out</button>`
                 : ''
             }
-            <button type="button" class="gp-tk-btn gp-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute panchromatic SED with current parameters">Run SED</button>
+            <button type="button" class="gp-tk-btn gp-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Recompute panchromatic SED with current parameters">Run</button>
             <button type="button" class="gp-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close GalaPy" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </header>

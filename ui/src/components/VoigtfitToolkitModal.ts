@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { engineModeOf } from '../lib/engineProvenanceLine';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { LabView } from './LabView';
@@ -1309,7 +1310,7 @@ export class VoigtfitToolkitModal {
                 <input id="vf-fit-temp" type="checkbox" data-cursor="pointer" checked />
                 <span>Joint thermal + turbulent b decomposition</span>
               </label>
-              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-cursor="pointer" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run VoigtFit</button>
+              <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-cursor="pointer" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run</button>
               <button type="button" id="vf-run-upstream" class="vf-tk-btn" data-cursor="pointer" disabled data-tooltip="Run local Python VoigtFit on the same data and compare against the native Rust fit">Compare Upstream VoigtFit</button>
             </section>
             <section class="vf-tk-section">
@@ -2020,9 +2021,7 @@ export class VoigtfitToolkitModal {
         return;
       }
       this.lastResult = payload as VoigtfitToolkitResult;
-      this.activeEngineMode = this.lastResult.upstream_comparison
-        ? 'upstream'
-        : 'analytical_preview';
+      this.activeEngineMode = engineModeOf(payload);
       this.renderBridgeBadge();
       if (Array.isArray(this.lastResult.supported_lines) && this.lastResult.supported_lines.length > 0) {
         this.supportedLines = this.lastResult.supported_lines;
@@ -2075,7 +2074,7 @@ export class VoigtfitToolkitModal {
       res.summary.iterations === 0 && !res.summary.converged
         ? 'No fit (0 iter)'
         : res.summary.converged
-          ? `${res.summary.iterations} iter`
+          ? `${res.summary.iterations} ${engineModeOf(res) === 'upstream' ? 'evaluations' : 'iter'}`
           : res.summary.termination === 'stalled'
             ? `Stalled (${res.summary.iterations})`
             : `Max (${res.summary.iterations})`,

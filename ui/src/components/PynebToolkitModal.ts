@@ -115,7 +115,7 @@ const PYNEB_PRESETS: Record<PynebPresetId, { label: string; req: PynebRequest }>
     label: 'Orion Nebula (M42)',
     req: {
       preset: 'orion',
-      engine_mode: 'native_rust',
+      engine_mode: 'external_pyneb',
       primary_temp_diag: 'oiii4363_5007',
       primary_density_diag: 'sii6716_6731',
       ratio_o3_4363_5007: 0.0036,
@@ -135,7 +135,7 @@ const PYNEB_PRESETS: Record<PynebPresetId, { label: string; req: PynebRequest }>
     label: 'I Zw 18 (Metal-Poor)',
     req: {
       preset: 'izw18',
-      engine_mode: 'native_rust',
+      engine_mode: 'external_pyneb',
       primary_temp_diag: 'oiii4363_5007',
       primary_density_diag: 'sii6716_6731',
       ratio_o3_4363_5007: 0.0285,
@@ -155,7 +155,7 @@ const PYNEB_PRESETS: Record<PynebPresetId, { label: string; req: PynebRequest }>
     label: 'NGC 7027 (Planetary Nebula)',
     req: {
       preset: 'ngc7027',
-      engine_mode: 'native_rust',
+      engine_mode: 'external_pyneb',
       primary_temp_diag: 'oiii4363_5007',
       primary_density_diag: 'ariv4711_4740',
       ratio_o3_4363_5007: 0.0175,
@@ -175,7 +175,7 @@ const PYNEB_PRESETS: Record<PynebPresetId, { label: string; req: PynebRequest }>
     label: 'M101 NGC 5471 (H II)',
     req: {
       preset: 'm101_ngc5471',
-      engine_mode: 'native_rust',
+      engine_mode: 'external_pyneb',
       primary_temp_diag: 'oiii4363_5007',
       primary_density_diag: 'oii3729_3726',
       ratio_o3_4363_5007: 0.0128,
@@ -866,7 +866,7 @@ export class PynebToolkitModal {
 
       <div class="pyneb-actions" style="margin-top:4px;">
         <button type="button" class="pyneb-btn pyneb-btn-primary" data-pyneb-run data-cursor="pointer" style="flex:1;">
-          ${this.loading ? 'Solving...' : 'Solve Diagnostics'}
+          ${this.loading ? 'Running' : 'Run'}
         </button>
       </div>
     `;
@@ -924,7 +924,7 @@ export class PynebToolkitModal {
   private syncRunButton(): void {
     const runBtn = this.el.querySelector<HTMLButtonElement>('[data-pyneb-run]');
     if (runBtn) {
-      runBtn.textContent = this.loading ? 'Solving...' : 'Solve Diagnostics';
+      runBtn.textContent = this.loading ? 'Running' : 'Run';
     }
   }
 

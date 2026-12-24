@@ -19,7 +19,6 @@ import {
   extractNumericTriplets,
   formatEngineProvenance,
   parseUploadedToolkitFile,
-  triggerToolkitEnvInstall,
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
@@ -570,7 +569,6 @@ export class VpfitToolkitModal {
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private observedSpectraUpload: Array<{ ion: string; vel_kms: number[]; flux_obs: number[]; flux_err: number[] }> | null = null;
-  private installBusy = false;
   private exportTab: ExportTabId = 'f26';
   private activeMainTab: MainTabId = 'fit';
   private labView: LabView | null = null;
@@ -643,9 +641,7 @@ export class VpfitToolkitModal {
               <span>S/N</span>
               <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
-            <button type="button" class="vpfit-btn vpfit-btn-primary" data-cursor="pointer" data-vpfit-run>Evaluate</button>
-            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-install-env style="display:none;" data-tooltip="Install managed cgm environment with VoigtFit">Install Managed Env (cgm)</button>
-            <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-run-upstream style="display:none;" data-tooltip="Execute Voigt profile fit with real upstream VoigtFit">Run Upstream</button>
+            <button type="button" class="vpfit-btn vpfit-btn-primary" data-cursor="pointer" data-vpfit-run>Run</button>
             <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
             <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-close aria-label="Close">Close</button>
           </div>
@@ -826,12 +822,6 @@ export class VpfitToolkitModal {
     this.el.querySelector('[data-vpfit-run]')?.addEventListener('click', () => {
       this.activeEngineMode = 'analytical_preview';
       void this.evaluateNow();
-    });
-    this.el.querySelector('[data-vpfit-install-env]')?.addEventListener('click', () => {
-      void this.installManagedEnv();
-    });
-    this.el.querySelector('[data-vpfit-run-upstream]')?.addEventListener('click', () => {
-      void this.runUpstreamVoigtFit();
     });
     this.el.querySelector('[data-vpfit-upload]')?.addEventListener('click', () => {
       const inp = this.el.querySelector<HTMLInputElement>('[data-vpfit-file]');
@@ -1314,16 +1304,7 @@ export class VpfitToolkitModal {
     const pill = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
     if (pill) {
       pill.textContent = prov.mode === 'upstream' ? prov.badgeText : 'Analytical Preview';
-      pill.dataset.tooltip = prov.tooltip;
-    }
-    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
-    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-run-upstream]');
-    if (installBtn) {
-      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
-      installBtn.textContent = prov.installLabel;
-    }
-    if (upstreamBtn) {
-      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+      pill.dataset.tooltip = 'Built-in absorption fit. VPFIT is a separate program and is not bundled';
     }
   }
 
@@ -1364,70 +1345,6 @@ export class VpfitToolkitModal {
     } catch (err) {
       this.errorEl.textContent = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
       this.errorEl.hidden = false;
-    }
-  }
-
-  private async installManagedEnv(): Promise<void> {
-    if (this.installBusy) return;
-    this.installBusy = true;
-    const btn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
-    if (btn) btn.disabled = true;
-    const statusEl = this.el.querySelector<HTMLElement>('[data-vpfit-upload-status]');
-    const res = await triggerToolkitEnvInstall({
-      envGroup: 'cgm',
-      backendId: 'voigtfit',
-      onProgress: (line) => {
-        if (statusEl) statusEl.textContent = `Installing cgm env: ${line.slice(0, 72)}`;
-      },
-    });
-    this.installBusy = false;
-    if (btn) btn.disabled = false;
-    if (res.ok) {
-      this.opts.onNotify?.('Installed cgm environment', 'Re-probing VoigtFit...');
-      await this.probeBridgeStatus();
-      this.syncUploadUi();
-    } else {
-      this.errorEl.textContent = `Managed env install failed: ${res.error ?? 'Unknown error'}`;
-      this.errorEl.hidden = false;
-      this.syncUploadUi();
-    }
-  }
-
-  private async runUpstreamVoigtFit(): Promise<void> {
-    if (!this.lastResult || this.lastResult.ion_spectra.length === 0) return;
-    const spec = this.lastResult.ion_spectra[0];
-    const cKms = 299792.458;
-    const obsCenter = spec.lambda_rest_a * (1 + this.zSys);
-    const waveA = spec.vel_kms.map((v) => obsCenter * (1 + v / cKms));
-    try {
-      const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          step: 'voigt_fit',
-          wave_a: waveA,
-          flux: spec.flux_obs,
-          err: spec.flux_err,
-          z_abs: this.zSys,
-          rest_wave_a: spec.lambda_rest_a,
-          n_components: Math.max(1, Math.min(6, this.components.length || 1)),
-          fwhm_kms: this.lastResult.lsf_fwhm_kms,
-        }),
-      });
-      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      if (resp.ok && out.engine_mode === 'upstream') {
-        this.upstreamResult = out;
-        this.activeEngineMode = 'upstream';
-        this.renderMetrics();
-        this.opts.onNotify?.('Real Upstream VoigtFit completed', 'Fitted in managed cgm env');
-      } else {
-        this.activeEngineMode = 'analytical_preview';
-        this.renderMetrics();
-        this.opts.onNotify?.('Analytical Preview active', String(out.note ?? 'VoigtFit upstream execution unavailable'));
-      }
-    } catch {
-      this.activeEngineMode = 'analytical_preview';
-      this.renderMetrics();
     }
   }
 

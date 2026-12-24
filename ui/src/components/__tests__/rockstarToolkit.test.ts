@@ -523,11 +523,20 @@ describe('RockstarToolkitModal helpers and registration invariants', () => {
         assert.equal(pyBtn.getAttribute('aria-pressed'), 'true');
         assert.ok(pyBtn.classList.contains('is-active'));
 
-        // 4. Run Upstream renders [data-slot="upstream-panel"] and sets Real Upstream badge
+        // 4. Without a catalog file, Run Upstream measures the halo on screen: the same /run, package required
         await new Promise((r) => setTimeout(r, 10));
         const runUpBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]')!;
         runUpBtn.click();
         await new Promise((r) => setTimeout(r, 20));
+        assert.equal(upstreamCalls.length, 0);
+        assert.equal(runCalls.at(-1)?.engine_mode, 'upstream');
+
+        // With one, the file goes to ytree / pynbody and its summary shows in [data-slot="upstream-panel"]
+        const internals = modal as unknown as { uploadedRawBase64: string | null };
+        internals.uploadedRawBase64 = 'AAAA';
+        runUpBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        internals.uploadedRawBase64 = null;
         assert.equal(upstreamCalls.length, 1);
         const upPanel = modal.el.querySelector<HTMLElement>('[data-slot="upstream-panel"]')!;
         assert.equal(upPanel.hidden, false);

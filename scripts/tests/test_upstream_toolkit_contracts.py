@@ -483,16 +483,16 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
         assert worker_path.is_file(), f"Missing worker script {worker_name}"
         ast.parse(worker_path.read_text(encoding="utf-8"))
 
-    # Rust server handlers wire prefer_upstream_from_request + run_managed_python_worker_value / VoigtFit upstream bridge
+    # Rust server handlers wire prefer_upstream_from_request + a worker (show_package_values runs upstream_lab_worker.py) / VoigtFit upstream bridge
     server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
     expected_wiring = {
         "dsps_toolkit_api.rs": "upstream_dsps_worker.py",
         "emcee_dynesty_api.rs": "upstream_emcee_dynesty_worker.py",
-        "galpy_toolkit_api.rs": "upstream_dynamics_worker.py",
-        "halox_toolkit_api.rs": "upstream_dynamics_worker.py",
+        "galpy_toolkit_api.rs": "show_package_values",
+        "halox_toolkit_api.rs": "show_package_values",
         "linetools_toolkit_api.rs": "upstream_spec_worker.py",
-        "voigtfit_toolkit_api.rs": "run_upstream_voigtfit_comparison_with_python",
-        "lib.rs": "upstream_eazy_sextractor_worker.py",
+        "voigtfit_toolkit_api.rs": "show_voigtfit",
+        "lib.rs": "show_package_values",
     }
     for filename, marker in expected_wiring.items():
         text = (server_src / filename).read_text(encoding="utf-8")
@@ -535,8 +535,7 @@ def test_w155_pynbody_and_trident_upstream_endpoint_wiring() -> None:
     ):
         text = (server_src / filename).read_text(encoding="utf-8")
         assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
-        assert "run_managed_python_worker_value" in text, f"{filename} missing run_managed_python_worker_value"
-        assert '"upstream_wave3d_worker.py"' in text, f"{filename} missing upstream_wave3d_worker.py"
+        assert "show_package_values" in text, f"{filename} missing show_package_values"
         assert toolkit_flag in text, f"{filename} missing toolkit flag {toolkit_flag}"
         assert "Analytical Preview" in text, f"{filename} missing explicit Analytical Preview provenance"
 
@@ -750,8 +749,8 @@ def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
 
     galax_rs = (server_src / "galax_toolkit_api.rs").read_text(encoding="utf-8")
     assert "prefer_upstream_from_request" in galax_rs
-    assert "run_managed_python_worker_value" in galax_rs
-    assert "upstream_dynamics_worker.py" in galax_rs
+    assert "show_package_values" in galax_rs
+    assert '"upstream_lab_worker.py"' in (server_src / "api_helpers.rs").read_text(encoding="utf-8")
 
     import upstream_galapy_worker
 

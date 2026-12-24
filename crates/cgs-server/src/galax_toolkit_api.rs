@@ -9,7 +9,7 @@
 //!   when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"`.
 
 use crate::backends_api::BackendExecutionMode;
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, show_package_values};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -79,52 +79,6 @@ pub async fn galax_status_handler(State(state): State<AppState>) -> Response {
     }
 }
 
-fn galax_upstream_worker_payload(req: &GalaxToolkitRequest, workflow: &str) -> serde_json::Value {
-    let mut components = Vec::new();
-    if req.potential.bulge_mass_1e10 > 0.0 {
-        components.push(serde_json::json!({
-            "kind": "hernquist",
-            "name": "bulge",
-            "mass_msun": req.potential.bulge_mass_1e10 * 1.0e10,
-            "scale_a_kpc": req.potential.bulge_a_kpc,
-        }));
-    }
-    if req.potential.disk_mass_1e10 > 0.0 {
-        components.push(serde_json::json!({
-            "kind": "miyamoto_nagai",
-            "name": "disk",
-            "mass_msun": req.potential.disk_mass_1e10 * 1.0e10,
-            "scale_a_kpc": req.potential.disk_a_kpc,
-            "scale_b_kpc": req.potential.disk_b_kpc,
-        }));
-    }
-    if req.potential.halo_mvir_1e12 > 0.0 {
-        components.push(serde_json::json!({
-            "kind": "nfw",
-            "name": "halo",
-            "mass_msun": req.potential.halo_mvir_1e12 * 1.0e12,
-            "scale_a_kpc": req.potential.halo_rs_kpc,
-            "concentration": req.potential.halo_c_vir,
-        }));
-    }
-    serde_json::json!({
-        "engine": "galax",
-        "workflow": workflow,
-        "t_max_gyr": req.t_total_gyr.clamp(0.05, 5.0),
-        "n_steps": req.n_steps.clamp(16, 256),
-        "components": components,
-        "initial_conditions": [{
-            "label": req.preset_id,
-            "x_kpc": req.initial.x_kpc,
-            "y_kpc": req.initial.y_kpc,
-            "z_kpc": req.initial.z_kpc,
-            "vx_kms": req.initial.vx_kms,
-            "vy_kms": req.initial.vy_kms,
-            "vz_kms": req.initial.vz_kms,
-        }],
-    })
-}
-
 /// `POST /api/toolkits/galax/run`
 pub async fn galax_run_handler(
     State(state): State<AppState>,
@@ -149,7 +103,7 @@ pub async fn galax_run_handler(
     })
     .await;
 
-    let mut payload = match res {
+    let payload = match res {
         Ok(Ok(payload)) => payload,
         Ok(Err(msg)) => {
             return (
@@ -168,56 +122,14 @@ pub async fn galax_run_handler(
     };
 
     if prefer_upstream {
-        let up_req = galax_upstream_worker_payload(&req, "orbit");
-        let (status, val) = run_managed_python_worker_value(
-            &state,
-            "galax",
-            "upstream_dynamics_worker.py",
-            &["run"],
-            up_req,
-        )
-        .await;
-        if status == StatusCode::OK
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("upstream_version")
-                .or_else(|| val.get("version"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            let eng_used = format!("upstream_galax ({ver})");
-            payload.engine = eng_used.clone();
-            if let Ok(mut out_val) = serde_json::to_value(&payload) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
-                    obj.insert("upstream_version".to_string(), serde_json::json!(ver));
-                    if let Some(orbits) = val.get("orbits") {
-                        obj.insert("upstream_orbits".to_string(), orbits.clone());
-                    }
-                    if let Some(actions) = val.get("actions") {
-                        obj.insert("upstream_actions".to_string(), actions.clone());
-                    }
-                    if let Some(prof) = val.get("potential_profile") {
-                        obj.insert("upstream_potential_profile".to_string(), prof.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                }
-                return (StatusCode::OK, Json(out_val)).into_response();
+        let input = cgs_core::galax_toolkit::upstream_input(&req, &payload);
+        let mut answer = serde_json::json!(payload);
+        match show_package_values(&state, "galax", input, &mut answer).await {
+            Ok(()) => return (StatusCode::OK, Json(answer)).into_response(),
+            Err(why) if backend_pref == BackendExecutionMode::Upstream => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": why }))).into_response();
             }
-        } else if backend_pref == BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .or_else(|| val.get("fallback_reason"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for galax is set to 'upstream', but galax/jax is not installed in the managed 'jax' environment.");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": err_msg })),
-            )
-                .into_response();
+            Err(_) => {}
         }
     }
 
@@ -455,6 +367,11 @@ mod tests {
                 .body(Body::from(payload.to_string()))
                 .unwrap();
             let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
+            // Insisting on upstream is an error when galax is not there, never a quiet preview.
+            if payload.get("engine_mode").is_some() && pref_resp.status() != StatusCode::OK {
+                assert_eq!(pref_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            }
             assert_eq!(pref_resp.status(), StatusCode::OK);
             let pref_bytes = pref_resp.into_body().collect().await.unwrap().to_bytes();
             let pref_val: serde_json::Value = serde_json::from_slice(&pref_bytes).unwrap();

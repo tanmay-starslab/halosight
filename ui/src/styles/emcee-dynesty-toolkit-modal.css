@@ -215,3 +215,12 @@
   max-height: 240px;
   margin-bottom: 10px;
 }
+
+.emcee-dynesty-dialog .control-select {
+  width: 100%;
+  min-height: 28px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.35));
+  border-radius: 6px;
+  background: var(--bg-elevated, #111827);
+  color: inherit;
+}

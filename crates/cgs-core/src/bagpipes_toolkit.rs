@@ -745,13 +745,30 @@ fn igm_transmission(lambda_rest_a: f64, z: f64) -> f64 {
     IgmTransmissionCache::new(z).eval(lambda_rest_a)
 }
 
-/// Stellar mass return fraction R(age_gyr) for a Chabrier (2003) IMF.
-fn chabrier_return_fraction(age_gyr: f64) -> f64 {
-    if age_gyr <= 0.003 {
-        return 0.0;
-    }
-    let x = (age_gyr * (1.0 / 0.003)).ln();
-    (0.05 * x.powf(0.85)).clamp(0.0, 0.45)
+/// Solar-metallicity SSP of Bruzual & Charlot (2003, 2016 update, Kroupa IMF) as shipped with Bagpipes 1.4.1:
+/// `(age [Gyr], L_bol [L_sun per M_sun formed, 200 A to 5 um], mass returned to the gas)`.
+const BC03_SOLAR: [(f64, f64, f64); 12] = [
+    (0.001, 1240.0, 0.001),
+    (0.003, 977.0, 0.025),
+    (0.01, 149.0, 0.128),
+    (0.03, 37.6, 0.203),
+    (0.1, 10.2, 0.270),
+    (0.3, 3.67, 0.332),
+    (1.0, 1.42, 0.399),
+    (2.0, 0.801, 0.451),
+    (3.0, 0.586, 0.476),
+    (5.0, 0.383, 0.504),
+    (8.0, 0.256, 0.529),
+    (12.0, 0.194, 0.551),
+];
+
+/// `(L_bol, return fraction)` at `age_gyr`: log-log in luminosity, linear in the return fraction.
+fn bc03_solar(age_gyr: f64) -> (f64, f64) {
+    let t = age_gyr.clamp(BC03_SOLAR[0].0, BC03_SOLAR[11].0);
+    let i = BC03_SOLAR.partition_point(|r| r.0 < t).clamp(1, 11);
+    let ((t0, l0, r0), (t1, l1, r1)) = (BC03_SOLAR[i - 1], BC03_SOLAR[i]);
+    let f = (t / t0).ln() / (t1 / t0).ln();
+    (l0 * (l1 / l0).powf(f), r0 + f * (r1 - r0))
 }
 
 /// Precomputed wavelength-only features for `ssp_l_lambda_per_msun` (independent of age and Z).
@@ -917,11 +934,13 @@ impl SspAgeParams {
         let t_cool = (5800.0 * (age * (1.0 / 0.3)).powf(-0.11) * (1.0 - 0.08 * log_z)).clamp(3300.0, 7200.0);
         let w_hot = (-age * (1.0 / 0.045)).exp();
 
-        let l_bol_per_msun = 2.4 * age.powf(-0.88) * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
+        let l_bol_per_msun = bc03_solar(age).0 * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
         let t_hot2 = t_hot * t_hot;
         let t_cool2 = t_cool * t_cool;
-        let hot_scale = l_bol_per_msun * w_hot * (1.15e12 / (t_hot2 * t_hot2));
-        let cool_scale = l_bol_per_msun * (1.0 - w_hot) * (1.15e12 / (t_cool2 * t_cool2));
+        // T^4 over this is the integral of lambda_um^-5 / (exp(hc / lambda k T) - 1) over lambda in Angstrom.
+        const PLANCK_NORM: f64 = 6.598e11;
+        let hot_scale = l_bol_per_msun * w_hot * (PLANCK_NORM / (t_hot2 * t_hot2));
+        let cool_scale = l_bol_per_msun * (1.0 - w_hot) * (PLANCK_NORM / (t_cool2 * t_cool2));
 
         let lyman_scale = 0.04 * (age * 200.0).powf(-0.8).min(1.0);
         let break_amp = (0.12 + 0.58 * ((log_age + 2.0) * (1.0 / 3.0)).clamp(0.0, 1.0) + 0.12 * log_z)
@@ -1277,7 +1296,7 @@ fn forward_bagpipes(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         let sfr = r * scale;
         let dm = sfr * dt_gyr * 1e9;
         cum_mass += dm;
-        let ret = chabrier_return_fraction(lookback);
+        let ret = bc03_solar(lookback).1;
         surviving_mass += dm * (1.0 - ret);
         weighted_age_sum += dm * lookback;
         let lb_lo = (t_obs - (i as f64 + 1.0) * dt_gyr).max(0.0);
@@ -1666,6 +1685,24 @@ fn forward_bagpipes(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
 
 /// Run the native preview model, then summarise the posterior of its free parameters given the
 /// mock data with a Laplace (Fisher-matrix) approximation (see [`laplace_posterior`]).
+/// The galaxy and mock bands of `run_bagpipes_studio`, for Bagpipes to model (`scripts/upstream_lab_worker.py`).
+pub fn upstream_input(res: &BagpipesRunResult) -> serde_json::Value {
+    serde_json::json!({
+        "request": res.request, "sfh": res.sfh, "spectrum": res.spectrum, "photometry": res.photometry,
+        "cosmic_age_gyr": res.summary.cosmic_age_gyr,
+    })
+}
+
+/// Rewrite the mock data files of an answer whose spectrum and photometry come from Bagpipes itself.
+pub fn refresh_mock_files(answer: &mut serde_json::Value, version: &str) -> Result<(), String> {
+    let res: BagpipesRunResult = serde_json::from_value(answer.clone()).map_err(|e| e.to_string())?;
+    let source = format!("bagpipes {version} model");
+    let from_package = |txt: String| txt.replace("HaloSight native preview model", &source);
+    answer["mock_spectrum_txt"] = from_package(mock_spectrum_txt(&res)).into();
+    answer["mock_photometry_txt"] = from_package(mock_photometry_txt(&res)).into();
+    Ok(())
+}
+
 pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let mut res = forward_bagpipes(raw_req);
     res.clamped = raw_req.clamped_fields(&res.request);
@@ -2348,6 +2385,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssp_luminosity_and_mass_return_follow_bc03() {
+        // The blackbodies must carry the tabulated luminosity: their normalisation was 1.7 times too high.
+        let norm = 15.0 / PI.powi(4) * 14_387.769_f64.powi(4) / 1.0e4;
+        assert!((norm / 6.598e11 - 1.0).abs() < 1e-3, "{norm}");
+        for &(age, l_bol, returned) in &BC03_SOLAR {
+            let n = 4000;
+            let step = (50_000.0_f64 / 200.0).ln() / n as f64;
+            let sum: f64 = (0..n)
+                .map(|i| 200.0 * ((i as f64 + 0.5) * step).exp())
+                .map(|lam| ssp_l_lambda_per_msun(lam, age, 1.0) * lam * step)
+                .sum();
+            assert!((0.4..=1.05).contains(&(sum / l_bol)), "age {age}: {sum} L_sun/M_sun, BC03 {l_bol}");
+            assert!((bc03_solar(age).1 - returned).abs() < 1e-9);
+        }
+        assert!((bc03_solar(3.3).1 - 0.48).abs() < 0.01);
+    }
+
+    #[test]
     fn test_cosmic_age_and_luminosity_distance() {
         let t0 = cosmic_age_gyr(0.0);
         assert!((t0 - 13.797).abs() < 0.1, "Planck18 t(0) expected ~13.797 Gyr, got {t0}");
@@ -2688,7 +2743,7 @@ mod tests {
             let t_hot = (34000.0 * (age / 0.002).powf(-0.32)).clamp(5200.0, 42000.0);
             let t_cool = (5800.0 * (age / 0.3).powf(-0.11) * (1.0 - 0.08 * log_z)).clamp(3300.0, 7200.0);
             let w_hot = (-age / 0.045).exp();
-            let l_bol = 2.4 * age.powf(-0.88) * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
+            let l_bol = bc03_solar(age).0 * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
             for &lam in &[850.0, 1500.0, 3933.7, 4101.7, 4861.3, 6562.8, 22000.0] {
                 let got = ssp_l_lambda_per_msun(lam, age, z_zsun);
                 let planck = |temp_k: f64| -> f64 {
@@ -2699,7 +2754,7 @@ mod tests {
                         (1.0 / ((lam * 1e-4).powi(5) * x.exp_m1().max(1e-30))) / temp_k.powi(4)
                     }
                 };
-                let mut ref_f = l_bol * (w_hot * planck(t_hot) + (1.0 - w_hot) * planck(t_cool)) * 1.15e12;
+                let mut ref_f = l_bol * (w_hot * planck(t_hot) + (1.0 - w_hot) * planck(t_cool)) * 6.598e11;
                 if lam < 912.0 {
                     ref_f *= 0.04 * (age / 0.005).powf(-0.8).min(1.0);
                 }

@@ -196,3 +196,20 @@ export function createToolkitPopoutActivator(
 
   return Object.assign(activate, { dispose });
 }
+
+/**
+ * A popped-out lab window opens the lab itself, with its own window title; the companion page stays
+ * behind it. A toolkit without a lab keeps the companion page.
+ */
+export async function openPoppedOutLab(deps: {
+  toolkitId: string;
+  search: string;
+  loadRegistry: ToolkitPopoutActivatorDeps['loadRegistry'];
+  setTitle: (title: string) => void;
+  openLab: (labId: string, preset: string | null) => void;
+}): Promise<void> {
+  const spec = (await deps.loadRegistry()).getToolkitById(deps.toolkitId);
+  if (!spec) return;
+  deps.setTitle(`${spec.name}, HaloSight`);
+  if (spec.deepLinkLabId) deps.openLab(spec.deepLinkLabId, new URLSearchParams(deps.search).get('preset')?.trim() || null);
+}

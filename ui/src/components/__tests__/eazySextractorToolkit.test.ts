@@ -12,6 +12,7 @@ import {
 } from '../EazySextractorToolkitModal';
 import { getToolkitById, generateCanonicalDeckPreview } from '../../lib/toolkitRegistry';
 import { withDom } from '../../test/domHarness';
+import { uploadToBar } from '../../test/realToolsModal';
 
 const modalSource = readFileSync(
   resolve(process.cwd(), 'src/components/EazySextractorToolkitModal.ts'),
@@ -251,6 +252,9 @@ describe('EazySextractorToolkitModal', () => {
             headers: { 'Content-Type': 'application/json' },
           });
         }
+        if (url.includes('/api/mcmc-sim/inspect-upload')) {
+          return new Response(JSON.stringify({ filename: 'data.csv', format: 'csv', warnings: [] }), { status: 200 });
+        }
         if (url.includes('/api/mcmc-sim/upstream-run')) {
           return new Response(
             JSON.stringify({
@@ -362,6 +366,7 @@ describe('EazySextractorToolkitModal', () => {
 
         // 5. Run Upstream updates modal catalog, KPIs, and header engine badge; Clear File resets badge
         const runUpstreamBtn = modal.el.querySelector<HTMLButtonElement>('[data-rt-run-upstream]')!;
+        await uploadToBar(modal.el);
         runUpstreamBtn.click();
         await new Promise((r) => setTimeout(r, 40));
         const badge = modal.el.querySelector<HTMLElement>('[data-ezs-engine-badge]')!;

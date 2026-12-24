@@ -742,7 +742,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
         setCachedLabsList({
           labs: [
-            { id: 'mesa', name: 'MESA (mesa_reader)', summary: 'MESA parser', engine: { available: true, version: '0.4.0', python: 'python3.12', env: 'dyn' } },
+            { id: 'mesa', name: 'MESA (mesa_reader)', summary: 'MESA parser', engine: { available: true, version: '0.4.0', python: 'python3.12', env: 'dyn', run_uses_upstream: false } },
             { id: 'enzo-grackle', name: 'Enzo + Grackle', summary: 'Cooling solver', engine: { available: true, version: '1.2', python: 'python3.12', env: 'cgm' } },
             { id: 'bagpipes', name: 'Bagpipes', summary: 'SED fitter', engine: { available: false, version: null, python: 'python3.12', env: 'sed' } },
           ],
@@ -752,9 +752,9 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         const tkStatus = (id: string) =>
           hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-status`)?.textContent?.trim();
 
-        // Manifest-backed mesa & enzo-grackle read Real upstream; unconfigured bagpipes reads Needs setup;
+        // enzo-grackle reads Real upstream; mesa's plain Run is the built-in track, so it reads Installed; unconfigured bagpipes reads Needs setup;
         // installed non-manifest athena reads Installed; only explicit preview override prospector reads Preview.
-        assert.equal(tkStatus('mesa'), 'Real upstream');
+        assert.equal(tkStatus('mesa'), 'Installed');
         assert.equal(tkStatus('enzo-grackle'), 'Real upstream');
         assert.equal(tkStatus('pyneb'), 'Real upstream');
         assert.equal(tkStatus('bagpipes'), 'Needs setup');
@@ -765,7 +765,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         const tkIds = Array.from(hub.el.querySelectorAll<HTMLElement>('.labs-hub-toolkit-card')).map(
           (el) => el.dataset.toolkitId,
         );
-        assert.ok(tkIds.indexOf('mesa') < tkIds.indexOf('athena'));
+        assert.ok(tkIds.indexOf('enzo-grackle') < tkIds.indexOf('athena'));
         assert.ok(tkIds.indexOf('athena') < tkIds.indexOf('bagpipes'));
         assert.ok(tkIds.indexOf('bagpipes') < tkIds.indexOf('prospector'));
 

@@ -7,7 +7,7 @@
 //!   and analytic forward-mode sensitivities `d(ln dn/dlnM)/d(sigma8, Omega_m)` mirroring JAX autodiff.
 
 use crate::backends_api::BackendExecutionMode;
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{prefer_upstream_from_request, show_package_values};
 use crate::AppState;
 use axum::{
     extract::{Query, State},
@@ -123,7 +123,7 @@ pub async fn halox_run_handler(
     })
     .await;
 
-    let mut payload = match res {
+    let payload = match res {
         Ok(Ok(payload)) => payload,
         Ok(Err(msg)) => {
             return (
@@ -142,57 +142,14 @@ pub async fn halox_run_handler(
     };
 
     if prefer_upstream {
-        let up_req = serde_json::json!({
-            "engine": "halox",
-            "workflow": "hmf",
-            "redshift": req.redshift,
-            "log10_m_min": req.log10_m_min,
-            "log10_m_max": req.log10_m_max,
-        });
-        let (status, val) = run_managed_python_worker_value(
-            &state,
-            "halox",
-            "upstream_dynamics_worker.py",
-            &["run"],
-            up_req,
-        )
-        .await;
-        if status == StatusCode::OK
-            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
-        {
-            let ver = val
-                .get("upstream_version")
-                .or_else(|| val.get("version"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("installed");
-            payload.engine = format!("upstream_halox ({ver})");
-            if let Ok(mut out_val) = serde_json::to_value(&payload) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
-                    obj.insert(
-                        "engine_used".to_string(),
-                        serde_json::json!(format!("upstream_halox ({ver})")),
-                    );
-                    if let Some(hmf) = val.get("hmf") {
-                        obj.insert("upstream_hmf".to_string(), hmf.clone());
-                    }
-                    if let Some(eg) = val.get("env_group") {
-                        obj.insert("env_group".to_string(), eg.clone());
-                    }
-                }
-                return (StatusCode::OK, Json(out_val)).into_response();
+        let input = cgs_core::halox_toolkit::upstream_input(&req, &payload);
+        let mut answer = serde_json::json!(payload);
+        match show_package_values(&state, "halox", input, &mut answer).await {
+            Ok(()) => return (StatusCode::OK, Json(answer)).into_response(),
+            Err(why) if backend_pref == BackendExecutionMode::Upstream => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": why }))).into_response();
             }
-        } else if backend_pref == BackendExecutionMode::Upstream {
-            let err_msg = val
-                .get("error")
-                .or_else(|| val.get("fallback_reason"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for halox is set to 'upstream', but halox/jax is not installed in the managed 'jax' environment.");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": err_msg })),
-            )
-                .into_response();
+            Err(_) => {}
         }
     }
 

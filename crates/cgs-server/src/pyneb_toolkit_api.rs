@@ -30,13 +30,15 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
-/// Bounded timeout for probing local Python / PyNeb availability. `import pyneb` alone took
-/// 3.1-3.6 s on a loaded node (89C, 2026-12-04), so 3 s made the upstream path unreachable.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded timeout for probing local Python / PyNeb availability.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reads the installed version without importing: `import pyneb` takes 4 s warm and over 30 s the first
+/// time on a node, so a probe that imported made the first Runs fall back to the built-in solver.
+const PROBE_SCRIPT: &str = "import importlib.metadata as m, importlib.util as u, sys\nif u.find_spec('pyneb') is None: sys.exit(1)\ntry: print(m.version('pyneb'))\nexcept m.PackageNotFoundError: print('installed')";
 /// TTL for caching the local Python / PyNeb probe result.
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bounded timeout for executing a local PyNeb `getCrossTemDen` call.
-const RUN_TIMEOUT: Duration = Duration::from_secs(20);
+const RUN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum stdout bytes buffered for toolkit probe and PyNeb JSON bridge responses (64 KiB).
 pub(crate) const TOOLKIT_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum concurrent local Python subprocesses to prevent fork exhaustion.
@@ -264,18 +266,8 @@ async fn probe_local_pyneb_uncached_for(py_bin: String, group: Option<&'static s
         }
     };
 
-    let args: Vec<&str> = if group.is_some() {
-        vec![
-            "-I",
-            "-c",
-            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-        ]
-    } else {
-        vec![
-            "-c",
-            "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-        ]
-    };
+    let mut args: Vec<&str> = if group.is_some() { vec!["-I"] } else { vec![] };
+    args.extend(["-c", PROBE_SCRIPT]);
     match run_bounded_command_with_python_isolation(
         &py_bin,
         &args,
@@ -620,6 +612,7 @@ pub async fn pyneb_toolkit_run_handler(
                             }
                         };
                         ext_response.engine_used = "external_pyneb".to_string();
+                        ext_response.upstream_version = probe.status.pyneb_version.clone();
                         let ver = probe.status.pyneb_version.as_deref().unwrap_or("local");
                         ext_response.external_engine_note = Some(format!(
                             "Solved primary intersection via local PyNeb {ver} and recomputed dependent abundances (native Rust delta: dTe = {:+.0} K, dne = {:+.0} cm^-3).",
@@ -656,6 +649,27 @@ mod tests {
         );
         assert_eq!(sanitize_executable_label("python3"), "python3");
         assert_eq!(sanitize_executable_label(""), "python3");
+    }
+
+    #[tokio::test]
+    async fn probe_reads_the_version_without_importing_the_package() {
+        let dir = crate::test_temp::unique_test_dir("pyneb-probe-no-import");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pyneb.py"), "raise SystemExit('imported')\n").unwrap();
+        let info = dir.join("pyneb-9.9.9.dist-info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("METADATA"), "Metadata-Version: 2.1\nName: pyneb\nVersion: 9.9.9\n").unwrap();
+        let script = format!("import sys; sys.path.insert(0, {:?})\n{PROBE_SCRIPT}", dir.to_str().unwrap());
+        let python = crate::resolve_python_executable();
+        let run = |s: String| {
+            let python = python.clone();
+            async move { run_bounded_command(&python, &["-c", s.as_str()], PROBE_TIMEOUT, 4096, 4096).await.unwrap() }
+        };
+        let out = run(script.clone()).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9.9.9", "{}", String::from_utf8_lossy(&out.stderr));
+        let missing = run(script.replace("pyneb", "pyneb_nosuchpackage")).await;
+        assert!(!missing.status.success());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1035,14 +1049,16 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
             )
             .await
             .unwrap();
-        assert_eq!(resp_upstream.status(), StatusCode::OK);
+        // PyNeb is there: upstream. It is not: an error that names it, never a native answer.
+        let upstream_status = resp_upstream.status();
         let bytes_upstream = resp_upstream.into_body().collect().await.unwrap().to_bytes();
-        let parsed_upstream: cgs_core::pyneb_toolkit::PynebToolkitResponse =
-            serde_json::from_slice(&bytes_upstream).unwrap();
-        assert!(
-            parsed_upstream.external_engine_note.is_some(),
-            "Upstream mode must either execute local PyNeb or report explicit fallback note"
-        );
+        let up: serde_json::Value = serde_json::from_slice(&bytes_upstream).unwrap();
+        if upstream_status == StatusCode::OK {
+            assert_eq!(up["engine_provenance"]["kind"], "upstream", "{up}");
+        } else {
+            assert_eq!(upstream_status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(up["error"].as_str().unwrap().contains("pyneb"), "{up}");
+        }
 
         // 4. Reset to auto and verify prefer_upstream: true and engine_mode: "upstream" are accepted (never 422)
         let _ = app
@@ -1073,6 +1089,9 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
                 )
                 .await
                 .unwrap();
+            if body.contains("engine_mode") && r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                continue; // upstream insisted on and PyNeb is not installed here
+            }
             assert_eq!(r.status(), StatusCode::OK, "expected 200 for {body}");
             let bytes = r.into_body().collect().await.unwrap().to_bytes();
             let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =

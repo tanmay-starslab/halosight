@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   createToolkitPopoutActivator,
+  openPoppedOutLab,
   type ToolkitPopoutTargetView,
 } from '../toolkitPopoutActivator';
 import { getToolkitById } from '../toolkitRegistry';
@@ -350,5 +351,27 @@ describe('createToolkitPopoutActivator hardening', () => {
     assert.equal(setToolkitCalls, 0);
     assert.deepEqual(h.activeHistory, []);
     assert.deepEqual(h.shellHistory, []);
+  });
+});
+
+describe('openPoppedOutLab', () => {
+  it('opens the lab of the popped-out toolkit with its preset, and names the window', async () => {
+    const { getToolkitById, getToolkitRegistry } = await import('../toolkitRegistry');
+    const seen: unknown[] = [];
+    const run = (toolkitId: string, search = '') =>
+      openPoppedOutLab({
+        toolkitId, search,
+        loadRegistry: async () => ({ getToolkitById }),
+        setTitle: (t) => seen.push(t),
+        openLab: (id, preset) => seen.push([id, preset]),
+      });
+    await run('galpy-gala', '?toolkit=galpy-gala&preset=gd1_stream');
+    assert.deepEqual(seen, ['galpy / gala, HaloSight', [getToolkitById('galpy-gala')!.deepLinkLabId, 'gd1_stream']]);
+    seen.length = 0;
+    await run('nosuchlab');
+    assert.deepEqual(seen, []);
+    for (const t of getToolkitRegistry()) await run(t.id);
+    const titles = seen.filter((x) => typeof x === 'string');
+    assert.equal(new Set(titles).size, titles.length, 'every lab window has its own title');
   });
 });

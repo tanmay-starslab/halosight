@@ -320,35 +320,13 @@ describe('PynbodyToolkitModal helpers and registration invariants', () => {
           );
         }
         if (url.includes('/api/toolkits/pynbody-tangos/run')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (body.engine_mode === 'upstream') capturedUpstreamPayloads.push(body);
           capturedRunPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
           return new Response(JSON.stringify(mockResponse), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
-        }
-        if (url.includes('/api/wave3d/upstream-run')) {
-          capturedUpstreamPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-          return new Response(
-            JSON.stringify({
-              toolkit: 'pynbody',
-              env_group: 'cgm',
-              engine_mode: 'upstream',
-              upstream_available: true,
-              packages: [
-                { name: 'pynbody', installed: true, version: '2.8.0' },
-                { name: 'tangos', installed: true, version: '1.13.0' },
-              ],
-              warnings: [],
-              result: {
-                engine: 'pynbody+tangos',
-                input_source: 'preset_nfw_simsnap:nihao_mw',
-                alignment: 'face_on',
-                n_particles: 2400,
-                profile_bins: [{ r_kpc: 1.0, density_msun_kpc3: 5e7, mass_enc_msun: 1e10 }],
-              },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
         }
         return new Response(JSON.stringify({ groups: [] }), {
           status: 200,
@@ -439,9 +417,8 @@ describe('PynbodyToolkitModal helpers and registration invariants', () => {
         runUpstreamBtn.click();
         await new Promise((r) => setTimeout(r, 30));
         assert.equal(capturedUpstreamPayloads.length, 1);
-        const upParams = capturedUpstreamPayloads[0].params as Record<string, unknown>;
-        assert.equal(upParams.halo_id, 42);
-        assert.equal(upParams.n_bins, 32);
+        assert.equal(capturedUpstreamPayloads[0].halo_id, 42);
+        assert.equal(capturedUpstreamPayloads[0].n_radial_bins, 32);
 
         // Close restores focus to opener
         modal.close();

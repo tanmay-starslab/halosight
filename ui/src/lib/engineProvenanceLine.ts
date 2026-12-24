@@ -1,6 +1,6 @@
 /**
  * One plain provenance line for every toolkit run. The server (`provenance.rs`) attaches
- * `engine_provenance` to every `POST /api/toolkits/<id>/run` answer; this module turns that record
+ * `engine_provenance` to every `POST /api/toolkits/<id>/run` and "Run Upstream" answer; this module turns that record
  * into a sentence and mounts it in the modal the run came from. The sentence says upstream only when
  * the server says the upstream package ran.
  */
@@ -16,12 +16,17 @@ export interface EngineProvenanceRecord {
   readonly run_ms: number;
   readonly reason: string | null;
   readonly install_group: string | null;
+  /** What the named package did not compute, when it did not compute everything. */
+  readonly note?: string | null;
 }
 
 export const PROVENANCE_LINE_CLASS = 'hs-prov-line';
 
 const JOB_URL = /\/api\/labs\/jobs\/([A-Za-z0-9_-]+)$/;
 const RUN_URL = /\/api\/toolkits\/([a-z0-9][a-z0-9_-]*)\/run$/;
+/** The routes behind the "Run Upstream" buttons (`is_action_path` in provenance.rs). */
+const ACTION_URL =
+  /\/api\/(?:toolkits\/[a-z0-9][a-z0-9_-]*\/upstream|(?:wave3d|mcmc-sim)\/upstream-run|upstream-(?:sed|dynamics)\/run|upstream-spec\/run-step)$/;
 const INSTALL_GROUP_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -45,6 +50,15 @@ function hasOptionalNullableString(r: Record<string, unknown>, key: string): boo
 
 function isSafeInstallGroup(v: unknown): v is string {
   return typeof v === 'string' && INSTALL_GROUP_RE.test(v);
+}
+
+/** SED labs whose model data is not installed run part of the package and return no SED. */
+function labJobNote(summary: unknown): string | null {
+  if (!isRecord(summary)) return null;
+  if (summary.upstream_scope === 'cosmology_dust') return 'Cosmology and dust curve only, no SED';
+  if (summary.upstream_scope === 'cosmology_sfh') return 'Cosmology and star formation history only, no SED';
+  if (summary.fsps_sps_executed === false) return 'Model and priors only, no SED';
+  return null;
 }
 
 /** Record for a finished lab-framework job (`GET /api/labs/jobs/<id>`): upstream only with an engine step. */
@@ -87,6 +101,7 @@ export function recordFromLabJob(view: unknown): EngineProvenanceRecord | null {
       run_ms,
       reason: null,
       install_group: null,
+      note: labJobNote(view.summary),
     };
   }
   return {
@@ -121,7 +136,8 @@ export function isEngineProvenanceRecord(v: unknown): v is EngineProvenanceRecor
     hasOptionalNullableString(v, 'package') &&
     hasOptionalNullableString(v, 'version') &&
     hasOptionalNullableString(v, 'reason') &&
-    hasOptionalNullableString(v, 'install_group')
+    hasOptionalNullableString(v, 'install_group') &&
+    hasOptionalNullableString(v, 'note')
   );
 }
 
@@ -141,6 +157,12 @@ function plainReason(reason: string): string {
     .trim();
 }
 
+/** "sep 1.4.1"; for two packages the version text already names both ("yt 4.4.4, trident 1.4.2"). */
+function packageText(name: string, version: string | null): string {
+  const ver = typeof version === 'string' ? sanitizeField(version) : '';
+  return name.includes('+') && ver.includes(' ') ? ver : `${name} ${ver}`.trim();
+}
+
 /** The sentence for a record. Never says upstream for a preview. */
 export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
   if (!isRecord(rec)) {
@@ -150,30 +172,107 @@ export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
   if (rec.kind === 'upstream') {
     const pkg = typeof rec.package === 'string' ? sanitizeField(rec.package) : '';
     const fallbackPkg = safeToolkit ? sanitizeField(getToolkitById(safeToolkit)?.upstreamPackage ?? '') : '';
-    const name = pkg || fallbackPkg || safeToolkit || 'unknown package';
-    const verText = typeof rec.version === 'string' ? sanitizeField(rec.version) : '';
-    const ver = verText ? ` ${verText}` : '';
-    return `Ran ${name}${ver}, upstream code, ${seconds(rec.run_ms)}`;
+    const named = packageText(pkg || fallbackPkg || safeToolkit || 'unknown package', rec.version);
+    const note = typeof rec.note === 'string' ? plainReason(rec.note) : '';
+    return `Ran ${named}, upstream code, ${seconds(rec.run_ms)}${note ? `. ${note}` : ''}`;
   }
   const why = typeof rec.reason === 'string' ? plainReason(rec.reason) : '';
   return `Preview: built-in approximation, not the upstream package. Reason: ${why || 'no reason given'}`;
 }
 
 const HOST_SELECTOR = '[role="dialog"], .modal-overlay, .modal-backdrop, [class*="-backdrop"], [data-toolkit-id]';
+const BACKDROP_SELECTOR = '[role="dialog"], .modal-overlay, .modal-backdrop, [class*="-backdrop"]';
 const PANEL_SELECTOR =
   '[role="dialog"], [class*="-dialog"], .modal-card, .modal-content, .studio-modal, [class*="-card"]';
 
 function findHost(doc: Document): HTMLElement | null {
   const active = doc.activeElement as HTMLElement | null;
-  const near = active?.closest?.(HOST_SELECTOR) as HTMLElement | null;
-  if (near) return near;
   const all = doc.querySelectorAll<HTMLElement>('[role="dialog"]');
-  return all.length ? all[all.length - 1] : null;
+  const near = (active?.closest?.(HOST_SELECTOR) as HTMLElement | null) ?? (all.length ? all[all.length - 1] : null);
+  // Some labs rebuild their dialog on every render; the backdrop around it stays.
+  return (near?.parentElement?.closest?.(BACKDROP_SELECTOR) as HTMLElement | null) ?? near;
 }
 
+/** The card. In half the labs the full-screen backdrop is the dialog and the card its only child. */
 function panelOf(host: HTMLElement): HTMLElement {
-  if (host.matches?.('[role="dialog"]')) return host;
-  return host.querySelector<HTMLElement>(PANEL_SELECTOR) ?? host;
+  const dialog = host.matches?.('[role="dialog"]')
+    ? host
+    : (host.querySelector<HTMLElement>('[role="dialog"]') ?? host.querySelector<HTMLElement>(PANEL_SELECTOR) ?? host);
+  const content = Array.from(dialog.children ?? []).filter(
+    (c) => c.tagName !== 'STYLE' && !c.classList?.contains(PROVENANCE_LINE_CLASS),
+  );
+  return content.length === 1 && /^(DIV|SECTION|FORM|MAIN|ARTICLE)$/.test(content[0].tagName)
+    ? (content[0] as HTMLElement)
+    : dialog;
+}
+
+const watched = new WeakMap<HTMLElement, MutationObserver>();
+
+/** Labs that rebuild their markup drop the line with it: put it back while the lab is open. */
+function keepLine(host: HTMLElement, rec: EngineProvenanceRecord): void {
+  watched.get(host)?.disconnect();
+  if (typeof MutationObserver === 'undefined') return;
+  const obs = new MutationObserver(() => {
+    if (!host.isConnected) {
+      obs.disconnect();
+    } else if (!host.querySelector(`.${PROVENANCE_LINE_CLASS}`)) {
+      mountProvenanceLine(host, rec);
+      keepLine(host, rec);
+    }
+  });
+  obs.observe(host, { childList: true });
+  const panel = panelOf(host);
+  if (panel !== host) obs.observe(panel, { childList: true });
+  if (panel.parentElement && panel.parentElement !== host) obs.observe(panel.parentElement, { childList: true });
+  watched.set(host, obs);
+}
+
+/** Engine of the numbers a `/run` answer puts on screen, for a lab's header badge and exports. */
+export function engineModeOf(answer: unknown): 'upstream' | 'analytical_preview' {
+  const rec = isRecord(answer) ? answer.engine_provenance : null;
+  return isRecord(rec) && rec.kind === 'upstream' ? 'upstream' : 'analytical_preview';
+}
+
+const RUN_EVENT = 'hs:engine-run';
+
+/** Call `fn` with the record of every `/run` answer of `toolkit` (bar ids "galpy", "pynbody" are short forms). */
+export function onEngineRun(toolkit: string, fn: (rec: EngineProvenanceRecord) => void): () => void {
+  const listener = (e: Event): void => {
+    const rec = (e as CustomEvent<EngineProvenanceRecord>).detail;
+    if (rec.toolkit === toolkit || rec.toolkit.startsWith(`${toolkit}-`)) fn(rec);
+  };
+  document.addEventListener(RUN_EVENT, listener);
+  return () => document.removeEventListener(RUN_EVENT, listener);
+}
+
+/** "Upstream (sep 1.4.1)" when the package made the numbers on screen, null otherwise. */
+export function ranLabel(rec: EngineProvenanceRecord): string | null {
+  return rec.kind === 'upstream' ? `Upstream (${packageText(rec.package || rec.toolkit, rec.version)})` : null;
+}
+
+/**
+ * " (built-in)" for an answer field the package did not compute, " (<definition>)" where the package defines it
+ * differently, else "". `show_package_values` in api_helpers.rs fills both lists; a preview has neither.
+ */
+export function quantityNote(answer: unknown, field: string): string {
+  if (!isRecord(answer)) return '';
+  const { builtin_quantities: builtin, conventions } = answer;
+  if (isRecord(builtin) && Object.hasOwn(builtin, field)) return ' (built-in)';
+  const definition = isRecord(conventions) && Object.hasOwn(conventions, field) ? conventions[field] : null;
+  return typeof definition === 'string' ? ` (${sanitizeInline(definition)})` : '';
+}
+
+/** Put that note behind every label that names its answer field in `data-quantity`. */
+export function markQuantities(root: ParentNode | null | undefined, answer: unknown): void {
+  root?.querySelectorAll<HTMLElement>('[data-quantity]').forEach((label) => {
+    label.querySelector('.hs-quantity-note')?.remove();
+    const text = quantityNote(answer, label.dataset.quantity ?? '');
+    if (!text) return;
+    const note = label.ownerDocument.createElement('span');
+    note.className = 'hs-quantity-note';
+    note.textContent = text;
+    label.appendChild(note);
+  });
 }
 
 /** Show the line in `host` (replacing an earlier one). Preview with a missing env gets an install button. */
@@ -196,10 +295,11 @@ export function mountProvenanceLine(host: HTMLElement, rec: EngineProvenanceReco
   line.textContent = buildProvenanceLine(rec);
   line.dataset.kind = rec.kind;
   line.dataset.toolkit = safeToolkit;
+  // The line is one row, so a long reason is cut: the tooltip has all of it.
   line.dataset.tooltip =
     rec.kind === 'upstream'
       ? `Upstream call: ${safeCall || safeToolkit || 'unknown'}`
-      : 'Built-in preview';
+      : buildProvenanceLine(rec);
   if (rec.kind === 'preview' && isSafeInstallGroup(rec.install_group)) {
     const envGroup = rec.install_group;
     const btn = doc.createElement('button');
@@ -207,7 +307,7 @@ export function mountProvenanceLine(host: HTMLElement, rec: EngineProvenanceReco
     btn.className = 'hs-prov-install';
     btn.dataset.action = 'install-env';
     btn.dataset.cursor = 'pointer';
-    btn.style.cssText = 'margin-left:10px;font-size:12px;';
+    btn.style.cssText = 'margin-left:10px;min-height:24px;padding:0 8px;font-size:12px;';
     btn.textContent = `Install ${envGroup} env`;
     btn.addEventListener('click', () => {
       btn.disabled = true;
@@ -235,7 +335,7 @@ export function mountProvenanceLine(host: HTMLElement, rec: EngineProvenanceReco
 }
 
 /**
- * Wrap `window.fetch` once: after every toolkit `/run` answer carrying `engine_provenance`, mount the line
+ * Wrap `window.fetch` once: after every toolkit `/run` or "Run Upstream" answer carrying `engine_provenance`, mount the line
  * in the modal that was focused when the request started. Wrapping is transparent to callers.
  */
 export function installProvenanceLineHook(win: Window & typeof globalThis = window): void {
@@ -256,11 +356,11 @@ export function installProvenanceLineHook(win: Window & typeof globalThis = wind
     const pathname = url.split(/[?#]/, 1)[0];
     const runMatch = RUN_URL.exec(pathname);
     const jobMatch = runMatch ? null : JOB_URL.exec(pathname);
-    const m = runMatch ?? jobMatch;
+    const m = runMatch ?? jobMatch ?? ACTION_URL.exec(pathname);
     const isJob = jobMatch !== null;
     const host = m && win.document ? findHost(win.document) : null;
     const resp = await inner(input, init);
-    if (m && host && resp?.ok) {
+    if (m && resp?.ok) {
       try {
         const body: unknown = await resp.clone().json();
         const rec = isJob
@@ -268,7 +368,13 @@ export function installProvenanceLineHook(win: Window & typeof globalThis = wind
           : isRecord(body) && Object.hasOwn(body, 'engine_provenance')
             ? body.engine_provenance
             : null;
-        if (isEngineProvenanceRecord(rec) && host.isConnected) mountProvenanceLine(host, rec);
+        if (host?.isConnected && isEngineProvenanceRecord(rec)) {
+          mountProvenanceLine(host, rec);
+          keepLine(host, rec);
+        }
+        if (runMatch && isEngineProvenanceRecord(rec)) {
+          win.document.dispatchEvent(new CustomEvent(RUN_EVENT, { detail: rec }));
+        }
       } catch {
         // Not JSON: the modal shows its own error.
       }

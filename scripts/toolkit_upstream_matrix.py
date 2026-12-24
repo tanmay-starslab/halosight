@@ -77,9 +77,9 @@ ENDPOINT_UPSTREAM = {
                "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
     "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
-    "rockstar": "engine_used=\"upstream\" via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_rockstar_worker.py)",
+    "rockstar": "upstream_pynbody (<ver>), pynbody measuring the built-in finder's host halo, via POST /api/toolkits/rockstar/upstream or POST /api/toolkits/rockstar/run when backend mode is Upstream or prefer_upstream=true (scripts/upstream_lab_worker.py; scripts/upstream_rockstar_worker.py for an uploaded catalog)",
     "swift": "upstream_swiftsimio (<ver>) HDF5 snapshot reader (compiled SWIFT C/MPI binary is external/user-installed only) via POST /api/toolkits/swift/upstream or POST /api/toolkits/swift/run when confined snapshot_path (*.hdf5/*.h5) is supplied and backend mode is not preview (scripts/upstream_mcmc_sim_worker.py)",
-    "trident-yt": "upstream_yt / upstream_yt+trident (<ver>) via POST /api/toolkits/trident-yt/upstream or POST /api/toolkits/trident-yt/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_wave3d_worker.py)",
+    "trident-yt": "upstream_yt+trident (<ver>) via POST /api/toolkits/trident-yt/upstream or POST /api/toolkits/trident-yt/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_wave3d_worker.py)",
     "voigtfit": "upstream_voigtfit (<ver>) via POST /api/toolkits/voigtfit/upstream or POST /api/toolkits/voigtfit/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (crates/cgs-server/src/voigtfit_toolkit_api.rs)",
 }
 

@@ -91,6 +91,18 @@ def _run_job(py: Path, tmp_path: Path, inputs: dict, options: dict):
     return proc, job, events
 
 
+def test_the_job_seed_reaches_the_nautilus_sampler(monkeypatch):
+    """bagpipes builds its sampler without a seed, so an exported run.py gave another ln Z than the job."""
+    _install_stub_bagpipes(monkeypatch)
+    seeds = []
+    fit_mod = types.ModuleType("bagpipes.fitting.fit")
+    fit_mod.Sampler = lambda *a, seed=None, **k: seeds.append(seed)
+    monkeypatch.setitem(sys.modules, "bagpipes.fitting.fit", fit_mod)
+    _load_adapter().compute({}, _defaults(mode="forward_model", seed=7, figure=False))
+    fit_mod.Sampler("prior", "likelihood")
+    assert seeds == [7]
+
+
 def _install_stub_bagpipes(monkeypatch):
     """Install minimal offline bagpipes stub in sys.modules for unit tests."""
     bp_mod = types.ModuleType("bagpipes")

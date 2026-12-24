@@ -600,7 +600,7 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
   ];
   for (const [file, toolkit, group, create] of MODALS) {
     it(`${file} mounts McmcSimRealToolsBar for '${toolkit}' (${group}) with env refresh, upstream run and exports`, async () => {
-      await assertRealToolsModal({ file, toolkit, group, runPath: '/api/mcmc-sim/upstream-run', create });
+      await assertRealToolsModal({ file, toolkit, group, needsUpload: toolkit === 'eazy-sextractor' || toolkit === 'swift', runPath: '/api/mcmc-sim/upstream-run', create });
     });
   }
 });

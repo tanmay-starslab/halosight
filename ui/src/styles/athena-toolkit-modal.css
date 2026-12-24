@@ -350,3 +350,18 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.athena-modal-card .btn-secondary {
+  min-height: 24px;
+  padding: 3px 10px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.35));
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.athena-modal-card .btn-secondary:hover:not(:disabled) {
+  border-color: var(--accent, #38bdf8);
+}

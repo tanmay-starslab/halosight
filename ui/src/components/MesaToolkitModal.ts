@@ -1064,6 +1064,18 @@ export class MesaToolkitModal {
           min-height: 24px;
           min-width: 24px;
         }
+        .mesa-modal-card .btn-secondary {
+          padding: 3px 10px;
+          border: 1px solid var(--border, rgba(148, 163, 184, 0.35));
+          border-radius: 6px;
+          background: transparent;
+          color: inherit;
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .mesa-modal-card .btn-secondary:hover:not(:disabled) {
+          border-color: var(--accent, #38bdf8);
+        }
         #mesa-wind-select,
         #mesa-project-input {
           min-height: 24px;

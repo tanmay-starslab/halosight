@@ -24,6 +24,7 @@ import {
   startEnvAction,
   type EnvGroup,
 } from './managedEnvs';
+import { onEngineRun, ranLabel } from './engineProvenanceLine';
 import { escapeHtml } from '../utils/mathFormat';
 
 export type McmcSimToolkitId =
@@ -82,6 +83,8 @@ export interface McmcSimRealToolsConfig {
   acceptExtensions: readonly string[];
   uploadHint: string;
   extraNote?: string;
+  /** The upstream package reads a file and has nothing to run without one. */
+  upstreamNeedsUpload?: boolean;
   getParams: () => Record<string, unknown>;
   getScriptExport: (
     upload: UploadedDatasetInspection | null,
@@ -599,6 +602,7 @@ function ensureStylesInjected(): void {
   border-color: rgba(5, 150, 105, 0.35);
 }
 .hs-rt-btn {
+  min-height: 24px;
   padding: 3px 9px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.35);
@@ -694,6 +698,10 @@ export class McmcSimRealToolsBar {
   private exportJsonBtn!: HTMLButtonElement;
   private exportCsvBtn!: HTMLButtonElement;
 
+  private ranWith: string | null = null;
+  private ranNote: string | null = null;
+  private readonly stopListening: () => void;
+
   constructor(cfg: McmcSimRealToolsConfig) {
     this.cfg = cfg;
     ensureStylesInjected();
@@ -703,6 +711,19 @@ export class McmcSimRealToolsBar {
     this.buildDom();
     this.bindEvents();
     this.renderState();
+    // The lab's plain Run may use upstream too: the badge says so, and which package.
+    this.stopListening = onEngineRun(cfg.toolkit, (rec) => {
+      this.ranWith = ranLabel(rec);
+      this.ranNote = rec.note ?? null;
+      this.engineMode = this.ranWith ? 'upstream' : 'analytical_preview';
+      this.renderState();
+    });
+  }
+
+  /** Badge text: the package that produced the result on screen. */
+  public engineLabel(envReady = this.envGroupState?.state === 'ready'): string {
+    if (this.engineMode === 'upstream' && this.ranWith) return this.ranWith;
+    return formatEngineProvenanceLabel(this.engineMode, this.cfg.upstreamLabel, this.cfg.envGroup, envReady);
   }
 
   public getUpload(): UploadedDatasetInspection | null {
@@ -719,16 +740,12 @@ export class McmcSimRealToolsBar {
 
   public getProvenance(): ProvenanceMetadata {
     const envReady = this.envGroupState?.state === 'ready';
-    const label = formatEngineProvenanceLabel(
-      this.engineMode,
-      this.cfg.upstreamLabel,
-      this.cfg.envGroup,
-      envReady,
-    );
+    const label = this.engineLabel(envReady);
     return {
       toolkit: this.cfg.toolkit,
       engine_mode: this.engineMode,
-      engine_label: label,
+      // Exports carry what the package did not compute, as the line under the result does.
+      engine_label: this.engineMode === 'upstream' && this.ranWith && this.ranNote ? `${label}. ${this.ranNote}` : label,
       env_group: this.cfg.envGroup,
       packages: this.lastUpstream?.packages ?? [],
       input_file: this.upload?.filename ?? null,
@@ -775,21 +792,24 @@ export class McmcSimRealToolsBar {
     this.abortController = null;
   }
 
-  public setAnalyticalPreviewMode(): void {
+  /** A plain Run replaced the Run Upstream result: the badge goes back to what that Run used. */
+  public clearUpstreamResult(): void {
     if (this.disposed) return;
     this.upstreamGeneration += 1;
     this.upstreamAbortController?.abort();
     this.upstreamAbortController = null;
     this.runUpstreamBtn.disabled = false;
-    if (this.engineMode !== 'analytical_preview' || this.lastUpstream !== null) {
+    const mode: EngineProvenanceMode = this.ranWith ? 'upstream' : 'analytical_preview';
+    if (this.engineMode !== mode || this.lastUpstream !== null) {
       this.lastUpstream = null;
-      this.engineMode = 'analytical_preview';
+      this.engineMode = mode;
       this.renderState();
     }
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.stopListening();
     this.uploadGeneration += 1;
     this.upstreamGeneration += 1;
     this.abortController?.abort();
@@ -820,6 +840,7 @@ export class McmcSimRealToolsBar {
         <input type="file" class="hs-rt-file-input" data-rt-file accept="${escapeHtml(acceptAttr)}" aria-label="Upload user scientific data file" />
         <button type="button" class="hs-rt-btn" data-rt-upload>Upload Data (${escapeHtml(this.cfg.uploadHint)})</button>
         <button type="button" class="hs-rt-btn is-accent" data-rt-run-upstream>Run Upstream</button>
+        <span class="hs-rt-meta" data-rt-need-file hidden>Upload a file to run upstream</span>
         <button type="button" class="hs-rt-btn" data-rt-clear hidden>Clear File</button>
         ${this.cfg.extraNote ? `<span class="hs-rt-meta">${escapeHtml(this.cfg.extraNote)}</span>` : ''}
       </div>
@@ -1056,6 +1077,7 @@ export class McmcSimRealToolsBar {
       if (this.disposed || gen !== this.upstreamGeneration) return;
       this.lastUpstream = res;
       this.engineMode = res.engine_mode;
+      this.ranWith = null;
       this.cfg.onUpstreamResult?.(res);
       this.renderState();
       if (res.engine_mode === 'upstream' && res.result) {
@@ -1079,7 +1101,7 @@ export class McmcSimRealToolsBar {
         this.upstreamAbortController = null;
       }
       if (!this.disposed && gen === this.upstreamGeneration) {
-        this.runUpstreamBtn.disabled = false;
+        this.runUpstreamBtn.disabled = this.cfg.upstreamNeedsUpload === true && this.upload === null;
       }
     }
   }
@@ -1091,12 +1113,7 @@ export class McmcSimRealToolsBar {
 
   private renderState(): void {
     const envReady = this.envGroupState?.state === 'ready';
-    const label = formatEngineProvenanceLabel(
-      this.engineMode,
-      this.cfg.upstreamLabel,
-      this.cfg.envGroup,
-      envReady,
-    );
+    const label = this.engineLabel(envReady);
     this.badgeEl.textContent = label;
     this.badgeEl.className = `hs-rt-badge ${this.engineMode === 'upstream' ? 'is-upstream' : 'is-preview'}`;
 
@@ -1124,6 +1141,9 @@ export class McmcSimRealToolsBar {
     this.cancelBtn.hidden = this.activeOpId === null;
 
     this.clearUploadBtn.hidden = this.upload === null;
+    const needsFile = this.cfg.upstreamNeedsUpload === true && this.upload === null;
+    this.runUpstreamBtn.disabled = needsFile || this.upstreamAbortController !== null;
+    this.el.querySelector<HTMLElement>('[data-rt-need-file]')!.hidden = !needsFile;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
       const firstWarn = this.upload.warnings.length > 0 ? sanitizeRealToolsError(this.upload.warnings[0]) : '';
       const warn = firstWarn ? `, Note: ${firstWarn}` : '';

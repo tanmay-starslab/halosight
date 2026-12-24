@@ -914,7 +914,7 @@ export class RascasToolkitModal {
               <label for="rascas-nphot">Photon Packets <span data-val="n_photons">4000</span></label>
               <input id="rascas-nphot" type="number" step="200" min="200" max="50000" data-field="n_photons" value="4000" />
             </div>
-            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
+            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run</button>
           </aside>
           <section class="rascas-tk-main">
             <div class="rascas-tk-error" data-role="error" role="alert" hidden></div>

@@ -789,6 +789,7 @@ export class EazySextractorToolkitModal {
         upstreamLabel: 'eazy + sep',
         acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv', '.cat'],
         uploadHint: 'FITS / Catalog CSV',
+        upstreamNeedsUpload: true,
         getParams: () => ({
           preset: this.preset,
           z_max: this.zMax,

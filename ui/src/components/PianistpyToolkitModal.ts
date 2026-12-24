@@ -809,7 +809,7 @@ export class PianistpyToolkitModal {
               <div data-role="upload-status" style="font-size:11px;opacity:0.85;">No user dataset loaded</div>
             </div>
             <div class="hs-pianistpy-btn-row">
-              <button type="button" class="hs-pianistpy-btn hs-pianistpy-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Solve equilibrium halo and resample N-body ICs">Solve &amp; Sample</button>
+              <button type="button" class="hs-pianistpy-btn hs-pianistpy-btn-primary" data-cursor="pointer" data-action="run" data-tooltip="Solve equilibrium halo and resample N-body ICs">Run</button>
               <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-csv" data-tooltip="Download 6D particle ICs as CSV">CSV</button>
               <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-json" data-tooltip="Download full PIANISTpy equilibrium and IC payload with provenance as JSON">JSON</button>
               <button type="button" class="hs-pianistpy-btn" data-cursor="pointer" data-action="export-gadget" data-tooltip="Download particles as an ASCII table (kpc, km/s, 10¹⁰ M☉)">ASCII</button>

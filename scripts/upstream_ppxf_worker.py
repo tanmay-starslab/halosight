@@ -318,6 +318,12 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Parameter 'stellar_template_meta' must be a list of objects")
 
     raw_templates = payload.get("stellar_templates")
+    template_wave = payload.get("stellar_template_wave")
+    if raw_templates and template_wave:  # on their own grid: bring them to the padded one
+        tw = _parse_float_array(template_wave, "stellar_template_wave")
+        if tw[0] > wave_temp[0] or tw[-1] < wave_temp[-1]:
+            raise ValueError("stellar_templates must reach past the spectrum by the velocity range of the fit")
+        raw_templates = [np.interp(wave_temp, tw, _parse_float_array(t, f"stellar_templates[{i}]")) for i, t in enumerate(raw_templates)]
     if raw_templates is not None:
         if not isinstance(raw_templates, (list, tuple)):
             raise ValueError("Parameter 'stellar_templates' must be a list of 1D arrays")
@@ -358,9 +364,10 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     has_gas_templates = False
 
     if fit_gas:
-        # Instrumental FWHM for emission_lines: 1.5 velocity pixels in Angstroms
+        # The request gives no instrumental resolution, so the fitted gas dispersion includes it, like the stellar one:
+        # a tenth of a pixel instead of an assumed line-spread function.
         def _fwhm_gal(lam_arr: np.ndarray) -> np.ndarray:
-            return np.asarray(lam_arr, dtype=float) * (1.5 * velscale / C_KMS)
+            return np.asarray(lam_arr, dtype=float) * (0.1 * velscale / C_KMS)
 
         lam_range = [float(wave[0]), float(wave[-1])]
         gas_templates, gas_names_arr, line_wave_arr = ppxf_util.emission_lines(
@@ -469,14 +476,14 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     if has_gas_templates:
         gas_flux_arr = np.asarray(getattr(pp, "gas_flux", np.zeros(len(gas_names))), dtype=float)
         gas_flux_err_arr = np.asarray(getattr(pp, "gas_flux_error", np.zeros(len(gas_names))), dtype=float) * err_scale
-        gas_weights = np.asarray(pp.weights[n_stars:], dtype=float)
+        dlam = np.gradient(wave)  # gas_flux is a sum over pixels: times the pixel size in Angstrom it is a line flux
         for idx, name in enumerate(gas_names):
             lam0 = _finite_float(line_waves[idx], 5000.0) if idx < len(line_waves) else 5000.0
             integ_norm = _finite_float(gas_flux_arr[idx], 0.0) if idx < len(gas_flux_arr) else 0.0
             integ_err_norm = _finite_float(gas_flux_err_arr[idx], 0.0) if idx < len(gas_flux_err_arr) else 0.0
-            amp_norm = _finite_float(gas_weights[idx], 0.0) if idx < len(gas_weights) else 0.0
-
             nearest_idx = int(np.argmin(np.abs(wave - lam0)))
+            integ_norm, integ_err_norm = integ_norm * float(dlam[nearest_idx]), integ_err_norm * float(dlam[nearest_idx])
+            amp_norm = integ_norm / max(math.sqrt(2 * math.pi) * gs_fit * lam0 / 299792.458, 1e-6)
             local_cont_norm = max(abs(_finite_float(stellar_norm[nearest_idx], 1.0)), 1e-6)
             ew_a = _finite_float(integ_norm / local_cont_norm, 0.0)
 

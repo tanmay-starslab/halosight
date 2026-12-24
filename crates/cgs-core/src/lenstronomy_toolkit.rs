@@ -1877,7 +1877,8 @@ pub fn run_lenstronomy_toolkit(
         let (s_phi, c_phi) = phi.sin_cos();
         let rx = eps_cut * c_phi;
         let ry = eps_cut * s_phi;
-        let (ax, ay) = model.eval_deflection(rx, ry);
+        // Isothermal deflection is the same at every radius, except inside the 1e-4 arcsec softening of the model.
+        let (ax, ay) = model.eval_deflection(100.0 * rx, 100.0 * ry);
         radial_critical.push(CurvePoint2D { x: rx, y: ry });
         radial_caustic.push(CurvePoint2D {
             x: rx - ax,
@@ -2507,6 +2508,8 @@ mod tests {
             max_r_even > 0.5 && (max_r_even - max_r_odd).abs() < 1.0e-6,
             "radial pseudo-caustic must be grid-parity-independent: even={max_r_even}, odd={max_r_odd}"
         );
+        // lenstronomy 1.14.3 gives 1.6893 arcsec for this lens; sampled inside the softening core it was 1.245.
+        assert!((max_r_even - 1.6893).abs() < 0.02, "radial pseudo-caustic reaches {max_r_even}");
     }
 
     #[test]
