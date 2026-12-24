@@ -510,10 +510,6 @@
   .stevo-header {
     flex-wrap: wrap;
   }
-  .stevo-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .stevo-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -522,5 +518,13 @@
   }
   .stevo-tall-wrap {
     height: 390px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .stevo-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

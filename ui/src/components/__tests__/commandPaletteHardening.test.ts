@@ -244,7 +244,7 @@ describe('CommandPalette hardening (happy-dom)', () => {
         assert.equal(rows[1].getAttribute('aria-selected'), 'true');
 
         // Mouse hover / focus / click on disabled row do nothing
-        rows[0].dispatchEvent(new window.MouseEvent('mouseenter', { bubbles: false }) as unknown as Event);
+        rows[0].dispatchEvent(new window.MouseEvent('mousemove', { movementX: 4 }) as unknown as Event);
         rows[0].dispatchEvent(new window.FocusEvent('focus', { bubbles: false }) as unknown as Event);
         rows[0].click();
         assert.equal(input.getAttribute('aria-activedescendant'), rows[1].id);
@@ -328,6 +328,32 @@ describe('CommandPalette hardening (happy-dom)', () => {
         assert.equal(store.get().paletteOpen, false);
       } finally {
         store.patch({ paletteOpen: false });
+        palette.dispose();
+      }
+    });
+  });
+
+  it('keeps the best match selected when rows appear under a resting pointer', async () => {
+    await withDom(async ({ window, document }) => {
+      const palette = mountPalette(document);
+      try {
+        store.patch({ paletteOpen: true });
+        await flushRaf();
+        injectItems(palette, [makeItem('Alpha', () => {}), makeItem('Beta', () => {})]);
+        const input = palette.el.querySelector<HTMLInputElement>('.palette-input')!;
+        const rows = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row'));
+        const mouse = (type: string, movementX = 0) =>
+          rows[1].dispatchEvent(new window.MouseEvent(type, { movementX }) as unknown as Event);
+
+        // What the browser sends when a row is drawn under a pointer that has not moved.
+        mouse('mouseover');
+        mouse('mouseenter');
+        mouse('mousemove');
+        assert.equal(input.getAttribute('aria-activedescendant'), rows[0].id);
+
+        mouse('mousemove', 3);
+        assert.equal(input.getAttribute('aria-activedescendant'), rows[1].id);
+      } finally {
         palette.dispose();
       }
     });

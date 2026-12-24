@@ -680,6 +680,7 @@ function ensureStyles(): void {
   display: block;
 }
 .rebound-tk-table-wrap {
+  flex: none;
   border-radius: 9px;
   border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
   overflow-x: auto;
@@ -1645,7 +1646,15 @@ export class ReboundToolkitModal {
     }
     this.updateEngineBadge(bridge, resp.execution_mode);
 
-    const warnings = resp.warnings ?? [];
+    const d = resp.diagnostics;
+    // 0.001 is the loosest energy error the engine's own tests accept. Past it the orbit is a numerical accident.
+    const reliable = d.max_rel_energy_error < 1e-3;
+    const warnings = [...(resp.warnings ?? [])];
+    if (!reliable) {
+      warnings.unshift(
+        `This orbit is not reliable: energy drifted by ${formatSci(d.max_rel_energy_error, 2)} of its starting value (it should stay below 0.001). Use a shorter timestep or span.`,
+      );
+    }
     if (warnings.length > 0) {
       this.warningsEl.textContent = warnings.join(' ');
       this.warningsEl.classList.add('visible');
@@ -1669,9 +1678,9 @@ export class ReboundToolkitModal {
 
     this.syncControlReadouts();
 
-    const d = resp.diagnostics;
-    const lyapText =
-      d.lyapunov_time !== null && Number.isFinite(d.lyapunov_time)
+    const lyapText = !reliable
+      ? '--'
+      : d.lyapunov_time !== null && Number.isFinite(d.lyapunov_time)
         ? `${formatSci(d.lyapunov_time, 2)} ${escapeHtml(resp.time_unit)}`
         : 'Regular';
 
@@ -1686,11 +1695,11 @@ export class ReboundToolkitModal {
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">MEGNO &lt;Y&gt;</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(formatFinite(d.megno_mean_final, 2))}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? escapeHtml(formatFinite(d.megno_mean_final, 2)) : '--'}</div>
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">Dynamical Regime</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(d.chaos_regime)}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? escapeHtml(d.chaos_regime) : 'Not reliable'}</div>
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">Lyapunov Timescale</div>
@@ -1698,7 +1707,7 @@ export class ReboundToolkitModal {
       </div>
       <div class="rebound-tk-kpi">
         <div class="rebound-tk-kpi-label">${escapeHtml(d.tracked_body_name)} e Range</div>
-        <div class="rebound-tk-kpi-value">${escapeHtml(formatFinite(d.kozai_e_min, 3))} to ${escapeHtml(formatFinite(d.kozai_e_max, 3))}</div>
+        <div class="rebound-tk-kpi-value">${reliable ? `${escapeHtml(formatFinite(d.kozai_e_min, 3))} to ${escapeHtml(formatFinite(d.kozai_e_max, 3))}` : '--'}</div>
       </div>
     `;
 

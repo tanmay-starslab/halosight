@@ -500,10 +500,6 @@
   .cmb-header {
     flex-wrap: wrap;
   }
-  .cmb-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .cmb-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -512,5 +508,13 @@
   }
   .cmb-tall-wrap {
     height: 390px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .cmb-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

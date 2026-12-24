@@ -387,6 +387,25 @@ describe('SpectrumExplainerModal hardening & offline behavior', () => {
     });
   });
 
+  it('gives the keyboard back to the page when the opener is gone by the time it closes', async () => {
+    await withDom(async ({ document }) => {
+      const opener = document.createElement('button');
+      document.body.appendChild(opener);
+      opener.focus();
+      const modal = new SpectrumExplainerModal();
+      try {
+        modal.open();
+        opener.remove(); // the Labs Hub row that opened it is not there any more
+        modal.el.querySelector<HTMLIFrameElement>('[data-explainer-frame]')!.focus();
+        assert.ok(modal.el.contains(document.activeElement));
+        modal.close({ silent: true });
+        assert.ok(document.activeElement === document.body, "focus must return to the page");
+      } finally {
+        modal.dispose();
+      }
+    });
+  });
+
   it('guards backdrop drags, keyboard F/Escape/IME rules, postMessage origins, and fullscreen races', async () => {
     await withDom(async ({ window, document }) => {
       let exitCalls = 0;

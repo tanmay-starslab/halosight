@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import { assertModalShell } from '../../test/modalShell';
 import { mounted } from '../../test/toolkitModalProUx';
 import { ReboundToolkitModal } from '../ReboundToolkitModal';
@@ -155,6 +156,40 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
         ),
       /mass > 0/i,
     );
+  });
+
+  it('does not present an orbit that lost its energy as a physical result', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      try {
+        for (const [dE, reliable] of [[1.32, false], [2e-6, true]] as const) {
+          const res = {
+            preset: 'exoplanet_resonant', time_unit: 'yr', length_unit: 'AU', time: [], rel_energy_error: [], rel_angmom_error: [],
+            megno_series: [], megno_mean_series: [], bodies: [], warnings: [], run_rebound_py: '', bibtex: '', elapsed_ms: 1,
+            execution_mode: 'analytical_preview', tracked_body_index: 1,
+            diagnostics: {
+              total_steps: 2500, max_rel_energy_error: dE, max_rel_angmom_error: 8e-11, megno_mean_final: 354.06,
+              chaos_regime: 'Chaotic', lyapunov_time: 7.06, tracked_body_name: 'Planet d', kozai_e_min: 0.028, kozai_e_max: 2.49,
+            },
+          };
+          globalThis.fetch = (async (input: RequestInfo | URL) =>
+            String(input).includes('/rebound/run')
+              ? new Response(JSON.stringify(res), { status: 200 })
+              : new Response('{}', { status: 503 })) as typeof fetch;
+          const modal = new ReboundToolkitModal();
+          modal.open();
+          await new Promise((r) => setTimeout(r, 250));
+          const kpis = modal.el.querySelector('[data-slot="kpis"]')!.textContent!;
+          const warning = modal.el.querySelector('[data-slot="warnings"]')!.textContent!;
+          assert.equal(kpis.includes('Chaotic'), reliable);
+          assert.equal(kpis.includes('2.490'), reliable);
+          assert.equal(/not reliable: energy drifted by 1\.32/.test(warning), !reliable, warning);
+          modal.close();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 
   it('builds CSV and JSON exports with trajectories, orbital elements, and provenance', () => {

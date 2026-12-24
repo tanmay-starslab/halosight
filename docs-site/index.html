@@ -85,6 +85,8 @@
         <div class="toc-group-label">Start Here</div>
         <ul class="toc-list">
           <li><a class="toc-link is-active" href="#overview">Overview</a></li>
+          <li><a class="toc-link toc-sub" href="#first-steps">First Steps</a></li>
+          <li><a class="toc-link" href="#words">Words Used in HaloSight</a></li>
           <li><a class="toc-link" href="#getting-started">Getting Started &amp; Installation</a></li>
           <li><a class="toc-link toc-sub" href="#install-macos-linux">macOS &amp; Linux</a></li>
           <li><a class="toc-link toc-sub" href="#macos-desktop-install">macOS &amp; Desktop App (.dmg)</a></li>
@@ -159,40 +161,66 @@
     <main id="main-content" class="docs-main" tabindex="-1">
       <article class="docs-content">
         <section id="overview" class="docs-hero doc-section" data-keywords="halosight overview architecture rust webgl2 tauri cgm ism icm igm pro-studio workspaces command palette shortcuts ssh anti-lag gzip statusprobecache hosted option b">
-          <span class="docs-eyebrow">Astrophysics Workbench Documentation</span>
+          <span class="docs-eyebrow">Documentation</span>
           <h1>HaloSight</h1>
           <p class="docs-lead">
-            Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, 4-Workspace Pro-Studio UX,
-            Remote/SSH anti-lag architecture, native <code>yt</code> analysis, and 46 Dual-Engine astronomy toolkits
-            for cosmological hydrodynamical simulations.
-            Built in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2, and Tauri 2.0.
+            HaloSight shows the gas in and around simulated galaxies. Turn a galaxy in 3D, flatten it into a map, or look
+            through it along one line and read the spectrum a telescope would record.
           </p>
-          <div class="stat-grid">
-            <div class="stat-card">
-              <div class="stat-value">46</div>
-              <div class="stat-label">Dual-Engine Astronomy Toolkits</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-value">34</div>
-              <div class="stat-label">cgs-cli Subcommands</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-value">56</div>
-              <div class="stat-label">MCP Agent Tools</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-value">32 (&lt;1%)</div>
-              <div class="stat-label">Golden Science Benchmarks</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-value">208x</div>
-              <div class="stat-label">Status-Probe Cache Speedup</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-value">84-89%</div>
-              <div class="stat-label">Gzip SSH Wire Reduction</div>
-            </div>
-          </div>
+          <h3 id="first-steps" data-keywords="tutorial quick start begin save picture image png">First steps</h3>
+          <ol>
+            <li>Choose a galaxy in the sidebar on the left. It opens in <strong>3D View</strong>. Drag to turn it, scroll to zoom.</li>
+            <li>Open <strong>2D Maps</strong> to see the same gas as a flat map, and change what the map shows from its menu.</li>
+            <li>Open <strong>Spectra</strong> to look through the gas along one sightline. The arrows step to the next one.</li>
+            <li>To keep a picture, use <strong>File, Save 3D Snapshot (PNG)</strong>, or <strong>PNG</strong> in 2D Maps.</li>
+          </ol>
+          <p>
+            Some words are new? See <a href="#words">Words used in HaloSight</a>. To install it on your own computer, see
+            <a href="#getting-started">Getting Started &amp; Installation</a>.
+          </p>
+        </section>
+
+        <!-- WORDS -->
+        <section id="words" class="doc-section" data-keywords="glossary meaning definition dictionary beginner student">
+          <h2>Words used in HaloSight</h2>
+          <dl class="word-list">
+            <dt id="word-halo">Halo</dt>
+            <dd>The cloud of dark matter that holds a galaxy, together with the gas inside it.</dd>
+            <dt id="word-subhalo">Subhalo</dt>
+            <dd>One galaxy's own clump of matter inside a larger halo. TNG50 numbers its galaxies this way.</dd>
+            <dt id="word-virial-radius">Virial radius (R<sub>vir</sub>)</dt>
+            <dd>The usual measure of where a halo ends.</dd>
+            <dt id="word-ism">ISM</dt>
+            <dd>Interstellar medium: the gas and dust between the stars of a galaxy.</dd>
+            <dt id="word-cgm">CGM</dt>
+            <dd>Circumgalactic medium: the thin gas around a galaxy, out to about the virial radius.</dd>
+            <dt id="word-icm">ICM</dt>
+            <dd>Intracluster medium: the hot gas between the galaxies of a cluster.</dd>
+            <dt id="word-igm">IGM</dt>
+            <dd>Intergalactic medium: the very thin gas between galaxies.</dd>
+            <dt id="word-sightline">Sightline</dt>
+            <dd>A straight line through the gas. Light from a distant quasar travels along it, and the gas removes some of that light at known wavelengths.</dd>
+            <dt id="word-cast">Cast</dt>
+            <dd>Draw a new sightline through the loaded gas and compute its spectrum.</dd>
+            <dt id="word-impact-parameter">Impact parameter (b)</dt>
+            <dd>How close a sightline passes to the centre of the galaxy, in kpc. In a line fit, b is instead the width of the line, in km/s.</dd>
+            <dt id="word-ion">Ion</dt>
+            <dd>An atom that has lost electrons. O VI is oxygen that has lost five. H I is hydrogen that has lost none.</dd>
+            <dt id="word-column-density">Column density (log N)</dt>
+            <dd>How many atoms or ions lie along the sightline, per square centimetre, written as a power of ten.</dd>
+            <dt id="word-redshift">Redshift (z)</dt>
+            <dd>How much the expansion of the universe has stretched the light on its way to us.</dd>
+            <dt id="word-resolving-power">Resolving power (R)</dt>
+            <dd>How finely a spectrograph separates wavelengths. A larger R shows narrower lines.</dd>
+            <dt id="word-s-n">S/N</dt>
+            <dd>Signal to noise: how strong the signal is compared with the random noise.</dd>
+            <dt id="word-ifu">IFU</dt>
+            <dd>An instrument that records a spectrum at every point of an image.</dd>
+            <dt id="word-pv-slit">PV slit</dt>
+            <dd>A line drawn on a map to plot velocity against position along it.</dd>
+            <dt id="word-zscale">ZScale</dt>
+            <dd>Automatic colour limits for a map, chosen so that faint parts stay visible.</dd>
+          </dl>
         </section>
 
         <!-- SECTION 1: GETTING STARTED & INSTALLATION -->
@@ -1263,6 +1291,32 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
         <!-- SECTION 7: REPRODUCIBLE SCIENCE & GOLDEN BENCHMARKS -->
         <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 32 golden science validation benchmarks 25 toolkit benchmarks cloudy trident voigtfit astropy colossus gala">
           <h2>7. Reproducible Science &amp; Validation Benchmarks</h2>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-value">46</div>
+              <div class="stat-label">Dual-Engine Astronomy Toolkits</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">34</div>
+              <div class="stat-label">cgs-cli Subcommands</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">56</div>
+              <div class="stat-label">MCP Agent Tools</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">32 (&lt;1%)</div>
+              <div class="stat-label">Golden Science Benchmarks</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">208x</div>
+              <div class="stat-label">Status-Probe Cache Speedup</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">84-89%</div>
+              <div class="stat-label">Gzip SSH Wire Reduction</div>
+            </div>
+          </div>
 
           <h3 id="paper-packages">Export Paper Package (<code>.zip</code>) &amp; Shareable <code>.halosight.json</code></h3>
           <div class="card-grid">

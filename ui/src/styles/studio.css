@@ -1,5 +1,6 @@
 :root,
 [data-theme='dark'] {
+  color-scheme: dark; /* native menus, number arrows and scroll bars follow the app, not the computer */
   --cgs-font-scale: 1;
   --fs-2xs: calc(11px * var(--cgs-font-scale, 1));
   --fs-xs: calc(11.5px * var(--cgs-font-scale, 1));
@@ -77,6 +78,7 @@
 }
 
 [data-theme='light'] {
+  color-scheme: light;
   --radius-card: 12px;
   --radius-control: 8px;
   --radius-pill: 999px;
@@ -2473,6 +2475,20 @@ input[type='range'].studio-range:focus-visible {
   .top-header .icon-btn-flat {
     width: 26px;
     height: 26px;
+  }
+}
+
+/* Widths where one header row holds everything but the search shortcut chip (and, below 980 px, the name). */
+@media (min-width: 1181px) and (max-width: 1230px) {
+  .top-header .crumb-kbd {
+    display: none;
+  }
+}
+
+@media (min-width: 901px) and (max-width: 980px) {
+  .top-header .crumb-kbd,
+  .brand-title {
+    display: none;
   }
 }
 

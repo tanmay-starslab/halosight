@@ -515,10 +515,6 @@
   .gal-dyn-header {
     flex-wrap: wrap;
   }
-  .gal-dyn-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .gal-dyn-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -527,5 +523,13 @@
   }
   .gal-dyn-tall-wrap {
     height: 380px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .gal-dyn-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

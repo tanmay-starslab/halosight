@@ -181,6 +181,46 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     }
   });
 
+  it('widens the frame until every image is inside it, but not past a frame set by hand', async () => {
+    const bodies: Array<Record<string, number>> = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/api/toolkits/lenstronomy/run')) return new Promise<Response>(() => {});
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      const reach = body.theta_e_arcsec > 3 ? 5.3 : 1.7;
+      return new Response(
+        JSON.stringify({ images: [{ x_arcsec: 0.4, y_arcsec: -reach }], summary: {}, cosmology: {}, fov_half_arcsec: body.fov_half_arcsec }),
+      );
+    }) as typeof fetch;
+    try {
+      await withDom(async ({ document }) => {
+        const modal = new LenstronomyToolkitModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        const set = async (param: string, value: string) => {
+          const el = modal.el.querySelector<HTMLInputElement>(`[data-param="${param}"]`)!;
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 200));
+        };
+        try {
+          await waitFor(() => bodies.length > 0, 'first run');
+          assert.equal(bodies.at(-1)!.fov_half_arcsec, 3.6, 'the preset keeps its own frame');
+          await set('thetaE', '3.5');
+          assert.ok(bodies.at(-1)!.fov_half_arcsec >= 5.3 * 1.1);
+          assert.equal(modal.el.querySelector('[data-val="fovHalfArcsec"]')!.textContent, '6.0"');
+          await set('fovHalfArcsec', '2');
+          assert.equal(bodies.at(-1)!.fov_half_arcsec, 2);
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+
   it('preserves hidden preset fields in POST payload when transitioning to custom edit', () => {
     const editedHe0435 = {
       ...LENSTRONOMY_PRESETS.he0435_cross,

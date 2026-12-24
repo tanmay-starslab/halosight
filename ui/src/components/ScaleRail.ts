@@ -39,7 +39,7 @@ import {
   shortcutsStore,
 } from '../state/shortcutsStore';
 import { settingsStore } from '../state/settings';
-import { store } from '../state/store';
+import { isNarrowViewport, store } from '../state/store';
 import { RailSections } from './RailSections';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
@@ -265,6 +265,20 @@ export class ScaleRail {
   private iconHydrateTimer: number | null = null;
   private destroyed = false;
   private sections: RailSections | null = null;
+  /** The drawer was folded by a narrow window (or browser zoom), not by the user. */
+  private foldedByWidth = false;
+  /** Below 820 px the open drawer lies on top of the page, so it folds there and comes back with the space. */
+  private readonly foldForWidth = (): void => {
+    const narrow = isNarrowViewport();
+    if (narrow === this.wasNarrow) return;
+    this.wasNarrow = narrow;
+    if (narrow ? !store.get().railCollapsed : this.foldedByWidth) {
+      this.foldedByWidth = narrow;
+      store.patch({ railCollapsed: narrow });
+    }
+  };
+  private wasNarrow = false;
+
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY || ev.key === null) {
       this.favorites = readSavedFavorites();
@@ -314,6 +328,8 @@ export class ScaleRail {
       this.sync(store.get());
     });
     window.addEventListener('storage', this.onWindowStorage);
+    window.addEventListener('resize', this.foldForWidth);
+    this.foldForWidth();
   }
 
   private toggleFavorite(objectId: string): boolean {
@@ -1957,6 +1973,7 @@ export class ScaleRail {
     this.unsubCatalog = null;
     this.sections?.destroy();
     window.removeEventListener('storage', this.onWindowStorage);
+    window.removeEventListener('resize', this.foldForWidth);
     this.el.remove();
   }
 }

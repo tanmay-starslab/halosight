@@ -475,14 +475,18 @@
 }
 
 @media (max-width: 1120px) {
-  .trn-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .trn-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .trn-grid-2 {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .trn-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }

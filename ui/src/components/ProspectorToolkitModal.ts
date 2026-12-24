@@ -675,7 +675,7 @@ export class ProspectorToolkitModal {
         .prospector-layout.prospector-layout-lab { grid-template-columns: 1fr; }
         .prospector-layout.prospector-layout-lab .prospector-sidebar,
         .prospector-layout.prospector-layout-lab .prospector-kpi-strip { display: none; }
-        @media (max-width: 1024px) {
+        @media (max-width: 900px) {
           .prospector-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
           .prospector-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .prospector-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }

@@ -603,7 +603,7 @@ export class AthenaToolkitModal {
             transition-duration: 0.01ms !important;
           }
         }
-        @media (max-width: 1024px) {
+        @media (max-width: 900px) {
           .athena-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
           .athena-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .athena-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }

@@ -459,10 +459,12 @@ export class BagpipesToolkitModal {
         .sps-body.sps-body-lab .sps-sidebar,
         .sps-body.sps-body-lab .sps-kpi-strip { display: none; }
         @media (max-width: 1024px) {
+          .sps-dual-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 900px) {
           .sps-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .sps-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .sps-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-          .sps-dual-grid { grid-template-columns: 1fr !important; }
         }
       `;
       document.head.appendChild(style);

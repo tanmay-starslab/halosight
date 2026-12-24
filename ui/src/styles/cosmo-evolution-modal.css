@@ -655,10 +655,6 @@
   .cosmo-evo-scrubber {
     flex-wrap: wrap;
   }
-  .cosmo-evo-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .cosmo-evo-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -667,5 +663,13 @@
   }
   .cosmo-evo-tall-wrap {
     height: 380px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .cosmo-evo-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }
