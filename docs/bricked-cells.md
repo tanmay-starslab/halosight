@@ -37,7 +37,8 @@ crosses. An empty load is never accepted (the radius doubles). The loaded subset
 the full snapshot's support (`SpatialIndex::set_support`), so clipping is identical.
 
 Particle data with a kernel record (`docs/SIGHTLINE_ESTIMATORS.md`) needs no search: the corridor is every brick whose
-seed bbox, grown by the largest kernel support radius in the brick, meets the ray.
+seed bbox, grown by the largest kernel support radius in the brick, meets the ray. Recorded grid cells use the same rule
+with half the space diagonal of the largest cell.
 
 ## Maps
 
