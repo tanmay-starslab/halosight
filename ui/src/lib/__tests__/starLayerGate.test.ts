@@ -74,7 +74,13 @@ describe('Header stars and dust toggles follow the 3D rules (render.scene.layers
 
   it('unified3d reports starsAvailable from the manifest (null until it loads)', () => {
     const html = readFileSync(resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html'), 'utf8');
-    assert.match(html, /starsAvailable: viewer\?\.manifest \? Boolean\(viewer\.manifest\.stars\) : null,/);
+    const expr = /starsAvailable: (viewer\?\.manifest \? .+ : null),/.exec(html)?.[1];
+    const available = new Function('viewer', `return ${expr}`) as (viewer: unknown) => boolean | null;
+    assert.equal(available(null), null);
+    assert.equal(available({ manifest: {} }), false);
+    assert.equal(available({ manifest: { stars: { levels: [] } } }), false, 'the ISM packs: a stars block with nothing in it');
+    assert.equal(available({ manifest: { stars: { levels: [128] } } }), true);
+    assert.equal(available({ manifest: { stars: {} } }), true);
     assert.match(html, /starsAvailable: facts\.starsAvailable,/);
   });
 });

@@ -433,6 +433,17 @@
   [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #c8550e;
   }
+  /* A wide stage is a projector or a large screen: read from across a room, not from the desk. The scale bar grows by
+     its text only, since its length is a distance. */
+  @media (min-width: 1500px) {
+    #v3d-stage .v3d-leg,
+    #v3d-stage .v3d-doppler-leg {
+      zoom: 1.35;
+    }
+    #v3d-stage .v3d-scale {
+      font-size: 17px !important;
+    }
+  }
   /* Fade right-edge legends gracefully when stage width < 560px and left drawer is open */
   @media (min-width: 560px) and (max-width: 700px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
@@ -10632,7 +10643,8 @@ function view3dFacts() {
     species: activeSpecies,
     projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
-    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
+    // a gas-only pack still carries a stars block, with no levels in it (same test as hasStars in viewer3d.js)
+    starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) && viewer.manifest.stars.levels?.length !== 0 : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,

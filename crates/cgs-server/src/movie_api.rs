@@ -2,7 +2,7 @@
 //!
 //! The UI renders each frame of a camera path at a fixed size in the 3D view and posts the PNG bytes here one frame at a
 //! time, so a 4K sequence never has to fit in browser memory. `finish` encodes `movie.mp4` with ffmpeg when ffmpeg is on
-//! PATH (H.264, yuv420p, CRF 18); without ffmpeg the PNG sequence on disk is the result.
+//! PATH (H.264, yuv420p, CRF 18); without a movie it packs the frames into one `frames.zip` instead.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -373,7 +373,27 @@ pub struct FinishRequest {
     pub fps: u32,
 }
 
-/// `POST /api/movie/finish` `{job, fps}`: counts the contiguous frames and encodes `movie.mp4` if ffmpeg is present.
+/// `GET /api/movie/encoder`: whether a movie file can be made here, so the page can say so before a long render.
+pub async fn movie_encoder_handler() -> Response {
+    let found = run_bounded_command("ffmpeg", &["-version"], Duration::from_secs(10), 0, 0).await;
+    Json(serde_json::json!({ "ffmpeg": found.is_ok_and(|out| out.status.success()) })).into_response()
+}
+
+/// All frames of a finished job in one archive; PNG does not compress further, so they are stored as they are.
+fn zip_frames(dir: &Path, frames: u32) -> std::io::Result<()> {
+    let part = dir.join("frames.zip.part");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&part)?);
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..frames {
+        let name = format!("frame_{i:05}.png");
+        zip.start_file(&name, stored)?;
+        std::io::copy(&mut std::fs::File::open(dir.join(&name))?, &mut zip)?;
+    }
+    zip.finish()?.sync_all()?;
+    std::fs::rename(part, dir.join("frames.zip"))
+}
+
+/// `POST /api/movie/finish` `{job, fps}`: counts the contiguous frames and encodes `movie.mp4` if ffmpeg is present, else packs `frames.zip`.
 pub async fn movie_finish_handler(Json(req): Json<FinishRequest>) -> Response {
     if !valid_job_id(&req.job) {
         return bad(StatusCode::BAD_REQUEST, "Invalid job id");
@@ -466,8 +486,13 @@ pub async fn movie_finish_handler(Json(req): Json<FinishRequest>) -> Response {
         && tokio::fs::symlink_metadata(&mp4)
             .await
             .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    if !has_mp4 {
+        let packed = tokio::task::spawn_blocking(move || zip_frames(&dir, frames)).await;
+        if let Err(e) = packed.map_err(std::io::Error::other).and_then(|r| r) {
+            return bad(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot pack the movie frames: {e}"));
+        }
+    }
     Json(serde_json::json!({
-        "dir": dir.display().to_string(),
         "frames": frames,
         "ffmpeg": ffmpeg,
         "mp4": has_mp4,
@@ -483,12 +508,22 @@ pub struct JobQuery {
 
 /// `GET /api/movie/mp4?job=<id>`: the encoded movie as a download.
 pub async fn movie_mp4_handler(Query(q): Query<JobQuery>) -> Response {
+    download_job_file(q, "movie.mp4", "video/mp4", "mp4").await
+}
+
+/// `GET /api/movie/frames?job=<id>`: the PNG frames as one ZIP, when there is no movie.
+pub async fn movie_frames_handler(Query(q): Query<JobQuery>) -> Response {
+    download_job_file(q, "frames.zip", "application/zip", "zip").await
+}
+
+async fn download_job_file(q: JobQuery, file_name: &str, content_type: &'static str, ext: &str) -> Response {
     if !valid_job_id(&q.job) {
         return bad(StatusCode::BAD_REQUEST, "Invalid job id");
     }
     let root = movie_root();
     let dir = root.join(&q.job);
-    let mp4 = dir.join("movie.mp4");
+    let path = dir.join(file_name);
+    let served = path.clone();
     let check = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         ensure_private_dir(&root)?;
         match std::fs::symlink_metadata(&dir) {
@@ -502,7 +537,7 @@ pub async fn movie_mp4_handler(Query(q): Query<JobQuery>) -> Response {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         }
-        ensure_non_symlink_regular_file(&mp4)
+        ensure_non_symlink_regular_file(&path)
     })
     .await;
 
@@ -521,11 +556,11 @@ pub async fn movie_mp4_handler(Query(q): Query<JobQuery>) -> Response {
     }
 
     // streamed in 64 KiB chunks: a long 4K movie can be gigabytes
-    match tokio::fs::File::open(movie_root().join(&q.job).join("movie.mp4")).await {
+    match tokio::fs::File::open(served).await {
         Ok(file) => (
             [
-                (header::CONTENT_TYPE, "video/mp4".to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"halosight-{}.mp4\"", q.job)),
+                (header::CONTENT_TYPE, content_type.to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"halosight-{}.{ext}\"", q.job)),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024)),
         )
@@ -593,6 +628,8 @@ mod tests {
             .route("/api/movie/frame", post(movie_frame_handler))
             .route("/api/movie/finish", post(movie_finish_handler))
             .route("/api/movie/mp4", get(movie_mp4_handler))
+            .route("/api/movie/frames", get(movie_frames_handler))
+            .route("/api/movie/encoder", get(movie_encoder_handler))
             .route("/api/movie/job", delete(movie_delete_handler))
     }
 
@@ -687,6 +724,23 @@ mod tests {
         } else {
             assert!(v["error"].is_string());
         }
+
+        // Either way the frames come back as one archive.
+        let zip = app()
+            .oneshot(Request::get(format!("/api/movie/frames?job={job}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(zip.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(zip.into_body(), 1 << 20).await.unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut first = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("frame_00000.png").unwrap(), &mut first).unwrap();
+        assert_eq!(first, png);
+        let encoder = app().oneshot(Request::get("/api/movie/encoder").body(Body::empty()).unwrap()).await.unwrap();
+        let e: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(encoder.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(e["ffmpeg"], v["ffmpeg"], "the page is told before the render what finish will do");
 
         // Uploading after finish is rejected (409 Conflict) so job quota cannot be bypassed.
         let reuse = app()

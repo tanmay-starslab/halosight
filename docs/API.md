@@ -131,7 +131,7 @@ Rules:
 | `/api/lensing/raytrace` | `POST` | Inverse ray-traced mock lensed background galaxy arcs. |
 | `/api/lensing/fits` | `POST` | Export lensing $\kappa$/$\gamma$/$\Sigma$ FITS maps. |
 | `/api/phase-space/analyze` | `POST` | Projected phase-space infall ($R/R_{200c}$ vs. $|v_{\mathrm{LOS}}|/\sigma_v$) with NFW escape caustics &amp; Rhee+17 infall zones (`cgs-core::phase_space`). |
-| `/api/compare/multisim` | `POST` | Virial- or physical-kpc matched Multi-Sim Comparison Studio (`cgs-core::multisim_compare`) returning maps, residual diffs, phase-space JSD, radial profiles &amp; ion covering fractions. |
+| `/api/compare/multisim` | `POST` | Virial- or physical-kpc matched Multi-Sim Comparison Studio (`cgs-core::multisim_compare`) of two hosted galaxies (their real gas cells) or the opened snapshot (`id: "active"`), returning maps, residual diffs, phase-space JSD, radial profiles &amp; ion covering fractions. |
 | `/api/regions/stats`, `/api/regions/pv-slice`, `/api/regions/ds9-io` | `POST` | CARTA/DS9 2D region statistics, Position-Velocity (PV) slit extraction, and DS9 `.reg` import/export (`cgs-core::regions`). |
 | `/api/selection/evaluate`, `/api/selection/mask-volume`, `/api/selection/export` | `POST` | GlueViz-style composable cross-view linked brushing &amp; lasso subsets, 3D mask voxelization, and CSV/JSON export (`cgs-core::selection`). |
 | `/api/remote/probe`, `/api/remote/connect`, `/api/remote/status` | `POST` / `GET` | Remote SSH &amp; HPC Cluster compute connector (Slurm / PBS / LSF / Direct SSH tunnel discovery, connect, live telemetry, and teardown). |

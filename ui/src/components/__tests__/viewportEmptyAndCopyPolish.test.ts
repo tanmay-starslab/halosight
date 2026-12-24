@@ -350,6 +350,11 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
       assert.equal(posted[0]?.hasVolumeData, false);
       assert.equal(posted[0]?.message, '3D data not available (404).');
 
+      // An opened file the server no longer holds: what to do, not a status code
+      root.innerHTML = '<div class="v3d-msg">3D data not available (viz manifest: HTTP 409).</div>';
+      applyUnified3dEmptyState({ webgl2: true, manifest: null }, { root, mode: 'local' });
+      assert.equal(root.querySelector('.v3d-empty-body')?.textContent, 'This file is no longer open. Open it again.');
+
       // 4. Shared renderUnified3dEmptyState works directly for mount catch fallback
       renderUnified3dEmptyState(root, 'no-data', 'No 3D volume data', 'Fallback catch detail');
       assert.equal(root.querySelector('.v3d-empty-body')?.textContent, 'Fallback catch detail');

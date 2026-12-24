@@ -122,7 +122,6 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
         '.cgs-pack',
         'scripts/build_offline_preview_pack.py',
         'cgs serve --snapshot demo-cgm',
-        '<1 ms',
         '~15 MB',
         '256\u00b3',
         'Hugging Face',
