@@ -14,6 +14,7 @@ import {
 import { CATALOG_OBJECTS } from '../data/catalog';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
+import { workspaceRouter } from '../state/workspaceRouter';
 import type { FieldId, ScaleId } from '../types';
 
 export interface LiveProjectionBounds {
@@ -84,6 +85,8 @@ type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 const scrubbedLiveTokens = new WeakMap<object, string>();
 const MAX_CONSECUTIVE_HANDSHAKE_FAILURES = 5;
+/** How long a change made here outranks changes from others while its own echo is on the way. */
+const OWN_CHANGE_WAIT_MS = 2000;
 const RPC_SENSITIVE_DATA_KEY_RE =
   /^(?:token|secret|password|api[-_]?key|auth(?:orization)?|credential|session|cookie)$/i;
 
@@ -213,6 +216,8 @@ export class LiveRpcClient {
   private consecutiveHandshakeFailures = 0;
   private lastState: LiveSessionState | null = null;
   private applyingRemoteStateDepth = 0;
+  private awaitedEchoes = 0;
+  private lastPushAt = 0;
   private listeners = new Set<StateUpdateListener>();
   private pending = new Map<
     number,
@@ -385,9 +390,11 @@ export class LiveRpcClient {
         JSON.stringify({
           jsonrpc: '2.0',
           method: 'sync_ui_state',
-          params: partial,
+          params: { ...partial, origin: workspaceRouter.getSenderId() },
         }),
       );
+      this.awaitedEchoes += 1;
+      this.lastPushAt = Date.now();
     } catch {
       // ignore transient socket errors
     }
@@ -418,6 +425,7 @@ export class LiveRpcClient {
       return;
     }
     this.ws = sock;
+    this.awaitedEchoes = 0;
     let opened = false;
 
     sock.addEventListener('open', () => {
@@ -558,13 +566,30 @@ export class LiveRpcClient {
       !Array.isArray(params.state)
     ) {
       const change = typeof params.change === 'string' ? params.change : 'unknown';
+      const origin = typeof params.origin === 'string' ? params.origin : '';
       const nextState = params.state as LiveSessionState;
+      const prevState = this.lastState;
       this.lastState = nextState;
-      this.applyingRemoteStateDepth += 1;
-      try {
-        this.applyStateToStudio(change, nextState);
-      } finally {
-        this.applyingRemoteStateDepth -= 1;
+      if (change === 'resync') this.awaitedEchoes = 0;
+      if (origin && origin === workspaceRouter.getSenderId()) {
+        // Our own change coming back: it is already on screen, and applying it would undo a newer one.
+        this.awaitedEchoes = Math.max(0, this.awaitedEchoes - 1);
+      } else if (
+        change === 'field' &&
+        this.awaitedEchoes > 0 &&
+        Date.now() - this.lastPushAt < OWN_CHANGE_WAIT_MS
+      ) {
+        // The server took this one before ours, so ours is the later change and stands.
+      } else {
+        this.applyingRemoteStateDepth += 1;
+        try {
+          // Neither channel may send on what the other one delivered, or two tabs feed each other for ever.
+          workspaceRouter.runWithRemoteSyncSuppression(() =>
+            this.applyStateToStudio(change, nextState, prevState, workspaceRouter.hasPeer(origin)),
+          );
+        } finally {
+          this.applyingRemoteStateDepth -= 1;
+        }
       }
       for (const listener of this.listeners) {
         try {
@@ -576,7 +601,13 @@ export class LiveRpcClient {
     }
   }
 
-  private applyStateToStudio(change: string, state: LiveSessionState): void {
+  /** `objectFromPeer`: a tab of this browser sent it, and its object already came over the tab channel. */
+  private applyStateToStudio(
+    change: string,
+    state: LiveSessionState,
+    prev: LiveSessionState | null,
+    objectFromPeer: boolean,
+  ): void {
     if (
       (change === 'projection_bounds' || change === 'resync') &&
       state.depth_bounds &&
@@ -642,13 +673,13 @@ export class LiveRpcClient {
     }
 
     if (change === 'field') {
-      if (typeof state.scale === 'string') {
+      if (!objectFromPeer && typeof state.scale === 'string') {
         const upperScale = state.scale.toUpperCase() as ScaleId;
         if (VALID_SCALES.has(upperScale) && store.get().activeScale !== upperScale) {
           store.patch({ activeScale: upperScale });
         }
       }
-      const targetObjectId =
+      const targetObjectId = objectFromPeer ? '' :
         (typeof state.object_id === 'string' && state.object_id.trim()) ||
         (typeof state.halo === 'string' && state.halo.trim()) ||
         '';
@@ -662,9 +693,13 @@ export class LiveRpcClient {
       if (typeof state.field === 'string' && state.field && store.get().activeField !== state.field) {
         store.patch({ activeField: state.field as FieldId });
       }
-      if (state.projection === 'ortho' || state.projection === 'perspective') {
+      // Only a real change: setting the projection again cancels a camera move that is under way.
+      if (
+        (state.projection === 'ortho' || state.projection === 'perspective') &&
+        state.projection !== prev?.projection
+      ) {
         const projMode = state.projection === 'ortho' ? 'ortho' : 'persp';
-        // No FOV here: this echo follows every change made in the app, and the server only knows an FOV sent by set_camera.
+        // No FOV here: the server only knows an FOV sent by set_camera.
         postTo3DStage({ type: 'cgs:set-projection', mode: projMode });
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
           window.dispatchEvent(
@@ -678,7 +713,9 @@ export class LiveRpcClient {
         state.depth_bounds &&
         typeof state.depth_bounds === 'object' &&
         Number.isFinite(state.depth_bounds.start_dist) &&
-        Number.isFinite(state.depth_bounds.dist_max)
+        Number.isFinite(state.depth_bounds.dist_max) &&
+        (state.depth_bounds.start_dist !== prev?.depth_bounds?.start_dist ||
+          state.depth_bounds.dist_max !== prev?.depth_bounds?.dist_max)
       ) {
         const near = state.depth_bounds.start_dist;
         const far = state.depth_bounds.dist_max;
@@ -718,7 +755,7 @@ export function initLiveRpcSync(token?: string): () => void {
   }
   liveRpcClient.connect(token);
   const unsub = store.subscribe((state, changed) => {
-    if (liveRpcClient.isApplyingRemoteState()) return;
+    if (liveRpcClient.isApplyingRemoteState() || workspaceRouter.isApplyingRemoteSync()) return;
     if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
       liveRpcClient.pushUiState({
         scale: state.activeScale,

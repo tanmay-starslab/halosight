@@ -922,6 +922,10 @@ export class ExplorerHud {
     }
   }
 
+  getActiveLayer(): ExplorerLayerId {
+    return this.activeLayer;
+  }
+
   selectLayer(layerId: ExplorerLayerId): void {
     if (this.destroyed) return;
     this.activeLayer = layerId;

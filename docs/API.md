@@ -219,6 +219,7 @@ Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scrip
   - `set_camera` — updates projection (`perspective` / `ortho`), `fov`, `azimuth`, `elevation`, `distance`, or preset.
   - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes (`nx`, `ny`, optional `field`, `components`, `sequence`).
 - **Monotonic Ordering:** Passing `sequence` rejects stale out-of-order updates with JSON-RPC error `-32001` (`Superseded`).
+- **Own changes:** `sync_ui_state` and `set_field` take an optional `origin` (any short client id). The `state_updated` they cause carries it back in `params.origin`, so a client can tell its own change from someone else's.
 
 ```python
 from scripts.cgs_live_client import HaloSightLiveClient
