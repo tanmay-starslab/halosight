@@ -76,7 +76,8 @@ def test_every_crop_and_budget_opens_on_the_main_galaxy(zoom):
 
 
 def test_a_thinned_load_is_seen_from_the_same_side(zoom):
-    axes = [np.array(bridge.load_parttype0_multifile(str(zoom), **kw)[0]["file_to_local_basis"][2]) for kw in CROPS]
+    crops = [*CROPS, {"max_cells": 150}]  # a handful of cells inside 30 kpc
+    axes = [np.array(bridge.load_parttype0_multifile(str(zoom), **kw)[0]["file_to_local_basis"][2]) for kw in crops]
     assert abs(axes[0] @ SPIN) > 0.99
     for axis in axes[1:]:
         assert np.degrees(np.arccos(min(1.0, axis @ axes[0]))) < 0.5
