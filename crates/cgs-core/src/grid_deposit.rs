@@ -880,6 +880,26 @@ mod tests {
         assert!(map.values.iter().zip(&want).all(|(g, w)| (*g as f64 - (w * KPC_CM).log10()).abs() < 2e-6));
     }
 
+    /// Masses at a hydrogen fraction the file does not state: columns take the side of the cell, gas
+    /// surface densities its mass.
+    #[test]
+    fn columns_use_the_side_and_gas_maps_the_mass() {
+        let cells = octree(8, 1.0, [-4.0; 3], 0.3, 37);
+        let mut s = snapshot(&cells, [-4.0; 3], 1.0, |_| 0.5);
+        s.mass_msun.iter_mut().for_each(|m| *m *= 1.0643);
+        for cam in [face(), tilts()[2]] {
+            let draw = |field: &str| {
+                let req = MapRequest { field: MapField::from_name(field).unwrap(), ..request(cam, 9.0, 180) };
+                let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
+                map.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(*v as f64)).sum::<f64>() * map.pixel_scale_kpc.powi(2)
+            };
+            let volume = 512.0;
+            assert!((draw("nH") / (0.5 * volume * KPC_CM) - 1.0).abs() < 5e-6);
+            let mass: f64 = s.mass_msun.iter().map(|m| *m as f64).sum();
+            assert!((draw("sigma_gas") / mass - 1.0).abs() < 5e-6);
+        }
+    }
+
     fn tilts() -> Vec<ProjectionCamera> {
         [(0.0, 90.0), (33.0, 0.0), (17.0, 41.0), (45.0, 35.264), (0.2, 0.1), (61.0, 89.0)]
             .map(|(inc, az)| tilt_camera(face(), inc, az))
