@@ -127,18 +127,23 @@ export interface ParsedTooltipPayload {
   physics: string;
   shortcut: string;
   placement: 'top' | 'bottom' | 'left' | 'right' | 'auto';
+  /** The body is a warning about the data, not help: shown whatever the tooltip settings say. */
+  warning?: boolean;
 }
+
+/** Anchors whose text exists nowhere else: the sightline flags and the import warnings. */
+const WARNING_ANCHORS = '[data-spectra-anomaly-chip], .hdf5-load-warn';
 
 /** Which tooltip parts to render on hover for the current settings. */
 export function tooltipSlots(
-  payload: Pick<ParsedTooltipPayload, 'title' | 'body' | 'physics' | 'shortcut'>,
+  payload: Pick<ParsedTooltipPayload, 'title' | 'body' | 'physics' | 'shortcut' | 'warning'>,
   settings: Pick<StudioSettings, 'tooltipShowShortcuts' | 'tooltipShowPhysics' | 'tooltipShowDetails'>,
 ): { showTitle: boolean; showBody: boolean; showPhysics: boolean; showShortcut: boolean } {
   const showTitle = payload.title.length > 0;
   return {
     showTitle,
-    // Body text is opt-in, except when there is no title to show instead.
-    showBody: payload.body.length > 0 && (settings.tooltipShowDetails || !showTitle),
+    // Body text is opt-in, except for warnings and when there is no title to show instead.
+    showBody: payload.body.length > 0 && (settings.tooltipShowDetails || !showTitle || Boolean(payload.warning)),
     showPhysics: settings.tooltipShowPhysics && payload.physics.length > 0,
     showShortcut: settings.tooltipShowShortcuts && payload.shortcut.length > 0,
   };
@@ -379,6 +384,8 @@ function parseSingleLineOrMultiline(
   };
 }
 
+const isWarningAnchor = (el: Element): boolean => typeof el.matches === 'function' && el.matches(WARNING_ANCHORS);
+
 export function parseTooltipPayload(el: Element): ParsedTooltipPayload | null {
   if (!isElementLike(el)) return null;
   if (el.hasAttribute('data-tip-ignore')) return null;
@@ -408,6 +415,7 @@ export function parseTooltipPayload(el: Element): ParsedTooltipPayload | null {
       physics: explicitPhysics,
       shortcut,
       placement,
+      ...(isWarningAnchor(el) ? { warning: true } : {}),
     };
   }
 
@@ -673,7 +681,7 @@ export class UnifiedTooltipController {
   private onPointerOutBound: (e: Event) => void;
   private onDocPointerLeaveBound: () => void;
   private onPointerDownBound: () => void;
-  private onClickBound: () => void;
+  private onClickBound: (e: Event) => void;
   private onFocusInBound: (e: Event) => void;
   private onFocusOutBound: (e: Event) => void;
   private onKeyDownBound: (e: Event) => void;
@@ -700,7 +708,15 @@ export class UnifiedTooltipController {
       this.lastPointerDownAt = Date.now();
       this.hide();
     };
-    this.onClickBound = () => this.hide();
+    this.onClickBound = (e) => {
+      const anchor = findTooltipAnchor(e.target);
+      if (anchor && isWarningAnchor(anchor)) {
+        this.activeAnchor = anchor;
+        this.renderForAnchor(anchor);
+      } else {
+        this.hide();
+      }
+    };
     this.onFocusInBound = (e) => this.handleFocusIn(e as FocusEvent);
     this.onFocusOutBound = (e) => this.handleFocusOut(e as FocusEvent);
     this.onKeyDownBound = (e) => {
@@ -1466,12 +1482,12 @@ export class UnifiedTooltipController {
       return;
     }
     const settings = settingsStore.get();
-    if (!settings.tooltipsEnabled) {
+    const payload = parseTooltipPayload(anchor);
+    if (!settings.tooltipsEnabled && !payload?.warning) {
       this.hide();
       return;
     }
 
-    const payload = parseTooltipPayload(anchor);
     if (!payload || menuOpenElsewhere(anchor) || anchorPopupOpen(anchor)) {
       this.hide();
       return;
@@ -1517,6 +1533,8 @@ export class UnifiedTooltipController {
       this.physicsEl.textContent = '';
     }
     this.physicsEl.hidden = !showPhysics;
+    // a bare label lets clicks through to the control it covers
+    this.el.classList[showBody || showPhysics ? 'add' : 'remove']('has-text');
 
     this.activePlacement = payload.placement;
     if (!this.positionTooltip(anchor, payload.placement, { hideIfOffscreen: false })) {

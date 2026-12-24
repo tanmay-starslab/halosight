@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { getDefaultSettings, settingsStore } from '../../state/settings';
 import { withDom } from '../../test/domHarness';
@@ -237,6 +239,60 @@ describe('UnifiedTooltipController hardening (happy-dom)', () => {
           restoreSettings();
         }
       });
+    });
+  });
+
+  describe('Warnings about the data', () => {
+    for (const [file, marker, html] of [
+      ['SpectraPane', 'data-spectra-anomaly-chip', '<span data-spectra-anomaly-chip>3 Flags</span>'],
+      ['Hdf5Modal', 'hdf5-load-warn', '<span class="hdf5-load-warn">5 import warnings</span>'],
+    ]) {
+      it(`${file}: the text shows on hover and stays on click, whatever the tooltip settings`, async () => {
+        assert.ok(readFileSync(resolve(process.cwd(), `src/components/${file}.ts`), 'utf8').includes(marker));
+        await withDom(async ({ window: win, document: doc }) => {
+          const restoreSettings = withFreshSettings({ tooltipsEnabled: true, tooltipDelayMs: 0, tooltipShowDetails: false });
+          const ctrl = new UnifiedTooltipController();
+          try {
+            doc.body.innerHTML = `${html}<button data-tip-title="Split" data-tip="Help text">Split</button>`;
+            const [warn, help] = [doc.body.children[0], doc.body.children[1]];
+            warn.setAttribute('data-tip-title', 'Heading');
+            warn.setAttribute('data-tip', 'The line is saturated');
+            for (const el of [warn, help]) setRect(el, { left: 100, top: 100, width: 80, height: 30 });
+            ctrl.install();
+            const tip = ctrl.getTooltipElement()!;
+            setTipSize(tip, 160, 32);
+            const body = () => tip.querySelector<HTMLElement>('[data-tip-slot="body"]')!;
+
+            dispatchPointer(doc, win, 'pointerover', warn, { pointerType: 'mouse' });
+            assert.equal(body().hidden, false);
+            assert.match(body().textContent ?? '', /saturated/);
+            assert.ok(tip.classList.contains('has-text'), 'a warning can be reached with the pointer');
+
+            dispatchPointer(doc, win, 'pointerdown', warn);
+            dispatchPointer(doc, win, 'click', warn);
+            assert.equal(ctrl.isVisible(), true);
+
+            dispatchPointer(doc, win, 'pointerover', help, { pointerType: 'mouse' });
+            assert.equal(body().hidden, true, 'help stays opt-in');
+            assert.ok(!tip.classList.contains('has-text'), 'a bare label lets clicks through');
+            dispatchPointer(doc, win, 'click', help);
+            assert.equal(ctrl.isVisible(), false);
+
+            settingsStore.update({ tooltipsEnabled: false });
+            dispatchPointer(doc, win, 'click', warn);
+            assert.equal(ctrl.isVisible(), true, 'a click reads the warning even with tooltips off');
+          } finally {
+            ctrl.dispose();
+            restoreSettings();
+          }
+        });
+      });
+    }
+
+    it('only a card with text takes the pointer', () => {
+      const css = readFileSync(resolve(process.cwd(), 'src/styles/unified-tooltip.css'), 'utf8');
+      const owners = [...css.matchAll(/([^{}]+)\{[^{}]*pointer-events: auto;/g)].map((m) => m[1].trim().split('\n').pop());
+      assert.deepEqual(owners, ['.cgs-tooltip-card.visible.has-text']);
     });
   });
 
