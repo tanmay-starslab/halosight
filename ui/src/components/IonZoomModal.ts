@@ -4394,7 +4394,7 @@ export class IonZoomModal {
 
     const atom = getAtomicParams(spec);
     const comps: VoigtComponent[] =
-      detailComponents && detailComponents.length > 0
+      detailComponents && (refit || detailComponents.length > 0)
         ? detailComponents.map((d) => ({
             vCenter: d.v,
             bDoppler: d.b,
@@ -5133,7 +5133,7 @@ export class IonZoomModal {
       this.tableBodyEl.innerHTML = `
         <tr>
           <td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px 8px;">
-            No Voigt components in catalog for ${escapeHtml(spec.label)} — click <strong>Refit Voigt</strong> above to run automatic multi-component decomposition.
+            ${this.refit ? 'The fit found no significant absorption' : `No Voigt components in catalog for ${escapeHtml(spec.label)} — click <strong>Refit Voigt</strong> above to run automatic multi-component decomposition.`}
           </td>
         </tr>
       `;

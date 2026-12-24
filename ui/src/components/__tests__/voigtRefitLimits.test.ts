@@ -96,6 +96,30 @@ describe('Refit Voigt', () => {
     });
   });
 
+  it('a refit that finds no absorption lists none, not the catalogue components', async () => {
+    await withDom(async ({ document }) => {
+      const none = { ...FIT, optimal_n_comp: 0, components: [], warnings: [], column: { status: 'not_detected', log10_n_fit: 0 }, transitions: [{ vel_kms: V, model_flux: V.map(() => 1), component_fluxes: [] }] };
+      globalThis.fetch = (async () => Response.json(none)) as typeof fetch;
+      store.selectObject(CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!);
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const inner = pane as unknown as { spectra: IonSpectrum[]; zoomModal: IonZoomModal | null; openIonZoom(s: IonSpectrum): void };
+      inner.spectra = [mgII()];
+      try {
+        inner.openIonZoom(inner.spectra[0]);
+        await tick(200);
+        const el = (inner.zoomModal as unknown as { el: HTMLElement }).el;
+        el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!.click();
+        await tick();
+        assert.equal(el.querySelector('tr[data-comp-idx]'), null);
+        assert.match(el.textContent!, /The fit found no significant absorption/);
+        assert.match(el.querySelector('[data-slot="fit-logn"]')!.textContent!, /not detected/);
+      } finally {
+        pane.destroy();
+      }
+    });
+  });
+
   it('a failed refit says so and keeps the catalogue fit', async () => {
     await withDom(async ({ document }) => {
       globalThis.fetch = (async () => Response.json({ error: 'fit diverged' }, { status: 400 })) as typeof fetch;

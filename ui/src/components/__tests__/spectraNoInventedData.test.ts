@@ -200,6 +200,26 @@ describe('ray sliders on a survey ray of a local file', () => {
   });
 });
 
+describe('a face-on ray below the slider floor', () => {
+  it('starts from its true inclination, not from the 5 degrees the slider shows', async () => {
+    await withPane(async (pane) => {
+      const p = pane as unknown as {
+        setRayBase(st: unknown, hosted: unknown, library: boolean): void;
+        movedRayEnds(st: unknown, signal: AbortSignal): Promise<{ p0: number[]; p1: number[] }>;
+        rayBase: { ray: { inclinationDeg: number } };
+      };
+      const st = store.get();
+      const entry = { id: 'face', b_kpc: 30, p0: [30, 0, -200], p1: [30, 0, 200] };
+      p.setRayBase(st, { sid: 'face', bKpc: 30, azimuthDeg: 0, inclinationDeg: 0, entries: [entry] }, false);
+      assert.equal(p.rayBase.ray.inclinationDeg, 5);
+      const at = async (ray: object) => p.movedRayEnds({ ...st, ray: { ...p.rayBase.ray, ...ray } }, new AbortController().signal);
+      const tilt = (e: { p0: number[]; p1: number[] }) => (Math.acos(Math.abs(e.p1[2] - e.p0[2]) / 400) * 180) / Math.PI;
+      assert.ok(tilt(await at({ azimuthDeg: 10 })) < 1e-3, 'azimuth alone leaves it face-on');
+      assert.ok(Math.abs(tilt(await at({ inclinationDeg: 6 })) - 6) < 1e-6, 'the shown inclination is the cast one');
+    });
+  });
+});
+
 describe('small Spectra rows', () => {
   it('an arrow key moves R to the next round value, also at the bounds (row 38)', () => {
     assert.deepEqual([stepR(18000, 1), stepR(18000, -1), stepR(10000, -1), stepR(9990, 1), stepR(1000, -1)], [19000, 17000, 9750, 10000, 950]);

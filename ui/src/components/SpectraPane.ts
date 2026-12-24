@@ -1548,6 +1548,8 @@ export class SpectraPane {
     objectId: string;
     sid: string;
     ray: RayGeometry;
+    /** Its true angles: the sliders stop at 5 degrees inclination, and many rays are face-on. */
+    angles: RayAngles;
     p0: Vec3;
     p1: Vec3;
     /** End points in simulation-box axes (hosted library) rather than in those of the gas cells. */
@@ -3562,6 +3564,7 @@ export class SpectraPane {
       sid: hosted.sid,
       // The store clamps the inclination to its slider.
       ray: clampRay(hostedSelectionRay(st.activeObject, hosted.bKpc, hosted.azimuthDeg, hosted.inclinationDeg)),
+      angles: { bKpc: hosted.bKpc, azimuthDeg: hosted.azimuthDeg, inclinationDeg: hosted.inclinationDeg },
       p0: entry.p0,
       p1: entry.p1,
       boxFrame: library,
@@ -3587,16 +3590,22 @@ export class SpectraPane {
       inclinationDeg: r.inclinationDeg,
     });
     const to = angles(st.ray);
+    if (base) {
+      // A slider that was not touched keeps the ray's own value.
+      if (st.ray.impactB === base.ray.impactB) to.bKpc = base.angles.bKpc;
+      if (st.ray.azimuthDeg === base.ray.azimuthDeg) to.azimuthDeg = base.angles.azimuthDeg;
+      if (st.ray.inclinationDeg === base.ray.inclinationDeg) to.inclinationDeg = base.angles.inclinationDeg;
+    }
     let cells: { p0: Vec3; p1: Vec3 };
     let drawn: { p0: Vec3; p1: Vec3 };
     if (base && !base.boxFrame) {
-      cells = moveRay(base.p0, base.p1, angles(base.ray), to);
+      cells = moveRay(base.p0, base.p1, base.angles, to);
       drawn = cells;
     } else if (resolveHostedLibraryBaseUrl(obj)) {
       if (!publishesGasCells(obj)) {
         throw new SpectraUnavailableError('No gas cells are published for this object, so only its stored rays have spectra', false, false);
       }
-      const from = base && { p0: base.p0, p1: base.p1, from: angles(base.ray) };
+      const from = base && { p0: base.p0, p1: base.p1, from: base.angles };
       const moved = await moveLibraryRay(obj, from, to, 0.5 * defaultRayLengthKpc(obj), signal);
       cells = moved.cells;
       drawn = moved.box;
