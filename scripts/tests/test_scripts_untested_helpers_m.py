@@ -741,10 +741,17 @@ def test_vlsp_numeric_catalog_and_json_bomb_edges(
     assert s_miss is None and any(i.code == "MISSING_CATALOG" for i in iss_miss)
 
     deep = tmp_path / "deep.json"
-    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    deep.write_text("[" * 200 + "]" * 200, encoding="utf-8")
     s_deep, iss_deep = vlsp.validate_catalog_file(deep)
     assert s_deep is not None and s_deep.valid is False
     assert any(i.code == "CATALOG_NOT_OBJECT" for i in iss_deep)
+
+    # Past the interpreter's recursion limit (1000 up to Python 3.11, more in the C scanner of 3.12 and
+    # newer) the same nesting is a JSON error. Either way it is rejected, not raised.
+    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    s_deep, iss_deep = vlsp.validate_catalog_file(deep)
+    assert s_deep is None or s_deep.valid is False
+    assert {i.code for i in iss_deep} in ({"CATALOG_NOT_OBJECT"}, {"INVALID_CATALOG_JSON"})
 
     # Also verify RecursionError from deeply nested JSON is caught cleanly.
     real_loads = json.loads

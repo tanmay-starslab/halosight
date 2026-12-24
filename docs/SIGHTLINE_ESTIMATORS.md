@@ -303,8 +303,9 @@ Medians and ratios can move apart: a kernel ray meets many more particles, so we
 
 - SPICE absorbers are found from path elements ordered by closest approach. Kernels overlap, so neighbours in that order can have different velocities, and `s_start` and `s_end` are positions of closest approach widened by half an element. The same holds for SALSA on yt SPH rays.
 - `los_profile` shows each particle's own density at its closest approach, not the smoothed density.
-- 3D cubes, spectral cubes, X-ray and Sunyaev-Zel'dovich maps, VO cutouts and the quick FITS projection still use two
-  cell radii and a hydrogen fraction of 0.76 in every cell. The 2D field maps and panel grids follow the kernel record.
+- 3D cubes, spectral cubes, X-ray and Sunyaev-Zel'dovich maps, VO images and the quick FITS projection still use a
+  fixed number of cell radii and a hydrogen fraction of 0.76 in every cell; [MAPS_API.md](MAPS_API.md) gives the size of the
+  difference. The 2D field maps and panel grids follow the kernel record.
 - At the edge of a cut-out, kernels of particles outside it are missing.
 - A path element with less than 1e7 cm^-2 of an ion is left out of that ion's spectrum, though not of its column. A kernel ray has many small elements, so the equivalent width of a very weak line can be lower than its column implies.
 - A native file that does not name its kernel gets the cubic spline, and the record says "assumed". That is wrong for `GadgetDiskGalaxy`, whose densities follow the quintic spline: over 200 rays the column is off by 0.0005 dex in the median, 0.004 dex (16th to 84th percentile) and 0.028 dex at most.

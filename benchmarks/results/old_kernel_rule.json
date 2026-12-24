@@ -1,0 +1,397 @@
+{
+ "cgm-m11e": {
+  "cells": 2076330,
+  "half_extent_kpc": 102.73448130273415,
+  "kernel_record": {
+   "code": "GIZMO MFM",
+   "kernel": "cubic_spline",
+   "neighbour_number": 32.0,
+   "radius": "from_volume",
+   "sampling_factor": 1.0,
+   "source": "data/dataset_registry.json"
+  },
+  "pixels_per_side": 128,
+  "products": {
+   "3D cube, n_H summed along z": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.5395,
+      "median": 0.0079,
+      "p99": 0.0537
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9853897225569851
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0533,
+      "median": 0.0089,
+      "p99": 0.0305
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9735474392072233
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0464,
+      "median": 0.0046,
+      "p99": 0.0259
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9999774874086438
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0202,
+      "median": 0.0076,
+      "p99": 0.0157
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9735695427767921
+    }
+   },
+   "Compton y map": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.0491,
+      "median": 0.0072,
+      "p99": 0.0154
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9751633857642309
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0491,
+      "median": 0.0072,
+      "p99": 0.0154
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9751633954607327
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0065,
+      "median": 0.0003,
+      "p99": 0.0015
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9999915876009488
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0444,
+      "median": 0.0072,
+      "p99": 0.0154
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9751726636621086
+    }
+   },
+   "quick FITS projection, N_H": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.0508,
+      "median": 0.0071,
+      "p99": 0.0163
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9756372521746534
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0201,
+      "median": 0.0071,
+      "p99": 0.0153
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9756344138174897
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0018,
+      "median": 0.0002,
+      "p99": 0.001
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9999949015772299
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0201,
+      "median": 0.0071,
+      "p99": 0.0154
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9756401630670147
+    }
+   },
+   "soft X-ray map": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 11.0606,
+      "median": 0.0199,
+      "p99": 0.4956
+     },
+     "pixels": 15968,
+     "total_ratio": 0.9173268884818375
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 11.0606,
+      "median": 0.0197,
+      "p99": 0.4956
+     },
+     "pixels": 15968,
+     "total_ratio": 0.9173268357805944
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 11.0702,
+      "median": 0.0216,
+      "p99": 0.5046
+     },
+     "pixels": 15968,
+     "total_ratio": 1.0000000089406587
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 1.7677,
+      "median": 0.0093,
+      "p99": 0.0884
+     },
+     "pixels": 15967,
+     "total_ratio": 0.917326845651878
+    }
+   },
+   "spectral cube, H alpha moment 0": {
+    "both": {
+     "abs_change_dex": {
+      "max": 0.1159,
+      "median": 0.0103,
+      "p99": 0.0451
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9627512891843057
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.1243,
+      "median": 0.0068,
+      "p99": 0.045
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9999998863668947
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0339,
+      "median": 0.0075,
+      "p99": 0.0168
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9627514012418202
+    }
+   }
+  },
+  "x_h_p1_p50_p99": [
+   0.7192778587341309,
+   0.749651312828064,
+   0.7499949932098389
+  ]
+ },
+ "cgm-488530": {
+  "cells": 2028706,
+  "half_extent_kpc": 246.35226737104722,
+  "kernel_record": null,
+  "pixels_per_side": 128,
+  "products": {
+   "3D cube, n_H summed along z": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.269,
+      "median": 0.0081,
+      "p99": 0.0488
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9854435103435171
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0383,
+      "median": 0.0057,
+      "p99": 0.0131
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9763949882495114
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0,
+      "median": 0.0,
+      "p99": 0.0
+     },
+     "pixels": 16384,
+     "total_ratio": 1.0
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0383,
+      "median": 0.0057,
+      "p99": 0.0131
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9763949882495114
+    }
+   },
+   "Compton y map": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.0488,
+      "median": 0.0087,
+      "p99": 0.0317
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9782628286497554
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0338,
+      "median": 0.0061,
+      "p99": 0.0175
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9782287315824577
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0,
+      "median": 0.0,
+      "p99": 0.0
+     },
+     "pixels": 16384,
+     "total_ratio": 1.0
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0338,
+      "median": 0.0061,
+      "p99": 0.0175
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9782287315824577
+    }
+   },
+   "quick FITS projection, N_H": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.0491,
+      "median": 0.0088,
+      "p99": 0.0319
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9759300411992882
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0405,
+      "median": 0.0065,
+      "p99": 0.0134
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9759046651457061
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0,
+      "median": 0.0,
+      "p99": 0.0
+     },
+     "pixels": 16384,
+     "total_ratio": 1.0
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0405,
+      "median": 0.0065,
+      "p99": 0.0134
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9759046651457061
+    }
+   },
+   "soft X-ray map": {
+    "2D map": {
+     "abs_change_dex": {
+      "max": 0.5796,
+      "median": 0.0287,
+      "p99": 0.1866
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9504541052875644
+    },
+    "both": {
+     "abs_change_dex": {
+      "max": 0.044,
+      "median": 0.0131,
+      "p99": 0.0341
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9504537155888341
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0,
+      "median": 0.0,
+      "p99": 0.0
+     },
+     "pixels": 16384,
+     "total_ratio": 1.0
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.044,
+      "median": 0.0131,
+      "p99": 0.0341
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9504537155888341
+    }
+   },
+   "spectral cube, H alpha moment 0": {
+    "both": {
+     "abs_change_dex": {
+      "max": 0.0439,
+      "median": 0.0082,
+      "p99": 0.026
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9385889324496663
+    },
+    "radius only": {
+     "abs_change_dex": {
+      "max": 0.0,
+      "median": 0.0,
+      "p99": 0.0
+     },
+     "pixels": 16384,
+     "total_ratio": 1.0
+    },
+    "volume only": {
+     "abs_change_dex": {
+      "max": 0.0439,
+      "median": 0.0082,
+      "p99": 0.026
+     },
+     "pixels": 16384,
+     "total_ratio": 0.9385889324496663
+    }
+   }
+  },
+  "x_h_p1_p50_p99": [
+   0.6923180818557739,
+   0.7479411959648132,
+   0.7599107623100281
+  ]
+ }
+}

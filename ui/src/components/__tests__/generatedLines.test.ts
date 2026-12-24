@@ -86,6 +86,8 @@ describe('line catalog', () => {
     assert.equal(row('AlII_1670').availability, 'on-the-fly');
     assert.equal(row('CII_1335.66').availability, 'unavailable');
     assert.match(row('CII_1335.66').reason!, /excited level/);
+    assert.equal(row('AlII_1670').note, 'no dust depletion, real gas columns can be much lower');
+    assert.deepEqual([row('OVI_1037').note, row('CII_1335.66').note], ['', undefined]);
     const c17 = buildPickerLines(base, SPECTRA_LINE_CATALOG, { ...opts, model: 'c17-fg11' });
     assert.deepEqual([row('NII_1083', c17).availability, row('NII_1083', c17).tag], ['unavailable', 'not in this model']);
     assert.equal(row('OVI_1037', c17).availability, 'on-the-fly');
@@ -98,6 +100,7 @@ describe('line catalog', () => {
   it('says where a line comes from in plain words', () => {
     const line = { ionModel: 'c23-fg20', atomicSource: 'Morton 2003', abundanceSource: 'solar_scaled', notes: ['no_dust_depletion'] };
     assert.equal(lineProvenanceText(line), 'on the fly, CLOUDY c23.01 FG20, solar-scaled, Morton 2003, no dust depletion');
+    assert.match(lineProvenanceText({ ...line, notes: ['below_chianti_warm_gas'] }), /warm dense gas 0\.7 to 2\.2 dex below CHIANTI$/);
     assert.equal(lineTags({ ...line, abundanceSource: 'tracked' })[0], 'on the fly, CLOUDY c23.01 FG20');
     assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11, thermal widths', 'library, thermal widths', 'library']);
     assert.deepEqual(libraryTags(undefined), ['library, thermal widths', 'library']);

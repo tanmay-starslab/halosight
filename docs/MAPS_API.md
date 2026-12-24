@@ -45,8 +45,31 @@ multiplies the kernel radius and is reported as `custom`; ask for `smoothing_pre
 
 The kernel record gives the shape as well: cubic, quartic or quintic spline, Wendland C2, C4 or C6. `deposition:
 "exact_cubic"` and `"exact_wendland"` keep the shape they name and take only the radius. `/api/maps/panel-grid` and the
-dust screen of stellar composites follow the default rule. 3D cubes, spectral cubes, the X-ray and
-Sunyaev-Zel'dovich maps, VO cutouts and the quick FITS projection still use two cell radii at `X_H = 0.76`.
+dust screen of stellar composites follow the default rule.
+
+### Products that do not follow these presets
+
+These take `X_H = 0.76` in every cell and a radius of their own: 3D cubes and spectral cubes two cell radii, the X-ray
+and Sunyaev-Zel'dovich maps (`/api/projections/map`), VO images and the quick FITS projection at least three. Do not divide or
+subtract them and a 2D map without allowing for the difference. Measured on one FIRE-2 and one TNG50 object, 128 by 128
+pixels over two virial radii along z (`benchmarks/results/old_kernel_rule.json`, from
+`crates/cgs-core/examples/old_kernel_rule_check.rs`), as total over the 2D map's total, then the median and 99th
+percentile of the difference per pixel:
+
+| Product | `cgm-m11e` | `cgm-488530` |
+|---|---|---|
+| 3D cube, `n_H` summed along z | x1.015, 0.008 dex, 0.054 dex | x1.015, 0.008 dex, 0.049 dex |
+| Spectral cube, H alpha moment 0 | x1.039, 0.010 dex, 0.045 dex | x1.065, 0.008 dex, 0.026 dex |
+| Soft X-ray map | x1.090, 0.020 dex, 0.496 dex | x1.052, 0.029 dex, 0.187 dex |
+| Compton y map | x1.025, 0.007 dex, 0.015 dex | x1.022, 0.009 dex, 0.032 dex |
+| Quick FITS projection, `N_H` | x1.025, 0.007 dex, 0.016 dex | x1.025, 0.009 dex, 0.032 dex |
+
+The totals differ because the volume of a cell goes as `X_H`, whose median is 0.750 and 0.748 here and which is lower in
+metal-rich gas; for the cube the map also counts whole every cell that reaches into its depth window. The kernel radius
+only moves signal between pixels. In the FIRE-2 X-ray map 1% of the pixels differ by more than 0.5 dex, the worst by
+11 dex. The spectral cube has no 2D map here; it is compared with
+itself at the default rule's radius and hydrogen fraction. VO images come from the X-ray and Sunyaev-Zel'dovich code and
+were not measured separately. The XRISM and SZ lab has its own, smaller kernel and was not measured.
 
 Every map answer, `X-CGS-Map-Settings` and the FITS card `SMOOTHPR` say which one was used: `smoothing_preset` is
 `kernel`, `halosight`, `temet`, `custom` (another factor) or `none` (a method with no kernel). The presets describe gas;

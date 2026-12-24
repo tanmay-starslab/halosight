@@ -389,7 +389,7 @@ interpolation error along one axis (section 4) is of all 30 elements.
 | Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
 | Molecules | At log nH >= 1.0 and log T <= 4.0 the stages of C, N, O, F, Si, S and Cl sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node; fluorine and chlorine below 0.001): the rest is in molecules the table does not list | `stage_table.rs` module comment |
-| Ti II, Cr II, Zn II in warm gas | Fractions 0.7 to 2.2 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced (section 5). On the validation rays gas above 2e4 K carries none of these columns at 20 kpc, at most 7% at 100 kpc and all of them at 150 kpc | this page |
+| Ti II, Cr II, Zn II in warm gas | Fractions 0.7 to 2.2 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced (section 5). On the validation rays gas above 2e4 K carries none of these columns at 20 kpc, at most 7% at 100 kpc and all of them at 150 kpc | note `below_chianti_warm_gas` |
 | Ni II rests on one estimated rate, without a reverse rate | 8 ground-state lines are refused (section 5) | 400 response with the reason |
 | Excited levels not modeled | 40 lines refused | 400 response with the reason |
 | One velocity panel per line | A blend with a line of another ion is not modeled; no wavelength-space sum of all lines | `API.md`, "Lines beyond the 16 ions" |
