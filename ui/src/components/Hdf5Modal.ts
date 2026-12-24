@@ -1127,6 +1127,7 @@ export class Hdf5Modal {
   private selectedPath: string | null = null;
   private lastInspection: NormalizedInspection | null = null;
   private lastStreamingSummary: string | null = null;
+  private lastLoadPath = '';
   private lastLoadWarnings: string[] = [];
   /** File the typed centre and radius belong to. */
   private regionPath = '';
@@ -1805,6 +1806,7 @@ export class Hdf5Modal {
         uisfx.play('click');
         const radiusStr = btn.dataset.radius ?? '';
         this.regionRadiusInput.value = radiusStr;
+        this.noteRegionEdit();
         this.syncRegionPresetPills();
         this.updateRegionSummaryBadge();
       });
@@ -1812,6 +1814,7 @@ export class Hdf5Modal {
 
     this.regionRadiusInput.addEventListener('input', () => {
       if (this.destroyed) return;
+      this.noteRegionEdit();
       this.syncRegionPresetPills();
       this.updateRegionSummaryBadge();
     });
@@ -1819,6 +1822,7 @@ export class Hdf5Modal {
     for (const inp of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) {
       inp.addEventListener('input', () => {
         if (this.destroyed) return;
+        this.noteRegionEdit();
         this.updateRegionSummaryBadge();
       });
     }
@@ -2668,7 +2672,13 @@ export class Hdf5Modal {
     this.updateRegionSummaryBadge();
   }
 
-  /** A centre or radius typed for one file must not crop the next one. */
+  /** A new radius is for whichever file is opened next; a typed centre is for the file in the path field. */
+  private noteRegionEdit(): void {
+    const centre = [this.regionCxInput, this.regionCyInput, this.regionCzInput].some((el) => el.value.trim());
+    this.regionPath = centre ? this.pathInput.value.trim() : '';
+  }
+
+  /** A centre or radius used for one file must not crop the next one. */
   private claimRegionFor(path: string): void {
     if (this.regionPath && this.regionPath !== path) {
       for (const el of [this.regionRadiusInput, this.regionCxInput, this.regionCyInput, this.regionCzInput]) el.value = '';
@@ -2743,6 +2753,9 @@ export class Hdf5Modal {
 
   /** Last load summary, plus the bridge's unit/placeholder warnings behind one hover target. */
   private renderLoadFeedback(): void {
+    this.feedbackEl.textContent = '';
+    const path = this.pathInput.value.trim();
+    if (path && path !== this.lastLoadPath) return;
     this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
     const n = this.lastLoadWarnings.length;
     if (n === 0) return;
@@ -3050,6 +3063,7 @@ export class Hdf5Modal {
       object.cells,
       wallMs ?? latencyMs,
     );
+    this.lastLoadPath = object.hdf5Path ?? '';
     this.lastStreamingSummary = object.centerKpc
       ? `${summary}. Centre ${formatCenterKpc(object.centerKpc)}${object.centerSource ? ` (${object.centerSource})` : ''}`
       : summary;

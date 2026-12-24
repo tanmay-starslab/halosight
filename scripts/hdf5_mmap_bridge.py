@@ -5617,8 +5617,8 @@ def amr_cells_from_yt(
         center, center_source = np.asarray(center_kpc, dtype=np.float64), "typed"
     elif bbox_center is not None:
         center, center_source = bbox_center, "middle of the box"
-    elif has_radius and ptype is None and getattr(ds, "cosmological_simulation", False):
-        # The middle of a cosmological box is empty more often than not.
+    elif ptype is None and getattr(ds, "cosmological_simulation", False):
+        # The middle of a cosmological box is empty more often than not; whole box and crops share one centre.
         center = ds.find_max(("gas", "density"))[1].to("kpc").d.astype(np.float64)
         center_source = "densest gas"
     else:

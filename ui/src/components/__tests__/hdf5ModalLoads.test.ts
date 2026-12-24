@@ -161,6 +161,52 @@ describe('Open Simulation loads', () => {
     );
   });
 
+  it('uses a region chosen for the next file, however that file is picked', async () => {
+    await withModal(
+      ({ url, body }) => (url.includes('/inspect') ? json(inspection(String(body.path), 10)) : url.includes('/open') ? json(opened()) : undefined),
+      async (m, calls) => {
+        const path = m.field('path-input');
+        const radii = () => opens(calls).map((c) => c.body.radius_kpc);
+        await m.open('/sims/first.hdf5');
+        // Typed path, then a preset and a centre, then Open without Inspect.
+        path.value = '/sims/second.hdf5';
+        m.el.querySelector<HTMLButtonElement>('[data-region-preset="halo-250"]')!.click();
+        ['region-cx', 'region-cy', 'region-cz'].forEach((s) => {
+          m.field(s).value = '1000';
+          m.field(s).dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await m.open('/sims/second.hdf5');
+        assert.deepEqual([radii()[1], opens(calls)[1].body.center_kpc], [250, [1000, 1000, 1000]]);
+        // Neither was meant for the file after it.
+        await m.open('/sims/third.hdf5');
+        assert.deepEqual([radii()[2], opens(calls)[2].body.center_kpc], [undefined, undefined]);
+        // A preset picked first, then Open on a row of the file list.
+        m.el.querySelector<HTMLButtonElement>('[data-region-preset="cgm-500"]')!.click();
+        await m.open('/sims/fourth.hdf5');
+        assert.equal(radii()[3], 500);
+      },
+    );
+  });
+
+  it('does not show what one file loaded under the path of another', async () => {
+    await withModal(
+      ({ url, body }) => (url.includes('/inspect') ? json(inspection(String(body.path), 10)) : url.includes('/open') ? json(opened()) : undefined),
+      async (m) => {
+        const reopen = async () => {
+          store.patch({ hdf5ModalOpen: false });
+          store.patch({ hdf5ModalOpen: true });
+          await settle();
+        };
+        await m.open('/sims/first.hdf5');
+        await reopen();
+        assert.match(m.feedback(), /^Loaded /);
+        await m.inspect('/sims/second.hdf5');
+        await reopen();
+        assert.equal(m.feedback(), '');
+      },
+    );
+  });
+
   it('never shows zero counts for a file it could not read or count, and drops an old error', async () => {
     const cut = 'Header inspection failed: Unable to synchronously open file (truncated file: eof = 120000000, sblock->base_addr = 0, stored_eof = 298380232)';
     await withModal(

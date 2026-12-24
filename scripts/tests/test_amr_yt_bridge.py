@@ -337,6 +337,21 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertAlmostEqual(om, 0.3089, places=6)
         self.assertAlmostEqual(ol, 0.6911, places=6)
 
+    def test_a_cosmological_box_and_its_crops_share_the_densest_gas_as_centre(self):
+        rho = np.full((8, 8, 8), 1e-29)
+        rho[1, 6, 2] = 1e-25  # cell centre (15, 65, 25) kpc
+        ds = yt.load_uniform_grid(
+            {"density": (rho, "g/cm**3"), "temperature": (np.full(rho.shape, 2e5), "K")},
+            rho.shape, length_unit="kpc", bbox=np.array([[0.0, 80.0]] * 3),
+        )
+        ds.cosmological_simulation = 1
+        for crop in ({}, {"radius_kpc": 20.0}, {"radius_kpc": 30.0}):
+            meta, arrays, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, **crop)
+            self.assertEqual(stats["center_source"], "densest gas")
+            np.testing.assert_allclose(meta["center_kpc"], (15.0, 65.0, 25.0), atol=1e-6)
+            peak = int(np.argmax(arrays["nh_cm3"]))
+            self.assertLess(abs(arrays["x_kpc"][peak]) + abs(arrays["y_kpc"][peak]) + abs(arrays["z_kpc"][peak]), 1e-3)
+
     def test_periodic_wrapped_and_negative_bbox_queries(self):
         ds, _ = self._uniform_ds()
         # 1. Wrapped periodic bbox: xmin > xmax -> [70, 80] U [0, 10] => 2 * 8 * 8 = 128 cells
