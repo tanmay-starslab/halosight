@@ -1637,6 +1637,10 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   box-shadow: 0 0 6px color-mix(in srgb, var(--emerald) 60%, transparent);
 }
 
+.status-dot.is-down {
+  background: #ef4444;
+}
+
 .status-val {
   color: var(--text-secondary);
 }

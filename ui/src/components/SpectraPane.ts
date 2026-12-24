@@ -48,6 +48,8 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   isProceduralServerSnapshot,
+  isServerReachable,
+  SpectraUnavailableError,
   HOSTED_OPTION_B_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
@@ -243,7 +245,6 @@ import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
   effectiveUvLsf,
-  OFFLINE_TURB_REASON,
   estimatorLabel,
   rayLabels,
   scaleHasDisk,
@@ -1152,7 +1153,7 @@ export interface SpectraProvenanceInput {
   salsaProv: { badgeText: string; title: string; segments: string[] } | null;
   hasSpectra: boolean;
   retryBarVisible: boolean;
-  lastSource: 'rust-local' | 'hf-cloud' | 'synthetic';
+  lastSource: 'rust-local' | 'hf-cloud';
   lastProvenance: string;
   provenanceCapsule: SightlineProvenanceCapsule | null;
   serverSource: string | null;
@@ -1184,7 +1185,7 @@ export interface SpectraProvenanceDisplay {
 /**
  * Pure provenance badge + detail chip resolver for the Spectra footer.
  * Distinguishes real loaded simulation snapshots (`Live Rust SALSA + CLOUDY`, emerald)
- * from server procedural/demo snapshots (`Procedural object model`, gold) and offline JS previews.
+ * from server procedural/demo snapshots (`Procedural object model`, gold).
  */
 export function resolveSpectraProvenanceDisplay(
   input: SpectraProvenanceInput,
@@ -1210,13 +1211,11 @@ export function resolveSpectraProvenanceDisplay(
     unit,
   } = input;
 
-  const isSynthetic = !salsaProv && lastSource === 'synthetic';
   const cleanProvenance = sanitizeDots(lastProvenance || '');
   // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
   const awaitingData = !salsaProv && !hasSpectra;
   const isServerProcedural =
     !salsaProv &&
-    !isSynthetic &&
     !isHostedActive &&
     !awaitingData &&
     lastSource === 'rust-local' &&
@@ -1227,7 +1226,6 @@ export function resolveSpectraProvenanceDisplay(
     });
   const isHostedOptionB =
     !salsaProv &&
-    !isSynthetic &&
     !isHostedActive &&
     !awaitingData &&
     lastSource === 'rust-local' &&
@@ -1238,30 +1236,28 @@ export function resolveSpectraProvenanceDisplay(
     ? salsaProv.badgeText
     : awaitingData
       ? ''
-      : isSynthetic
-        ? 'Offline preview'
-        : isHostedActive
-          ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
-          : isServerProcedural
-            ? 'Procedural object model'
-            : isHostedOptionB
-              ? HOSTED_OPTION_B_PROVENANCE
-              : LIVE_RUST_PROVENANCE;
+      : isHostedActive
+        ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+        : isServerProcedural
+          ? 'Procedural object model'
+          : isHostedOptionB
+            ? HOSTED_OPTION_B_PROVENANCE
+            : LIVE_RUST_PROVENANCE;
 
   const badgeColor = salsaProv
     ? 'var(--accent-text)'
-    : isSynthetic || isServerProcedural
+    : isServerProcedural
       ? 'var(--gold)'
       : isHostedActive
         ? 'var(--text-secondary)'
         : 'var(--emerald)';
 
-  const badgeTipTitle = salsaProv || isSynthetic || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
+  const badgeTipTitle = salsaProv || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
     ? badgeText
     : '';
   const badgeTip = salsaProv
     ? salsaProv.title
-    : isSynthetic || (isHostedActive && !awaitingData)
+    : isHostedActive && !awaitingData
       ? cleanProvenance
       : isServerProcedural
         ? (hostedFallbackReason ? `${cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE} — ${hostedFallbackReason}` : (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE))
@@ -1297,19 +1293,6 @@ export function resolveSpectraProvenanceDisplay(
       detailText: null,
       detailTipTitle: 'SALSA Spectrum Provenance',
       detailTip: salsaProv.title,
-      rayId,
-    };
-  }
-  if (isSynthetic) {
-    return {
-      badgeText,
-      badgeColor,
-      badgeTipTitle,
-      badgeTip,
-      detailHtml: `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
-      detailText: null,
-      detailTipTitle: 'Offline Preview',
-      detailTip: 'No server reached: procedural spectra, not simulation data.',
       rayId,
     };
   }
@@ -1528,7 +1511,8 @@ export class SpectraPane {
   } | null = null;
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
-  private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  private lastSource: 'rust-local' | 'hf-cloud' = 'hf-cloud';
+  private serverWatchTimer: number | null = null;
   /** "Fitted components": Rust fits by cache key, the fits matching the shown spectra, and request state. */
   private fitCache = new Map<string, IonFit>();
   private fitShown = new Map<string, IonFit>();
@@ -2094,7 +2078,6 @@ export class SpectraPane {
   /** Ion model of the spectra on screen, for exported figures. */
   getShownIonModel(): string {
     if (this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload) return 'CLOUDY c17.03 / FG11';
-    if (this.lastSource === 'synthetic') return 'Offline preview';
     if (this.lastSource === 'hf-cloud' && this.activeHosted?.ionModel) return this.activeHosted.ionModel;
     return this.getSelectedCloudyModel() === 'c23-fg20' ? 'CLOUDY c23.01 / FG20' : 'CLOUDY c17.03 / FG11';
   }
@@ -7902,7 +7885,7 @@ export class SpectraPane {
         // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
         // and a new ray can come from different models. The name stops before its self-shielding terms.
         const ionModel =
-          salsaProv || this.lastSource === 'synthetic'
+          salsaProv
             ? ''
             : this.getShownIonModel().split(' + ')[0] + turbulenceText(this.spectra.find((s) => !s.line)?.bTurbKms);
         const estimator = ionModel ? estimatorLabel(this.spectra[0]?.estimator) : '';
@@ -8066,7 +8049,7 @@ export class SpectraPane {
     gateControl(this.rEuvInput, rules.rEUV);
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
-    gateControl(this.bTurbInput, this.lastSource === 'synthetic' ? OFFLINE_TURB_REASON : rules.bTurb);
+    gateControl(this.bTurbInput, rules.bTurb);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8828,13 +8811,6 @@ export class SpectraPane {
       this.lastHostedFallbackReason = res.fallbackReason ?? null;
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
-      if (res.error && this.retryBarEl && this.retryMsgEl) {
-        this.retryMsgEl.textContent = sanitizeErrorMessage(
-          `Server unavailable: ${res.error}`,
-          'Server unavailable.',
-        ).slice(0, 120);
-        this.retryBarEl.hidden = false;
-      }
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
       this.lastRayIsCompound = false;
       this.lastMultiMessenger = res.multiMessenger ?? null;
@@ -8900,36 +8876,81 @@ export class SpectraPane {
       this.setStaleLoadingUi(false);
       this.draw();
       this.settleCustomRay(st.activeObject.id, selectedSid, res);
-      this.emitSpectraCast(st.activeObject.id, res.error ?? null);
+      this.emitSpectraCast(st.activeObject.id, null);
       this.syncCellView();
       this.syncGeneratedLines(false);
     } catch (err) {
       if (this.destroyed || ctrl.signal.aborted) return;
+      const unavailable = err instanceof SpectraUnavailableError ? err : null;
       this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
         source: null,
         error: err instanceof Error ? err.message : String(err),
+        retry: unavailable?.retry,
       });
+      this.setStaleLoadingUi(false);
+      this.showNoSpectra(sanitizeErrorMessage(err, 'Spectrum failed'));
       dispatchSpectraCast({
         objectId: st.activeObject.id,
         source: null,
         spectra: [],
         losProfile: null,
         hostedImpactKpc: null,
-        error: err instanceof Error ? err.message : 'Sightline synthesis failed',
+        error: err instanceof Error ? err.message : 'Spectrum failed',
       });
-      this.setStaleLoadingUi(false);
-      if (this.retryBarEl && this.retryMsgEl) {
-        const msg = sanitizeErrorMessage(err, 'Sightline synthesis failed');
-        this.retryMsgEl.textContent = msg.slice(0, 120);
-        this.retryBarEl.hidden = false;
-      }
-      if (this.loadingEl) this.loadingEl.hidden = true;
-      if (this.spectra.length === 0 && this.provenanceDetailEl) this.provenanceDetailEl.textContent = 'No spectra';
+      if (unavailable?.unreachable) this.watchForServer();
     } finally {
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
       }
     }
+  }
+
+  /** A cast failed: the spectra of the previous ray must not stand under the new one's name, on screen or in a file. */
+  private showNoSpectra(message: string): void {
+    this.spectra = [];
+    this.activeHosted = null;
+    this.lastCastParams = null;
+    this.lastLosProfile = null;
+    this.lastMultiMessenger = null;
+    this.lastProvenanceCapsule = null;
+    this.lastProvenance = '';
+    this.lastAbsorbers = [];
+    this.lastAnomalies = [];
+    this.lastServerSource = null;
+    this.lastServerSynthetic = false;
+    this.retryMsgEl.textContent = message.slice(0, 160);
+    this.retryBarEl.hidden = false;
+    this.analysisView?.setLosProfile(null);
+    if (this.zoomModal?.isOpen()) this.zoomModal.close();
+    const st = store.get();
+    this.syncControls(st);
+    this.syncInspector();
+    this.syncDetectabilityIonRail();
+    this.syncAnalysisView(st);
+    this.syncSelectedHighlight();
+    this.syncCellView();
+    this.draw();
+  }
+
+  /** After a cast found no server: turn the status dot, ask until the server answers, then cast again. */
+  private watchForServer(): void {
+    store.updateTelemetry({ connected: false });
+    if (this.serverWatchTimer !== null) return;
+    this.serverWatchTimer = window.setTimeout(async () => {
+      const up = await isServerReachable();
+      this.serverWatchTimer = null;
+      if (this.destroyed) return;
+      if (!up) return this.watchForServer();
+      store.updateTelemetry({ connected: true });
+      if (this.spectra.length === 0 && !this.abortCtrl) void this.castRay();
+    }, 4000);
+  }
+
+  /** The state the drawn spectra were cast with; the store may already be on the next ray. */
+  private drawnState(): StudioState {
+    const st = store.get();
+    const cast = this.lastCastParams;
+    return cast ? { ...st, activeObject: cast.object, ray: cast.ray } : st;
   }
 
   private async copyLatexWithUserActivation(
@@ -8979,8 +9000,9 @@ export class SpectraPane {
   }
 
   async copyLatexTable(): Promise<string> {
-    const st = store.get();
+    const st = this.drawnState();
     const list = this.spectra;
+    if (list.length === 0) return '';
     uisfx.play('click');
     const { latex, copied } = await this.copyLatexWithUserActivation((mod) =>
       mod.buildSpectraLatexTable(st, list, this.activeHosted, pixelSnrFor),
@@ -9003,7 +9025,7 @@ export class SpectraPane {
 
   async copyCaliperLatexTable(): Promise<string> {
     if (!this.caliperRange) return '';
-    const st = store.get();
+    const st = this.drawnState();
     const ordered = this.getOrderedStackSpectra();
     if (ordered.length === 0) return '';
     const range = this.caliperRange;
@@ -9042,7 +9064,7 @@ export class SpectraPane {
   exportCsv(): void {
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) return;
-    const st = store.get();
+    const st = this.drawnState();
     if (this.caliperExportMod) {
       this.caliperExportMod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
       return;
@@ -9105,7 +9127,7 @@ export class SpectraPane {
     cast: Pick<CastSightlineResult, 'source' | 'serverSource' | 'hosted'>,
     args: typeof this.lastCastParams,
   ): LineCastParams | string {
-    if (!args || cast.source === 'synthetic' || this.lastRayIsCompound) {
+    if (!args || this.lastRayIsCompound) {
       return 'No ray through gas cells to generate a line on';
     }
     const st = store.get();
@@ -9449,6 +9471,7 @@ export class SpectraPane {
     if (this.destroyed || !this.canvasWrap || !this.canvas || !this.ctx) return;
     // The retry bar carries the message when a cast failed, so the loading text steps aside.
     if (this.loadingEl) this.loadingEl.hidden = this.spectra.length > 0 || this.retryBarEl?.hidden === false;
+    this.retryBarEl?.classList.toggle('is-empty', this.spectra.length === 0);
     if (this.viewMode === 'analysis') return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
@@ -10279,6 +10302,7 @@ export class SpectraPane {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (this.serverWatchTimer !== null) window.clearTimeout(this.serverWatchTimer);
     this.pointerMoveScheduler?.cancel();
     this.pendingPointerEv = null;
     this.unsubStore?.();

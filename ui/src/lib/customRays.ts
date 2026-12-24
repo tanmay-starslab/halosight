@@ -3,9 +3,8 @@
  *
  * The iframe posts `cgs:custom-ray` {id, p0_kpc, p1_kpc}; the app checks it here and casts it: local objects on
  * the opened snapshot (`POST /api/ray/cast`), hosted catalog objects on Hosted Option B (HF) gas cells when a
- * CGS1 bundle is published (`POST /api/hosted/raycast`), otherwise on the procedural object model
- * (`POST /api/spectrum`). Every label here is worded from the response (`data_provenance`, `synthetic`, capsule),
- * never from the object type, so a procedural stand-in is never called real cells.
+ * CGS1 bundle is published (`POST /api/hosted/raycast`). Without cells the cast fails and says so. Every label
+ * here is worded from the response (`data_provenance`, `synthetic`, capsule), never from the object type.
  */
 import type { HostedSightlineEntry } from '../api/coreClient';
 import type { CosmicObject, SightlineProvenanceCapsule } from '../types';
@@ -77,7 +76,7 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
       text:
         lastCells === 'simulation'
           ? 'Last ray: hosted simulation cells.'
-          : 'Uses simulation cells if hosted, else a procedural stand-in. Each result says which.',
+          : 'Needs hosted simulation cells for this object.',
     };
   }
   return { ok: true, text: `Rays use the cells of ${obj.name}.` };
@@ -241,7 +240,7 @@ export function hostedCustomRayMeta(
 /**
  * Success only when the server cast on real cells (local HDF5 or Hosted Option B). The server's explicit
  * `data_provenance` is read first; a procedural value, a Synthetic capsule or `synthetic: true` each mean the
- * procedural stand-in, and a client-side preview is procedural too.
+ * procedural stand-in.
  */
 export function customRayOutcome(res: {
   source: string | null;
@@ -251,6 +250,7 @@ export function customRayOutcome(res: {
   dataProvenance?: string | null;
   fallbackReason?: string | null;
   error?: string | null;
+  retry?: boolean;
 }): CustomRayResult {
   if (!res || typeof res !== 'object') {
     return { ok: false, message: 'the server did not cast the ray' };
@@ -261,15 +261,13 @@ export function customRayOutcome(res: {
       ? `No Hosted Option B (HF) gas cells (${res.fallbackReason}); ${message}`
       : message,
     cells: 'procedural',
-    ...(res.source === 'synthetic' ? { retry: true } : {}),
   });
-  if (res.source === 'synthetic') {
-    return procedural(
-      `the server did not cast the ray${res.error ? ` (${res.error})` : ''}; spectra are an offline procedural preview, not simulation data`,
-    );
-  }
   if (res.source !== 'rust-local') {
-    return { ok: false, message: `the server did not cast the ray${res.error ? ` (${res.error})` : ''}` };
+    return {
+      ok: false,
+      message: `the server did not cast the ray${res.error ? ` (${res.error})` : ''}`,
+      ...(res.retry ? { retry: true } : {}),
+    };
   }
   const rawFmt = res.provenanceCapsule?.snapshot_format;
   const fmt = typeof rawFmt === 'string' ? rawFmt.trim() : '';

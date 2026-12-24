@@ -353,6 +353,7 @@ export class StatusBar {
   readonly el: HTMLElement;
   private readonly actions: StatusBarActions;
   private dotEl!: HTMLElement;
+  private wasConnected = false;
   private leftCtxEl!: HTMLElement;
   private centerCtxEl!: HTMLElement;
   private activityBtnEl!: HTMLButtonElement;
@@ -786,13 +787,18 @@ export class StatusBar {
     this.el.dataset.workspaceLabel = wsLabel;
     this.el.dataset.experienceMode = settingsStore.get().experienceMode;
     this.dotEl.classList.toggle('connected', t.connected);
+    if (t.connected) this.wasConnected = true;
+    // Before the first answer the server may still be starting; after one, silence means it is gone.
+    this.dotEl.classList.toggle('is-down', !t.connected && this.wasConnected);
     this.syncActivity(activityStore.get());
 
     const engineLabel = t.connected
       ? this.remoteHost
         ? `Remote: ${this.remoteHost}`
         : 'Connected'
-      : 'Offline preview';
+      : this.wasConnected
+        ? 'Server not reachable'
+        : 'Not connected';
 
     if (ws === 'cgm') {
       const fpsText =

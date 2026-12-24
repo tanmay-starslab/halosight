@@ -2416,7 +2416,7 @@ export interface HostedSightlineMeta {
 export interface CastSightlineResult {
   spectra: IonSpectrum[];
   latencyMs: number;
-  source: 'rust-local' | 'hf-cloud' | 'synthetic';
+  source: 'rust-local' | 'hf-cloud';
   provenance: string;
   hosted?: HostedSightlineMeta;
   losProfile?: LosProfileSample[] | null;
@@ -2434,10 +2434,27 @@ export interface CastSightlineResult {
   dataProvenance?: string;
   /** Resolved Hugging Face Option B CGS1 gas bundle URL when `serverSource === 'hosted_option_b'`. */
   bundleUrl?: string;
-  /** Structured explanation when `/api/hosted/raycast` had no Option B bundle yet and fell back to procedural preview. */
+  /** Structured explanation when `/api/hosted/raycast` had no Option B bundle and a demo object was cast on the server's demo gas. */
   fallbackReason?: string;
-  /** Why the server was not used, when `source` is 'synthetic'. */
-  error?: string;
+}
+
+/** No real spectrum could be had. The app shows this sentence; it never draws a stand-in under a real object's name. */
+export class SpectraUnavailableError extends Error {
+  constructor(
+    message: string,
+    /** The server did not answer at all. */
+    readonly unreachable: boolean,
+    /** Asking again can succeed (false when the object simply has no gas cells). */
+    readonly retry: boolean,
+  ) {
+    super(message);
+    this.name = 'SpectraUnavailableError';
+  }
+}
+
+/** The user opened a demo snapshot: only then may procedural gas be shown, labelled as such. */
+export function isDemoObject(object: Pick<CosmicObject, 'suite'>): boolean {
+  return /synthetic|demo|preset/i.test(object.suite ?? '');
 }
 
 interface AtomicLineData {
@@ -3705,7 +3722,7 @@ export function buildHostedIonSpectra(
       const u1 = Math.max(1e-7, rng());
       const u2 = rng();
       const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-      noisy[i] = Math.max(-0.15, Math.min(1.35, lsfFlux[i] + g * sigmaNoise));
+      noisy[i] = lsfFlux[i] + g * sigmaNoise;
     }
 
     const ewMilliA = Math.max(0, (ewKmS / C_KMS) * wavelengthA * 1000);
@@ -3968,8 +3985,8 @@ export async function castLocalSimulationSurvey(
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
  * through `cgs-server`'s local SSD cache for all 945 hosted objects, or cast a live sightline
- * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/spectrum` for
- * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
+ * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/hosted/raycast` for hosted
+ * gas cells). Rejects with `SpectraUnavailableError` when no real spectrum can be had.
  */
 export async function castSightlineRay(params: {
   engineMode: EngineMode;
@@ -4359,11 +4376,12 @@ async function castSightlineRayInternal(params: {
   const t0 = performance.now();
   const isLocalSnapshot =
     engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
+  const demo = isDemoObject(object);
   let lastError: string | undefined;
 
-  // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
-  //    (returns null at once when the object has no precomputed sightline library: the real ISM bundles)
-  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
+  // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache.
+  //    A stored sightline that cannot be fetched is an error: a cast on its angles would be another line.
+  if (!isLocalSnapshot && !customRay && !rayEndpoints && resolveHostedLibraryBaseUrl(object)) {
     try {
       const hostedRes = await fetchRealHostedSightlineSpectrum({
         object,
@@ -4374,25 +4392,26 @@ async function castSightlineRayInternal(params: {
         bypassLsf,
         signal,
       });
-      if (hostedRes) {
-        return hostedRes;
-      }
+      if (hostedRes) return hostedRes;
     } catch (err) {
       if (signal?.aborted) throw err;
       lastError = err instanceof Error ? err.message : String(err);
     }
+    if (!demo) throw await spectraUnavailable(lastError ?? 'The stored sightline could not be fetched', true, signal);
   }
 
   // 2. Live Rust SALSA + CLOUDY raycast:
   //    - Local HDF5 via POST /api/ray/cast
-  //    - Hosted catalog custom ray: POST /api/hosted/raycast first (HF Option B CGS1 gas cells, if a bundle is
-  //      published); otherwise POST /api/spectrum on the procedural object model. Callers read `dataProvenance`.
+  //    - Hosted object: POST /api/hosted/raycast (HF Option B CGS1 gas cells)
+  //    - Demo object only: POST /api/spectrum on the server's procedural gas, labelled as such
   const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const { rayPayload, synthesisPayload, halfBoxKpc } = buildRayRequest(params);
   const estimatorPayload = controls.estimator ? { estimator: controls.estimator } : {};
 
   let hostedFallbackReason: string | undefined;
+  // 404 is "no gas cells are published for this object": asking again gives the same answer.
+  let retry = true;
   if (!isLocalSnapshot) {
     try {
       const hostedRaycastRes = await fetch(`${API_BASE}/api/hosted/raycast`, {
@@ -4425,7 +4444,10 @@ async function castSightlineRayInternal(params: {
         ) {
           return parseRustRayCastResponse(json, t0, undefined);
         }
+        lastError = 'The server has no gas cells for this object';
       } else {
+        retry = hostedRaycastRes.status !== 404;
+        lastError = `HTTP ${hostedRaycastRes.status}`;
         const reason = await readApiErrorMessage(hostedRaycastRes, {
           fields: ['fallback_reason', 'error'],
           fallback: '',
@@ -4437,8 +4459,9 @@ async function castSightlineRayInternal(params: {
       }
     } catch (err) {
       if (signal?.aborted) throw err;
-      // Network or endpoint error: fall through cleanly to /api/spectrum procedural preview
+      lastError = sanitizeApiErrorText(err instanceof Error ? err.message : String(err)) || 'Request failed';
     }
+    if (!demo) throw await spectraUnavailable(hostedFallbackReason ?? lastError, retry, signal);
   }
 
   try {
@@ -4467,9 +4490,13 @@ async function castSightlineRayInternal(params: {
     if (res.ok) {
       const json = await readPayload<any>(res);
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
-        return parseRustRayCastResponse(json, t0, hostedFallbackReason);
+        const cast = parseRustRayCastResponse(json, t0, hostedFallbackReason);
+        if (!cast.serverSynthetic || demo) return cast;
+        // A restarted server holds its demo gas, not the file this object came from.
+        lastError = 'The server no longer holds this file. Open it again';
+      } else {
+        lastError = 'Server returned no spectra';
       }
-      lastError = 'Server returned no spectra';
     } else {
       lastError = await readApiErrorMessage(res, { includeStatusPrefix: true });
     }
@@ -4478,15 +4505,27 @@ async function castSightlineRayInternal(params: {
     lastError = sanitizeApiErrorText(err instanceof Error ? err.message : String(err)) || 'Request failed';
   }
 
-  const spectra = synthesize16IonSpectra(object, ray, controls, bypassLsf);
-  return {
-    spectra,
-    latencyMs: performance.now() - t0,
-    source: 'synthetic',
-    provenance: OFFLINE_PREVIEW_PROVENANCE,
-    ...(hostedFallbackReason ? { fallbackReason: hostedFallbackReason } : {}),
-    error: lastError,
-  };
+  throw await spectraUnavailable(lastError, true, signal);
+}
+
+async function spectraUnavailable(
+  reason: string | undefined,
+  retry: boolean,
+  signal?: AbortSignal,
+): Promise<SpectraUnavailableError> {
+  const up = await isServerReachable();
+  if (signal?.aborted) throw makeAbortError(signal.reason);
+  return new SpectraUnavailableError(up ? reason || 'Request failed' : 'Server not reachable', !up, retry || !up);
+}
+
+/** Whether the server answers at all, whatever it says. */
+export async function isServerReachable(): Promise<boolean> {
+  try {
+    await fetch(`${API_BASE}/api/telemetry`, { signal: AbortSignal.timeout(5000) });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseRustRayCastResponse(
@@ -4602,8 +4641,6 @@ export const LIVE_RUST_PROVENANCE = 'Live Rust SALSA + CLOUDY';
 export const HOSTED_OPTION_B_PROVENANCE = 'Hosted Option B (HF)';
 /** Label for server-side procedural/demo snapshots: Rust synthesized spectra from synthetic cells, not real simulation data. */
 export const PROCEDURAL_OBJECT_PROVENANCE = 'Procedural object model (not simulation data)';
-/** Label for client-side procedural spectra: no backend was reached, so this is not simulation data. */
-export const OFFLINE_PREVIEW_PROVENANCE = 'Offline procedural preview (not simulation data)';
 
 /**
  * True when a Rust server spectrum or raycast payload came from a procedural/demo snapshot
@@ -4620,144 +4657,6 @@ export function isProceduralServerSnapshot(info: {
   if (info.serverSource === 'rust-object-local' || info.source === 'rust-object-local') return true;
   const fmt = info.provenanceCapsule?.snapshot_format ?? '';
   return /^synthetic$/i.test(fmt.trim());
-}
-
-/**
- * Offline procedural preview used only when no backend answers: toy cloud columns, exact Voigt
- * profiles, Gaussian LSF applied to the flux, and Gaussian noise of sigma = 1/(S/N).
- */
-export function synthesize16IonSpectra(
-  object: CosmicObject,
-  ray: RayGeometry,
-  controls: SpectraControls,
-  bypassLsf = false,
-): IonSpectrum[] {
-  const nPix = 240;
-  const vMax = controls.velWindow;
-  const velocity = new Float32Array(nPix);
-  const dv = (2 * vMax) / (nPix - 1);
-  for (let i = 0; i < nPix; i++) {
-    velocity[i] = -vMax + i * dv;
-  }
-
-  // Deterministic cloud kinematics along the sightline parameterized smoothly by (b, phi, theta)
-  const objSeed = hashSeed(object.id);
-  const phiRad = (ray.azimuthDeg * Math.PI) / 180;
-  const thetaRad = (ray.inclinationDeg * Math.PI) / 180;
-  const b = ray.impactB;
-
-  // Scale-characteristic virial velocity & temperature
-  const scaleVvir =
-    object.scale === 'ISM' ? 45 :
-    object.scale === 'CGM' ? 175 :
-    object.scale === 'ICM' ? 680 : 260;
-
-  const scaleLogT =
-    object.scale === 'ISM' ? 4.4 :
-    object.scale === 'CGM' ? 5.65 :
-    object.scale === 'ICM' ? 7.35 : 5.9;
-
-  // Generate 3 coherent kinematic cloud complexes along this sightline
-  const clouds = [0, 1, 2].map((k) => {
-    const phase = (objSeed % 997) * 0.013 + k * 2.17;
-    const vBase =
-      Math.sin(phiRad * (1 + k * 0.5) + phase) *
-      Math.sin(thetaRad + k * 0.7) *
-      scaleVvir *
-      (0.35 + 0.55 * (1 - b * 0.65));
-    const logTCloud = scaleLogT + (k - 1) * 0.85 + 0.25 * Math.cos(phiRad * 2 + k);
-    const weight = Math.exp(-b * (1.15 + k * 0.55)) * (0.75 + 0.25 * Math.cos(thetaRad * 2 + phase));
-    return { vCenter: vBase, logT: logTCloud, weight };
-  });
-
-  const cKmS = 299792.458;
-
-  return IONS_16.map((ion, ionIdx) => {
-    const R = bypassLsf
-      ? 0
-      : ion.band === 'UV'
-        ? controls.rUV
-        : ion.band === 'EUV'
-          ? controls.rEUV
-          : controls.rXray;
-
-    const rng = mulberry32(objSeed ^ (ionIdx * 2654435761) ^ Math.round(ray.impactB * 1000) ^ Math.round(ray.azimuthDeg * 10));
-
-    const components: VoigtComponent[] = [];
-    let totalN = 0;
-
-    for (let k = 0; k < clouds.length; k++) {
-      const cl = clouds[k];
-      const tempMatch = Math.exp(-Math.pow((cl.logT - ion.logTpeak) / 0.85, 2));
-      const baseLogN =
-        ion.ion === 'HI' ? 14.9 :
-        ion.band === 'X-ray' ? 15.6 :
-        ion.band === 'EUV' ? 13.9 : 13.7;
-      const logN = baseLogN + Math.log10(Math.max(0.015, cl.weight * (0.18 + 1.15 * tempMatch)));
-      const bThermal = Math.sqrt(Math.pow(10, Math.min(7.2, ion.logTpeak)) / 1e4) * (ion.ion === 'HI' ? 12.9 : 4.2);
-      const bTurb = scaleVvir * 0.12 * (0.7 + 0.5 * (k / 2));
-      const bDoppler = Math.max(8, Math.min(240, Math.hypot(bThermal, bTurb)));
-
-      if (logN > 11.4) {
-        components.push({
-          vCenter: cl.vCenter + (k - 1) * 14 * Math.sin(phiRad + ionIdx),
-          logN,
-          bDoppler,
-        });
-        totalN += Math.pow(10, logN);
-      }
-    }
-
-    // Exact Voigt tau on a fine grid, then the instrument LSF is applied to the flux (not to tau).
-    const pad =
-      (R > 0 ? 5 * (cKmS / Math.max(300, R)) : 0) +
-      3 * Math.max(0, ...components.map((c) => c.bDoppler));
-    const fine = buildVoigtFineFlux(
-      { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
-      components.map((c) => ({ v: c.vCenter, logN: c.logN, b: c.bDoppler })),
-      -vMax - pad,
-      vMax + pad,
-      0.5,
-    );
-    const intrinsic = sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, 0, 0);
-    const voigtFit =
-      R > 0
-        ? sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, Math.max(300, R), 0)
-        : new Float32Array(intrinsic);
-    let ewKmS = 0;
-    for (let i = 0; i < fine.flux.length; i++) ewKmS += (1 - fine.flux[i]) * fine.du;
-
-    // Gaussian noise; controls.snr is per resolution element
-    const noisy = new Float32Array(nPix);
-    const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, R > 0 ? Math.max(300, R) : 0);
-    for (let i = 0; i < nPix; i++) {
-      // Box-Muller
-      const u1 = Math.max(1e-6, rng());
-      const u2 = rng();
-      const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-      noisy[i] = Math.max(-0.15, Math.min(1.35, voigtFit[i] + g * sigmaNoise));
-    }
-
-    const ewMilliA = Math.max(0, (ewKmS / cKmS) * ion.wavelengthA * 1000);
-    const logNTotal = totalN > 0 ? Math.log10(totalN) : 0;
-
-    return {
-      ionId: ion.id,
-      label: ion.label,
-      band: ion.band,
-      wavelengthA: ion.wavelengthA,
-      velocity,
-      intrinsic,
-      noisy,
-      voigtFit,
-      logNTotal,
-      ...(logNTotal > 0 ? { gasLogN: logNTotal } : {}),
-      ewMilliA,
-      components,
-      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
-      atom: { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
-    };
-  });
 }
 
 export interface VelocityXcorrResult {

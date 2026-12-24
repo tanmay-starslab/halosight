@@ -6,7 +6,6 @@ import { describe, it } from 'node:test';
 import {
   computeClientCacheLimits,
   getClientCacheLimits,
-  synthesize16IonSpectra,
   syncServerCacheQuota,
 } from '../../api/client';
 import { getObservatoryState, setObservedRedshift } from '../../lib/observatories';
@@ -183,21 +182,6 @@ describe('Wave 59C Zero-Dead-Controls & Interactive Parity UI Hardening', () => 
       assert.ok(Math.abs(dAPlanck - dAWmap) > 10, 'Planck18 and WMAP9 must produce distinct D_A(z=0.5)');
       assert.ok(computeKpcPerArcsec(0.5, 'planck18') > 5.5 && computeKpcPerArcsec(0.5, 'planck18') < 7.0);
       assert.ok(computeVirialRadiusScale('wmap9', 0, 'planck18') < 1.0, 'Higher H0 in WMAP9 gives smaller R_200c');
-
-      // 1f. bypassLsf on synthetic path preserves intrinsic profile
-      const activeObj = store.get().activeObject;
-      const activeRay = store.get().ray;
-      const lowRCtrl = { ...store.get().spectraControls, rUV: 3000, rEUV: 3000, rXray: 500 };
-      const synBypass = synthesize16IonSpectra(activeObj, activeRay, lowRCtrl, true);
-      const synConv = synthesize16IonSpectra(activeObj, activeRay, lowRCtrl, false);
-      const maxBypassDiff = Math.max(
-        ...Array.from(synBypass[0].voigtFit, (v, i) => Math.abs(v - synBypass[0].intrinsic[i])),
-      );
-      assert.ok(maxBypassDiff < 1e-6, `bypassLsf=true synthetic voigtFit must equal intrinsic, diff=${maxBypassDiff}`);
-      const maxConvDiff = Math.max(
-        ...Array.from(synConv[0].voigtFit, (v, i) => Math.abs(v - synConv[0].intrinsic[i])),
-      );
-      assert.ok(maxConvDiff > 1e-4, 'bypassLsf=false synthetic voigtFit must be LSF-convolved');
 
       // 1g. settingsStore initial constructor sync includes defaultInstrument & lsfMode
       const settingsSrc = readUi('state/settingsStore.ts');

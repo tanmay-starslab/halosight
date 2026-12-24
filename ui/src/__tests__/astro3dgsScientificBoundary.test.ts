@@ -1148,7 +1148,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
       const body = typeof init?.body === 'string' ? init.body : '';
       capturedRequests.push({ url, method, body });
 
-      if (url.includes('/api/spectrum') || url.includes('/api/ray/cast')) {
+      if (url.includes('/api/hosted/raycast') || url.includes('/api/ray/cast')) {
         return new Response(
           JSON.stringify({
             spectra: [
@@ -1168,6 +1168,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
             ],
             los_profile: [],
             total_ms: 4.2,
+            source: url.includes('hosted') ? 'hosted_option_b' : 'rust-loaded',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -1184,7 +1185,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
       const ray = snapshot.ray;
       const controls = snapshot.spectraControls;
 
-      // 5A: Custom ray / hosted fallback -> POST /api/spectrum
+      // 5A: Custom ray on a hosted object -> POST /api/hosted/raycast
       const hostedResult = await castSightlineRay({
         engineMode: 'hf-cloud',
         object: { ...baseObj, hdf5Path: undefined },
@@ -1192,7 +1193,7 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
         controls,
         customRay: true,
       });
-      assert.ok(hostedResult.spectra.length > 0, '/api/spectrum must return 1D ion spectra');
+      assert.ok(hostedResult.spectra.length > 0, '/api/hosted/raycast must return 1D ion spectra');
 
       // 5B: Local HDF5 snapshot -> POST /api/ray/cast
       const localResult = await castSightlineRay({
@@ -1205,12 +1206,10 @@ describe('Wave 103B: Astro-3DGS Scientific Boundary Invariants', () => {
       assert.ok(localResult.spectra.length > 0, '/api/ray/cast must return 1D ion spectra');
 
       // Verify outgoing HTTP requests strictly target native 1D spectroscopy endpoints
-      // (trying /api/hosted/raycast first on hosted custom rays, then /api/spectrum fallback,
-      // and /api/ray/cast for local HDF5) and NEVER reference CGSSPLT1 or splat rendering state.
-      assert.equal(capturedRequests.length, 3);
+      // (/api/hosted/raycast on hosted custom rays, /api/ray/cast for local HDF5) and NEVER reference CGSSPLT1 or splat rendering state.
+      assert.equal(capturedRequests.length, 2);
       assert.match(capturedRequests[0].url, /\/api\/hosted\/raycast$/);
-      assert.match(capturedRequests[1].url, /\/api\/spectrum$/);
-      assert.match(capturedRequests[2].url, /\/api\/ray\/cast$/);
+      assert.match(capturedRequests[1].url, /\/api\/ray\/cast$/);
 
       const forbiddenTokens = [
         CGS_SPLAT_MAGIC,
