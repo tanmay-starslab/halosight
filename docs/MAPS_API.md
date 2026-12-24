@@ -143,6 +143,7 @@ A field is offered only when the star block carries it. Each star's smoothing su
 | `vmin`, `vmax`, `colormap` | PNG colour range and map (`inferno viridis plasma magma cividis coolwarm gray`); range defaults to the map's 5th and 99th percentiles | p5 p99, `inferno` |
 | `raster_width`, `raster_height` | PNG size in pixels, 16 up to the limit | the data size |
 | `resample` | `nearest` or `bilinear` when the PNG size differs from the data | `nearest` |
+| `job` | id of the map job that made this map: the file is written from that map instead of rendering it again (see Kept map below) | none |
 
 The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FITS and `.npy` (shape `(n_pix_y, n_pix_x)`, float32, NaN where empty); the PNG is flipped so up is up, and empty pixels are transparent. The resolved settings travel with each file: FITS cards (`FIELD WEIGHT METHOD PROJ NPIXX NPIXY HALFX HALFY DEPTH HSMLFAC SMOOTH INCL AZIM SHIFT CLOUDY SNAP SMOOTHPR CELLSET CELLNAME SIMCODE`, plus `DEPOSIT`, `MAPKIND`, `VIEW`, `REDSHIFT`), a PNG `tEXt` chunk `cgs-settings` (JSON with `vmin`, `vmax`, `raster_px`), and for every format the response header `X-CGS-Map-Settings` (JSON). `.npy` has no room for extra header keys, so its settings are only in that response header. `/api/maps/fits` is unchanged and carries no settings cards.
 
@@ -170,6 +171,8 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 | `DELETE /api/maps/jobs/{id}` | queued or running: 200 `{id, state: "cancelled", progress}`; finished: 200 `{id, state: "deleted"}` |
 
 `state` is `queued`, `running`, `done`, `failed` or `cancelled`. `progress` never decreases, is 0 while queued, 1 when done, and while running is estimated from elapsed time against `time_s` and held at 0.95 until the map is finished, because the renderer reports no progress. Cancelling a running job drops its result at once, but the render itself cannot be interrupted: it runs to the end and then frees its memory, and its concurrency slot is held until then. At most `CGS_MAP_JOBS` (default 2) jobs render at once; a job waits for its memory share of `CGS_MAP_MEM_MB` instead of failing with 503. Finished jobs are kept for 10 minutes, at most 8 of them. Jobs live in server memory and are lost on restart.
+
+**Kept map.** The server keeps the map of the last finished job, also after `DELETE` of that job, so that `/api/maps/export` with `job` set to its id need not render it again. It is used only when a render would give the same map now: every render field is the same, and the snapshot is the very one it was made from. In every other case (another id or none, another job finished since, a changed setting, another snapshot opened, cells evicted, 10 minutes passed, or its memory was needed) the map is rendered as without `job`. The files are the same either way; only the `elapsed_ms` and `cache` values in the settings of a hosted-cells map are those of the job. A kept map counts against `CGS_MAP_MEM_MB` and `in_flight_mb` (4 bytes per pixel, 64 MB at 4096 by 4096) and is dropped as soon as a render needs that memory. Cancelled jobs, and maps from bricked packs, are never kept.
 
 ## Server settings
 

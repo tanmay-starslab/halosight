@@ -18,6 +18,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use tower::ServiceExt;
 
+mod kept;
+
 const SHARD: &str = "test-shard";
 /// The `ETag` Hugging Face stored beside TNG50 488530 (its `x-xet-hash`; the file's SHA-256 is `8b92...cd1`).
 const XET_KEY: &str = "0136baf9d74d1c10240a72a3361f2390ceb71bc49ef1b5bc6e25af532084c989";
@@ -279,7 +281,7 @@ fn req(body: Value) -> MapRenderRequest {
 
 async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     match render_inner(state, req(body), RenderMode::Run).await {
-        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(Outcome::Done(r)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();
@@ -293,7 +295,7 @@ async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered,
 async fn run_job(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     let mode = RenderMode::Job(Arc::new(std::sync::atomic::AtomicBool::new(false)), None);
     match render_inner(state, req(body), mode).await {
-        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(Outcome::Done(r)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();

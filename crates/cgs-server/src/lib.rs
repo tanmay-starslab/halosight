@@ -563,6 +563,7 @@ pub struct AppState {
     pub halo_cells: Arc<RwLock<Option<(u64, cgs_core::io::HaloCells)>>>,
     /// How the last opened snapshot was subsampled, if it was (see [`LoadSamplingNote`]).
     pub load_sampling: Arc<RwLock<Option<LoadSamplingNote>>>,
+    pub(crate) kept_map: Arc<maps_jobs::KeptSlot>,
     pub superres_seq: Arc<AtomicU64>,
     pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
@@ -843,6 +844,7 @@ impl AppState {
             star_hsml: Arc::default(),
             halo_cells: Arc::default(),
             load_sampling: Arc::default(),
+            kept_map: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             superres_streams: Arc::new(Mutex::new(HashMap::new())),
             superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -1612,6 +1614,7 @@ impl AppState {
     }
 
     fn clear_local_viz_caches(&self) {
+        self.kept_map.clear();
         self.local_viz_prewarm_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
