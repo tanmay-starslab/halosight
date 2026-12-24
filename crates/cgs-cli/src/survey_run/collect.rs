@@ -65,7 +65,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
         ($($n:ident),*) => { $( let mut $n = Vec::new(); )* };
     }
     cols!(
-        key, obj, suite, source, prov, dprov, idx, b, az, inc, seed, ion, lam, logn, ew, ewe, ews,
+        key, obj, suite, source, prov, dprov, idx, b, az, inc, seed, b_turb, ion, lam, logn, ew, ewe, ews,
         logaod, logaode, dv90, vc, sat, fitn, chi2, ncell, nh, model, hisrc, estim, url
     );
     let (
@@ -114,6 +114,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
             az.push(jf(r, "azimuth_deg"));
             inc.push(jf(r, "inclination_deg"));
             seed.push(r["noise_seed"].as_u64().unwrap_or(0).to_string());
+            b_turb.push(jf(r, "b_turb_kms"));
             ion.push(js(io, "ion"));
             lam.push(jf(io, "lambda_a"));
             logn.push(jf(io, "log_n_true"));
@@ -171,6 +172,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     ray_t.push("azimuth_deg", Col::F64(az));
     ray_t.push("inclination_deg", Col::F64(inc));
     ray_t.push("noise_seed", Col::Str(seed));
+    ray_t.push("b_turb_kms", Col::F64(b_turb));
     ray_t.push("ion", Col::Str(ion));
     ray_t.push("lambda_a", Col::F64(lam));
     ray_t.push("log_n_true", Col::F64(logn));
@@ -801,6 +803,11 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         Some(s) => format!("a continuum S/N of {s} per resolution element with photon noise seeded per sightline from base seed {}", o.noise_seed),
         None => "no added noise".to_string(),
     };
+    let turb = if o.b_turb_kms > 0.0 {
+        format!("Line widths combine the thermal width of each gas cell in quadrature with an assumed turbulent broadening of {} km s$^{{-1}}$.", o.b_turb_kms)
+    } else {
+        "Line widths are the thermal widths of the gas cells; no turbulent broadening was added.".to_string()
+    };
     let fits = if spec.fit.enabled {
         format!(" Absorption was decomposed automatically with HaloSight's multi-component Voigt fitter, which returned {} components in total.", f.n_components)
     } else {
@@ -849,7 +856,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
          Ion abundances were taken from {} tables with the {} ultraviolet background, \
          attenuated for self-shielding as built into those tables (Rahmati et al. 2013 prescription), \
          with the neutral hydrogen fraction from the source \\texttt{{{}}}. \
-         For each sightline we synthesized Voigt-profile absorption spectra of {} over $[{}, {}]$ km s$^{{-1}}$ in {} pixels at a resolving power of $R = {}$ with {}.{} \
+         For each sightline we synthesized Voigt-profile absorption spectra of {} over $[{}, {}]$ km s$^{{-1}}$ in {} pixels at a resolving power of $R = {}$ with {}. {}{} \
          The covering fraction $f_c$ in each impact-parameter bin is the fraction of sightlines with {}, \
          quoted with 68\\% Wilson score intervals \\citep{{Wilson1927}}.",
         f.n_rays,
@@ -869,6 +876,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         o.num_pixels,
         o.resolving_power,
         snr,
+        turb,
         fits,
         crit
     );
@@ -1025,6 +1033,7 @@ mod tests {
             "ew_sigma",
             "fit_n_components",
             "noise_seed",
+            "b_turb_kms",
             "bundle_url",
         ] {
             assert!(names.contains(&want), "missing {want}");

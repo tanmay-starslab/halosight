@@ -432,6 +432,16 @@ pub fn voigt_profile_slice(xs: &[f64], a: f64, out: &mut [f64]) {
     }
 }
 
+/// Default turbulent broadening b_turb [km/s]: none. A simulation does not predict the motions below
+/// its own resolution, so a spectrum carries only thermal widths and the resolved velocities unless
+/// the caller sets a value. This is the single source: the survey file, the Python client, the MCP
+/// tools and the UI are pinned to it by `scripts/tests/test_contributor_docs_parity.py`.
+pub const DEFAULT_B_TURB_KMS: f64 = 0.0;
+
+fn default_b_turb_kms() -> f64 {
+    DEFAULT_B_TURB_KMS
+}
+
 /// Configuration for synthesizing 16-ion absorption spectra.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SynthesisConfig {
@@ -441,7 +451,9 @@ pub struct SynthesisConfig {
     pub v_max_kms: f64,
     /// Number of spectral velocity pixels (default 601).
     pub num_pixels: usize,
-    /// Microturbulent Doppler broadening b_turb [km/s] (default 5.0).
+    /// Turbulent Doppler broadening b_turb [km/s], added in quadrature to the thermal width of every
+    /// cell (default [`DEFAULT_B_TURB_KMS`]).
+    #[serde(default = "default_b_turb_kms")]
     pub b_turb_kms: f64,
     /// Spectrograph resolving power R = lambda / FWHM (300 -- 150,000; 0 or None disables LSF).
     pub resolving_power: Option<f64>,
@@ -476,7 +488,7 @@ impl Default for SynthesisConfig {
             v_min_kms: -600.0,
             v_max_kms: 600.0,
             num_pixels: 601,
-            b_turb_kms: 5.0,
+            b_turb_kms: DEFAULT_B_TURB_KMS,
             resolving_power: Some(20_000.0),
             lsf: None,
             redshift: 0.0,
@@ -493,6 +505,10 @@ impl Default for SynthesisConfig {
 /// half the grid, so the per-ion cost grows as n^2; 16k keeps a worst-case request
 /// to about a second while staying 4x above the GET endpoint's 4096 clamp.
 pub const MAX_SYNTHESIS_PIXELS: usize = 16_384;
+/// Largest sub-sampled grid optical depths are evaluated on. Over the widest window
+/// ([`MAX_SYNTHESIS_SPAN_KMS`]) it steps about 0.08 km/s, finer than the narrowest line synthesis makes
+/// (b = 0.1 km/s), so tau dv is conserved for every line on every grid a request can ask for.
+pub const MAX_FINE_PIXELS: usize = 262_144;
 /// Widest velocity window a synthesis request may ask for [km/s].
 pub const MAX_SYNTHESIS_SPAN_KMS: f64 = 20_000.0;
 /// Most pixels per LSF sigma a synthesis grid may use. The direct-sum LSF kernel spans
@@ -638,6 +654,9 @@ pub struct VoigtFitResult {
     pub components: Vec<VoigtComponent>,
     pub model_flux: Vec<f64>,
     pub reduced_chi2: f64,
+    /// What the fit could not establish, e.g. the b of an unresolved line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Synthesized absorption spectrum and summary observables for one ion.
@@ -650,6 +669,9 @@ pub struct IonSpectrum {
     #[serde(default)]
     pub band: String,
     pub lambda_a: f64,
+    /// Turbulent broadening the spectrum was made with [km/s]; `None` in a record that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_turb_kms: Option<f64>,
     pub velocity_kms: Vec<f64>,
     /// Pixel-mean optical depth (tau on the sub-sampled grid, box-averaged). For lines
     /// narrower than a pixel the peak is lower than the line-centre tau.
@@ -805,18 +827,76 @@ fn line_params(
     (lines, total_col)
 }
 
-/// Odd sub-sampling factor k for tau: fine enough to resolve the narrowest line (b/3), with
-/// the fine grid capped at `MAX_SYNTHESIS_PIXELS` so the Voigt work stays within the bound
-/// `sanitized()` documents. shortcut: k = 1 on grids already at the cap, so lines narrower
-/// than ~3 px are undersampled there; raise the budget if such grids need exact EWs.
-fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize {
-    let b_min = lines.iter().map(|l| l.1).fold(f64::INFINITY, f64::min);
-    if !b_min.is_finite() || dv <= 0.0 {
+/// Smallest odd k for which `dv / k <= b / 3`, with `n_pix * k` at most `max_fine`.
+pub(crate) fn subsample_factor(dv: f64, b_kms: f64, n_pix: usize, max_fine: usize) -> usize {
+    if !b_kms.is_finite() || b_kms <= 0.0 || dv <= 0.0 {
         return 1;
     }
-    // Largest odd k with (n_pix - 1) * k + 1 <= MAX_SYNTHESIS_PIXELS, and at most 31.
-    let k_max = ((MAX_SYNTHESIS_PIXELS / n_pix.max(1)).clamp(1, 31) - 1) | 1;
-    (((dv / (b_min / 3.0)).ceil() as usize).max(1) | 1).min(k_max)
+    let k_max = ((max_fine / n_pix.max(1)).max(1) - 1) | 1;
+    (((dv / (b_kms / 3.0)).ceil() as usize).max(1) | 1).min(k_max)
+}
+
+/// Odd sub-sampling factor k for tau: fine enough to resolve the narrowest line (b/3), with the
+/// fine grid capped at [`MAX_FINE_PIXELS`].
+fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize {
+    let b_min = lines.iter().map(|l| l.1).fold(f64::INFINITY, f64::min);
+    subsample_factor(dv, b_min, n_pix, MAX_FINE_PIXELS)
+}
+
+/// Where one line is evaluated.
+enum LineSpan {
+    /// Fine points `lo..=hi`.
+    Fine(usize, usize),
+    /// Every fine point of the pixels `core`, and one point at the centre of every other pixel.
+    Split { core: std::ops::Range<usize> },
+}
+
+/// Pixel grid (`n_pix` pixels of `dv` from `v_min`) with `k` fine points per pixel.
+#[derive(Clone, Copy)]
+struct FineGrid {
+    v_min: f64,
+    dv: f64,
+    n_pix: usize,
+    k: usize,
+}
+
+impl FineGrid {
+    fn n_fine(&self) -> usize {
+        (self.n_pix - 1) * self.k + 1
+    }
+
+    /// First and last fine point of pixel `p`.
+    fn fine_of(&self, p: usize) -> (usize, usize) {
+        let half_k = (self.k - 1) / 2;
+        ((p * self.k).saturating_sub(half_k), (p * self.k + half_k).min(self.n_fine() - 1))
+    }
+
+    /// Weak lines are evaluated within 12 b and strong ones everywhere. On a grid of more than
+    /// [`MAX_SYNTHESIS_PIXELS`] fine points that would cost up to 16 times an un-sampled grid, so there a
+    /// strong line has only its core on the fine points (12 b, at least 8 pixels). Its damping wing is
+    /// smooth across a pixel (to 1/(4 * 8^2) = 0.4% at the join, falling as 1/v^2) and takes one point
+    /// per pixel. The wing is not cut: the tails of a hundred cells add up. `None`: outside the grid.
+    fn span(&self, v0: f64, b_kms: f64, a_damp: f64, tau_0: f64) -> Option<LineSpan> {
+        let n_fine = self.n_fine();
+        let strong = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+        if strong && n_fine <= MAX_SYNTHESIS_PIXELS {
+            return Some(LineSpan::Fine(0, n_fine - 1));
+        }
+        if !strong {
+            let inv_dv_f = 1.0 / (self.dv / self.k as f64);
+            return voigt_window_bounds(v0, 12.0 * b_kms, self.v_min, inv_dv_f, n_fine)
+                .map(|(lo, hi)| LineSpan::Fine(lo, hi));
+        }
+        let half = (12.0 * b_kms).max(8.0 * self.dv);
+        let at = |v: f64| ((v - self.v_min) / self.dv).clamp(0.0, self.n_pix as f64);
+        let end = (at(v0 + half) + 1.0).floor().min(self.n_pix as f64) as usize;
+        Some(LineSpan::Split { core: (at(v0 - half).ceil() as usize).min(end)..end })
+    }
+}
+
+/// Distance from line centre [km/s] beyond which tau < 4e-7: 12 b, or the damping wing if wider.
+pub(crate) fn wing_half_width(b_kms: f64, a_damp: f64, tau_0: f64) -> f64 {
+    b_kms * (tau_0 * a_damp * INV_SQRT_PI / 4e-7).sqrt().max(12.0)
 }
 
 /// Reusable per-cell optical-depth evaluator for [`crate::tau_attribution::attribute_tau`].
@@ -830,11 +910,8 @@ pub(crate) struct CellTauEvaluator {
     a_prefactor: f64,
     two_kb_over_m: f64,
     b_turb_sq: f64,
-    v_min_kms: f64,
-    inv_dv_f: f64,
+    fine: FineGrid,
     k: usize,
-    half_k: usize,
-    n_fine: usize,
     pub(crate) grid: Vec<f64>,
     pub(crate) pix: Vec<usize>,
     fine_win_lo: usize,
@@ -912,7 +989,6 @@ impl CellTauEvaluator {
         let half_k = (k - 1) / 2;
         let n_fine = (n_pix - 1) * k + 1;
         let dv_f = dv / k as f64;
-        let inv_dv_f = 1.0 / dv_f;
 
         let (fine_win_lo, fine_win_hi, velocity_f_win) = if let (Some(&p_first), Some(&p_last)) =
             (pix.first(), pix.last())
@@ -934,11 +1010,8 @@ impl CellTauEvaluator {
             a_prefactor,
             two_kb_over_m,
             b_turb_sq,
-            v_min_kms: cfg.v_min_kms,
-            inv_dv_f,
+            fine: FineGrid { v_min: cfg.v_min_kms, dv, n_pix, k },
             k,
-            half_k,
-            n_fine,
             grid,
             pix,
             fine_win_lo,
@@ -986,17 +1059,13 @@ impl CellTauEvaluator {
         let v0 = cell.v_los_kms;
         let b_kms = b_cms * 1e-5;
         let inv_b_kms = 1.0 / b_kms;
-        let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-        let (p_start, p_end) = if use_full {
-            (0usize, self.n_fine - 1)
-        } else {
-            let half_w = 12.0 * b_kms;
-            let Some(bounds) =
-                voigt_window_bounds(v0, half_w, self.v_min_kms, self.inv_dv_f, self.n_fine)
-            else {
-                return false;
-            };
-            bounds
+        let (p_start, p_end) = match self.fine.span(v0, b_kms, a_damp, tau_0) {
+            None => return false,
+            Some(LineSpan::Fine(lo, hi)) => (lo, hi),
+            Some(LineSpan::Split { core }) => {
+                self.eval_split_into(v0, inv_b_kms, a_damp, tau_0, core, out_tau);
+                return true;
+            }
         };
 
         let eval_start = p_start.max(self.fine_win_lo);
@@ -1025,12 +1094,9 @@ impl CellTauEvaluator {
             }
         } else {
             let k = self.k;
-            let half_k = self.half_k;
-            let n_fine_last = self.n_fine - 1;
             let tau0_over_k = tau_0 / (k as f64);
             for (idx, &p) in self.pix.iter().enumerate() {
-                let lo = (p * k).saturating_sub(half_k);
-                let hi = (p * k + half_k).min(n_fine_last);
+                let (lo, hi) = self.fine.fine_of(p);
                 let ov_lo = lo.max(eval_start);
                 let ov_hi = hi.min(eval_end);
                 if ov_lo <= ov_hi {
@@ -1050,6 +1116,36 @@ impl CellTauEvaluator {
             }
         }
         true
+    }
+}
+
+impl CellTauEvaluator {
+    /// [`LineSpan::Split`] for [`Self::eval_cell_into`].
+    fn eval_split_into(
+        &mut self,
+        v0: f64,
+        inv_b_kms: f64,
+        a_damp: f64,
+        tau_0: f64,
+        core: std::ops::Range<usize>,
+        out_tau: &mut [f64],
+    ) {
+        for (out, &p) in out_tau.iter_mut().zip(&self.pix) {
+            if core.contains(&p) {
+                let (lo, hi) = self.fine.fine_of(p);
+                let n = hi - lo + 1;
+                let v = &self.velocity_f_win[lo - self.fine_win_lo..=hi - self.fine_win_lo];
+                for (u, &v) in self.u_buf.iter_mut().zip(v) {
+                    *u = (v - v0) * inv_b_kms;
+                }
+                voigt_profile_slice(&self.u_buf[..n], a_damp, &mut self.h_buf[..n]);
+                *out = tau_0 * self.h_buf[..n].iter().sum::<f64>() / n as f64;
+            } else {
+                let mut h = [0.0];
+                voigt_profile_slice(&[(self.grid[p] - v0) * inv_b_kms], a_damp, &mut h);
+                *out = tau_0 * h[0];
+            }
+        }
     }
 }
 
@@ -1120,6 +1216,7 @@ fn synthesize_ion_spectrum_impl(
         label: spec.label.to_string(),
         band: s.band.to_string(),
         lambda_a: spec.lambda_a,
+        b_turb_kms: Some(cfg.b_turb_kms),
         velocity_kms: s.velocity_kms,
         tau: s.tau,
         flux_true: s.flux_true,
@@ -1185,48 +1282,63 @@ fn synthesize_from_lines(
     };
     let velocity_f: &[f64] = velocity_f_owned.as_deref().unwrap_or(&velocity_kms);
 
-    let inv_dv_f = 1.0 / dv_f;
+    let grid = FineGrid { v_min: cfg.v_min_kms, dv, n_pix, k };
+
+    // Add one line's tau to the fine points and, for a split line, its wing to `wing` (one value per
+    // pixel). `add` evaluates the profile at the given velocities.
+    let add_line = |&(v0, b_kms, a_damp, tau_0): &(f64, f64, f64, f64),
+                    tau_acc: &mut [f64],
+                    wing: &mut [f64],
+                    add: &mut dyn FnMut(&[f64], &mut [f64])| {
+        match grid.span(v0, b_kms, a_damp, tau_0) {
+            None => {}
+            Some(LineSpan::Fine(lo, hi)) => add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]),
+            Some(LineSpan::Split { core }) => {
+                if !core.is_empty() {
+                    let (lo, hi) = (grid.fine_of(core.start).0, grid.fine_of(core.end - 1).1);
+                    add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]);
+                }
+                for side in [0..core.start, core.end..n_pix] {
+                    if !side.is_empty() {
+                        add(&velocity_kms[side.clone()], &mut wing[side]);
+                    }
+                }
+            }
+        }
+    };
 
     // Accumulate a slice of lines into `tau_acc` using caller-owned scratch buffers.
     let accumulate_lines_simd =
         |chunk: &[(f64, f64, f64, f64)],
          tau_acc: &mut [f64],
+         wing: &mut [f64],
          u_buf: &mut [f64],
          h_buf: &mut [f64]| {
-            for &(v0, b_kms, a_damp, tau_0) in chunk {
+            for line in chunk {
+                let &(v0, b_kms, a_damp, tau_0) = line;
                 let inv_b_kms = 1.0 / b_kms;
-                let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-                let (p_start, p_end) = if use_full {
-                    (0usize, n_fine - 1)
-                } else {
-                    let half_w = 12.0 * b_kms;
-                    let Some(bounds) =
-                        voigt_window_bounds(v0, half_w, cfg.v_min_kms, inv_dv_f, n_fine)
-                    else {
-                        continue;
-                    };
-                    bounds
-                };
-
-                let span = p_end - p_start + 1;
-                let v_slice = &velocity_f[p_start..=p_end];
-                let u_slice = &mut u_buf[..span];
-                let h_slice = &mut h_buf[..span];
-                for k in 0..span {
-                    u_slice[k] = (v_slice[k] - v0) * inv_b_kms;
-                }
-                voigt_profile_slice(u_slice, a_damp, h_slice);
-                let tau_slice = &mut tau_acc[p_start..=p_end];
-                for k in 0..span {
-                    tau_slice[k] += tau_0 * h_slice[k];
-                }
+                add_line(line, tau_acc, wing, &mut |v, acc| {
+                    let (u, h) = (&mut u_buf[..v.len()], &mut h_buf[..v.len()]);
+                    for (u, &v) in u.iter_mut().zip(v) {
+                        *u = (v - v0) * inv_b_kms;
+                    }
+                    voigt_profile_slice(u, a_damp, h);
+                    for (t, &h) in acc.iter_mut().zip(h.iter()) {
+                        *t += tau_0 * h;
+                    }
+                });
             }
         };
+    let mut tau_wing = vec![0.0_f64; if n_fine > MAX_SYNTHESIS_PIXELS { n_pix } else { 0 }];
 
-    let tau_f = if lines.is_empty() {
+    let mut tau_f = if lines.is_empty() {
         vec![0.0_f64; n_fine]
     } else if use_batch_simd {
-        if lines.len() >= 64 && lines.len().saturating_mul(n_fine) >= 131_072 {
+        // Not on the finest grids: one buffer set per thread would cost several MB each, for each ion.
+        if lines.len() >= 64
+            && n_fine <= MAX_SYNTHESIS_PIXELS
+            && lines.len().saturating_mul(n_fine) >= 131_072
+        {
             // Deterministic chunked parallel reduction: adopt the first chunk's optical-depth
             // buffer directly and accumulate remaining chunks in fixed order (avoids allocating
             // and summing into an extra `vec![0.0; n_fine]`).
@@ -1238,7 +1350,7 @@ fn synthesize_from_lines(
                     let mut local_tau = vec![0.0_f64; n_fine];
                     let mut u_buf = vec![0.0_f64; n_fine];
                     let mut h_buf = vec![0.0_f64; n_fine];
-                    accumulate_lines_simd(chunk, &mut local_tau, &mut u_buf, &mut h_buf);
+                    accumulate_lines_simd(chunk, &mut local_tau, &mut [], &mut u_buf, &mut h_buf);
                     local_tau
                 })
                 .collect();
@@ -1254,32 +1366,28 @@ fn synthesize_from_lines(
             let mut acc = vec![0.0_f64; n_fine];
             let mut u_buf = vec![0.0_f64; n_fine];
             let mut h_buf = vec![0.0_f64; n_fine];
-            accumulate_lines_simd(&lines, &mut acc, &mut u_buf, &mut h_buf);
+            accumulate_lines_simd(&lines, &mut acc, &mut tau_wing, &mut u_buf, &mut h_buf);
             acc
         }
     } else {
         let mut acc = vec![0.0_f64; n_fine];
-        for &(v0, b_kms, a_damp, tau_0) in &lines {
+        for line in &lines {
+            let &(v0, b_kms, a_damp, tau_0) = line;
             let inv_b_kms = 1.0 / b_kms;
-            let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-            let (p_start, p_end) = if use_full {
-                (0usize, n_fine - 1)
-            } else {
-                let half_w = 12.0 * b_kms;
-                let Some(bounds) =
-                    voigt_window_bounds(v0, half_w, cfg.v_min_kms, inv_dv_f, n_fine)
-                else {
-                    continue;
-                };
-                bounds
-            };
-            for p in p_start..=p_end {
-                let u = (velocity_f[p] - v0) * inv_b_kms;
-                acc[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
-            }
+            add_line(line, &mut acc, &mut tau_wing, &mut |v, acc| {
+                for (t, &v) in acc.iter_mut().zip(v) {
+                    *t += tau_0 * faddeeva_voigt_h(a_damp, (v - v0) * inv_b_kms);
+                }
+            });
         }
         acc
     };
+    for (p, &t) in tau_wing.iter().enumerate() {
+        let (lo, hi) = grid.fine_of(p);
+        for fine in &mut tau_f[lo..=hi] {
+            *fine += t;
+        }
+    }
 
     // Fuse exp(-tau), equivalent width integration, and disjoint box-averaging onto the output
     // grid so k > 1 avoids allocating an intermediate `flux_true_f: Vec<f64>` of length `n_fine`.
@@ -1736,6 +1844,9 @@ pub struct LineSpectrum {
     pub abundance_source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Turbulent broadening the spectrum was made with [km/s]; `None` in a record that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_turb_kms: Option<f64>,
     pub velocity_kms: Vec<f64>,
     pub tau: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1800,6 +1911,7 @@ pub fn synthesize_line_spectrum(
         density_source: source.id().to_string(),
         abundance_source: densities.abundance_source.to_string(),
         notes: densities.notes.iter().map(|n| n.to_string()).collect(),
+        b_turb_kms: Some(cfg.b_turb_kms),
         velocity_kms: s.velocity_kms,
         tau: s.tau,
         flux_true: s.flux_true,
@@ -2032,6 +2144,33 @@ pub(crate) fn build_padded_vel_grid(vel: &[f64], dv: f64, pad: usize) -> Vec<f64
         out.push(last + (k as f64) * step);
     }
     out
+}
+
+/// `k` centred sub-pixel velocities for every pixel of `vel` (`k` odd; 1 returns `vel` itself).
+pub(crate) fn subpixel_grid(vel: &[f64], k: usize) -> Vec<f64> {
+    if k <= 1 || vel.len() < 2 {
+        return vel.to_vec();
+    }
+    let n = vel.len();
+    let half = (k / 2) as f64;
+    let mut out = Vec::with_capacity(n * k);
+    for i in 0..n {
+        let (lo, hi) = (i.saturating_sub(1), (i + 1).min(n - 1));
+        let step = (vel[hi] - vel[lo]) / ((hi - lo) * k) as f64;
+        out.extend((0..k).map(|j| vel[i] + (j as f64 - half) * step));
+    }
+    out
+}
+
+/// Replace each run of `k` sub-pixel values by its mean, in place; returns the pixel values.
+pub(crate) fn bin_subpixels(values: &mut [f64], k: usize) -> &[f64] {
+    let n = values.len() / k.max(1);
+    if k > 1 {
+        for i in 0..n {
+            values[i] = values[i * k..(i + 1) * k].iter().sum::<f64>() / k as f64;
+        }
+    }
+    &values[..n]
 }
 
 impl LsfPlan {
@@ -2474,6 +2613,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: flux_obs[..n].to_vec(),
             reduced_chi2: 0.0,
+            warnings: Vec::new(),
         };
     }
 
@@ -2509,6 +2649,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: vec![1.0; n],
             reduced_chi2: 0.0,
+            warnings: Vec::new(),
         };
     }
 
@@ -2539,6 +2680,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components: Vec::new(),
             model_flux: vec![1.0; n],
             reduced_chi2: continuum_reduced_chi2(),
+            warnings: Vec::new(),
         };
     }
 
@@ -2655,6 +2797,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             components,
             model_flux: vec![1.0; n],
             reduced_chi2: continuum_reduced_chi2(),
+            warnings: Vec::new(),
         };
     }
 
@@ -2731,6 +2874,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                     components: fitted,
                     model_flux,
                     reduced_chi2: lm_res.chi2_red,
+                    warnings: lm_res.warnings,
                 };
             }
         }
@@ -2985,6 +3129,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
         components,
         model_flux: best_model,
         reduced_chi2: best_chi2 / dof,
+        warnings: Vec::new(),
     }
 }
 
@@ -3245,7 +3390,7 @@ mod tests {
         // R = 300 over 1200 km/s at 32 px per LSF sigma (424 km/s): 1 + 1200 * 32 / 424.
         assert_eq!(s.num_pixels, 91);
         assert_eq!((s.v_min_kms, s.v_max_kms), (-600.0, 600.0));
-        assert_eq!(s.b_turb_kms, 5.0);
+        assert_eq!(s.b_turb_kms, DEFAULT_B_TURB_KMS);
         assert_eq!(s.resolving_power, Some(300.0));
         assert_eq!(s.snr, None);
         let bands = SynthesisConfig {
@@ -3682,8 +3827,8 @@ mod tests {
         assert_ne!(s.flux_lsf, s.flux_true);
     }
 
-    /// The sub-sampled grid never exceeds MAX_SYNTHESIS_PIXELS, so the cold-gas worst case
-    /// (b at its 0.1 km/s floor) costs no more Voigt work than an uncapped grid did.
+    /// The sub-sampled grid never exceeds MAX_FINE_PIXELS, and in the cold-gas worst case (b at its
+    /// 0.1 km/s floor) it still steps finer than the line on every grid.
     #[test]
     fn oversampling_is_bounded_for_cold_gas_on_large_grids() {
         let mut samples = single_cell(&[IonId::MgII, IonId::CIV, IonId::OVI], 14.0, 0.0);
@@ -3702,19 +3847,12 @@ mod tests {
                 let n_pix = cfg.sanitized().num_pixels;
                 for ion in [IonId::MgII, IonId::CIV, IonId::OVI] {
                     let k = oversample_factor(ion, &samples, &cfg);
-                    assert!(k % 2 == 1 && (n_pix - 1) * k < MAX_SYNTHESIS_PIXELS, "n={n_pix} k={k}");
+                    assert!(k % 2 == 1 && (n_pix - 1) * k < MAX_FINE_PIXELS, "n={n_pix} k={k}");
+                    let dv = MAX_SYNTHESIS_SPAN_KMS / (n_pix - 1) as f64;
+                    assert!(dv / k as f64 <= 0.1, "n={n_pix} k={k}: step {} km/s", dv / k as f64);
                 }
             }
         }
-        // The review probe's grid (16k px over 20,000 km/s) gets no sub-sampling at all.
-        let full = SynthesisConfig {
-            v_min_kms: -10_000.0,
-            v_max_kms: 10_000.0,
-            num_pixels: MAX_SYNTHESIS_PIXELS,
-            b_turb_kms: 0.0,
-            ..SynthesisConfig::default()
-        };
-        assert_eq!(oversample_factor(IonId::MgII, &samples, &full), 1);
     }
 
     /// A damped H I line (log N = 19) on 10 km/s pixels: the b/3 sub-grid gives the same EW as
@@ -3985,14 +4123,27 @@ mod tests {
             let fit = fit_voigt_components(IonId::OVI, &v_grid, &flux_obs, &flux_err, r_opt, 4);
             assert!(!fit.components.is_empty());
 
-            let ref_model = eval_voigt_model(IonId::OVI, &v_grid, &fit.components, r_opt);
+            // Below 3 pixels (R = 1500 leaves b free) the fit averages its model over each pixel and
+            // drops tau < 4e-7, so the reference is the public evaluator, which averages too.
+            let narrow = fit.components.iter().any(|c| c.b_kms < 6.0);
+            let (ref_model, tol) = if narrow {
+                let s = IonId::OVI.spec();
+                let comps: Vec<_> =
+                    fit.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
+                let f = crate::voigt_fit::evaluate_voigt_transition_flux(
+                    s.lambda_a, s.f_osc, s.gamma_s, &v_grid, &comps, r_opt,
+                );
+                (f, 1e-5)
+            } else {
+                (eval_voigt_model(IonId::OVI, &v_grid, &fit.components, r_opt), 1e-12)
+            };
             let mut max_diff = 0.0_f64;
             for (&a, &b) in fit.model_flux.iter().zip(ref_model.iter()) {
                 max_diff = max_diff.max((a - b).abs());
             }
             assert!(
-                max_diff < 1e-12,
-                "fit_voigt_components(R={r_opt:?}) model_flux max_diff={max_diff:.3e} >= 1e-12"
+                max_diff < tol,
+                "fit_voigt_components(R={r_opt:?}) model_flux max_diff={max_diff:.3e} >= {tol:.0e}"
             );
 
             let ref_chi2: f64 = flux_obs
@@ -4007,7 +4158,7 @@ mod tests {
             let dof = (n as isize - (3 * fit.components.len()) as isize).max(1) as f64;
             let ref_red = ref_chi2 / dof;
             assert!(
-                (fit.reduced_chi2 - ref_red).abs() < 1e-12,
+                (fit.reduced_chi2 - ref_red).abs() < tol,
                 "fit_voigt_components(R={r_opt:?}) reduced_chi2 mismatch: {} vs {}",
                 fit.reduced_chi2,
                 ref_red

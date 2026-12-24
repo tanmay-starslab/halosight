@@ -455,6 +455,8 @@ fn real_cell_rays_run_without_the_standin_flag_and_covering_matches_hand_arithme
     assert_eq!(m["data"]["objects"][0]["bundle_urls"][0], "https://huggingface.co/datasets/mock/gas.cgs1");
     assert_eq!(m["server"], mock.url);
     assert!(String::from_utf8(read(out.join("methods.tex"))).unwrap().starts_with("We cast 12 sightlines through 2 objects"));
+    assert!(String::from_utf8(read(out.join("methods.tex"))).unwrap().contains("no turbulent broadening was added"));
+    assert_eq!(m["settings"]["observation"]["b_turb_kms"], 0.0);
 
     // log N = 15 - b/10: b=10 -> 14.0, b=30 -> 12.0, b=80 -> 7.0. Threshold 13: only b=10 detects.
     // Bin [0,50): b=10 and b=30 for 2 objects x 2 azimuths = 8 rays, 4 detections. Bin [50,100]: 4 rays, 0 detections.

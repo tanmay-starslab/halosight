@@ -1,5 +1,6 @@
 import { SCALE_PHYSICS } from '../api/coreClient';
 import {
+  DEFAULT_B_TURB_KMS,
   CATALOG_OBJECTS,
   NATIVE_BENCHMARK_CLUSTER,
   NATIVE_BENCHMARK_GALAXY,
@@ -628,6 +629,7 @@ export class StudioStore {
         rXray: 2500,
         snr: 25,
         velWindow: scaleCfg.defaultVelWindow,
+        bTurbKms: DEFAULT_B_TURB_KMS,
         showIntrinsic: true,
         showNoise: true,
         showVoigtFit: true,
@@ -1297,6 +1299,7 @@ export class StudioStore {
       scaleCfg.minVelWindow,
       scaleCfg.maxVelWindow,
     );
+    const bTurbKms = clampFinite(merged.bTurbKms, cur.bTurbKms ?? DEFAULT_B_TURB_KMS, 0, 500);
     // The line selection has its own storage key, so it survives reloads, objects and scales.
     const pickedLines = sanitizeLineIds(merged.selectedLineIds);
     const linesChanged = !sameLineIds(pickedLines, cur.selectedLineIds);
@@ -1309,6 +1312,7 @@ export class StudioStore {
         rXray,
         snr,
         velWindow,
+        bTurbKms,
         selectedLineIds: linesChanged ? pickedLines : (cur.selectedLineIds ?? null),
       },
     });

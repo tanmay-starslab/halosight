@@ -22,7 +22,7 @@ const CHI2NU_POOR = 2;
 const BOUND_TOL = 1e-3;
 // cgs-core voigt_fit LOG_N_MIN/MAX and B_KMS_MIN/MAX: the LM box limits.
 const LOG_N_LIM = [10, 22.5] as const;
-const B_LIM = [1, 250] as const;
+const B_LIM = [0.5, 250] as const;
 
 export type CosLsfId = 'cos_g130m_lp4' | 'cos_g160m_lp4';
 

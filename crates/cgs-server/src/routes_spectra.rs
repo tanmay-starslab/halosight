@@ -1479,6 +1479,9 @@ pub(crate) struct SpectrumExportRequest {
     resolving_power: f64,
     #[serde(default = "default_export_snr")]
     snr: f64,
+    /// Turbulent broadening the spectrum was made with [km/s]; written to the header when given.
+    #[serde(default)]
+    b_turb_kms: Option<f64>,
     /// Estimator id of the sightline the spectrum comes from, written to the file header.
     #[serde(default)]
     estimator: String,
@@ -1600,6 +1603,7 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         redshift: req.redshift,
         resolving_power: req.resolving_power,
         snr: req.snr,
+        b_turb_kms: req.b_turb_kms,
         estimator: req.estimator,
     };
     let obj_tok = sanitize_filename_token(&meta.object, "sightline");

@@ -29,6 +29,10 @@ pub struct SpectrumExportMeta {
     pub resolving_power: f64,
     /// Continuum signal-to-noise ratio per resolution element (`SNR` card).
     pub snr: f64,
+    /// Turbulent broadening the spectrum was synthesized with [km/s] (`BTURB` card; `None` writes no
+    /// card, for a spectrum whose value is not known).
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
     /// Sightline estimator id (`ESTIMATR` card); empty when the caller does not say.
     #[serde(default)]
     pub estimator: String,
@@ -105,6 +109,7 @@ impl Default for SpectrumExportMeta {
             redshift: 0.0,
             resolving_power: 18_000.0,
             snr: 25.0,
+            b_turb_kms: None,
             estimator: String::new(),
         }
     }
@@ -450,6 +455,9 @@ pub fn write_spectrum_fits_1d(
         card_string("ORIGIN", "HaloSight", "FITS file originator"),
         finalize_card("END"),
     ];
+    if let Some(b) = meta.b_turb_kms.filter(|b| b.is_finite()) {
+        cards.insert(cards.len() - 1, card_float("BTURB", b, "[km/s] Turbulent broadening added in synthesis"));
+    }
 
     let estimator = sanitize_fits_ascii(&meta.estimator, 64);
     if !estimator.is_empty() {
@@ -765,6 +773,9 @@ pub fn format_spectrum_ascii(
     let _ = writeln!(out, "# REDSHIFT: {:.6}", z_val);
     let _ = writeln!(out, "# RESOLV: {:.1}", r_val);
     let _ = writeln!(out, "# SNR: {:.2}", snr_val);
+    if let Some(b) = meta.b_turb_kms.filter(|b| b.is_finite()) {
+        let _ = writeln!(out, "# BTURB_KMS: {b:.3}");
+    }
     let estimator = sanitize_fits_ascii(&meta.estimator, 64);
     if !estimator.is_empty() {
         let _ = writeln!(out, "# Sightline estimator: {estimator}");
@@ -792,6 +803,26 @@ mod tests {
     use crate::io::fits_loader::parse_fits_cube_from_bytes;
 
     #[test]
+    fn exports_record_the_turbulent_broadening_and_the_estimator_when_they_are_known() {
+        let (v, f) = ([-10.0, 0.0, 10.0], [1.0, 0.5, 1.0]);
+        let files = |b_turb_kms: Option<f64>| {
+            let estimator = b_turb_kms.map_or(String::new(), |_| "kernel_integral".into());
+            let meta = SpectrumExportMeta { b_turb_kms, estimator, ..SpectrumExportMeta::default() };
+            let fits = write_spectrum_fits_1d(&v, &f, &[], &[], &meta).unwrap();
+            assert_eq!(fits.len() % FITS_BLOCK_BYTES, 0);
+            (String::from_utf8_lossy(&fits[..FITS_BLOCK_BYTES]).into_owned(), format_spectrum_ascii(&v, &f, &[], &[], &meta))
+        };
+        let (fits, ascii) = files(Some(0.0));
+        assert!(fits.contains("BTURB   =") && fits.contains("END"), "{fits}");
+        assert!(ascii.contains("# BTURB_KMS: 0.000"), "{ascii}");
+        assert!(fits.contains("ESTIMATR= 'kernel_integral'"), "{fits}");
+        assert!(ascii.contains("# Sightline estimator: kernel_integral"), "{ascii}");
+        assert!(files(Some(5.0)).1.contains("# BTURB_KMS: 5.000"));
+        let (fits, ascii) = files(None);
+        assert!(!fits.contains("BTURB") && !ascii.contains("BTURB"));
+    }
+
+    #[test]
     fn test_write_spectrum_fits_1d_standard_compliance_and_roundtrip() {
         let n = 121usize;
         let vel: Vec<f64> = (0..n).map(|i| -300.0 + 5.0 * (i as f64)).collect();
@@ -809,6 +840,7 @@ mod tests {
             redshift: 0.25,
             resolving_power: 18_000.0,
             snr: 25.0,
+            b_turb_kms: None,
             estimator: String::new(),
         };
 
@@ -875,6 +907,7 @@ mod tests {
             redshift: 0.5,
             resolving_power: 20_000.0,
             snr: 33.3,
+            b_turb_kms: None,
             estimator: String::new(),
         };
 
@@ -1013,6 +1046,7 @@ mod tests {
             redshift: f64::INFINITY,
             resolving_power: f64::NEG_INFINITY,
             snr: f64::NAN,
+            b_turb_kms: None,
             estimator: String::new(),
         };
         let text = format_spectrum_ascii(
@@ -1079,6 +1113,7 @@ mod tests {
             redshift: 0.1,
             resolving_power: 20000.0,
             snr: 10.0,
+            b_turb_kms: None,
             estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
@@ -1298,6 +1333,7 @@ mod tests {
             redshift: 1e20,
             resolving_power: f64::NAN,
             snr: -5.0,
+            b_turb_kms: None,
             estimator: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(

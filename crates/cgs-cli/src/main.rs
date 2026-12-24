@@ -258,6 +258,9 @@ enum Commands {
         /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
         #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
         snr: f64,
+        /// Turbulent broadening in km/s, added in quadrature to every cell's thermal width (0 adds none).
+        #[arg(long = "b-turb", default_value_t = cgs_core::voigt::DEFAULT_B_TURB_KMS, allow_negative_numbers = true)]
+        b_turb_kms: f64,
         /// H I neutral-fraction source: 'snapshot' (use snapshot x_HI when present, CLOUDY fallback)
         /// 'cloudy' (force CLOUDY ionization table even when snapshot x_HI is present), or 'eeos'
         /// (snapshot x_HI, but atomic H I = SH03 cold fraction x (1 - f_H2 BR06) in eEOS star-forming cells).
@@ -1592,6 +1595,9 @@ struct HostedRaycastArgs {
     /// Optional continuum S/N per resolution element override.
     #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
+    /// Turbulent broadening in km/s, added in quadrature to every cell's thermal width (0 adds none).
+    #[arg(long = "b-turb", default_value_t = cgs_core::voigt::DEFAULT_B_TURB_KMS, allow_negative_numbers = true)]
+    b_turb_kms: f64,
     /// CLOUDY ionization model grid (`c17-fg11` or `c23-fg20`).
     #[arg(long)]
     model: Option<String>,
@@ -2143,6 +2149,14 @@ fn parse_vec3(s: &str) -> Result<[f64; 3], String> {
         return Err(format!("Vector components must be finite numbers, got '{s}'"));
     }
     Ok([x, y, z])
+}
+
+fn validate_b_turb(b_turb_kms: f64) -> Result<(), CliError> {
+    // The range the synthesis honours; it would clamp a larger value silently.
+    if (0.0..=500.0).contains(&b_turb_kms) {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!("--b-turb must be between 0 and 500 km/s, got {b_turb_kms}")))
 }
 
 fn validate_raycast_params(
@@ -2752,13 +2766,13 @@ fn format_raycast_csv(
 ) -> String {
     let mut lines = Vec::with_capacity(spectra.len() + 1);
     lines.push(
-        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,estimator"
+        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,b_turb_kms,estimator"
             .to_string(),
     );
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
         let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{estimator}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{estimator}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -2773,7 +2787,8 @@ fn format_raycast_csv(
                 String::new()
             },
             kin.saturated,
-            n_fit
+            n_fit,
+            sp.b_turb_kms.map(|b| b.to_string()).unwrap_or_default()
         ));
     }
     lines.join("\n")
@@ -4124,6 +4139,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             hubble_flow,
             resolving_power,
             snr,
+            b_turb_kms,
             hi_model,
             estimator,
             fit,
@@ -4148,6 +4164,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } = resolve_raycast_geometry(&origin, &direction, length, p0.as_deref(), p1.as_deref())?;
             validate_raycast_params(dir, ray_length, step_kpc, resolving_power, snr)
                 .map_err(CliError::Usage)?;
+            validate_b_turb(b_turb_kms)?;
             let hi_model_enum = cgs_core::HiModel::from_name(&hi_model).ok_or_else(|| {
                 CliError::Usage(format!(
                     "Invalid --hi-model '{hi_model}': expected 'snapshot', 'cloudy' or 'eeos'"
@@ -4192,6 +4209,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let mut cfg = SynthesisConfig {
                 resolving_power: Some(resolving_power),
                 snr: Some(snr),
+                b_turb_kms,
                 run_voigt_fit: fit,
                 ..SynthesisConfig::default()
             };
@@ -4255,6 +4273,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .zip(kinematics.iter())
                     .map(|(sp, kin)| (sp.label.as_str(), sp.lambda_a, sp.log10_n_cm2, kin))
                     .collect();
+                println!("% Turbulent broadening added to the thermal line widths: {} km/s", cfg.sanitized().b_turb_kms);
                 println!("% Sightline estimator: {}", rc.estimator.id);
                 println!("{}", format_kinematics_latex(&snap.meta.name, b_kpc, &rows));
             } else if csv {
@@ -8348,6 +8367,10 @@ fn build_hosted_raycast_request_body_with_overrides(
     if let Some(snr) = args.snr {
         map.insert("snr".to_string(), serde_json::json!(snr));
     }
+    validate_b_turb(args.b_turb_kms)?;
+    if args.b_turb_kms != cgs_core::voigt::DEFAULT_B_TURB_KMS {
+        map.insert("b_turb_kms".to_string(), serde_json::json!(args.b_turb_kms));
+    }
     if let Some(ref model) = args.model {
         let trimmed = model.trim();
         if !trimmed.is_empty() {
@@ -8727,6 +8750,11 @@ fn build_hosted_raycast_sweep_entry(
     }
 }
 
+/// Turbulent broadening the server reports for its spectra [km/s].
+fn response_b_turb_kms(response: &serde_json::Value) -> Option<f64> {
+    response["spectra"].as_array()?.first()?["b_turb_kms"].as_f64()
+}
+
 fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_json::Value {
     let items: Vec<serde_json::Value> = entries
         .iter()
@@ -8759,6 +8787,8 @@ fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_js
                 serde_json::json!(entry.inclination_deg),
             );
             obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
+            obj.insert("b_turb_kms".to_string(), serde_json::json!(response_b_turb_kms(&entry.response)));
+            obj.insert("estimator".to_string(), entry.response["estimator"]["id"].clone());
             obj.insert("status".to_string(), serde_json::json!(entry.status));
             obj.insert(
                 "http_status".to_string(),
@@ -9009,6 +9039,8 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
         "log10_total_nh_cm2".to_string(),
         "num_cells".to_string(),
         "total_ms".to_string(),
+        "b_turb_kms".to_string(),
+        "estimator".to_string(),
     ]);
     for label in &ion_labels {
         let stem = csv_ion_column_stem(label);
@@ -9074,6 +9106,8 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
                 .map(|ms| format!("{ms:.3}"))
                 .unwrap_or_default(),
         );
+        cols.push(response_b_turb_kms(&entry.response).map(|b| b.to_string()).unwrap_or_default());
+        cols.push(csv_escape_field(entry.response["estimator"]["id"].as_str().unwrap_or_default()));
         for label in &ion_labels {
             if let Some(ion) = entry.ions.iter().find(|i| &i.label == label) {
                 cols.push(
@@ -9481,6 +9515,7 @@ async fn write_raycast_spectrum_output(
         "redshift": meta.redshift,
         "resolving_power": resolving_power,
         "snr": snr,
+        "b_turb_kms": sp.b_turb_kms,
         "estimator": estimator,
         "vel_kms": sp.velocity_kms,
         "flux": sp.flux_lsf,
@@ -12297,6 +12332,40 @@ mod tests {
     }
 
     #[test]
+    fn raycast_csv_names_turbulence_and_estimator_in_their_columns() {
+        let cfg = SynthesisConfig { b_turb_kms: 5.0, num_pixels: 65, ..SynthesisConfig::default() };
+        let spectra = synthesize_all_16_ions(&[], &cfg);
+        let kinematics = vec![SpectrumKinematics::default(); spectra.len()];
+        let csv = format_raycast_csv(&spectra, &kinematics, "kernel_integral");
+        let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
+        assert_eq!(rows.len(), spectra.len() + 1);
+        for row in &rows[1..] {
+            assert_eq!(row.len(), rows[0].len(), "{row:?}");
+            let get = |name: &str| row[rows[0].iter().position(|c| *c == name).unwrap()];
+            assert_eq!((get("b_turb_kms"), get("estimator")), ("5", "kernel_integral"));
+        }
+    }
+
+    #[test]
+    fn b_turb_is_zero_unless_given_on_both_raycasts() {
+        let local = |args: &[&str]| match Cli::try_parse_from(args).expect("parse").command {
+            Commands::Raycast { b_turb_kms, subcommand, .. } => match subcommand {
+                Some(RaycastSubcommand::Hosted(h)) => {
+                    let body = build_hosted_raycast_request_body(&h).expect("body");
+                    (h.b_turb_kms, body.get("b_turb_kms").and_then(|v| v.as_f64()))
+                }
+                _ => (b_turb_kms, None),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(local(&["cgs", "raycast"]).0, 0.0);
+        assert_eq!(local(&["cgs", "raycast", "--b-turb", "5"]).0, 5.0);
+        assert_eq!(local(&["cgs", "raycast", "hosted", "-b", "30"]), (0.0, None));
+        assert_eq!(local(&["cgs", "raycast", "hosted", "-b", "30", "--b-turb", "5"]), (5.0, Some(5.0)));
+        assert!(validate_b_turb(-1.0).is_err() && validate_b_turb(f64::NAN).is_err() && validate_b_turb(5.0).is_ok());
+    }
+
+    #[test]
     fn test_raycast_two_point_cli_parsing_and_geometry_resolution() {
         let cli = Cli::try_parse_from([
             "cgs",
@@ -13259,9 +13328,11 @@ mod tests {
                 "num_cells_intersected": 48,
                 "total_nh_cm2": 1.0e20,
                 "total_ms": 4.25,
+                "estimator": { "id": "kernel_integral" },
                 "spectra": [
                     {
                         "label": "HI 1216",
+                        "b_turb_kms": 5.0,
                         "log10_n_cm2": 18.40,
                         "kinematics": { "ew_ma": 412.0, "v_centroid_kms": -5.0, "dv90_kms": 80.0 }
                     },
@@ -13302,6 +13373,7 @@ mod tests {
         assert_eq!(arr[0]["status"], "ok");
         assert_eq!(arr[0]["provenance"], "hosted_option_b/disk_hit");
         assert_eq!(arr[0]["ions"][0]["label"], "HI 1216");
+        assert_eq!((&arr[0]["b_turb_kms"], &arr[0]["estimator"]), (&serde_json::json!(5.0), &serde_json::json!("kernel_integral")));
         assert_eq!(arr[0]["ions"][1]["ew_ma"], 185.6);
         assert_eq!(arr[1]["b_kpc"], 30.0);
         assert_eq!(arr[1]["status"], "unavailable");
@@ -13325,10 +13397,10 @@ mod tests {
         assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,18.4000,412.000,14.3200,185.600,"));
-        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,"));
+        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,kernel_integral,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
 
         // 4. Preserve finite negative log10_n_cm2 for weak columns (< 1 cm^-2)
@@ -13813,10 +13885,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,13.8000,240.000,"));
-        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,14.2500,495.500,"));
+        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"));
+        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"));
     }
 
     #[tokio::test]
@@ -14398,13 +14470,13 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
         assert!(lines[1].starts_with(
-            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,13.8000,240.000,"
+            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"
         ));
         assert!(lines[2].starts_with(
-            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,14.2500,495.500,"
+            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"
         ));
 
         // Summary JSON export: valid file + clear error for missing parent directory

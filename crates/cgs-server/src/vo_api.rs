@@ -36,10 +36,10 @@ use cgs_core::{
         parse_xmlrpc_response, try_build_dynamic_catalog_votable, validate_dynamic_catalog_rows,
         validate_loopback_samp_url, validate_session_bundle, voigt_rows_from_spectra,
         write_votable_xml, AbsorberSummaryRow, CitationContext, SampLockfile, SessionStatePayload,
-        VoigtComponentRow, VotableDocument, VotableField, XmlRpcValue, MAX_VOTABLE_XML_BYTES,
+        VoigtComponentRow, VotableDatatype, VotableDocument, VotableField, VotableParam, XmlRpcValue, MAX_VOTABLE_XML_BYTES,
     },
     voigt::{
-        synthesize_all_16_ions, SynthesisConfig, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
+        synthesize_all_16_ions, SynthesisConfig, DEFAULT_B_TURB_KMS, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
         MAX_SYNTHESIS_SPAN_KMS,
     },
     ENGINE_VERSION,
@@ -270,6 +270,13 @@ pub struct VotableExportRequest {
     pub catalog_rows: Option<Vec<Map<String, Value>>>,
     #[serde(default)]
     pub table_name: Option<String>,
+    /// Turbulent broadening [km/s] of the spectra this route synthesizes (the engine default when
+    /// absent), or of the spectra behind the rows sent.
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
+    /// Estimator id of the sightline behind the rows sent; a sightline cast here names its own.
+    #[serde(default)]
+    pub estimator: Option<String>,
 }
 
 fn default_votable_kind() -> String {
@@ -348,7 +355,7 @@ fn build_votable_for_request(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
             let cast_here = req.absorber_summary.as_ref().is_none_or(Vec::is_empty);
-            let estimator = cast_here.then(|| estimator_note(pre_resolved.as_deref())).flatten();
+            let estimator = cast_here.then(|| estimator_used(pre_resolved.as_deref())).flatten();
             let rows = if let Some(ref provided) = req.absorber_summary {
                 if !provided.is_empty() {
                     provided.clone()
@@ -373,7 +380,7 @@ fn build_votable_for_request(
                 )
             };
             let mut doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
-            doc.description.push_str(estimator.as_deref().unwrap_or(""));
+            record_synthesis(&mut doc, req, cast_here, estimator);
             Ok((doc, format!("cgs-{slug}-absorber-summary.vot")))
         }
         "radial_profiles" | "radial" | "profiles" => {
@@ -445,7 +452,7 @@ fn build_votable_for_request(
                 .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
 
             let cast_here = req.components.as_ref().is_none_or(Vec::is_empty);
-            let estimator = cast_here.then(|| estimator_note(pre_resolved.as_deref())).flatten();
+            let estimator = cast_here.then(|| estimator_used(pre_resolved.as_deref())).flatten();
             let rows = if let Some(ref provided) = req.components {
                 if !provided.is_empty() {
                     provided.clone()
@@ -458,17 +465,31 @@ fn build_votable_for_request(
                 synthesize_voigt_rows_from_snapshot(&loaded, req, &sightline_id, b_kpc, redshift)
             };
             let mut doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
-            doc.description.push_str(estimator.as_deref().unwrap_or(""));
+            record_synthesis(&mut doc, req, cast_here, estimator);
             Ok((doc, format!("cgs-{slug}-voigt-components.vot")))
         }
     }
 }
 
-/// Sentence for the table description of a sightline cast for this export.
-fn estimator_note(loaded: Option<&LoadedSnapshot>) -> Option<String> {
+/// Id of the estimator of a sightline cast for this export.
+fn estimator_used(loaded: Option<&LoadedSnapshot>) -> Option<String> {
     let gas = loaded?.snapshot.meta.gas_kernel.as_ref();
-    let used = EstimatorRecord::select(RayEstimator::Auto, gas, false).ok()?;
-    Some(format!(" Sightline estimator: {}.", used.id))
+    Some(EstimatorRecord::select(RayEstimator::Auto, gas, false).ok()?.id)
+}
+
+/// Say what made the spectra behind a table: for a sightline cast here what was used, for rows sent
+/// by the client what the client says, and nothing when it does not say.
+fn record_synthesis(doc: &mut VotableDocument, req: &VotableExportRequest, cast_here: bool, used: Option<String>) {
+    let sent = |e: &&String| !e.trim().is_empty() && e.len() <= 64;
+    let (b_turb, estimator) = if cast_here {
+        (Some(votable_b_turb(req)), used)
+    } else {
+        (req.b_turb_kms.filter(|b| b.is_finite()), req.estimator.as_ref().filter(sent).cloned())
+    };
+    doc.params.extend(b_turb.map(b_turb_param));
+    if let Some(id) = estimator {
+        doc.description.push_str(&format!(" Sightline estimator: {id}."));
+    }
 }
 
 /// Full-box VO export sightline along +x at impact `b_kpc`, in redshift space.
@@ -510,6 +531,23 @@ fn redshift_space_window(samples: &[RayCellSample], cfg: SynthesisConfig) -> Syn
     }
 }
 
+fn votable_b_turb(req: &VotableExportRequest) -> f64 {
+    let b = req.b_turb_kms.unwrap_or(DEFAULT_B_TURB_KMS);
+    SynthesisConfig { b_turb_kms: b, ..SynthesisConfig::default() }.sanitized().b_turb_kms
+}
+
+fn b_turb_param(b_turb_kms: f64) -> VotableParam {
+    VotableParam {
+        name: "BTURB_KMS".into(),
+        value: b_turb_kms.to_string(),
+        datatype: VotableDatatype::Double,
+        ucd: Some("phys.veloc.dispersion".into()),
+        unit: Some("km/s".into()),
+        arraysize: None,
+        description: Some("Turbulent broadening added to the thermal line width".into()),
+    }
+}
+
 fn synthesize_voigt_rows_from_snapshot(
     loaded: &LoadedSnapshot,
     req: &VotableExportRequest,
@@ -525,6 +563,7 @@ fn synthesize_voigt_rows_from_snapshot(
         SynthesisConfig {
             resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
             snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            b_turb_kms: votable_b_turb(req),
             run_voigt_fit: true,
             ..SynthesisConfig::default()
         },
@@ -548,6 +587,7 @@ fn synthesize_absorber_summary_from_snapshot(
         SynthesisConfig {
             resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
             snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            b_turb_kms: votable_b_turb(req),
             run_voigt_fit: true,
             ..SynthesisConfig::default()
         },
@@ -1192,6 +1232,8 @@ pub async fn execute_samp_broadcast(
                             absorber_summary: None,
                             catalog_rows: req.catalog_rows.clone(),
                             table_name: Some(display_name.clone()),
+                            b_turb_kms: None,
+                            estimator: None,
                         };
                         let pre_resolved = if votable_needs_snapshot(&vot_req) {
                             Some(
@@ -1333,6 +1375,7 @@ pub async fn execute_samp_broadcast(
                             redshift,
                             resolving_power: 18_000.0,
                             snr: 25.0,
+                            b_turb_kms: sp.b_turb_kms,
                             estimator: ray_res.estimator.id.clone(),
                         };
                         write_spectrum_fits_1d(
@@ -1609,6 +1652,45 @@ mod tests {
             (narrow.v_min_kms, narrow.v_max_kms, narrow.num_pixels),
             (d.v_min_kms, d.v_max_kms, d.num_pixels)
         );
+    }
+
+    /// A table of spectra made here names its own estimator and turbulence; rows sent by the client
+    /// name what the client says made them, and nothing when it does not say.
+    #[tokio::test]
+    async fn votable_records_turbulence_and_estimator() {
+        let app = build_router(test_state());
+        let row = serde_json::json!({
+            "sightline_id": "s", "ion": "OVI", "rest_wavelength_a": 1031.93, "component_index": 1, "v_center_kms": 0.0,
+            "log_n_cm2": 14.0, "b_doppler_kms": 20.0, "ew_ma": 100.0, "log_n_total_cm2": 14.0, "reduced_chi2": 1.0, "impact_b_kpc": 50.0
+        });
+        let xml = |extra: Value| {
+            let app = app.clone();
+            async move {
+                let mut body = serde_json::json!({"kind": "components", "object_name": "g", "suite": "s"});
+                body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let param = text.lines().find(|l| l.contains("BTURB_KMS")).map(str::to_string);
+                let estimator = text.split("Sightline estimator: ").nth(1).and_then(|t| t.split('.').next()).map(str::to_string);
+                (param, estimator)
+            }
+        };
+        let (param, estimator) = xml(serde_json::json!({"b_turb_kms": 5.0})).await;
+        assert!(param.unwrap().contains("value=\"5\""));
+        assert_eq!(estimator.as_deref(), Some("nearest_cell"));
+        let (param, estimator) =
+            xml(serde_json::json!({"components": [row], "b_turb_kms": 7.0, "estimator": "kernel_integral"})).await;
+        assert!(param.unwrap().contains("value=\"7\""));
+        assert_eq!(estimator.as_deref(), Some("kernel_integral"));
+        assert_eq!(xml(serde_json::json!({"components": [row]})).await, (None, None));
     }
 
     #[tokio::test]

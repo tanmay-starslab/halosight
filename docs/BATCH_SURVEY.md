@@ -115,7 +115,7 @@ Azimuth is uniform in [0, 360).
 | `noise_seed` | 2026 | Base noise seed. |
 | `velocity_window_kms` | `[-300, 300]` | Spectral window. |
 | `num_pixels` | 601 | 16 to 4096. |
-| `b_turb_kms` | 5 | Microturbulent broadening. |
+| `b_turb_kms` | 0 | Turbulent broadening, km/s, added to the thermal width. See [LINE_WIDTHS.md](LINE_WIDTHS.md). |
 
 ### `[model]`, `[fit]`, `[attribution]`
 

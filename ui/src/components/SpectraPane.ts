@@ -215,12 +215,13 @@ import type {
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
+import { DEFAULT_B_TURB_KMS, IONS_16, SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   getLineCatalog,
   lineProvenanceText,
   libraryTags,
   lineTags,
+  turbulenceText,
   withoutGeneratedLines,
   type CatalogLine,
 } from '../lib/lineCatalog';
@@ -240,6 +241,7 @@ import { gateControl } from '../lib/controlGate';
 import {
   cosTableCovers,
   effectiveUvLsf,
+  OFFLINE_TURB_REASON,
   estimatorLabel,
   rayLabels,
   scaleHasDisk,
@@ -1734,6 +1736,7 @@ export class SpectraPane {
   private estimatorSelect!: HTMLSelectElement;
   private rEuvInput!: HTMLInputElement;
   private rXrayInput!: HTMLInputElement;
+  private bTurbInput!: HTMLInputElement;
   private snrInput!: HTMLInputElement;
   private velInput!: HTMLInputElement;
   private impactInput!: HTMLInputElement;
@@ -3024,6 +3027,7 @@ export class SpectraPane {
       losParcels: buildLosParcelsFromProfile(this.lastLosProfile, boxSizeKpc),
       velWindowKms: st.spectraControls.velWindow,
       profilePixels: 201,
+      bTurbKms: st.spectraControls.bTurbKms,
     };
   }
 
@@ -3629,7 +3633,7 @@ export class SpectraPane {
       hostedMeta: this.activeHosted,
       detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
       state: st,
-      sourceLabel: spec.line ? lineProvenanceText(spec.line) : this.lastProvenance,
+      sourceLabel: spec.line ? lineProvenanceText(spec.line, spec.bTurbKms) : this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
       onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
@@ -3720,6 +3724,7 @@ export class SpectraPane {
       incTxt,
       c.velWindow,
       c.uvLsf ?? '',
+      c.bTurbKms ?? DEFAULT_B_TURB_KMS,
       c.estimator ?? '',
     ].join('|');
   }
@@ -4281,6 +4286,10 @@ export class SpectraPane {
                     <label class="slider-control">
                       <span class="slider-header"><span>S/N per res. elem.</span><span class="slider-val mono" data-val="snr">25</span></span>
                       <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Turbulence</span><span class="slider-val mono" data-val="bTurb">0 km/s</span></span>
+                      <input type="range" class="studio-range" min="0" max="30" step="1" data-slider="bTurb" data-tooltip="Width added to every cell. 0 keeps the thermal widths." />
                     </label>
                     <label class="slider-control">
                       <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
@@ -4982,6 +4991,7 @@ export class SpectraPane {
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
     this.rXrayInput = this.el.querySelector('[data-slider="rXray"]')!;
     this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
+    this.bTurbInput = this.el.querySelector('[data-slider="bTurb"]')!;
     this.velInput = this.el.querySelector('[data-slider="velWindow"]')!;
     this.impactInput = this.el.querySelector('[data-slider="impactB"]')!;
     this.azInput = this.el.querySelector('[data-slider="azimuth"]')!;
@@ -5092,6 +5102,7 @@ export class SpectraPane {
       lsfMode: settingsStore.get().lsfMode,
       salsaFixed: this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null,
       hosted,
+      generatedLines: this.spectra.some((sp) => sp.line),
       zObs: getObservatoryState().zObs,
       showNoise: st.spectraControls.showNoise,
       uvLinesRestA: this.spectra.filter((sp) => sp.band === 'UV').map((sp) => sp.wavelengthA),
@@ -6277,7 +6288,7 @@ export class SpectraPane {
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
           <span style="color:${sigColor};font-weight:600;">${safeFixed(m.nSigma, 1)}σ</span>
         </span>
-        ${spec.line ? `<span class="inspector-line-source" data-slot="line-source">${escapeHtml(lineProvenanceText(spec.line))}</span>` : ''}
+        ${spec.line ? `<span class="inspector-line-source" data-slot="line-source">${escapeHtml(lineProvenanceText(spec.line, spec.bTurbKms))}</span>` : ''}
         ${compsHtml}
         ${fitHtml}
       </div>
@@ -6389,6 +6400,9 @@ export class SpectraPane {
     });
     this.snrInput.addEventListener('input', () => {
       store.updateSpectraControls({ snr: Number(this.snrInput.value) });
+    });
+    this.bTurbInput.addEventListener('input', () => {
+      store.updateSpectraControls({ bTurbKms: Number(this.bTurbInput.value) });
     });
     this.velInput.addEventListener('input', () => {
       this.viewVelRange = null;
@@ -7870,7 +7884,10 @@ export class SpectraPane {
       } else {
         // The ion model is on the line itself: tooltip bodies are off by default, and a library ray
         // and a new ray can come from different models. The name stops before its self-shielding terms.
-        const ionModel = salsaProv || this.lastSource === 'synthetic' ? '' : this.getShownIonModel().split(' + ')[0];
+        const ionModel =
+          salsaProv || this.lastSource === 'synthetic'
+            ? ''
+            : this.getShownIonModel().split(' + ')[0] + turbulenceText(this.spectra.find((s) => !s.line)?.bTurbKms);
         const estimator = ionModel ? estimatorLabel(this.spectra[0]?.estimator) : '';
         // First, because a narrow split view clips the end of the line.
         this.provenanceDetailEl.innerHTML =
@@ -7916,7 +7933,7 @@ export class SpectraPane {
       const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
       // One item per tooltip line (no separator glyphs).
       const modelLines = libraryModel
-        ? `Library: ${libraryModel}\nNew rays: ${this.getSelectedCloudyModel()}`
+        ? `Library: ${libraryModel}, thermal widths\nNew rays: ${this.getSelectedCloudyModel()}${turbulenceText(state.spectraControls.bTurbKms) || ', thermal widths'}`
         : activeModel;
       const physSummary = [modelLines, cosmoParts.join(', '), `${frameTag} frame`].join('\n');
       this.provenanceDetailEl.setAttribute('data-tip', existingTip ? `${existingTip}\n${physSummary}` : physSummary);
@@ -8032,6 +8049,7 @@ export class SpectraPane {
     gateControl(this.rEuvInput, rules.rEUV);
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
+    gateControl(this.bTurbInput, this.lastSource === 'synthetic' ? OFFLINE_TURB_REASON : rules.bTurb);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8045,6 +8063,7 @@ export class SpectraPane {
     this.rEuvInput.value = String(rToLogSlider(c.rEUV));
     this.rXrayInput.value = String(rToLogSlider(c.rXray));
     this.snrInput.value = String(c.snr);
+    this.bTurbInput.value = String(c.bTurbKms ?? DEFAULT_B_TURB_KMS);
 
     // Scale-aware velocity window range
     this.velInput.min = String(scaleCfg.minVelWindow);
@@ -8076,6 +8095,7 @@ export class SpectraPane {
     setVal('rEUV', c.rEUV.toLocaleString());
     setVal('rXray', c.rXray.toLocaleString());
     setVal('snr', String(c.snr));
+    setVal('bTurb', `${c.bTurbKms ?? DEFAULT_B_TURB_KMS} km/s`);
     setVal('velWindow', `±${c.velWindow} km/s`);
     setVal('impactB', bDetailed);
     setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
@@ -8608,7 +8628,7 @@ export class SpectraPane {
         hostedMeta: this.activeHosted,
         detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
         state,
-        sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line) : this.lastProvenance,
+        sourceLabel: refreshed.line ? lineProvenanceText(refreshed.line, refreshed.bTurbKms) : this.lastProvenance,
         provenanceCapsule: this.lastProvenanceCapsule,
         anomalies: this.lastAnomalies,
         onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
@@ -10031,7 +10051,7 @@ export class SpectraPane {
 
       // Where the panel comes from, once generated lines stand beside the cast's own.
       const tags = spec.line
-        ? lineTags(spec.line)
+        ? lineTags(spec.line, spec.bTurbKms)
         : this.lastSource === 'hf-cloud' && visible.some((s) => s.line)
           ? libraryTags(this.activeHosted?.ionModel)
           : [];

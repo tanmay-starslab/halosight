@@ -53,6 +53,8 @@ MAX_WS_CONTROL_FRAMES = 64  # Cap consecutive ping/pong frames per recv_text() c
 MAX_SKIPPED_NOTIFICATIONS = 1000  # Cap skipped JSON-RPC notifications per _rpc() call
 MAX_VOLUME_VOXELS = 128 ** 3  # 2,097,152 voxels max for push_numpy_volume
 MAX_NOTIFICATIONS = 1000
+# Turbulent broadening added by default [km/s]; same as DEFAULT_B_TURB_KMS in cgs-core.
+DEFAULT_B_TURB_KMS = 0.0
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
@@ -1612,7 +1614,7 @@ class CgsClient:
         redshift: float | None = None,
         resolving_power: float | None = 20_000.0,
         snr: float | None = 30.0,
-        b_turb_kms: float = 5.0,
+        b_turb_kms: float = DEFAULT_B_TURB_KMS,
         v_min_kms: float = -600.0,
         v_max_kms: float = 600.0,
         num_pixels: int = 601,
@@ -1711,7 +1713,7 @@ class CgsClient:
         redshift: float | None = None,
         resolving_power: float | None = 20_000.0,
         snr: float | None = 30.0,
-        b_turb_kms: float = 5.0,
+        b_turb_kms: float = DEFAULT_B_TURB_KMS,
         v_min_kms: float = -600.0,
         v_max_kms: float = 600.0,
         num_pixels: int = 601,
@@ -1806,6 +1808,7 @@ class CgsClient:
         ions: Sequence[str] | None = None,
         instrument: str | None = None,
         snr: float | None = None,
+        b_turb_kms: float | None = None,
         synthesis: dict[str, Any] | None = None,
         model: str | None = None,
         hi_model: str | None = None,
@@ -1921,6 +1924,8 @@ class CgsClient:
             body["instrument"] = instrument.strip()
         if snr is not None:
             body["snr"] = _validate_finite_float(snr, "snr", min_val=0.0)
+        if b_turb_kms is not None:
+            body["b_turb_kms"] = _validate_finite_float(b_turb_kms, "b_turb_kms", min_val=0.0)
         if synthesis is not None:
             if not isinstance(synthesis, dict):
                 raise ValueError(f"synthesis must be a dict, got {type(synthesis).__name__}")
@@ -2054,7 +2059,7 @@ class CgsClient:
         model: str | None = None,
         resolving_power: float | None = 20_000.0,
         snr: float | None = 30.0,
-        b_turb_kms: float = 5.0,
+        b_turb_kms: float = DEFAULT_B_TURB_KMS,
         v_min_kms: float = -600.0,
         v_max_kms: float = 600.0,
         num_pixels: int = 601,

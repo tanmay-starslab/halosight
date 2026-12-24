@@ -99,8 +99,13 @@ describe('line catalog', () => {
     const line = { ionModel: 'c23-fg20', atomicSource: 'Morton 2003', abundanceSource: 'solar_scaled', notes: ['no_dust_depletion'] };
     assert.equal(lineProvenanceText(line), 'on the fly, CLOUDY c23.01 FG20, solar-scaled, Morton 2003, no dust depletion');
     assert.equal(lineTags({ ...line, abundanceSource: 'tracked' })[0], 'on the fly, CLOUDY c23.01 FG20');
-    assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11', 'library']);
-    assert.deepEqual(libraryTags(undefined), ['library']);
+    assert.deepEqual(libraryTags('CLOUDY c17.03 FG11 + Rahmati13 self-shielding (THOR tables)'), ['library, CLOUDY c17.03 FG11, thermal widths', 'library, thermal widths', 'library']);
+    assert.deepEqual(libraryTags(undefined), ['library, thermal widths', 'library']);
+    assert.deepEqual(lineTags({ ...line, abundanceSource: 'tracked' }, 5), [
+      'on the fly, CLOUDY c23.01 FG20, 5 km/s turbulence',
+      'on the fly, 5 km/s turbulence',
+      'on the fly',
+    ]);
   });
 });
 
@@ -160,6 +165,7 @@ function lineReply(body: any): Response {
   return Response.json({
     source: 'hosted_option_b',
     synthetic: false,
+    estimator: { id: 'nearest_cell', reason: 'r' },
     spectra: [],
     line_spectra: body.lines.map((id: string) => {
       const row = API_LINES.lines.find((l: any) => l.id === id);
@@ -252,6 +258,8 @@ describe('SpectraPane lines on the fly', () => {
       assert.equal(spec.atom!.f, 0.0166);
       const latex = buildSpectraLatexTable(store.get(), inner.spectra, null, () => 10);
       assert.match(latex, /% SII 1259: on the fly, .*solar-scaled, Morton 2003/);
+      assert.equal(spec.estimator, 'nearest_cell');
+      assert.match(latex, /% Sightline estimator: nearest_cell/);
     });
   });
 

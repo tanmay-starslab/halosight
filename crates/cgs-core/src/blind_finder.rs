@@ -3524,8 +3524,9 @@ pub fn synthesize_active_sightline_spectrum(
     let syn_cfg = SynthesisConfig {
         v_min_kms: -400.0,
         v_max_kms: 400.0,
-        num_pixels: 401,
-        b_turb_kms: 12.0,
+        // 0.25 km/s: the 23 km/s output pixels below average exp(-tau) over this grid.
+        num_pixels: 3201,
+        b_turb_kms: crate::voigt::DEFAULT_B_TURB_KMS,
         resolving_power: Some(r),
         lsf: None,
         redshift: z,
@@ -3551,7 +3552,8 @@ pub fn synthesize_active_sightline_spectrum(
         })
         .collect();
 
-    let mut tau_total = vec![0.0_f64; n_pix];
+    let mut flux_norm = vec![1.0_f64; n_pix];
+    let half_pix = 0.5 * C_KMS * d_ln;
     let ion_pairs: &[(IonId, &[(&str, f64)])] = &[
         (IonId::OVI, &[("OVI_1032", 1.0), ("OVI_1038", 0.5)]),
         (IonId::CIV, &[("CIV_1548", 1.0), ("CIV_1551", 0.5)]),
@@ -3577,20 +3579,16 @@ pub fn synthesize_active_sightline_spectrum(
             let hi = wave_a.partition_point(|&w| w <= lam_c + half_w);
             for k in lo..hi {
                 let v = C_KMS * (wave_a[k] - lam_c) / lam_c;
-                let pos = (v - syn_cfg.v_min_kms)
-                    / (syn_cfg.v_max_kms - syn_cfg.v_min_kms)
-                    * ((spec.tau.len() - 1) as f64);
-                if pos >= 0.0 && pos < (spec.tau.len() - 1) as f64 {
-                    let i0 = pos.floor() as usize;
-                    let frac = pos - (i0 as f64);
-                    let tau_v = spec.tau[i0] * (1.0 - frac) + spec.tau[i0 + 1] * frac;
-                    tau_total[k] += tau_v * f_scale;
+                let a = spec.velocity_kms.partition_point(|&x| x < v - half_pix);
+                let b = spec.velocity_kms.partition_point(|&x| x < v + half_pix);
+                if a < b {
+                    let sum: f64 = spec.tau[a..b].iter().map(|t| (-(t * f_scale).min(500.0)).exp()).sum();
+                    flux_norm[k] *= sum / (b - a) as f64;
                 }
             }
         }
     }
 
-    let mut flux_norm: Vec<f64> = tau_total.iter().map(|&t| (-t.min(500.0)).exp()).collect();
     if !any_strong {
         // Ensure a physically meaningful CGM detection if snapshot sightline had zero column
         let fallback = [(-22.0, 14.05, 22.0), (28.0, 13.82, 26.0)];
@@ -4330,6 +4328,42 @@ mod tests {
             top.z_abs
         );
         assert!(top.score.is_finite() && top.score > 50.0);
+    }
+
+    /// The 23 km/s output pixels are wider than most lines, so each must hold the mean flux over
+    /// itself: the finder's spectrum then has the equivalent width of the ray's own spectrum.
+    #[test]
+    fn active_sightline_lines_keep_their_equivalent_width() {
+        use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
+        let snap = crate::snapshot::GasSnapshot::generate_synthetic_cgm(20_000, 7);
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let z = 0.25;
+        let b = synthesize_active_sightline_spectrum(&snap, &idx, z, 100.0, 20_000.0);
+        let r_vir = snap.meta.rvir_kpc.max(50.0);
+        let ray = crate::raycast::RaySpec {
+            origin_kpc: [0.25 * r_vir, 0.0, -1.5 * r_vir],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 3.0 * r_vir,
+            step_kpc: None,
+            num_samples: Some(256),
+            redshift: Some(z),
+            hubble_flow: false,
+        };
+        let samples = idx.cast_ray(&snap, &ray).samples;
+        // Not C IV: its doublet partner is 500 km/s away and falls in the same window.
+        for (ion, line_id) in [(crate::ionization::IonId::SiIV, "SiIV_1394"), (crate::ionization::IonId::OVI, "OVI_1032")] {
+            let cfg = SynthesisConfig { v_min_kms: -400.0, v_max_kms: 400.0, snr: None, ..SynthesisConfig::default() };
+            let want = synthesize_ion_spectrum(ion, &samples, &cfg).ew_angstrom;
+            let lam = lookup_line(line_id).unwrap().lambda_rest_a;
+            let got: f64 = (1..b.wave_a.len())
+                .filter(|&k| (C_KMS * (b.wave_a[k] / (lam * (1.0 + z)) - 1.0)).abs() < 400.0)
+                .map(|k| (1.0 - b.flux_raw[k] / b.true_continuum[k]) * (b.wave_a[k] - b.wave_a[k - 1]))
+                .sum::<f64>()
+                / (1.0 + z);
+            println!("active sightline {line_id}: EW {got:.4} A, ray {want:.4} A");
+            assert!(want > 0.05, "{line_id} must absorb: {want}");
+            assert!((got / want - 1.0).abs() < 0.06, "{line_id}: EW {got} A vs {want} A");
+        }
     }
 
     #[test]
