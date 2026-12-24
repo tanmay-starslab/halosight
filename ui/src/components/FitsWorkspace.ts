@@ -1,3 +1,4 @@
+import { coldPhaseWarning } from '../lib/mapSpectraRules';
 import {
   applyMapOptions,
   buildExportBody,
@@ -631,6 +632,8 @@ interface BackendFieldMapResponse {
   model?: string;
   model_label?: string;
   hi_source?: string;
+  /** Rule the server followed for star-forming gas on an effective equation of state. */
+  cold_phase?: string;
   /** Real-cell maps: what the server drew from (see `lib/hostedCells.ts`). */
   provenance?: unknown;
   /** `kernel`, `halosight`, `temet`, `custom` or `none`, with the factor used. */
@@ -4395,9 +4398,10 @@ export class FitsWorkspace {
         : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
+      const coldPhase = ionTag ? coldPhaseWarning(resp.cold_phase) : '';
       // the subsampling note, then the smoothing preset and cell set the server reports (nothing for the
       // defaults), so a narrow badge truncates the source and not these
-      const tags = [mapSamplingLabel(resp.provenance), ...mapOptionTags(resp)].filter(Boolean);
+      const tags = [mapSamplingLabel(resp.provenance), coldPhase, ...mapOptionTags(resp)].filter(Boolean);
       const backendProvenance = tags.length > 0 || ionTag ? joinInlineParts([...tags, baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
