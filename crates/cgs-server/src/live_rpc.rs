@@ -3823,6 +3823,14 @@ mod tests {
 
     #[tokio::test]
     async fn ws_live_idle_client_receives_ping_and_releases_client_guard() {
+        // Every tick is past a zero limit, as on a stalled host: still ping, then close.
+        close_idle_live_client(Duration::ZERO).await;
+        let limit = Duration::from_millis(600);
+        assert!(close_idle_live_client(limit).await >= limit, "closed before the idle limit");
+    }
+
+    /// Connect a client that never answers, check it is pinged and closed, and return how long that took.
+    async fn close_idle_live_client(idle_timeout: Duration) -> Duration {
         use axum::{routing::get, Router};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3853,8 +3861,7 @@ mod tests {
                                 st,
                                 guard,
                                 Duration::from_millis(40),
-                                // Every tick is past the limit, as on a stalled host: still ping, then close.
-                                Duration::ZERO,
+                                idle_timeout,
                                 Duration::from_millis(500),
                             )
                             .await;
@@ -3870,6 +3877,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let started = std::time::Instant::now();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let upgrade_req = format!(
             "GET /ws/live-test HTTP/1.1\r\n\
@@ -3894,6 +3902,7 @@ mod tests {
             }
         })
         .await;
+        let took = started.elapsed();
         assert!(
             read_res.is_ok(),
             "server must close idle /ws/live client promptly"
@@ -3920,6 +3929,7 @@ mod tests {
         );
 
         server.abort();
+        took
     }
 
     fn test_app_state() -> AppState {

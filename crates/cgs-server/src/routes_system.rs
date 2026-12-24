@@ -2038,6 +2038,14 @@ mod bounded_http_tests {
 
     #[tokio::test]
     async fn ws_telemetry_idle_client_receives_ping_and_releases_slot() {
+        // Every tick is past a zero limit, as on a stalled host: still ping, then close (#2776).
+        close_idle_telemetry_client(Duration::ZERO).await;
+        let limit = Duration::from_millis(600);
+        assert!(close_idle_telemetry_client(limit).await >= limit, "closed before the idle limit");
+    }
+
+    /// Connect a client that never answers, check it is pinged and closed, and return how long that took.
+    async fn close_idle_telemetry_client(idle_timeout: Duration) -> Duration {
         use axum::{routing::get, Router};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2078,8 +2086,7 @@ mod bounded_http_tests {
                                 guard,
                                 Duration::from_millis(120),
                                 Duration::from_millis(40),
-                                // Every tick is past the limit, as on a stalled host: still ping, then close (#2776).
-                                Duration::ZERO,
+                                idle_timeout,
                                 Duration::from_millis(500),
                             )
                             .await;
@@ -2095,6 +2102,7 @@ mod bounded_http_tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let started = std::time::Instant::now();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let upgrade_req = format!(
             "GET /ws/telemetry-test HTTP/1.1\r\n\
@@ -2118,6 +2126,7 @@ mod bounded_http_tests {
             }
         })
         .await;
+        let took = started.elapsed();
         assert!(
             read_res.is_ok(),
             "server must close unresponsive /ws/telemetry client on idle timeout"
@@ -2138,6 +2147,7 @@ mod bounded_http_tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        took
     }
 
     #[test]

@@ -214,6 +214,7 @@ impl Mock {
         let (st, se) = (state.clone(), sel.clone());
         let first = tokio::spawn(async move { get_bundle_within(&st, &se, None, None, Duration::from_secs(600)).await.map(|_| ()) });
         let key = format!("{}\0{}", hosted_raycast::allowed_hf_prefix(state), sel.raw_id);
+        let started = Instant::now();
         loop {
             let prog = lock(flights()).get(&key).map(|f| f.prog.snapshot());
             if let Some((phase, done, total, ..)) = prog {
@@ -222,6 +223,7 @@ impl Mock {
                 }
             }
             assert!(!first.is_finished(), "the load ended before it was held");
+            assert!(started.elapsed() < Duration::from_secs(300), "the load was never held");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         first.abort();

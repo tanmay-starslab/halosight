@@ -522,6 +522,10 @@ fn engine_group(name: &str) -> Option<&'static str> {
         .flatten()
 }
 
+fn limit_secs(subcommand: &str) -> u64 {
+    if subcommand == "run" { RUN_TIMEOUT_SECS } else { COLD_START_TIMEOUT_SECS }
+}
+
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn run_worker_command(
     python: (&str, Option<&str>),
@@ -532,11 +536,7 @@ async fn run_worker_command(
         python,
         subcommand,
         stdin_json,
-        crate::toolkit_guard::worker_timeout(if subcommand == "run" {
-            RUN_TIMEOUT_SECS
-        } else {
-            COLD_START_TIMEOUT_SECS
-        }),
+        crate::toolkit_guard::worker_timeout(limit_secs(subcommand)),
         dynamics_run_semaphore(),
         SEMAPHORE_ACQUIRE_TIMEOUT,
     )
@@ -1417,6 +1417,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_worker_that_never_exits_is_a_504_at_the_limit() {
+        assert_eq!(["run", "status", "load-ic", "upload-ic"].map(limit_secs), [60, 180, 180, 180]);
         // `yes` ignores its arguments and never exits.
         let err = run_worker_command_with_semaphore(
             ("yes", None),

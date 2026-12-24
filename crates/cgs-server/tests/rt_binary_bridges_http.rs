@@ -255,3 +255,16 @@ async fn slow_python_is_not_reported_as_missing() {
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["toolkits"][0]["python_available"], true, "{v}");
 }
+
+/// Unit tests run without the server's request limit, so its default and override are checked here.
+#[tokio::test]
+async fn the_server_limits_requests_to_300_s_unless_told_otherwise() {
+    let _lock = env_lock().lock().await;
+    let work = TestTempDir::new("request-limit");
+    let limit = || AppState::new(work.path().join("ui"), work.path().join("cache")).http_request_timeout;
+    let key = "CGS_HTTP_REQUEST_TIMEOUT_SECS";
+    for (raw, secs) in [("", Some(300)), ("7", Some(7)), ("0", None)] {
+        let _env = EnvGuard::set(key, raw);
+        assert_eq!(limit(), secs.map(std::time::Duration::from_secs), "{key}={raw:?}");
+    }
+}

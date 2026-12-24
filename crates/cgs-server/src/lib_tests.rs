@@ -4699,8 +4699,9 @@ with h5py.File(path, "w") as f:
             .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
             .unwrap();
 
-        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
-        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        // Trip circuit breaker for huggingface.co (3 failures -> open for a day). On a busy host this
+        // test took over 60 s: a shorter cooldown ends inside it and lets a real request out.
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(86_400));
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");
         cb.record_failure("huggingface.co");

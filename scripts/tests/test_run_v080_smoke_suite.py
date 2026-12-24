@@ -165,9 +165,8 @@ def test_cli_offline_and_json_out(
     tmp_path: Path, shared_audit: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out_file = tmp_path / "reports" / "v080_smoke.json"
-    rc = smoke.main(
-        ["--root", str(REPO_ROOT), "--offline", "--json-out", str(out_file), "--quiet"]
-    )
+    # No `--root`: the default must be this repository (`shared_audit` checks it).
+    rc = smoke.main(["--offline", "--json-out", str(out_file), "--quiet"])
     captured = capsys.readouterr()
     assert rc == 0, f"stderr={captured.err}\nstdout={captured.out}"
     assert captured.out == ""

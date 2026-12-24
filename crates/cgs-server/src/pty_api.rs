@@ -555,6 +555,12 @@ mod tests {
             .status()
     }
 
+    #[test]
+    fn without_the_test_override_the_pty_runs_the_users_shell_and_home() {
+        let terminal = crate::terminal_api::TerminalState::new();
+        assert_eq!(terminal.pty_shell(), (crate::terminal_api::resolve_shell(), None));
+    }
+
     fn app_state() -> AppState {
         let tmp = crate::test_temp::unique_test_dir("cgs-pty-router");
         let home = tmp.join("home");
