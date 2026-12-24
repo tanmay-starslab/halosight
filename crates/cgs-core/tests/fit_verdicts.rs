@@ -185,8 +185,8 @@ fn noise_has_no_line() {
 fn peaks_in_the_noise_do_not_decide_the_column() {
     let broad = |seed| Mock::one(IonId::HI, 15.0, 40.0, 100_000.0, 5.0, seed);
     let shallow = |seed| {
-        let lines = vec![(-150.0, 13.5, 12.0), (100.0, 14.0, 60.0)];
-        Mock { ion: IonId::NV, lines, r: 20_000.0, snr: 15.0, seed }
+        let lines = vec![(-150.0, 13.5, 12.0), (100.0, 13.85, 90.0)];
+        Mock { ion: IonId::NV, lines, r: 20_000.0, snr: 20.0, seed }
     };
     for (m, v) in all((1..13).flat_map(|seed| [broad(seed), shallow(seed)]).collect()) {
         let [pane, ray] = v.map(|c| c.unwrap());
