@@ -38,7 +38,8 @@ REPO = Path(__file__).resolve().parents[1]
 def post(url: str, body: dict) -> dict:
     req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=3000) as r:
+        # The caller's own local server. nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(req, timeout=3000) as r:  # nosec B310
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise SystemExit(f"{url}: {e.code} {e.read()[:500]!r}") from e

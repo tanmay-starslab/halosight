@@ -829,3 +829,16 @@ fn grid_records_that_cannot_give_boxes_use_the_nearest_cell_and_say_why() {
     let rc = SpatialIndex::build(&s).cast_ray(&s, &along([-1.0, 1.4, 1.4], [1.0, 0.0, 0.0], 5.0));
     assert!(rc.estimator.id == "nearest_cell" && rc.estimator.reason.contains("8.000"), "{}", rc.estimator.reason);
 }
+
+/// Recentring moves the cells but not the lattice of their record: the stored centres then decide.
+#[test]
+fn a_stale_lattice_does_not_move_the_boxes() {
+    let (m, dx) = (6, 2.0);
+    let shift = [0.37, -0.81, 0.23];
+    let cells = octree(m, dx, shift.map(|v| v - 6.0), 41);
+    let s = amr(&cells, Some(CellLattice::At { origin_kpc: [-6.0; 3], unit_kpc: dx }));
+    let index = SpatialIndex::build(&s);
+    for (k, spec) in rays(6.0, 40, 43).iter().enumerate() {
+        assert_chords(&index.cast_ray(&s, spec), &chords(&cells, spec, None), 2e-5, &format!("ray {k}"));
+    }
+}
