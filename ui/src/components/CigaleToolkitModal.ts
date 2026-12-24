@@ -664,10 +664,12 @@ export class CigaleToolkitModal {
       style.id = 'cgs-cigale-responsive-styles';
       style.textContent = `
         @media (max-width: 1024px) {
+          .cigale-lower-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 900px) {
           .cigale-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .cigale-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .cigale-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-          .cigale-lower-grid { grid-template-columns: 1fr !important; }
         }
       `;
       document.head.appendChild(style);

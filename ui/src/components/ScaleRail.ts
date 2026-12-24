@@ -39,7 +39,7 @@ import {
   shortcutsStore,
 } from '../state/shortcutsStore';
 import { settingsStore } from '../state/settings';
-import { store } from '../state/store';
+import { isNarrowViewport, store } from '../state/store';
 import { RailSections } from './RailSections';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
@@ -50,6 +50,7 @@ import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGla
 import { replaceChildrenKeepingFocus } from '../lib/replaceChildrenKeepingFocus';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
+const FOLDED_BY_WIDTH_KEY = 'cgs_rail_folded_by_width';
 /** Browse list windowing: rows are 2 px apart, rows kept beyond the view on each side, sizes used when layout is unavailable. */
 const BROWSE_ROW_GAP = 2;
 const BROWSE_BUFFER = 6;
@@ -156,6 +157,23 @@ const SCALE_TOOLTIPS: Record<
     shortcut: 'Shift+4',
   },
 };
+
+function readFoldedByWidth(): boolean {
+  try {
+    return localStorage.getItem(FOLDED_BY_WIDTH_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveFoldedByWidth(folded: boolean): void {
+  try {
+    if (folded) localStorage.setItem(FOLDED_BY_WIDTH_KEY, '1');
+    else localStorage.removeItem(FOLDED_BY_WIDTH_KEY);
+  } catch {
+    // no storage: the drawer still folds and returns while this window is open
+  }
+}
 
 function readSavedFavorites(): Set<string> {
   try {
@@ -265,6 +283,24 @@ export class ScaleRail {
   private iconHydrateTimer: number | null = null;
   private destroyed = false;
   private sections: RailSections | null = null;
+  /**
+   * The drawer was folded by a narrow window (or browser zoom), not by the user.
+   * Kept in storage because the fold itself is saved: the next wide window must not start without its drawer.
+   */
+  private foldedByWidth = readFoldedByWidth();
+  private wasNarrow: boolean | null = null;
+  /** Below 820 px the open drawer lies on top of the page, so it folds there and comes back with the space. */
+  private readonly foldForWidth = (): void => {
+    const narrow = isNarrowViewport();
+    if (narrow === this.wasNarrow) return;
+    this.wasNarrow = narrow;
+    if (narrow ? !store.get().railCollapsed : this.foldedByWidth) {
+      this.foldedByWidth = narrow;
+      saveFoldedByWidth(narrow);
+      store.patch({ railCollapsed: narrow });
+    }
+  };
+
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY || ev.key === null) {
       this.favorites = readSavedFavorites();
@@ -314,6 +350,8 @@ export class ScaleRail {
       this.sync(store.get());
     });
     window.addEventListener('storage', this.onWindowStorage);
+    window.addEventListener('resize', this.foldForWidth);
+    this.foldForWidth();
   }
 
   private toggleFavorite(objectId: string): boolean {
@@ -1957,6 +1995,7 @@ export class ScaleRail {
     this.unsubCatalog = null;
     this.sections?.destroy();
     window.removeEventListener('storage', this.onWindowStorage);
+    window.removeEventListener('resize', this.foldForWidth);
     this.el.remove();
   }
 }

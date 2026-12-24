@@ -545,6 +545,7 @@ export class LenstronomyToolkitModal {
   private activeTab: LenstronomyTabId = 'image';
   private labView: LabView | null = null;
   private params: LenstronomyParams = { ...LENSTRONOMY_PRESETS.rxj1131_quad };
+  private frameSetByUser = false;
   private data: LenstronomyResponse | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
@@ -629,7 +630,7 @@ export class LenstronomyToolkitModal {
             animation: none;
           }
         }
-        @media (max-width: 1024px) {
+        @media (max-width: 900px) {
           .lenstronomy-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .lenstronomy-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .lenstronomy-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
@@ -983,6 +984,7 @@ export class LenstronomyToolkitModal {
       const presetId = normalizeLenstronomyPresetId(val);
       if (presetId) {
         this.params = { ...LENSTRONOMY_PRESETS[presetId] };
+        this.frameSetByUser = false;
         this.syncControlsFromParams();
         this.scheduleSolve(0);
       } else {
@@ -997,6 +999,7 @@ export class LenstronomyToolkitModal {
         const num = Number(input.value);
         if (!Number.isFinite(num)) return;
         (this.params as unknown as Record<string, unknown>)[key] = num;
+        if (key === 'fovHalfArcsec') this.frameSetByUser = true;
         // Keep zSource strictly > zLens and sync slider DOM so UI always matches solver payload
         if (key === 'zLens' && this.params.zSource <= this.params.zLens + 0.05) {
           this.params.zSource = Math.min(3.5, Number((this.params.zLens + 0.06).toFixed(3)));
@@ -1487,6 +1490,15 @@ export class LenstronomyToolkitModal {
       const data = (await res.json()) as LenstronomyResponse;
       if (seq !== this.reqSeq || !this.openFlag) return;
       this.data = data;
+      // An image outside the frame would be drawn beside the picture: widen the frame and solve once more.
+      const reach = Math.max(0, ...data.images.flatMap((i) => [Math.abs(i.x_arcsec), Math.abs(i.y_arcsec)]));
+      const fov = Math.min(8, Math.ceil(reach * 1.1 * 5) / 5);
+      if (!this.frameSetByUser && !this.observedCutout && fov > this.params.fovHalfArcsec) {
+        this.params.fovHalfArcsec = fov;
+        this.syncControlsFromParams();
+        this.scheduleSolve(0);
+        return;
+      }
       if (data.engine_mode === 'upstream') {
         this.engineEl.textContent = data.upstream_version
           ? `lenstronomy ${data.upstream_version} (Upstream)`
@@ -1696,6 +1708,10 @@ export class LenstronomyToolkitModal {
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
     ctx.strokeRect(px, py, size, size);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(px, py, size, size);
+    ctx.clip();
 
     if (this.showCritCurves) {
       this.drawPointCloud(ctx, data.tangential_critical, toPx, '#38bdf8', 1.6);
@@ -1765,6 +1781,7 @@ export class LenstronomyToolkitModal {
         ctx.fillText(img.label, ix + 6, iy - 5);
       }
     }
+    ctx.restore();
 
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
