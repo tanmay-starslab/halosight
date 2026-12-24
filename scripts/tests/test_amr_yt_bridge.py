@@ -366,6 +366,39 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertAlmostEqual(om, 0.3089, places=6)
         self.assertAlmostEqual(ol, 0.6911, places=6)
 
+    def test_a_cosmological_box_and_its_crops_share_the_densest_gas_as_centre(self):
+        rho = np.full((8, 8, 8), 1e-29)
+        rho[1, 6, 2] = 1e-25  # cell centre (15, 65, 25) kpc
+        ds = yt.load_uniform_grid(
+            {"density": (rho, "g/cm**3"), "temperature": (np.full(rho.shape, 2e5), "K")},
+            rho.shape, length_unit="kpc", bbox=np.array([[0.0, 80.0]] * 3),
+        )
+        ds.cosmological_simulation = 1
+        for crop in ({}, {"radius_kpc": 20.0}, {"radius_kpc": 30.0}):
+            meta, arrays, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, **crop)
+            self.assertEqual(stats["center_source"], "densest gas")
+            np.testing.assert_allclose(meta["center_kpc"], (15.0, 65.0, 25.0), atol=1e-6)
+            peak = int(np.argmax(arrays["nh_cm3"]))
+            self.assertLess(abs(arrays["x_kpc"][peak]) + abs(arrays["y_kpc"][peak]) + abs(arrays["z_kpc"][peak]), 1e-3)
+
+    def test_a_cosmological_box_reports_a_halo_radius_or_says_it_has_none(self):
+        rho = np.full((32, 32, 32), 1e-33)
+        for peak in (1e-27, 1e-33):
+            rho[5, 20, 11] = peak  # one 100 kpc cell holds the whole halo
+            ds = yt.load_uniform_grid(
+                {"density": (rho, "g/cm**3"), "temperature": (np.full(rho.shape, 2e5), "K")},
+                rho.shape, length_unit="kpc", bbox=np.array([[0.0, 3200.0]] * 3),
+            )
+            ds.cosmological_simulation, ds.current_redshift = 1, 0.0
+            ds.hubble_constant, ds.omega_matter, ds.omega_lambda = 0.7, 0.3, 0.7
+            meta, _, _, stats = bridge.amr_cells_from_yt(ds, code_type=6)
+            says_none = bridge.NO_HALO_WARNING in stats["unit_warnings"]
+            if peak == 1e-27:
+                # M / 0.157 inside R at 200 rho_crit(h = 0.7) = 200 * 136 Msun / kpc^3.
+                mass = 1e-27 * (100 * 3.0857e21) ** 3 / 1.989e33 / 0.157
+                self.assertAlmostEqual(meta["rvir_kpc"], (3 * mass / (4 * np.pi * 200 * 136.0)) ** (1 / 3), delta=5.0)
+            self.assertEqual(says_none, peak != 1e-27)
+
     def test_periodic_wrapped_and_negative_bbox_queries(self):
         ds, _ = self._uniform_ds()
         # 1. Wrapped periodic bbox: xmin > xmax -> [70, 80] U [0, 10] => 2 * 8 * 8 = 128 cells

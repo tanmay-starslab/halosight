@@ -27,7 +27,9 @@ import { DreamsProjectTab } from './DreamsProjectTab';
 import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatCenterKpc } from '../utils/mathFormat';
+import { activityStore } from '../state/activityStore';
+import { followEnvOp, startEnvAction } from '../lib/managedEnvs';
 import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { bindBackdropClickGuard, consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
@@ -66,7 +68,7 @@ interface FsListResponse {
   shortcuts?: FsShortcut[];
 }
 
-type FsEntryKind = 'dir' | 'snapdir' | 'hdf5' | 'fits' | 'npz' | 'ramses';
+type FsEntryKind = 'dir' | 'snapdir' | 'hdf5' | 'fits' | 'npz' | 'ramses' | 'enzo';
 
 interface NormalizedInspection {
   name: string;
@@ -217,7 +219,7 @@ function classifyFsEntry(entry: FsEntry): {
   const displayBytes = rawBytes > 0 ? rawBytes : 0;
 
   if (entry.is_dir) {
-    const isRamsesDir = rawKind === 'ramses' || rawKind === 'amr-yt';
+    const isRamsesDir = rawKind === 'ramses' || rawKind === 'amr-yt' || rawKind === 'enzo';
     const looksSnapdir =
       Boolean(entry.is_snapshot_dir) ||
       Boolean(entry.is_snapdir) ||
@@ -233,7 +235,7 @@ function classifyFsEntry(entry: FsEntry): {
       return {
         kind: 'snapdir',
         isLoadable: true,
-        badgeText: 'RAMSES',
+        badgeText: rawKind === 'enzo' ? 'Enzo' : 'RAMSES',
         shardCount: 0,
         displayBytes,
       };
@@ -254,6 +256,10 @@ function classifyFsEntry(entry: FsEntry): {
       shardCount: 0,
       displayBytes: 0,
     };
+  }
+
+  if (rawKind === 'enzo' || rawKind === 'athena') {
+    return { kind: 'enzo', isLoadable: true, badgeText: rawKind === 'enzo' ? 'Enzo' : 'Athena++', shardCount: 1, displayBytes };
   }
 
   if (rawKind === 'ramses' || /^info_\d+\.txt$/i.test(lower)) {
@@ -310,6 +316,28 @@ function classifyFsEntry(entry: FsEntry): {
     shardCount: Math.max(1, shardCount),
     displayBytes,
   };
+}
+
+/** What went wrong reading a file and what to do about it; `needsReader` when Python lacks h5py or yt. */
+export function explainReadError(raw: string): { text: string; needsReader: boolean } {
+  const detail = raw
+    .replace(/^(Header inspection failed: |Bridge --inspect failed: )+/, '')
+    .replace(/^ERROR: (failed to load snapshot|inspect failed for) .+?: (?=\S)/, '');
+  if (/h5py is not installed for|pip install yt|Failed to spawn .+ (bridge worker|inspect)/.test(detail)) {
+    return { text: 'The Python on this computer cannot read simulation files yet.', needsReader: true };
+  }
+  const cut = /truncated file: eof = (\d+).*stored_eof = (\d+)/.exec(detail);
+  if (cut) {
+    const [have, want] = [formatFileSize(Number(cut[1])), formatFileSize(Number(cut[2]))];
+    return { text: `This file is incomplete: ${have} of ${want}. Copy it again or pick another file.`, needsReader: false };
+  }
+  if (/file signature not found|missing superblock signature/.test(detail)) {
+    return { text: 'This is not an HDF5 file. Pick another file.', needsReader: false };
+  }
+  if (/yt \S+ does not recognise/.test(detail)) {
+    return { text: 'This is not a simulation file HaloSight can read. Pick another file.', needsReader: false };
+  }
+  return { text: detail, needsReader: false };
 }
 
 function asNumber(val: unknown): number | null {
@@ -1099,7 +1127,12 @@ export class Hdf5Modal {
   private selectedPath: string | null = null;
   private lastInspection: NormalizedInspection | null = null;
   private lastStreamingSummary: string | null = null;
+  private lastLoadPath = '';
   private lastLoadWarnings: string[] = [];
+  /** Files the typed centre and the radius belong to; '' for whichever is opened next. */
+  private centerPath = '';
+  private radiusPath = '';
+  private loadPoll: ReturnType<typeof setInterval> | null = null;
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
@@ -1142,8 +1175,9 @@ export class Hdf5Modal {
         (this._focusTrap ??= new ModalFocusTrap(this.el, {
           onEscape: () => this.handleEscape(),
         })).activate({ focusFirst: false });
-        this.renderLoadFeedback();
         this.feedbackEl.classList.remove('is-error');
+        this.renderLoadFeedback();
+        this.syncCenterInUse();
         void this.browseDir(this.currentDir ?? undefined);
         void this.refreshAttachedCatalogs();
         void this.tngTab.refreshMetadata();
@@ -1229,8 +1263,13 @@ export class Hdf5Modal {
     this.browseAbortCtrl = null;
     this.inspectAbortCtrl?.abort();
     this.inspectAbortCtrl = null;
-    this.openAbortCtrl?.abort();
-    this.openAbortCtrl = null;
+    if (this.openAbortCtrl) {
+      // The server stops reading when the request goes away.
+      this.openAbortCtrl.abort();
+      this.openAbortCtrl = null;
+      this.stopLoadPoll();
+      this.feedbackEl.textContent = '';
+    }
     this.browseReqId += 1;
     this.inspectReqId += 1;
     this.openReqId += 1;
@@ -1473,7 +1512,7 @@ export class Hdf5Modal {
                 />
               </label>
               <div class="sim-region-field">
-                <span class="sim-region-label">Center (x, y, z kpc) <span class="sim-region-subhint">blank = auto dense center</span></span>
+                <span class="sim-region-label">Center (x, y, z kpc) <span class="sim-region-subhint">blank = automatic</span></span>
                 <div class="sim-region-xyz">
                   <input type="number" class="studio-input mono sim-region-num" data-slot="region-cx" step="any" placeholder="X" aria-label="Center X in kpc" />
                   <input type="number" class="studio-input mono sim-region-num" data-slot="region-cy" step="any" placeholder="Y" aria-label="Center Y in kpc" />
@@ -1537,7 +1576,7 @@ export class Hdf5Modal {
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
-        <div class="mono hdf5-feedback" data-slot="feedback" role="status" aria-live="polite"></div>
+        <div class="mono hdf5-feedback is-pinned" data-slot="feedback" role="status" aria-live="polite"></div>
         </div>
 
         <div data-slot="tng-tab-host"></div>
@@ -1629,6 +1668,11 @@ export class Hdf5Modal {
         this.pathInput.value = localPath;
         this.setActiveTab('local');
         void this.browseDir(localPath);
+      },
+      onShowHosted: () => {
+        this.close();
+        if (store.get().activeScale !== 'CGM') store.selectObject(NATIVE_BENCHMARK_GALAXY);
+        store.patch({ suiteFilter: 'ALL', searchQuery: 'DREAMS' });
       },
       onBrowseLocalFiles: (localPath) => {
         this.pathInput.value = localPath ?? '';
@@ -1763,6 +1807,7 @@ export class Hdf5Modal {
         uisfx.play('click');
         const radiusStr = btn.dataset.radius ?? '';
         this.regionRadiusInput.value = radiusStr;
+        this.radiusPath = '';
         this.syncRegionPresetPills();
         this.updateRegionSummaryBadge();
       });
@@ -1770,6 +1815,7 @@ export class Hdf5Modal {
 
     this.regionRadiusInput.addEventListener('input', () => {
       if (this.destroyed) return;
+      this.radiusPath = '';
       this.syncRegionPresetPills();
       this.updateRegionSummaryBadge();
     });
@@ -1777,6 +1823,7 @@ export class Hdf5Modal {
     for (const inp of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) {
       inp.addEventListener('input', () => {
         if (this.destroyed) return;
+        this.centerPath = this.pathInput.value.trim();
         this.updateRegionSummaryBadge();
       });
     }
@@ -2078,7 +2125,7 @@ export class Hdf5Modal {
       const empty = document.createElement('div');
       empty.className = 'hdf5-fs-empty';
       empty.textContent =
-        'No subdirectories, snapdirs, RAMSES outputs, .hdf5, .fits, or .npz files in this folder.';
+        'No folders or simulation files here.';
       this.fsEntriesEl.appendChild(empty);
       return;
     }
@@ -2150,13 +2197,13 @@ export class Hdf5Modal {
 
         const isRamsesDir =
           (entry.format ?? entry.kind ?? '').toLowerCase() === 'ramses' ||
-          (entry.format ?? entry.kind ?? '').toLowerCase() === 'amr-yt';
+          ['amr-yt', 'enzo'].includes((entry.format ?? entry.kind ?? '').toLowerCase());
         const browseBtn = document.createElement('button');
         browseBtn.type = 'button';
         browseBtn.className = 'hdf5-fs-inline-btn';
         browseBtn.dataset.action = 'browse-snapdir';
         browseBtn.dataset.tooltip = isRamsesDir
-          ? 'Open folder to view RAMSES files'
+          ? 'Open folder to view its files'
           : 'Open folder to view individual shards';
         browseBtn.setAttribute(
           'aria-label',
@@ -2249,6 +2296,12 @@ export class Hdf5Modal {
       return;
     }
     const cleanPath = valid.path;
+    this.claimRegionFor(cleanPath);
+    this.selectEntryRow(cleanPath);
+    if (!this.openAbortCtrl) {
+      this.feedbackEl.classList.remove('is-error');
+      this.feedbackEl.textContent = '';
+    }
 
     this.inspectAbortCtrl?.abort();
     const ctrl = new AbortController();
@@ -2307,6 +2360,14 @@ export class Hdf5Modal {
       }
 
       const info = normalizeInspectionResponse(cleanPath, raw, elapsedMs);
+      const unreadable = Array.isArray(raw.warnings)
+        ? raw.warnings.find((w): w is string => typeof w === 'string' && w.startsWith('Header inspection failed'))
+        : undefined;
+      if (unreadable) {
+        this.lastInspection = null;
+        this.renderInspectError(cleanPath, unreadable);
+        return;
+      }
       this.lastInspection = info;
       this.renderInspectCard(info);
       this.syncLargeSimulationRamHint(info);
@@ -2321,7 +2382,9 @@ export class Hdf5Modal {
     }
   }
 
-  private renderInspectError(path: string, detail: string): void {
+  private renderInspectError(path: string, raw: string): void {
+    const { text: detail, needsReader } = explainReadError(raw);
+    if (needsReader && !this.openAbortCtrl) this.offerReaderInstall(() => this.inspectPath(path));
     this.inspectCardEl.hidden = false;
     this.inspectCardEl.dataset.inspectState = 'error';
     this.inspectCardEl.classList.remove('is-loading');
@@ -2350,6 +2413,9 @@ export class Hdf5Modal {
 
     const hasPartCounts =
       info.gasCount > 0 || info.dmCount > 0 || info.starsCount > 0 || info.bhCount > 0;
+
+    const recognised =
+      info.raw.sim_code !== 'YtGeneric' || hasPartCounts || info.fields.length > 0 || info.boxSizeKpc !== null;
 
     const firstTileLabel = !hasPartCounts && info.isFitsCube ? 'Voxels' : 'Gas';
     const firstTileCount = !hasPartCounts && info.isFitsCube ? info.voxelCount : info.gasCount;
@@ -2418,7 +2484,7 @@ export class Hdf5Modal {
     this.inspectCardEl.innerHTML = `
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
-          <span class="sim-code-badge" data-sim-code>${escapeHtml(info.code)}</span>
+          <span class="sim-code-badge" data-sim-code>${escapeHtml(recognised ? info.code : 'Unknown format')}</span>
           <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
         </div>
         <div class="sim-inspect-pills">
@@ -2434,9 +2500,9 @@ export class Hdf5Modal {
         ${info.extraPartCount > 0 ? `<span class="sim-meta-kv"><span class="sim-meta-k">Low-Res DM</span><span class="sim-meta-v mono">${escapeHtml(formatCompactCount(info.extraPartCount))}</span></span>` : ''}
       </div>
 
-      <div class="sim-stats-grid" data-sim-parttypes>
-        ${tilesHtml}
-      </div>
+      ${firstTileCount > 0 || hasPartCounts
+        ? `<div class="sim-stats-grid" data-sim-parttypes>${tilesHtml}</div>`
+        : `<div class="sim-inspect-path" data-sim-parttypes>${recognised ? 'Cells are counted when the file opens.' : 'Inspect could not read this file. Open it to see whether HaloSight can.'}</div>`}
 
       ${fieldsHtml}
 
@@ -2517,6 +2583,10 @@ export class Hdf5Modal {
       typeof rawStats?.reader === 'string' && rawStats.reader.trim()
         ? rawStats.reader.trim()
         : undefined;
+    const centerKpc = Array.isArray(meta.center_kpc) && meta.center_kpc.length === 3 && meta.center_kpc.every(Number.isFinite)
+      ? (meta.center_kpc as [number, number, number])
+      : undefined;
+    const centerSource = typeof rawStats?.center_source === 'string' ? rawStats.center_source : undefined;
     const rawSuite = String(
       data.code ??
         data.simulation_code ??
@@ -2547,6 +2617,8 @@ export class Hdf5Modal {
       cells,
       hdf5Path: path,
       ...(reader ? { reader } : {}),
+      ...(centerKpc ? { centerKpc } : {}),
+      ...(centerSource ? { centerSource } : {}),
     };
 
     return { object, latencyMs };
@@ -2596,7 +2668,7 @@ export class Hdf5Modal {
       this.regionDetailsEl.open = true;
       this.regionRamHintEl.hidden = false;
       const sizeNote = info.totalSizeBytes > 0 ? `, ${formatFileSize(info.totalSizeBytes)}` : '';
-      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}) — pick 250 kpc Halo or a Cell Budget to stream safely within laptop RAM.`;
+      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}). Auto loads at most one million; in a smaller region they show more detail.`;
     } else {
       this.regionRamHintEl.hidden = true;
       this.regionRamHintEl.textContent = '';
@@ -2604,7 +2676,49 @@ export class Hdf5Modal {
     this.updateRegionSummaryBadge();
   }
 
-  private getSubvolumeFilter(): SubvolumeFilterOptions {
+  /** A centre or radius used for one file must not crop the next one. */
+  private claimRegionFor(path: string): void {
+    if (this.centerPath && this.centerPath !== path) {
+      for (const el of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) el.value = '';
+    }
+    if (this.radiusPath && this.radiusPath !== path) this.regionRadiusInput.value = '';
+    this.syncRegionPresetPills();
+    this.updateRegionSummaryBadge();
+    this.centerPath = this.radiusPath = path;
+    this.syncCenterInUse(path);
+  }
+
+  /** Show the centre the open file is drawn around where a new one is typed. */
+  private syncCenterInUse(path = this.pathInput.value.trim()): void {
+    const obj = store.get().activeObject;
+    const c = obj?.hdf5Path && (!path || path === obj.hdf5Path) ? obj.centerKpc : undefined;
+    [this.regionCxInput, this.regionCyInput, this.regionCzInput].forEach((el, i) => {
+      el.placeholder = c ? formatCenterKpc([c[i]]).replace(' kpc', '') : 'XYZ'[i];
+    });
+    if (!c || !obj?.hdf5Path) return;
+    if (!this.pathInput.value) this.pathInput.value = obj.hdf5Path;
+    if (this.pathInput.value === obj.hdf5Path) this.regionDetailsEl.open = true;
+  }
+
+  private inspectionOf(path: string): NormalizedInspection | null {
+    const info = this.lastInspection;
+    return info && (info.path === path || info.resolvedPath === path) ? info : null;
+  }
+
+  /** Why the typed centre cannot be used, or null. */
+  private centerProblem(path: string): string | null {
+    const typed = [this.regionCxInput, this.regionCyInput, this.regionCzInput].map((el) => el.value.trim());
+    if (typed.every((v) => !v)) return null;
+    if (typed.some((v) => !v)) return 'Type all three centre values, or none.';
+    const info = this.inspectionOf(path);
+    const box = info && !info.isFitsCube && info.raw.is_cutout !== true ? info.boxSizeKpc : null;
+    // Isolated runs are centred on 0, so a negative value inside the box size is fine.
+    return box && typed.some((v) => Math.abs(Number(v)) > box)
+      ? `This centre is outside the file's box (${Math.round(box)} kpc wide).`
+      : null;
+  }
+
+  private getSubvolumeFilter(path: string): SubvolumeFilterOptions {
     const filter: SubvolumeFilterOptions = {};
     const radRaw = this.regionRadiusInput.value.trim();
     if (radRaw.length > 0) {
@@ -2630,7 +2744,7 @@ export class Hdf5Modal {
       filter.max_cells = 1_000_000;
     } else if (this.budgetMode === '4m') {
       filter.max_cells = 4_000_000;
-    } else if (this.budgetMode === 'auto' && (this.lastInspection?.gasCount ?? 0) > 5_000_000) {
+    } else if (this.budgetMode === 'auto' && (this.inspectionOf(path)?.gasCount ?? 0) > 5_000_000) {
       filter.max_cells = 1_000_000;
     }
     return filter;
@@ -2638,6 +2752,9 @@ export class Hdf5Modal {
 
   /** Last load summary, plus the bridge's unit/placeholder warnings behind one hover target. */
   private renderLoadFeedback(): void {
+    this.feedbackEl.textContent = '';
+    const path = this.pathInput.value.trim();
+    if (path && path !== this.lastLoadPath) return;
     this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
     const n = this.lastLoadWarnings.length;
     if (n === 0) return;
@@ -2777,13 +2894,20 @@ export class Hdf5Modal {
     const reqId = ++this.openReqId;
     const isCurrent = () => !this.destroyed && reqId === this.openReqId && !ctrl.signal.aborted;
 
-    const filter = this.getSubvolumeFilter();
-    const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
-    this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = `Streaming ${basenameOf(cleanPath)}${cropNote} into Rust engine…`;
+    this.claimRegionFor(cleanPath);
     const t0 = performance.now();
+    this.startLoadFeedback(cleanPath, t0);
 
     try {
+      // Auto needs the cell count, and a typed centre the box, whether or not Inspect was pressed.
+      if (!this.inspectionOf(cleanPath) && (this.budgetMode === 'auto' || this.regionCxInput.value.trim())) {
+        await this.inspectPath(cleanPath);
+        if (!isCurrent()) return;
+      }
+      const problem = this.centerProblem(cleanPath);
+      if (problem) throw new Error(problem);
+      const filter = this.getSubvolumeFilter(cleanPath);
+
       // Primary: generalized POST /api/simulation/open
       const primary = await this.postOpenEndpoint('/api/simulation/open', cleanPath, filter, ctrl.signal);
       if (!isCurrent()) return;
@@ -2835,14 +2959,95 @@ export class Hdf5Modal {
       throw new Error(primary.error);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
-      this.feedbackEl.classList.add('is-error');
-      this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
+      const { text, needsReader } = explainReadError(err instanceof Error ? err.message : String(err));
+      // The line below says it; a card without counts would contradict it.
+      if (!this.inspectionOf(cleanPath)?.gasCount) this.inspectCardEl.hidden = true;
+      // Cancel in Activity ends the load from the server's side; that is no error.
+      this.feedbackEl.classList.toggle('is-error', text !== 'Load stopped');
+      this.feedbackEl.textContent = text;
+      if (needsReader) this.offerReaderInstall(() => this.openPath(path, objectOverride));
       if (objectOverride) {
         throw err;
       }
     } finally {
-      if (this.openAbortCtrl === ctrl) this.openAbortCtrl = null;
+      if (this.openAbortCtrl === ctrl) {
+        this.openAbortCtrl = null;
+        this.stopLoadPoll();
+      }
     }
+  }
+
+  /** One line while a file loads: name, share read, seconds, Cancel. The share is the one Activity shows. */
+  private startLoadFeedback(path: string, t0: number): void {
+    this.stopLoadPoll();
+    const name = basenameOf(path);
+    const status = document.createElement('span');
+    status.setAttribute('aria-hidden', 'true'); // it changes every second
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'mini-pill-btn';
+    cancel.dataset.action = 'cancel-open';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', () => {
+      this.cancelPendingWork();
+      this.feedbackEl.textContent = 'Load stopped.';
+      this.pathInput.focus();
+    });
+    const paint = () => {
+      const task = activityStore.get().agentTasks.find((t) => t.status === 'running' && t.title === `Open ${name}`);
+      const share = task && task.progress > 0 ? ` ${task.progress}%,` : '';
+      status.textContent = `Opening ${name},${share} ${Math.round((performance.now() - t0) / 1000)} s`;
+    };
+    paint();
+    this.feedbackEl.classList.remove('is-error');
+    this.feedbackEl.replaceChildren(status, ' ', cancel);
+    this.loadPoll = setInterval(() => {
+      paint();
+      void activityStore.pollNow();
+    }, 1000);
+  }
+
+  private stopLoadPoll(): void {
+    if (this.loadPoll === null) return;
+    clearInterval(this.loadPoll);
+    this.loadPoll = null;
+    // Once the server has noticed, so Activity does not keep a load that is over.
+    setTimeout(() => void activityStore.pollNow(), 400);
+  }
+
+  /** Installs the managed environment with h5py and yt, then repeats what failed for lack of it. */
+  private offerReaderInstall(retry: () => Promise<void>): void {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'primary-btn';
+    btn.style.cssText = 'height:26px;padding:0 11px;font-size:12px;';
+    btn.dataset.action = 'install-reader';
+    btn.textContent = 'Install Managed cgm Env';
+    btn.dataset.tooltip = 'Installs h5py and yt in their own folder. Your Python is not changed';
+    btn.addEventListener('click', async () => {
+      const seq = this.openReqId;
+      const say = (text: string, isError = false) => {
+        if (this.destroyed || seq !== this.openReqId) return;
+        this.feedbackEl.classList.toggle('is-error', isError);
+        this.feedbackEl.textContent = text;
+      };
+      say('Installing the file readers');
+      try {
+        const { opId, error } = await startEnvAction('cgm', 'install', { apiBase: API_BASE });
+        const res = opId
+          ? await followEnvOp(opId, (p) => say(`Installing the file readers${p.of ? `, step ${p.step} of ${p.of}` : ''}`), { apiBase: API_BASE })
+          : { ok: false, error: error ?? 'The install did not start' };
+        if (this.destroyed || seq !== this.openReqId) return;
+        if (res.ok) await retry();
+        else if (/CGS_ENABLE_LOCAL_TERMINAL/.test(res.error ?? '')) {
+          say('This server does not allow installs. Restart it with CGS_ENABLE_LOCAL_TERMINAL=1, or set CGS_PYTHON to a Python with h5py and yt.', true);
+        } else say(`Install failed: ${res.error ?? 'stopped'}`, true);
+      } catch (err) {
+        say(`Install failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      }
+    });
+    this.feedbackEl.classList.add('is-error');
+    this.feedbackEl.replaceChildren('The Python on this computer cannot read simulation files yet. ', btn);
   }
 
   private commitLoadedSnapshot(
@@ -2858,7 +3063,10 @@ export class Hdf5Modal {
       object.cells,
       wallMs ?? latencyMs,
     );
-    this.lastStreamingSummary = summary;
+    this.lastLoadPath = object.hdf5Path ?? '';
+    this.lastStreamingSummary = object.centerKpc
+      ? `${summary}. Centre ${formatCenterKpc(object.centerKpc)}${object.centerSource ? ` (${object.centerSource})` : ''}`
+      : summary;
     this.lastLoadWarnings = Array.isArray(streamingStats?.unit_warnings)
       ? streamingStats.unit_warnings.filter((w): w is string => typeof w === 'string')
       : [];

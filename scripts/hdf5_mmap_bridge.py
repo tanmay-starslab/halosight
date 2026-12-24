@@ -92,6 +92,8 @@ CGS1_ELEMENT_KEYS = (
 )
 
 SLAB_ROWS = 524_288
+# f4 columns `write_cgs1` writes per star with kinematics.
+STAR_COLUMNS = 13
 # Gas fields written only by SIMBA/MUFASA-style GIZMO runs (Grackle, dust, decoupled winds, H2 SF).
 SIMBA_GAS_FIELDS = frozenset({"GrackleHI", "Dust_Masses", "NWindLaunches", "FractionH2", "DelayTime"})
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
@@ -641,6 +643,10 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         )
     ):
         return "GIZMO/STARFORGE", 2
+
+    # AREPO writes its compile options to /Config; VORONOI is the moving mesh, which Gadget-4 does not have.
+    if "PartType0" in f and "Config" in f and "VORONOI" in f["Config"].attrs:
+        return "AREPO/TNG", 0
 
     # Explicit Gadget-4 layout: /Parameters or /Config top-level groups (unless 11-col FIRE Metallicity or RAMSES /hydro)
     is_fire_11col = False
@@ -2730,6 +2736,7 @@ def _estimate_r200c_kpc(
     r_max_kpc: float,
     max_dm_samples: int = 150_000,
     warn: Optional[Any] = None,
+    r_min_kpc: Optional[float] = None,
 ) -> tuple[Optional[float], bool]:
     """Estimate spherical-overdensity R200c [kpc] around `center` from gas + DM (PartType1/2/3).
 
@@ -2832,7 +2839,7 @@ def _estimate_r200c_kpc(
     r_sorted = r_comb[order]
     m_cum = np.cumsum(m_comb[order])
 
-    r_lo = max(2.0, float(np.percentile(r_gas_kpc, 1.0)))
+    r_lo = r_min_kpc or max(2.0, float(np.percentile(r_gas_kpc, 1.0)))
     r_hi = max(r_max_kpc, r_lo * 2.0)
     radii = np.geomspace(r_lo, r_hi, 128)
     idx = np.searchsorted(r_sorted, radii, side="right")
@@ -2991,7 +2998,7 @@ def _estimate_dense_center(
     a: float = 1.0,
     h: float = 1.0,
 ):
-    """Halo centre for a radius crop with no centre given: stream every active cell in bounded
+    """Densest-gas centre of a file: stream every active cell in bounded
     chunks, keep the densest 0.5% (at most 1,000,000), then run a periodic shrinking sphere on them,
     mass-weighted, from the global density peak. Reads Density for every cell, and Coordinates and
     Masses only for chunks that hold a candidate."""
@@ -3002,6 +3009,8 @@ def _estimate_dense_center(
         return np.zeros(3, dtype=np.float64)
     k_top = int(min(1_000_000, max(16, int(0.005 * total_active))))
     chunk_rows = 1 << 21
+    rho_min = np.inf
+    rows_seen = 0
     cand_rho = np.empty(0, dtype=np.float64)
     cand_c = np.empty((0, 3), dtype=np.float64)
     cand_m = np.empty(0, dtype=np.float64)
@@ -3027,33 +3036,186 @@ def _estimate_dense_center(
             )
             for s0 in range(0, n_sh, chunk_rows):
                 s1 = min(n_sh, s0 + chunk_rows)
-                rho = (
-                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * local_rho_to_cgs
-                    if rho_key is not None
-                    else np.ones(s1 - s0, dtype=np.float64)
-                )
-                keep = np.isfinite(rho) & (rho >= thresh)
-                if not np.any(keep):
+                _report_progress(rows_seen, 10 * total_active)  # the first tenth of the bar
+                rows_seen += s1 - s0
+                # Select first, convert to float64 after: a large file is 0.5% candidates.
+                rho = np.asarray(pt0[rho_key][s0:s1]) if rho_key is not None else np.ones(s1 - s0)
+                keep = np.flatnonzero(rho >= thresh / local_rho_to_cgs)
+                rho_min = min(rho_min, float(np.nanmin(rho)) * local_rho_to_cgs)
+                keep = keep[np.isfinite(rho[keep])]
+                if keep.size == 0:
                     continue
-                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * local_coord_scale
+                c = np.asarray(pt0["Coordinates"][s0:s1])[keep].astype(np.float64) * local_coord_scale
                 m = (
-                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * local_mass_scale
+                    np.asarray(pt0[mass_key][s0:s1])[keep].astype(np.float64) * local_mass_scale
                     if mass_key is not None
-                    else np.full(int(np.count_nonzero(keep)), m0_default * local_mass_scale)
+                    else np.full(keep.size, m0_default * local_mass_scale)
                 )
-                cand_rho = np.concatenate([cand_rho, rho[keep]])
+                cand_rho = np.concatenate([cand_rho, rho[keep].astype(np.float64) * local_rho_to_cgs])
                 cand_c = np.concatenate([cand_c, c])
                 cand_m = np.concatenate([cand_m, m])
-                if cand_rho.size > k_top:
+                if cand_rho.size > (2 * k_top if s1 < n_sh or idx != active_shard_indices[-1] else k_top):
                     top = np.argpartition(cand_rho, -k_top)[-k_top:]
                     cand_rho, cand_c, cand_m = cand_rho[top], cand_c[top], cand_m[top]
                     thresh = float(np.min(cand_rho))
     if cand_rho.size == 0:
         return np.zeros(3, dtype=np.float64)
-    if float(np.max(cand_rho)) <= float(np.min(cand_rho)):
-        return _periodic_median_center(cand_c, cand_m, periodic_box)
+    if total_active < 100 or float(np.max(cand_rho)) <= rho_min:
+        # No density peak to start from: the median of the gas (every k-th cell of a large file).
+        step = max(1, -(-total_active // 1_000_000))
+        every = []
+        for idx in active_shard_indices:
+            with _open_h5(shards[idx]) as sf:
+                if "PartType0" not in sf:
+                    continue
+                dset = sf["PartType0"]["Coordinates"]
+                scale = _local_scale(dset, a, h, UNIT_LENGTH_CM, coord_scale)
+                for s0 in range(0, int(dset.shape[0]), chunk_rows):
+                    every.append(np.asarray(dset[s0:s0 + chunk_rows], dtype=np.float64)[::step] * scale)
+        pos = np.concatenate(every)
+        return _periodic_median_center(pos, np.ones(pos.shape[0]), periodic_box)
     peak = cand_c[int(np.argmax(cand_rho))]
     return _shrinking_sphere_center(cand_c, cand_m, peak, periodic_box)
+
+
+MAIN_GALAXY_APERTURE_KPC = 30.0
+NO_HALO_WARNING = "No halo found at the centre, so Rvir stands for the size of the box"
+
+
+# Set by the worker: receives the percentage of the gas rows read so far.
+_on_progress: Optional[Any] = None
+
+
+def _report_progress(done: int, total: int) -> None:
+    if _on_progress is not None and total > 0:
+        _on_progress(min(99, int(100 * done / total)))
+
+
+def _refuse_oversized_load(n_cells: int, n_columns: int, n_stars: int, max_payload_bytes: Optional[int], what: str) -> None:
+    """Stop before the bulk read when the cells cannot fit in one worker reply."""
+    if max_payload_bytes is None or 4 * (n_cells * n_columns + n_stars * STAR_COLUMNS) <= max_payload_bytes:
+        return
+    fits = max(max_payload_bytes // 4 - n_stars * STAR_COLUMNS, 0) // n_columns
+    limit = f"at most {fits / 1e6:.0f} million fit" if fits >= 1_000_000 else "that does not fit"
+    raise ValueError(
+        f"{what} has {n_cells / 1e6:.1f} million gas cells and {n_stars / 1e6:.1f} million stars; {limit} in one load. "
+        "Choose Auto, a cell budget or a smaller region"
+    )
+
+
+def _main_galaxy_center(shards, coord_scale, mass_scale_msun, periodic_box, a, h):
+    """Centre [kpc] of the galaxy with the most stellar mass in the file, or None without stars.
+
+    Stars (every k-th, at most 100,000) are binned in 100 kpc cubes; a shrinking sphere runs from each of
+    the eight heaviest cubes, and the centre with the most mass within 30 kpc wins."""
+    import numpy as np
+
+    counts = []
+    for sp in shards:
+        with _open_h5(sp) as f:
+            pt = f.get("PartType4")
+            counts.append(int(pt["Coordinates"].shape[0]) if pt is not None and "Coordinates" in pt else 0)
+    step = max(1, -(-sum(counts) // 100_000))
+    if sum(counts) < 100:
+        return None
+    pos, mass = [], []
+    for sp, n in zip(shards, counts):
+        if n == 0:
+            continue
+        with _open_h5(sp) as f:
+            pt = f["PartType4"]
+            m_key = _first_present(pt, ("Masses", "Mass"))
+            c_scale = _local_scale(pt["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
+            m_scale = _local_scale(pt[m_key], a, h, MSUN_G, mass_scale_msun) if m_key is not None else 1.0
+            for s0 in range(0, n, SLAB_ROWS):
+                s1 = min(n, s0 + SLAB_ROWS)
+                pos.append(np.asarray(pt["Coordinates"][s0:s1], dtype=np.float64)[::step] * c_scale)
+                mass.append(
+                    np.asarray(pt[m_key][s0:s1], dtype=np.float64)[::step] * m_scale
+                    if m_key is not None
+                    else np.ones(pos[-1].shape[0])
+                )
+    x, m = np.concatenate(pos), np.concatenate(mass)
+    ok = np.all(np.isfinite(x), axis=1) & np.isfinite(m) & (m > 0.0)
+    x, m = x[ok], m[ok]
+    if x.shape[0] < 100:
+        return None
+    _, inv = np.unique(np.floor(x / 100.0).astype(np.int64), axis=0, return_inverse=True)
+    inv = inv.ravel()
+    cube_mass = np.bincount(inv, weights=m)
+    best, best_mass, found = None, -1.0, []
+    for i in np.argsort(-cube_mass)[:8]:
+        start = np.mean(x[inv == i], axis=0)
+        if any(np.linalg.norm(_periodic_diff(start, c, periodic_box)) < 100.0 for c in found):
+            continue  # another cube of a galaxy already measured
+        near = np.linalg.norm(_periodic_diff(x, start, periodic_box), axis=1) < 150.0
+        c = _shrinking_sphere_center(x[near], m[near], start, periodic_box)
+        found.append(c)
+        inside = np.linalg.norm(_periodic_diff(x, c, periodic_box), axis=1) < MAIN_GALAXY_APERTURE_KPC
+        if float(np.sum(m[inside])) > best_mass:
+            best, best_mass = c, float(np.sum(m[inside]))
+    return best
+
+
+def _catalogue_main_center(files, coord_scale, z):
+    """Position [kpc] of the most massive halo of a TNG-style group catalogue, or None."""
+    import numpy as np
+
+    pos, mass = [], []
+    try:
+        for path in files:
+            with _open_h5(path) as f:
+                if abs(float(f["Header"].attrs["Redshift"]) - z) > 1e-4 * max(1.0, abs(z)):
+                    return None
+                if "Group" in f and "GroupPos" in f["Group"]:
+                    pos.append(np.asarray(f["Group/GroupPos"][()], dtype=np.float64))
+                    mass.append(np.asarray(f["Group/GroupMass"][()], dtype=np.float64))
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+    if not pos or sum(len(m) for m in mass) == 0:
+        return None
+    return np.concatenate(pos)[int(np.argmax(np.concatenate(mass)))] * coord_scale
+
+
+def _inner_gas(shards, active, center, r_max, coord_scale, vel_scale, mass_scale_msun, rho_to_cgs, m0_default, periodic_box, a, h):
+    """Every gas cell within `r_max` of `center`, thinned loads included: (offsets, velocities, masses, n_H)."""
+    import numpy as np
+
+    out = [[], [], [], []]
+    for idx in active:
+        with _open_h5(shards[idx]) as f:
+            pt = f.get("PartType0")
+            if pt is None or "Coordinates" not in pt:
+                continue
+            v_key = _first_present(pt, ("Velocities", "Velocity"))
+            r_key = _first_present(pt, ("Density", "Densities"))
+            m_key = _first_present(pt, ("Masses", "Mass"))
+            c_scale = _local_scale(pt["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
+            for s0 in range(0, int(pt["Coordinates"].shape[0]), SLAB_ROWS):
+                raw = np.asarray(pt["Coordinates"][s0:s0 + SLAB_ROWS])
+                # One axis rules out almost every cell of a large file.
+                near = np.abs(_periodic_diff(raw[:, 0] * c_scale, center[0], periodic_box)) < 1.01 * r_max
+                hit = np.flatnonzero(near)
+                d = _periodic_diff(raw[hit].astype(np.float64) * c_scale, center, periodic_box)
+                inside = np.sum(d * d, axis=1) < r_max * r_max
+                hit, d = hit[inside], d[inside]
+                if hit.size == 0:
+                    continue
+                lo, hi = s0 + int(hit[0]), s0 + int(hit[-1]) + 1
+                rel = hit - int(hit[0])
+
+                def col(key, unit_cgs, scale, default):
+                    if key is None:
+                        return default
+                    return np.asarray(pt[key][lo:hi], dtype=np.float64)[rel] * _local_scale(pt[key], a, h, unit_cgs, scale)
+
+                out[0].append(d)
+                out[1].append(col(v_key, UNIT_VEL_CMS, vel_scale, np.zeros((hit.size, 3))))
+                out[2].append(col(m_key, MSUN_G, mass_scale_msun, np.full(hit.size, m0_default * mass_scale_msun)))
+                out[3].append(col(r_key, 1.0, rho_to_cgs, np.zeros(hit.size)) * XH_DEFAULT / PROTON_MASS_G)
+    if not out[0]:
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0), np.zeros(0)
+    return tuple(np.concatenate(v) for v in out)
 
 
 def _plan_shard_slices(
@@ -3774,6 +3936,7 @@ def load_parttype0_multifile(
     brick_ranges: Optional[dict[int, list[tuple[int, int]]]] = None,
     chunk_rows: int = SLAB_ROWS,
     defer_star_hsml_path: Optional[str] = None,
+    max_payload_bytes: Optional[int] = None,
 ) -> tuple[dict, dict, Optional[dict], dict]:
     """
     Memory-safe, schema-agnostic single-file & multi-file HDF5 subvolume streamer.
@@ -3937,8 +4100,11 @@ def load_parttype0_multifile(
     has_dust = False
     has_elem_abund = False
     has_lowres_dm = False
+    n_stars_file = 0
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
+            if "PartType4" in sf and "Coordinates" in sf["PartType4"]:
+                n_stars_file += int(sf["PartType4"]["Coordinates"].shape[0])
             for pt_lr in ("PartType2", "PartType3"):
                 if pt_lr in sf and "Coordinates" in sf[pt_lr] and int(sf[pt_lr]["Coordinates"].shape[0]) > 0:
                     has_lowres_dm = True
@@ -4011,17 +4177,25 @@ def load_parttype0_multifile(
             "the snapshot may be incomplete"
         )
 
-    # Resolve sphere center when radius_kpc is specified
-    sphere_center = None
-    radius_sq = None
-    if radius_kpc is not None:
-        radius_sq = radius_kpc * radius_kpc
-        if center_kpc is not None:
-            sphere_center = np.array(center_kpc, dtype=np.float64)
-        elif cutout_center is not None:
-            sphere_center = cutout_center
-        else:
-            sphere_center = _estimate_dense_center(
+    # x, v, n_H, T, Z, h, mass, x_HI, then the optional blocks (elements carry X_H as an eighth column).
+    n_columns = 12 + 3 * has_bfield + has_ne + has_sfr + has_dust + 8 * has_elem_abund
+    if max_cells is None and radius_kpc is None and bbox is None:
+        _refuse_oversized_load(n_total, n_columns, n_stars_file, max_payload_bytes, "This file")
+
+    # One centre per file, whatever the crop or cell budget: a typed centre, the cutout's own, the most
+    # massive halo of the group catalogue, else the main galaxy.
+    if center_kpc is not None:
+        file_center, center_source = np.array(center_kpc, dtype=np.float64), "typed"
+    elif cutout_center is not None:
+        file_center, center_source = cutout_center, "cutout centre"
+    elif bbox is not None and radius_kpc is None:
+        file_center, center_source = bbox_center_pre, "middle of the box"
+    else:
+        cat_files = [] if is_cutout else _group_catalogue_files(primary)
+        file_center = _catalogue_main_center(cat_files, coord_scale, z) if cat_files else None
+        center_source = "most massive halo in the group catalogue"
+        if file_center is None:
+            file_center = _estimate_dense_center(
                 shards,
                 active_shard_indices,
                 shard_counts,
@@ -4033,6 +4207,15 @@ def load_parttype0_multifile(
                 a=a,
                 h=h,
             )
+            center_source = "densest gas"
+            galaxy = _main_galaxy_center(shards, coord_scale, mass_scale_msun, periodic_box, a, h)
+            if galaxy is not None:
+                center_source = "galaxy with the most stars"
+                # The gas centre is kept when it already lies in that galaxy.
+                if np.linalg.norm(_periodic_diff(file_center, galaxy, periodic_box)) > MAIN_GALAXY_APERTURE_KPC:
+                    file_center = galaxy
+    sphere_center = file_center if radius_kpc is not None else None
+    radius_sq = radius_kpc * radius_kpc if radius_kpc is not None else None
 
     # Group catalogue beside a full snapshot: remember each kept cell's file row (cutouts have other rows).
     catalogue = [] if is_cutout else _group_catalogue_files(primary)
@@ -4196,6 +4379,7 @@ def load_parttype0_multifile(
                 if c_raw.shape[0] == 0:
                     continue
                 raw_cells_scanned += int(c_raw.shape[0])
+                _report_progress(n_total + 9 * (rows_before - n_sh + s1), 10 * n_total)
                 c_raw = c_raw * local_coord_scale
 
                 mask = None
@@ -4473,6 +4657,8 @@ def load_parttype0_multifile(
                 mass_parts.append(m_sel)
                 xhi_parts.append(xhi_sel)
                 retained_count += ns
+                if max_cells is None:
+                    _refuse_oversized_load(retained_count, n_columns, 0, max_payload_bytes, "This region")
 
                 # Bounded-RAM in-place compaction whenever retained cells reach 2 * max_cells
                 if max_cells is not None and retained_count >= max(2, max_cells * 2):
@@ -4578,17 +4764,11 @@ def load_parttype0_multifile(
 
     # Center & cutout extent
     bbox_span = None
-    if sphere_center is not None:
-        center = sphere_center
-    elif bbox is not None:
-        center = bbox_center_pre
+    if bbox is not None and radius_kpc is None:
+        center, center_source = bbox_center_pre, "middle of the box"
         bbox_span = bbox_span_pre
-    elif center_kpc is not None:
-        center = np.array(center_kpc, dtype=np.float64)
-    elif cutout_center is not None:
-        center = cutout_center
     else:
-        center = _loaded_gas_center(coords, nh_cm3, masses_msun, periodic_box)
+        center = file_center
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
@@ -4602,6 +4782,27 @@ def load_parttype0_multifile(
         )
     r_p95 = float(np.percentile(finite_r, 95.0)) if finite_r.size > 0 else 100.0
     r_p90 = float(np.percentile(finite_r, 90.0)) if finite_r.size > 0 else 0.5 * header_box_kpc
+
+    def estimate_r200(r_min_kpc: Optional[float] = None) -> tuple[Optional[float], bool]:
+        total_gas_in_shards = sum(shard_counts[i] for i in active_shard_indices)
+        return _estimate_r200c_kpc(
+            r_gas_kpc=r_all,
+            m_gas_msun=masses_msun,
+            gas_stride_scale=max(float(total_gas_in_shards) / float(n), 1.0),
+            shards=shards,
+            active_shard_indices=active_shard_indices,
+            coord_scale=coord_scale,
+            mass_scale_msun=mass_scale_msun,
+            center=center,
+            periodic_box=periodic_box,
+            a=a,
+            h=h,
+            omega_m=omega_m,
+            omega_lambda=omega_lambda,
+            r_max_kpc=min(max(r_p95, 1.0), 0.5 * header_box_kpc),
+            warn=_warn_once,
+            r_min_kpc=r_min_kpc,
+        )
 
     full_box = False
     crop_radius_kpc: Optional[float] = None
@@ -4625,25 +4826,7 @@ def load_parttype0_multifile(
         # tracks the central halo rather than the multi-Mpc zoom-in padding.
         zoom_r200 = None
         if units_info["comoving"] and n >= 100:
-            total_gas_in_shards = sum(shard_counts[i] for i in active_shard_indices)
-            gas_stride_scale = max(float(total_gas_in_shards) / float(n), 1.0)
-            r200_est, used_dm = _estimate_r200c_kpc(
-                r_gas_kpc=r_all,
-                m_gas_msun=masses_msun,
-                gas_stride_scale=gas_stride_scale,
-                shards=shards,
-                active_shard_indices=active_shard_indices,
-                coord_scale=coord_scale,
-                mass_scale_msun=mass_scale_msun,
-                center=center,
-                periodic_box=periodic_box,
-                a=a,
-                h=h,
-                omega_m=omega_m,
-                omega_lambda=omega_lambda,
-                r_max_kpc=min(max(r_p95, 1.0), 0.5 * header_box_kpc),
-                warn=_warn_once,
-            )
+            r200_est, used_dm = estimate_r200()
             if r200_est is not None and r200_est >= 10.0:
                 if used_dm and r_p90 > 1.8 * r200_est:
                     zoom_r200 = r200_est
@@ -4673,6 +4856,13 @@ def load_parttype0_multifile(
             units_info["comoving"] and center_kpc is None and cutout_center is None
             and selected_shards is None and brick_ranges is None
         )
+        if full_box and n >= 100:
+            # R200c of the halo in the middle; the 90th percentile radius is the size of the box, not of a halo.
+            r200_box, _ = estimate_r200(r_min_kpc=10.0)
+            if r200_box is not None and r200_box >= 10.0:
+                rvir_kpc = r200_box
+            else:
+                _warn_once(NO_HALO_WARNING)
 
     if has_lowres_dm and n > 0:
         _check_lowres_dm_contamination(
@@ -4695,10 +4885,17 @@ def load_parttype0_multifile(
     # Subtract systemic velocity using inner galaxy gas
     view_extent_kpc = _resolve_view_extent_kpc(box_size_kpc, crop_radius_kpc)
     r_inner = min(30.0, 0.15 * view_extent_kpc * 0.5)
-    inner_mask = r_all < r_inner
-    if int(np.count_nonzero(inner_mask)) >= 32:
-        w_in = masses_msun[inner_mask]
-        v_sys = np.sum(vels[inner_mask] * w_in[:, None], axis=0) / max(float(np.sum(w_in)), 1e-30)
+    if (strided_by_budget or block_sampled) and not full_box:
+        # A thinned load must show the object from the same side as the full one.
+        in_pos, in_vel, in_mass, in_nh = _inner_gas(
+            shards, active_shard_indices, center, r_inner, coord_scale, vel_scale, mass_scale_msun,
+            rho_to_cgs, m0_default, periodic_box, a, h,
+        )
+    else:
+        inner_mask = r_all < r_inner
+        in_pos, in_vel, in_mass, in_nh = coords[inner_mask], vels[inner_mask], masses_msun[inner_mask], nh_cm3[inner_mask]
+    if in_mass.size >= 32:
+        v_sys = np.sum(in_vel * in_mass[:, None], axis=0) / max(float(np.sum(in_mass)), 1e-30)
     elif n > 0:
         v_sys = np.sum(vels * masses_msun[:, None], axis=0) / max(float(np.sum(masses_msun)), 1e-30)
     else:
@@ -4706,14 +4903,14 @@ def load_parttype0_multifile(
     vels = vels - v_sys
 
     # Compute disk angular momentum axis Lhat from inner dense gas & rotate into disk frame
-    disk_mask = inner_mask & (nh_cm3 > 1e-3)
+    disk_mask = in_nh > 1e-3
     if int(np.count_nonzero(disk_mask)) < 32:
-        disk_mask = inner_mask
+        disk_mask = np.ones(in_mass.size, dtype=bool)
     if full_box:
         xhat, yhat, lhat = build_disk_frame(np.zeros(3))
     elif int(np.count_nonzero(disk_mask)) >= 32:
         l_vec = np.sum(
-            masses_msun[disk_mask, None] * np.cross(coords[disk_mask], vels[disk_mask]),
+            in_mass[disk_mask, None] * np.cross(in_pos[disk_mask], in_vel[disk_mask] - v_sys),
             axis=0,
         )
         xhat, yhat, lhat = build_disk_frame(l_vec)
@@ -4859,6 +5056,7 @@ def load_parttype0_multifile(
             _warn_once(_stride_rescale_warning(achieved_stride))
 
     stats = {
+        "center_source": center_source,
         "shards_total": int(shards_total),
         "shards_read": int(shards_read),
         "shards_skipped": int(max(0, shards_total - shards_read)),
@@ -5413,6 +5611,7 @@ def amr_cells_from_yt(
     radius_kpc: Optional[float] = None,
     ptype: Optional[str] = None,
     x_h: Optional[float] = None,
+    max_payload_bytes: Optional[int] = None,
 ) -> tuple[dict, dict, None, dict]:
     """Leaf cells of a yt grid dataset, or the `ptype` SPH particles of a yt particle dataset,
     in the same units and conventions as the HDF5 path."""
@@ -5446,14 +5645,20 @@ def amr_cells_from_yt(
         box_region = yt_boxes[0] if len(yt_boxes) == 1 else ds.union(yt_boxes)
 
     if center_kpc is not None:
-        center = np.asarray(center_kpc, dtype=np.float64)
+        center, center_source = np.asarray(center_kpc, dtype=np.float64), "typed"
     elif bbox_center is not None:
-        center = bbox_center
+        center, center_source = bbox_center, "middle of the box"
+    elif ptype is None and getattr(ds, "cosmological_simulation", False):
+        # The middle of a cosmological box is empty more often than not; whole box and crops share one centre.
+        center = ds.find_max(("gas", "density"))[1].to("kpc").d.astype(np.float64)
+        center_source = "densest gas"
+    elif has_radius and ptype is not None and not np.any(per):
+        # An isolated SPH run can sit anywhere in its domain: crop around the centre of its full load.
+        center = np.asarray(amr_cells_from_yt(ds, code_type, 1_000_000, ptype=ptype, x_h=x_h)[0]["center_kpc"])
+        center_source = "densest gas"
     else:
-        center = ds.domain_center.to("kpc").d.astype(np.float64)
+        center, center_source = ds.domain_center.to("kpc").d.astype(np.float64), "middle of the box"
 
-    # shortcut: with no center a radius crop uses the domain centre, not the HDF5 path's dense-gas
-    # halo guess; add a density-peak pass if users crop yt-read runs without a center.
     # For SPH particles yt's sphere and box keep every particle whose kernel overlaps the region.
     crop_radius_kpc: Optional[float] = None
     domain_max_kpc = float(np.max(domain_kpc))
@@ -5546,12 +5751,16 @@ def amr_cells_from_yt(
             specs[f"magnetic_field_{ax}"] = ("uG", None)
             names[f"magnetic_field_{ax}"] = ("gas", f"magnetic_field_{ax}")
             present.add(f"magnetic_field_{ax}")
+    if step == 1:
+        what = "This region" if (has_radius or bbox is not None) else "This file"
+        _refuse_oversized_load(n_raw, 12 + 3 * bfield, 0, max_payload_bytes, what)
     parts: dict[str, list] = {k: [] for k in specs}
     seen = 0
     for chunk in region.chunks([], "io"):
         m = int(chunk[ones].size)
         sel = slice((-seen) % step, m, step)  # global stride across chunks
         seen += m
+        _report_progress(seen, n_raw)
         k_sel = len(range(m)[sel])
         if k_sel == 0:
             continue
@@ -5584,6 +5793,7 @@ def amr_cells_from_yt(
     # centred on its gas as in the HDF5 path. Grids and periodic boxes keep the domain centre.
     if ptype is not None and center_kpc is None and bbox is None and not has_radius and not np.any(per):
         center = np.asarray(_loaded_gas_center(coords, nh_cm3, masses_msun, 0.0), dtype=np.float64)
+        center_source = "densest gas"
 
     # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
     coords = coords - center
@@ -5601,6 +5811,20 @@ def amr_cells_from_yt(
     r_p90 = float(np.percentile(finite_norms, 90.0)) if finite_norms.size else 0.5 * view_extent_kpc
     if not math.isfinite(r_p90):
         r_p90 = 0.5 * view_extent_kpc
+    rvir_kpc = min(r_p90, 0.5 * view_extent_kpc)
+    no_halo = []
+    if getattr(ds, "cosmological_simulation", False) and not has_radius and bbox is None:
+        # R200c of the halo in the middle, from its gas and the cosmic baryon fraction.
+        r200, _ = _estimate_r200c_kpc(
+            r_gas_kpc=norms, m_gas_msun=masses_msun, gas_stride_scale=float(n_raw) / max(n, 1), shards=[],
+            active_shard_indices=[], coord_scale=1.0, mass_scale_msun=1.0, center=center, periodic_box=None,
+            a=1.0 / (1.0 + float(ds.current_redshift)), h=float(ds.hubble_constant), omega_m=float(ds.omega_matter),
+            omega_lambda=float(ds.omega_lambda), r_max_kpc=0.5 * view_extent_kpc, r_min_kpc=10.0,
+        )
+        if r200 is not None:
+            rvir_kpc = r200
+        else:
+            no_halo = [NO_HALO_WARNING]
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
     arrays = {
@@ -5638,7 +5862,7 @@ def amr_cells_from_yt(
         "crop_radius_kpc": crop_radius_kpc,
         "view_extent_kpc": view_extent_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
-        "rvir_kpc": max(min(r_p90, 0.5 * view_extent_kpc), MIN_POSITIVE_EXTENT_KPC),
+        "rvir_kpc": max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
         "code_type": code_type,
         "periodic": is_periodic_full_box,
         "periodic_origin_kpc": periodic_origin_kpc,
@@ -5658,6 +5882,7 @@ def amr_cells_from_yt(
         meta["gas_kernel"] = gas_kernel
     stride_warnings = [_stride_rescale_warning(achieved_stride)] if extensive_rescaled else []
     stats = {
+        "center_source": center_source,
         "shards_total": 1,
         "shards_read": 1,
         "shards_skipped": 0,
@@ -5676,7 +5901,8 @@ def amr_cells_from_yt(
             for k, d in defaulted
         ]
         + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else [])
-        + stride_warnings,
+        + stride_warnings
+        + no_halo,
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
@@ -5886,7 +6112,9 @@ def write_cgs1(
 def _describe_error(exc: Exception, target: str) -> str:
     """Turn the common bridge failures into an actionable one-line message."""
     msg = str(exc)
-    if isinstance(exc, ImportError):
+    if isinstance(exc, ImportError) and "h5py" in msg:
+        if os.environ.get("CGS_PYTHON"):
+            return f"CGS_PYTHON points to {sys.executable}, which has no h5py. Install h5py there or unset CGS_PYTHON"
         return f"h5py is not installed for {sys.executable}; pip install h5py or set CGS_PYTHON ({msg})"
     if isinstance(exc, KeyError) and "Header" in msg:
         return f"not a Gadget/Arepo/GIZMO/SWIFT snapshot (no Header group): {target}"
@@ -5900,6 +6128,8 @@ def _dumps_strict_json(obj: Any) -> str:
 
 
 BRIDGE_WORKER_CHUNK_MAX_BYTES = 16 * 1024 * 1024
+# Same value as BRIDGE_WORKER_MAX_PAYLOAD_BYTES in crates/cgs-server/src/bridge_worker.rs.
+BRIDGE_WORKER_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 * 1024
 BRIDGE_WORKER_DEFAULT_MAX_IDLE_RSS_MB = 256.0
 
 
@@ -5970,6 +6200,7 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
     """Persistent stdin/stdout framed binary worker for HDF5 loads and deferred star hsml."""
     # Isolate binary framing on a duplicated fd so stray prints or C-library stdout logs
     # go to stderr instead of corrupting the chunked protocol.
+    global _on_progress
     proto_fd = os.dup(1)
     os.dup2(2, 1)
     proto_out = os.fdopen(proto_fd, "wb", buffering=65536)
@@ -5984,6 +6215,15 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
 
     def write_json_line(obj: dict[str, Any]) -> None:
         proto_out.write((_dumps_strict_json(obj) + "\n").encode("utf-8"))
+
+    last_percent = -1
+
+    def send_progress(percent: int) -> None:
+        nonlocal last_percent
+        if percent > last_percent:
+            last_percent = percent
+            write_json_line({"progress": percent})
+            proto_out.flush()
 
     def post_request_cleanup() -> tuple[Optional[float], bool]:
         _trim_memory()
@@ -6096,6 +6336,8 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                     continue
 
                 meta = arrays = stars = stats = None
+                last_percent = -1
+                _on_progress = send_progress if req.get("progress") else None
                 try:
                     max_cells = _validate_max_cells(req.get("max_cells"))
                     bbox = _parse_bbox(req.get("bbox"))
@@ -6124,6 +6366,7 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                             bbox=bbox,
                             center_kpc=center_kpc,
                             radius_kpc=radius,
+                            max_payload_bytes=BRIDGE_WORKER_MAX_PAYLOAD_BYTES,
                         )
                     else:
                         meta, arrays, stars, stats = load_parttype0_multifile(
@@ -6136,6 +6379,7 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                             brick_ranges=brick_ranges,
                             chunk_rows=chunk_rows,
                             defer_star_hsml_path=defer_star_hsml,
+                            max_payload_bytes=BRIDGE_WORKER_MAX_PAYLOAD_BYTES,
                         )
                 except Exception as exc:
                     meta = arrays = stars = stats = None
