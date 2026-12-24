@@ -141,7 +141,6 @@ describe('analysisLosFormat', () => {
       losSampleCount: 184,
       radialPointCount: 0,
       hasActiveCatalog: false,
-      radialIsEstimated: false,
       localSurveyMeta: null,
       localSurveyObjectId: null,
     });
@@ -157,7 +156,6 @@ describe('analysisLosFormat', () => {
       losSampleCount: 0,
       radialPointCount: 64,
       hasActiveCatalog: true,
-      radialIsEstimated: false,
       localSurveyMeta: { nRays: 64, elapsedMs: 1450 },
       localSurveyObjectId: sampleObj.id,
     });
@@ -170,7 +168,6 @@ describe('analysisLosFormat', () => {
       losSampleCount: 0,
       radialPointCount: 40,
       hasActiveCatalog: true,
-      radialIsEstimated: true,
       localSurveyMeta: null,
       localSurveyObjectId: null,
     });
@@ -183,7 +180,6 @@ describe('analysisLosFormat', () => {
       losSampleCount: 0,
       radialPointCount: 11,
       hasActiveCatalog: false,
-      radialIsEstimated: false,
       localSurveyMeta: null,
       localSurveyObjectId: null,
     });

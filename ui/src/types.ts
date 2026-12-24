@@ -197,7 +197,6 @@ export interface RadialSightlinePoint {
   orientation: string;
   isActive: boolean;
   isStarred: boolean;
-  isEstimated: boolean;
   nComp: number;
 }
 

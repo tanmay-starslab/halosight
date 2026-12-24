@@ -103,8 +103,6 @@ import {
   buildIonIonPointsSeries,
   buildRadialPointsSeries,
   buildRefRadialPoints as buildRefRadialPointsSeries,
-  buildSynthesizedLosProfile,
-  buildSynthesizedPhaseParcels,
   getActiveSpectrumLogN as resolveActiveSpectrumLogN,
 } from './analysis/analysisSeriesBuilder';
 import {
@@ -155,7 +153,6 @@ import {
   computeRunningIqrProfile as computeRunningIqrProfilePure,
   computeRunningProfile as computeRunningProfilePure,
   deriveSightlineAzimuthDeg,
-  estimateMissingIonLogN,
   impactParamColor,
   lruPut,
   metallicityColor,
@@ -219,7 +216,7 @@ import {
   formatPhaseParcelTooltip,
   formatRadialPointTooltip,
 } from './analysis/analysisTooltipFormat';
-import { renderPhaseDiagram } from './analysis/analysisPhaseDiagram';
+import { drawPlotNote, renderPhaseDiagram } from './analysis/analysisPhaseDiagram';
 import { renderRadialProfile } from './analysis/analysisRadialProfile';
 import { renderCoveringFraction } from './analysis/analysisCoveringFraction';
 import {
@@ -975,10 +972,10 @@ export class AnalysisView {
   private hoveredObsPoint: ObsPoint | null = null;
 
   private radialPoints: RadialSightlinePoint[] = [];
-  private radialIsEstimated = false;
   private ionIonPoints: IonIonPoint[] = [];
   private phaseParcels: PhaseParcelPoint[] = [];
   private phaseFromRustSamples = false;
+  private phaseFromLos = false;
   private losSamples: LosProfileSample[] = [];
   private externalLosSamples: LosProfileSample[] | null = null;
   private externalLosRaySig: string | null = null;
@@ -1781,7 +1778,16 @@ export class AnalysisView {
       this.externalLosRaySig = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : null;
       this.losSamples = normalized;
       this.losFromSalsa = true;
+      // A hosted cast sends its gas only as this profile; a local file's cells replace it when they arrive.
+      this.phaseParcels = parseRustRayThermodynamicSamples(normalized, 0, undefined).phaseParcels;
+      this.phaseFromRustSamples = true;
+      this.phaseFromLos = true;
     } else {
+      if (this.phaseFromLos) {
+        this.phaseParcels = [];
+        this.phaseFromRustSamples = false;
+        this.phaseFromLos = false;
+      }
       this.externalLosSamples = null;
       this.externalLosRaySig = null;
       this.losFromSalsa = false;
@@ -3524,6 +3530,7 @@ export class AnalysisView {
           lruPut(raySamplesCache, sig, parsedPhase, 24);
           this.phaseParcels = parsedPhase;
           this.phaseFromRustSamples = true;
+          this.phaseFromLos = false;
         }
         if (finalLos.length > 0) {
           lruPut(losSamplesCache, sig, finalLos, 24);
@@ -3537,7 +3544,7 @@ export class AnalysisView {
         this.draw();
       }
     } catch {
-      // fallback to synthesized multiphase locus from Voigt spectra
+      // the plots stay empty and say so
     } finally {
       doneLoading();
     }
@@ -3545,9 +3552,7 @@ export class AnalysisView {
 
   private rebuildPlotsData(): void {
     this.rebuildRadialPoints();
-    if (!this.phaseFromRustSamples) {
-      this.rebuildSynthesizedPhaseParcels();
-    }
+    if (!this.phaseFromRustSamples) this.phaseParcels = [];
     this.rebuildLosProfile();
     this.syncLosToolbarMeta();
   }
@@ -3561,7 +3566,6 @@ export class AnalysisView {
       losSampleCount: this.losSamples.length,
       radialPointCount: this.radialPoints.length,
       hasActiveCatalog: Boolean(this.activeCatalog && this.activeCatalog.entries.length > 0),
-      radialIsEstimated: this.radialIsEstimated,
       localSurveyMeta: this.localSurveyMeta,
       localSurveyObjectId: this.localSurveyObjectId,
     });
@@ -3589,24 +3593,7 @@ export class AnalysisView {
     if (this.losFromSalsa && this.losSamples.length > 0) {
       return;
     }
-    this.rebuildSynthesizedLosProfile();
-  }
-
-  private rebuildSynthesizedLosProfile(): void {
-    const u = this.lastUpdate;
-    if (!u) {
-      this.losSamples = [];
-      return;
-    }
-
-    this.losSamples = buildSynthesizedLosProfile({
-      activeObject: u.state.activeObject,
-      ray: u.state.ray,
-      activeHosted: u.activeHosted,
-      spectra: u.spectra,
-      catalogR200Kpc: this.activeCatalog?.galaxy?.R200c_kpc,
-      ionMetaById: ION_META_BY_ID,
-    });
+    this.losSamples = [];
     this.losFromSalsa = false;
   }
 
@@ -3637,17 +3624,14 @@ export class AnalysisView {
       activeObject: obj,
       ray,
       ionKey,
-      ionOpt,
       activeSid,
       activeCatalog: this.activeCatalog,
       activeSpectrumLogN: this.getActiveSpectrumLogN(ionKey),
-      estimateMissingIon: estimateMissingIonLogN,
       deriveAzimuthDeg: deriveSightlineAzimuthDeg,
       orientationToIncDeg,
     });
 
     this.radialPoints = built.points;
-    this.radialIsEstimated = built.isEstimated;
     if (this.analysisMode !== 'los') {
       if (built.fromCatalog) {
         if (this.localSurveyMeta && this.localSurveyObjectId === obj.id) {
@@ -3655,11 +3639,10 @@ export class AnalysisView {
           const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
           this.countPillEl.textContent = `${this.localSurveyMeta.nRays} rays (${timeStr})`;
         } else {
-          const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-          this.countPillEl.textContent = `${built.points.length} sightlines${suffix}`;
+          this.countPillEl.textContent = `${built.points.length} sightlines`;
         }
       } else {
-        this.countPillEl.textContent = `${Math.max(0, built.points.length - 1)} multi-ray samples`;
+        this.countPillEl.textContent = 'This ray only';
       }
     }
     this.syncThresholdSliderBounds();
@@ -3749,14 +3732,11 @@ export class AnalysisView {
       ray: u.state.ray,
       ionX,
       ionY,
-      ionOptX,
-      ionOptY,
       activeSid: this.optimisticSid ?? u.activeHosted?.sid ?? null,
       activeCatalog: this.activeCatalog,
       radialPoints: this.radialPoints,
       activeSpectrumLogNX: this.getActiveSpectrumLogN(ionX),
       activeSpectrumLogNY: this.getActiveSpectrumLogN(ionY),
-      estimateMissingIon: estimateMissingIonLogN,
       deriveAzimuthDeg: deriveSightlineAzimuthDeg,
       orientationToIncDeg,
     });
@@ -3776,23 +3756,6 @@ export class AnalysisView {
     return computeCoveringFractionBinsPure(pts, thresh);
   }
 
-  private rebuildSynthesizedPhaseParcels(): void {
-    const u = this.lastUpdate;
-    if (!u) {
-      this.phaseParcels = [];
-      return;
-    }
-
-    this.phaseParcels = buildSynthesizedPhaseParcels({
-      activeObject: u.state.activeObject,
-      ray: u.state.ray,
-      activeHosted: u.activeHosted,
-      spectra: u.spectra,
-      catalogR200Kpc: this.activeCatalog?.galaxy?.R200c_kpc,
-      ionMetaById: ION_META_BY_ID,
-    });
-  }
-
   private buildRefRadialPoints(
     ref: PinnedComparisonRef,
     ionKey: AnalysisIonKey,
@@ -3802,7 +3765,6 @@ export class AnalysisView {
       ref,
       ionKey,
       targetUnit,
-      estimateMissingIonLogN,
       orientationToIncDeg,
     );
   }
@@ -5077,6 +5039,7 @@ export class AnalysisView {
     }
 
     const screenPts: LosStatePlotCache['screenPts'] = [];
+    if (this.losSamples.length === 0) drawPlotNote(ctx, plot, pal);
     for (const sample of this.losSamples) {
       screenPts.push({
         sample,
@@ -5274,6 +5237,7 @@ export class AnalysisView {
     }
 
     const screenPts: LosKinPlotCache['screenPts'] = [];
+    if (this.losSamples.length === 0) drawPlotNote(ctx, plot, pal);
     for (const sample of this.losSamples) {
       screenPts.push({
         sample,

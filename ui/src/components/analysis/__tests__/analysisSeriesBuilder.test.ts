@@ -8,10 +8,7 @@ import {
   buildIonIonPointsSeries,
   buildRadialPointsSeries,
   buildRefRadialPoints,
-  buildSynthesizedLosProfile,
-  buildSynthesizedPhaseParcels,
   getActiveSpectrumLogN,
-  getFallbackIonParams,
 } from '../analysisSeriesBuilder';
 
 const CGM_OBJ: CosmicObject = {
@@ -59,82 +56,27 @@ const SPECTRA: IonSpectrum[] = [
   },
 ];
 
-const ION_META = new Map([
-  ['OVI_1032', { logTpeak: 5.45 }],
-  ['HI_1216', { logTpeak: 4.1 }],
-]);
-
 function assertClose(actual: number, expected: number, eps = 1e-6): void {
   assert.ok(Math.abs(actual - expected) <= eps, `Expected ${actual} to be close to ${expected}`);
 }
 
 describe('analysisSeriesBuilder', () => {
-  it('computes scale- and ion-dependent fallback radial parameters', () => {
-    const hiCgm = getFallbackIonParams('HI', 'CGM', 4.1);
-    const oviIcm = getFallbackIonParams('OVI', 'ICM', 5.45);
-    const oviiIcm = getFallbackIonParams('OVII', 'ICM', 6.3);
-    assert.equal(hiCgm.baseLogN0, 18.8);
-    assert.equal(hiCgm.slope, 3.8);
-    assert.equal(oviIcm.scaleOffset, -0.75);
-    assert.equal(oviiIcm.scaleOffset, 0.95);
-  });
-
   it('resolves active spectrum total logN by ionId or prefix', () => {
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'OVI', 'OVI_1032'), 14.35);
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'HI'), 16.2);
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'MgII', 'MgII_2796'), null);
   });
 
-  it('synthesizes deterministic 220-point LOS profiles and builds Doppler ray profiles', () => {
-    const los1 = buildSynthesizedLosProfile({
-      activeObject: CGM_OBJ,
-      ray: RAY,
-      activeHosted: null,
-      spectra: SPECTRA,
-      catalogR200Kpc: 210,
-      ionMetaById: ION_META,
-    });
-    const los2 = buildSynthesizedLosProfile({
-      activeObject: CGM_OBJ,
-      ray: RAY,
-      activeHosted: null,
-      spectra: SPECTRA,
-      catalogR200Kpc: 210,
-      ionMetaById: ION_META,
-    });
-    assert.equal(los1.length, 220);
-    assert.deepEqual(los1, los2);
-    assert.ok(los1[0].s_kpc < 0);
-    assert.ok(los1[219].s_kpc > 0);
-
-    const doppler = buildDopplerRayProfile(los1, 'sid-01', false);
+  it('builds a Doppler ray profile from real samples only', () => {
+    const los = Array.from({ length: 220 }, (_, i) => ({ s_kpc: i - 110, log_nh: -4, log_t: 5, log_z: -1, v_los_kms: i / 10 }));
+    const doppler = buildDopplerRayProfile(los, 'sid-01', false);
     assert.ok(doppler !== null);
-    assert.equal(doppler.source, 'hosted-los');
     assert.ok(doppler.parcels.length <= 129);
-    assert.ok(doppler.parcels[0].s_frac >= 0);
     assertClose(doppler.parcels[doppler.parcels.length - 1].s_frac, 1, 1e-2);
     assert.equal(buildDopplerRayProfile([], null, true), null);
   });
 
-  it('synthesizes deterministic multiphase phase-space parcels with Voigt component anchors', () => {
-    const parcels = buildSynthesizedPhaseParcels({
-      activeObject: CGM_OBJ,
-      ray: RAY,
-      activeHosted: null,
-      spectra: SPECTRA,
-      catalogR200Kpc: 210,
-      ionMetaById: ION_META,
-    });
-    assert.ok(parcels.length > 95);
-    const componentAnchors = parcels.filter((p) => p.isComponent);
-    assert.equal(componentAnchors.length, 2);
-    for (const p of parcels) {
-      assert.equal(Number.isFinite(p.logNh), true);
-      assert.equal(Number.isFinite(p.logT), true);
-    }
-  });
-
-  it('builds radial and ion-ion series from hosted catalogs and fallback multi-ray samples', () => {
+  it('builds radial and ion-ion series from hosted catalogs, and only the ray on screen without one', () => {
     const catalog: HostedCatalog = {
       galaxy: { R200c_kpc: 210 },
       entries: [
@@ -160,11 +102,9 @@ describe('analysisSeriesBuilder', () => {
       activeObject: CGM_OBJ,
       ray: RAY,
       ionKey: 'OVI',
-      ionOpt: { key: 'OVI', ionId: 'OVI_1032', logTpeak: 5.45 },
       activeSid: 's01',
       activeCatalog: catalog,
       activeSpectrumLogN: 14.35,
-      estimateMissingIon: () => null,
       deriveAzimuthDeg: (e) => e.azimuth_deg ?? 0,
       orientationToIncDeg: () => 45,
     });
@@ -177,14 +117,11 @@ describe('analysisSeriesBuilder', () => {
       ray: RAY,
       ionX: 'HI',
       ionY: 'OVI',
-      ionOptX: { key: 'HI', ionId: 'HI_1216', logTpeak: 4.1 },
-      ionOptY: { key: 'OVI', ionId: 'OVI_1032', logTpeak: 5.45 },
       activeSid: 's01',
       activeCatalog: catalog,
       radialPoints: radialCat.points,
       activeSpectrumLogNX: 16.2,
       activeSpectrumLogNY: 14.35,
-      estimateMissingIon: () => null,
       deriveAzimuthDeg: (e) => e.azimuth_deg ?? 0,
       orientationToIncDeg: () => 45,
     });
@@ -195,35 +132,29 @@ describe('analysisSeriesBuilder', () => {
       activeObject: CGM_OBJ,
       ray: RAY,
       ionKey: 'OVI',
-      ionOpt: { key: 'OVI', ionId: 'OVI_1032', logTpeak: 5.45 },
       activeSid: null,
       activeCatalog: null,
       activeSpectrumLogN: 14.35,
-      estimateMissingIon: () => null,
       deriveAzimuthDeg: () => 0,
       orientationToIncDeg: () => 45,
     });
     assert.equal(radialFallback.fromCatalog, false);
-    assert.equal(radialFallback.points.length, 65);
+    assert.deepEqual(radialFallback.points.map((p) => [p.isActive, p.logN]), [[true, 14.35]]);
 
     const ionIonFallback = buildIonIonPointsSeries({
       activeObject: CGM_OBJ,
       ray: RAY,
       ionX: 'HI',
       ionY: 'OVI',
-      ionOptX: { key: 'HI', ionId: 'HI_1216', logTpeak: 4.1 },
-      ionOptY: { key: 'OVI', ionId: 'OVI_1032', logTpeak: 5.45 },
       activeSid: null,
       activeCatalog: null,
       radialPoints: radialFallback.points,
       activeSpectrumLogNX: 16.2,
       activeSpectrumLogNY: 14.35,
-      estimateMissingIon: () => null,
       deriveAzimuthDeg: () => 0,
       orientationToIncDeg: () => 45,
     });
-    assert.equal(ionIonFallback.length, 65);
-    assert.equal(ionIonFallback[64].logNX, 16.2);
+    assert.deepEqual(ionIonFallback.map((p) => [p.logNX, p.logNY]), [[16.2, 14.35]]);
   });
 
   it('builds reference radial points from pinned ref catalog and converts units', () => {
@@ -237,7 +168,7 @@ describe('analysisSeriesBuilder', () => {
       ],
     } as unknown as PinnedComparisonRef;
 
-    const ptsMpc = buildRefRadialPoints(ref, 'OVI', 'Mpc', () => null, () => 90);
+    const ptsMpc = buildRefRadialPoints(ref, 'OVI', 'Mpc', () => 90);
     assert.equal(ptsMpc.length, 1);
     assertClose(ptsMpc[0].bPhys, 0.5);
     assert.equal(ptsMpc[0].isActive, false);
