@@ -582,6 +582,11 @@ fn stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_fr
         assert!(n.contains(&"no_dust_depletion".to_string()), "{id}");
         assert_eq!(n.contains(&"strongly_depleted".to_string()), strong, "{id}");
     }
+    for (id, low) in [("TiII_3384", true), ("CrII_2056", true), ("ZnII_2026", true), ("CrIII_1030", false),
+        ("MnII_2576", false), ("FeII_1608", false)]
+    {
+        assert_eq!(notes(id).contains(&"below_chianti_warm_gas".to_string()), low, "{id}");
+    }
     assert!(notes("HI_1025").contains(&"multiplet_mean".to_string()));
     assert!(notes("HI_1025").contains(&"density_follows_hi_source".to_string()));
     assert!(!notes("OIV_787").contains(&"density_follows_hi_source".to_string()));

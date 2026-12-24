@@ -11,7 +11,7 @@
  * available are kept and simply draw no panel, so a selection survives object and scale changes.
  */
 import type { IonSpectrum, IonTransition, SpectralBand } from '../types';
-import type { LineCatalog } from './lineCatalog';
+import { lineNotesText, type LineCatalog } from './lineCatalog';
 
 export type LineAvailability = 'available' | 'on-the-fly' | 'unavailable';
 
@@ -32,6 +32,8 @@ export interface PickerLine {
   tag?: string;
   /** Why the line cannot be picked. */
   reason?: string;
+  /** Caveats of a line generated on the fly. */
+  note?: string;
 }
 
 /** What the server can generate on the current ray. */
@@ -179,7 +181,7 @@ export function buildPickerLines(
       fOsc: l.fOsc,
       availability: ok ? 'on-the-fly' : 'unavailable',
       tag: ok ? 'on the fly' : blocked ? 'not on this ray' : otherModel ? 'not in this model' : 'not available',
-      ...(ok ? {} : { reason: blocked ?? entry?.reason ?? 'The server cannot generate this line' }),
+      ...(ok ? { note: lineNotesText(l.notes) } : { reason: blocked ?? entry?.reason ?? 'The server cannot generate this line' }),
     });
   }
   for (const t of catalog) push(t.id, t.label, t.wavelengthA, t.band, 'unavailable');

@@ -6375,6 +6375,7 @@ with h5py.File(path, "w") as f:
         }
         assert_eq!(entry("NeIX_13")["band"], "X-ray");
         assert_eq!(entry("CaII_3934")["notes"], serde_json::json!(["gamma_lower_limit", "no_dust_depletion", "strongly_depleted"]));
+        assert_eq!(entry("CrII_2056")["notes"], serde_json::json!(["no_dust_depletion", "strongly_depleted", "below_chianti_warm_gas"]));
         assert_eq!(entry("OVI_1037")["notes"], serde_json::json!([]));
         assert!(entry("NiII_1741")["availability"]["c23-fg20"]["reason"].as_str().unwrap().contains("charge exchange"));
         let resp = app.clone().oneshot(get("/api/lines?list=halosight-v1")).await.unwrap();

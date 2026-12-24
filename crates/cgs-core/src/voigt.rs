@@ -1760,8 +1760,8 @@ pub struct LineDensities {
     /// One of the `LINE_ABUNDANCE_*` labels.
     pub abundance_source: &'static str,
     /// Caveats that apply to this line on this ray (`density_follows_hi_source`,
-    /// `no_dust_depletion`, `strongly_depleted`, `below_grid_T`, `gamma_lower_limit`,
-    /// `multiplet_mean`).
+    /// `no_dust_depletion`, `strongly_depleted`, `below_chianti_warm_gas`, `below_grid_T`,
+    /// `gamma_lower_limit`, `multiplet_mean`).
     pub notes: Vec<&'static str>,
 }
 
@@ -1785,6 +1785,11 @@ pub fn line_notes(line: &LineSpec) -> Vec<&'static str> {
         notes.push("no_dust_depletion");
     } else if matches!(line.element, "Al" | "Ca" | "Ti" | "Cr" | "Mn" | "Fe" | "Ni") {
         notes.extend(["no_dust_depletion", "strongly_depleted"]);
+    }
+    // 0.85, 2.21 and 0.74 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced
+    // (`docs/IONS_AND_LINES.md`, section 5).
+    if matches!((line.element, line.stage), ("Ti" | "Cr" | "Zn", 2)) {
+        notes.push("below_chianti_warm_gas");
     }
     notes
 }
