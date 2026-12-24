@@ -267,7 +267,7 @@ enum Commands {
         #[arg(long, default_value = "snapshot", value_parser = ["snapshot", "cloudy", "eeos"])]
         hi_model: String,
         /// Sightline estimator: 'auto' (kernel integral for particle data that records its smoothing
-        /// kernel, nearest cell otherwise), 'kernel', or 'nearest_cell'.
+        /// kernel, box intersection for recorded grid cells, nearest cell otherwise), 'kernel', or 'nearest_cell'.
         #[arg(long, default_value = "auto", value_parser = RayEstimator::from_name)]
         estimator: RayEstimator,
         /// Run multi-component Voigt fitting.

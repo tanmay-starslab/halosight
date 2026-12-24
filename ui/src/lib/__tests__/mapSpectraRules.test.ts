@@ -146,6 +146,7 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
     assert.equal(spectraControlRules(spectra({ hosted: true })).estimator, LIBRARY_RAY_REASON);
     assert.equal(spectraControlRules(spectra({ hosted: true, generatedLines: true })).estimator, null);
     assert.equal(estimatorLabel('kernel_integral'), 'Kernel integral');
+    assert.equal(estimatorLabel('grid_cell_intersection'), 'Grid cells');
     assert.equal(estimatorLabel('nearest_cell'), 'Nearest cell');
     assert.equal(estimatorLabel('nearest_cell_fixed_step'), 'Nearest cell');
     assert.equal(estimatorLabel(undefined), '');
