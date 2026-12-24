@@ -510,7 +510,7 @@ pub fn try_project_multi_messenger_maps_with(
     cfg: &ProjectionConfig,
     deposition: crate::sph_deposit::Deposition,
 ) -> Result<ProjectionBundleResult, String> {
-    if matches!(deposition, crate::sph_deposit::Deposition::Exact(_)) {
+    if matches!(deposition, crate::sph_deposit::Deposition::Exact(_)) && crate::kernel_ray::CellBoxes::of(snapshot).is_none() {
         let evals = estimate_exact_projection_evals(snapshot, cfg);
         crate::sph_deposit::check_exact_2d_time_budget(evals)?;
     }
@@ -603,6 +603,23 @@ pub fn project_multi_messenger_maps_with(
     let n_ratios = ratio_slots.iter().filter(|s| s.is_some()).count();
     let n_slots = n_maps + n_ratios;
     let last = (size as i32) - 1;
+    // Recorded grid cells are drawn as their boxes, whatever the kernel asked for.
+    let boxes = crate::kernel_ray::CellBoxes::of(snapshot);
+    let grid = boxes.clone().map(|b| {
+        let frame = crate::grid_deposit::Frame {
+            camera: cfg.camera,
+            center,
+            period: snapshot.periodic_box_kpc(),
+            half_x: half_ext,
+            half_y: half_ext,
+            half_depth: f64::INFINITY,
+            pix: pix_kpc,
+            pix_y: pix_kpc,
+            gx: size,
+            gy: size,
+        };
+        crate::grid_deposit::GridDeposit::new(b, frame, false)
+    });
 
     struct ThreadAcc {
         /// Contiguous pixel-interleaved buffer: `grids[p_idx * n_slots + slot]`.
@@ -610,6 +627,7 @@ pub fn project_multi_messenger_maps_with(
         grids: Vec<f64>,
         /// Reusable L1-resident scratch buffer for single-pass `(p_idx, kernel_weight)` splatting.
         stencil: Vec<(usize, f64)>,
+        boxes: crate::grid_deposit::Scratch,
         lx_soft: f64,
         lx_hard: f64,
         y500_3d: f64,
@@ -621,6 +639,7 @@ pub fn project_multi_messenger_maps_with(
     let make_acc = || ThreadAcc {
         grids: vec![0.0_f64; n_pix * n_slots],
         stencil: Vec::with_capacity(256),
+        boxes: Default::default(),
         lx_soft: 0.0,
         lx_hard: 0.0,
         y500_3d: 0.0,
@@ -693,7 +712,7 @@ pub fn project_multi_messenger_maps_with(
             let ne_raw = snapshot.electron_density(i);
             let ne_valid = ne_raw.is_finite();
             let ne = if ne_valid { ne_raw.max(0.0) } else { 0.0 };
-            let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+            let vol_kpc3 = boxes.as_ref().and_then(|b| b.side(snapshot, i)).map_or_else(|| cell_volume_kpc3(snapshot, i), |s| s * s * s);
             let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
             if !vol_kpc3.is_finite() || !vol_cm3.is_finite() {
                 return a;
@@ -779,17 +798,23 @@ pub fn project_multi_messenger_maps_with(
             };
 
             // Cull cells completely outside projection viewport + kernel support
-            if u + r_cull_kpc < -half_ext
+            if grid.is_none() && (u + r_cull_kpc < -half_ext
                 || u - r_cull_kpc > half_ext
                 || v + r_cull_kpc < -half_ext
-                || v - r_cull_kpc > half_ext
+                || v - r_cull_kpc > half_ext)
             {
                 return a;
             }
 
             a.stencil.clear();
             let mut w_sum = 0.0_f64;
-            if let Some(kernel) = exact_kernel {
+            if let Some(grid) = &grid {
+                let stencil = &mut a.stencil;
+                grid.deposit(snapshot, i, 0.0, &mut a.boxes, |p0, shares| {
+                    stencil.extend(shares.iter().enumerate().filter(|s| *s.1 > 0.0).map(|(k, &f)| (p0 + k, f)));
+                });
+                w_sum = 1.0;
+            } else if let Some(kernel) = exact_kernel {
                 let qx = (u + half_ext) * inv_pix_kpc;
                 let qy = (v + half_ext) * inv_pix_kpc;
                 crate::sph_deposit::pixel_fractions(
@@ -1104,7 +1129,7 @@ pub fn project_multi_messenger_maps_with(
         num_cells: snapshot.len(),
         size,
         view: cfg.camera.view_label.to_string(),
-        deposition: deposition.name().to_string(),
+        deposition: grid.as_ref().map_or(deposition.name(), |g| g.name()).to_string(),
         half_extent_kpc: half_ext,
         pixel_scale_kpc: pix_kpc,
         redshift: z,

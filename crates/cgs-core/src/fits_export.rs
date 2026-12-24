@@ -1467,6 +1467,29 @@ pub fn project_snapshot_2d_fits_field(
     let nx_i32 = nx as i32;
     let ny_i32 = ny as i32;
     let scratch_cap = ((2 * MAX_FITS_2D_KERNEL_PIX + 1) as usize).pow(2);
+    // Recorded grid cells are drawn as their boxes.
+    let boxes = crate::kernel_ray::CellBoxes::of(snapshot);
+    let grid = boxes.clone().map(|b| {
+        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let (right, up, los) = match axis {
+            FitsProjectionAxis::Z => (x, y, z),
+            FitsProjectionAxis::Y => (x, z, y),
+            FitsProjectionAxis::X => (y, z, x),
+        };
+        let frame = crate::grid_deposit::Frame {
+            camera: crate::projections::ProjectionCamera { right, up, los, view_label: "fits" },
+            center: center_kpc,
+            period: snapshot.periodic_box_kpc(),
+            half_x: half_extent_kpc,
+            half_y: half_extent_kpc,
+            half_depth: f64::INFINITY,
+            pix: pix_x,
+            pix_y,
+            gx: nx,
+            gy: ny,
+        };
+        crate::grid_deposit::GridDeposit::new(b, frame, false)
+    });
 
     let (num_grid, den_grid, _) = (0..snapshot.len())
         .into_par_iter()
@@ -1479,7 +1502,7 @@ pub fn project_snapshot_2d_fits_field(
                     } else {
                         Vec::new()
                     },
-                    Vec::<(usize, f64)>::with_capacity(scratch_cap),
+                    (Vec::<(usize, f64)>::with_capacity(scratch_cap), crate::grid_deposit::Scratch::default()),
                 )
             },
             |(mut num, mut den, mut scratch), i| {
@@ -1508,7 +1531,7 @@ pub fn project_snapshot_2d_fits_field(
                 } else {
                     half_pix_avg
                 };
-                let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+                let vol_kpc3 = boxes.as_ref().and_then(|b| b.side(snapshot, i)).map_or_else(|| cell_volume_kpc3(snapshot, i), |s| s * s * s);
                 if !vol_kpc3.is_finite() || vol_kpc3 < 0.0 {
                     return (num, den, scratch);
                 }
@@ -1521,10 +1544,11 @@ pub fn project_snapshot_2d_fits_field(
                     return (num, den, scratch);
                 }
 
-                if u + r_max_kpc < -half_extent_kpc
-                    || u - r_max_kpc > half_extent_kpc
-                    || v + r_max_kpc < -half_extent_kpc
-                    || v - r_max_kpc > half_extent_kpc
+                if grid.is_none()
+                    && (u + r_max_kpc < -half_extent_kpc
+                        || u - r_max_kpc > half_extent_kpc
+                        || v + r_max_kpc < -half_extent_kpc
+                        || v - r_max_kpc > half_extent_kpc)
                 {
                     return (num, den, scratch);
                 }
@@ -1663,6 +1687,17 @@ pub fn project_snapshot_2d_fits_field(
                     return (num, den, scratch);
                 }
 
+                if let Some(grid) = &grid {
+                    grid.deposit(snapshot, i, 0.0, &mut scratch.1, |p0, shares| {
+                        for (p, f) in (p0..).zip(shares) {
+                            num[p] += val_num * inv_pix_area * f;
+                            if weighted {
+                                den[p] += val_den * inv_pix_area * f;
+                            }
+                        }
+                    });
+                    return (num, den, scratch);
+                }
                 let px_f = (u + half_extent_kpc) * inv_pix_x - 0.5;
                 let py_f = (v + half_extent_kpc) * inv_pix_y - 0.5;
                 let rx_pix = (r_max_kpc * inv_pix_x).ceil() as i32;
@@ -1674,7 +1709,7 @@ pub fn project_snapshot_2d_fits_field(
                 let inv_ry = pix_y * inv_r_max;
 
                 // Single-pass kernel evaluation with q^2 >= 1 early rejection and reusable scratch
-                scratch.clear();
+                scratch.0.clear();
                 let mut w_sum = 0.0_f64;
                 for oy in -ry_pix..=ry_pix {
                     let iy = cy + oy;
@@ -1698,7 +1733,7 @@ pub fn project_snapshot_2d_fits_field(
                         }
                         w_sum += kw;
                         if y_in_bounds && ix >= 0 && ix < nx_i32 {
-                            scratch.push((row_off + (ix as usize), kw));
+                            scratch.0.push((row_off + (ix as usize), kw));
                         }
                     }
                 }
@@ -1709,12 +1744,12 @@ pub fn project_snapshot_2d_fits_field(
                 let scaled_num = val_num * norm;
                 if weighted {
                     let scaled_den = val_den * norm;
-                    for &(p, kw) in &scratch {
+                    for &(p, kw) in &scratch.0 {
                         num[p] += scaled_num * kw;
                         den[p] += scaled_den * kw;
                     }
                 } else {
-                    for &(p, kw) in &scratch {
+                    for &(p, kw) in &scratch.0 {
                         num[p] += scaled_num * kw;
                     }
                 }
@@ -1731,7 +1766,7 @@ pub fn project_snapshot_2d_fits_field(
                     } else {
                         Vec::new()
                     },
-                    Vec::new(),
+                    Default::default(),
                 )
             },
             |(mut a_num, mut a_den, _), (b_num, b_den, _)| {
@@ -1743,7 +1778,7 @@ pub fn project_snapshot_2d_fits_field(
                         a_den[p] += b_den[p];
                     }
                 }
-                (a_num, a_den, Vec::new())
+                (a_num, a_den, Default::default())
             },
         );
 

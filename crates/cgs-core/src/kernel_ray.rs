@@ -50,7 +50,7 @@ impl SmoothingKernel {
             Self::WendlandC2 => p(1.0, 4) * (1.0 + 4.0 * q),
             Self::WendlandC4 => p(1.0, 6) * (1.0 + 6.0 * q + 35.0 / 3.0 * q * q),
             Self::WendlandC6 => p(1.0, 8) * (1.0 + 8.0 * q + 25.0 * q * q + 32.0 * q * q * q),
-            // Never integrated: rays cross the cell's box, and `is_usable` keeps maps away.
+            // Never integrated: rays cross the cell's box, and ``crate::grid_deposit` draws the same box on maps.
             Self::Cube => 1.0,
         }
     }
@@ -383,14 +383,98 @@ fn tile(mut cells: Vec<(usize, f64, f64, f64)>) -> (PathElements, f64) {
     (runs, covered)
 }
 
+/// The boxes of recorded grid cells, shared by sightlines and 2D maps.
+#[derive(Debug, Clone)]
+pub(crate) struct CellBoxes {
+    /// Factor from the stored size to half the cell's space diagonal.
+    to_h: f64,
+    /// Origin and unit of the cell lattice, for grid cells that record one.
+    lattice: Option<([f64; 3], f64)>,
+}
+
+impl CellBoxes {
+    fn new(gas: &GasKernel, box_size_kpc: f64) -> Self {
+        let lattice = gas.lattice.map(|l| match l {
+            CellLattice::CentredBox => ([-0.5 * box_size_kpc; 3], box_size_kpc),
+            CellLattice::At { origin_kpc, unit_kpc } => (origin_kpc, unit_kpc),
+        });
+        Self { to_h: gas.radius_per_hsml(), lattice }
+    }
+
+    /// `None` unless the snapshot records cubic grid cells of known size, all of them loaded.
+    pub(crate) fn of(snap: &GasSnapshot) -> Option<Self> {
+        let gas = snap.meta.gas_kernel.as_ref().filter(|g| g.is_grid())?;
+        Some(Self::new(gas, snap.meta.box_size_kpc))
+    }
+
+    /// Side of cell `i` as stored [kpc].
+    fn stored_side(&self, snap: &GasSnapshot, i: usize) -> Option<f64> {
+        let side = snap.hsml_kpc[i] as f64 * self.to_h / HALF_DIAGONAL;
+        (side.is_finite() && side > 0.0).then_some(side)
+    }
+
+    /// Side [kpc] of cell `i`, the lattice's own where one is recorded.
+    #[inline]
+    pub(crate) fn side(&self, snap: &GasSnapshot, i: usize) -> Option<f64> {
+        let side = self.stored_side(snap, i)?;
+        let exact = self.lattice.map_or(side, |(_, unit)| unit / (unit / side).round());
+        Some(if (exact / side - 1.0).abs() < 1e-5 { exact } else { side })
+    }
+
+    /// Side and lower and upper corner [kpc] of a cell of stored side `side` centred near `c`, from
+    /// the recorded lattice; `None` when the cell is not on it.
+    fn on_lattice(&self, side: f64, c: [f64; 3], ulp: [f64; 3]) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let (origin, unit) = self.lattice?;
+        let n = (unit / side).round();
+        let exact = unit / n;
+        let k: [f64; 3] = std::array::from_fn(|a| ((c[a] - origin[a]) / exact - 0.5).round());
+        // Above 2^22 sides per unit an f32 size no longer tells n from n + 1.
+        if !((1.0..4_194_304.0).contains(&n)
+            && (exact / side - 1.0).abs() < 1e-5
+            && (0..3).all(|a| (origin[a] + (k[a] + 0.5) * exact - c[a]).abs() <= ulp[a] + 1e-3 * exact))
+        {
+            return None;
+        }
+        let face = |up: f64| std::array::from_fn(|a| origin[a] + (k[a] + up) * exact);
+        Some((exact, face(0.0), face(1.0)))
+    }
+
+    /// Side and lower and upper corner [kpc] of grid cell `i` for a sightline.
+    fn ray_box(&self, snap: &GasSnapshot, i: usize) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let side = self.stored_side(snap, i)?;
+        let (c, ulp) = centre(snap, i);
+        self.on_lattice(side, c, ulp).or_else(|| {
+            // Wider by the f32 rounding: neighbours then overlap by it instead of leaving a slit that a
+            // ray along their common face could pass through.
+            let half = ulp.map(|u| 0.5 * side * (1.0 + 1e-6) + u);
+            Some((side, std::array::from_fn(|a| c[a] - half[a]), std::array::from_fn(|a| c[a] + half[a])))
+        })
+    }
+
+    /// Side and lower and upper corner [kpc] of grid cell `i` for a map: `hi - lo` is the side, so
+    /// the box holds the cell's volume and no more.
+    #[inline]
+    pub(crate) fn map_box(&self, snap: &GasSnapshot, i: usize) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let side = self.stored_side(snap, i)?;
+        let (c, ulp) = centre(snap, i);
+        self.on_lattice(side, c, ulp)
+            .or_else(|| Some((side, c.map(|v| v - 0.5 * side), c.map(|v| v + 0.5 * side))))
+    }
+}
+
+/// Stored centre of cell `i` and its f32 rounding [kpc].
+fn centre(snap: &GasSnapshot, i: usize) -> ([f64; 3], [f64; 3]) {
+    let c = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]].map(f64::from);
+    (c, c.map(|v| 2.0 * f32::EPSILON as f64 * v.abs()))
+}
+
 /// Bounding-volume tree over the particles' support spheres, or the spheres around grid cells. A nearest-seed tree cannot answer
 /// "which kernels does this ray cross" when the radius differs from particle to particle.
 pub struct KernelIndex {
     pub gas: GasKernel,
     bvh: MortonBvhIndex,
     h_max: f64,
-    /// Origin and unit of the cell lattice, for grid cells that record one.
-    lattice: Option<([f64; 3], f64)>,
+    boxes: CellBoxes,
 }
 
 impl KernelIndex {
@@ -409,44 +493,14 @@ impl KernelIndex {
         let bvh = MortonBvhIndex::build_with_radius(snap, DEFAULT_BVH_LEAF_SIZE, |i| {
             (snap.hsml_kpc[i] as f64 * to_h * (1.0 + 1e-6) + slack) as f32
         });
-        let lattice = gas.lattice.map(|l| match l {
-            CellLattice::CentredBox => ([-0.5 * snap.meta.box_size_kpc; 3], snap.meta.box_size_kpc),
-            CellLattice::At { origin_kpc, unit_kpc } => (origin_kpc, unit_kpc),
-        });
-        Some(Self { gas, bvh, h_max, lattice })
-    }
-
-    /// Side and lower and upper corner [kpc] of grid cell `i`.
-    fn cell_box(&self, snap: &GasSnapshot, i: usize) -> Option<(f64, [f64; 3], [f64; 3])> {
-        let side = snap.hsml_kpc[i] as f64 * self.gas.radius_per_hsml() / HALF_DIAGONAL;
-        if !(side.is_finite() && side > 0.0) {
-            return None;
-        }
-        let c = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]].map(f64::from);
-        let ulp = c.map(|v| 2.0 * f32::EPSILON as f64 * v.abs());
-        if let Some((origin, unit)) = self.lattice {
-            let n = (unit / side).round();
-            let exact = unit / n;
-            let k: [f64; 3] = std::array::from_fn(|a| ((c[a] - origin[a]) / exact - 0.5).round());
-            // Above 2^22 sides per unit an f32 size no longer tells n from n + 1.
-            if (1.0..4_194_304.0).contains(&n)
-                && (exact / side - 1.0).abs() < 1e-5
-                && (0..3).all(|a| (origin[a] + (k[a] + 0.5) * exact - c[a]).abs() <= ulp[a] + 1e-3 * exact)
-            {
-                let face = |up: f64| std::array::from_fn(|a| origin[a] + (k[a] + up) * exact);
-                return Some((exact, face(0.0), face(1.0)));
-            }
-        }
-        // Wider by the f32 rounding: neighbours then overlap by it instead of leaving a slit that a
-        // ray along their common face could pass through.
-        let half = ulp.map(|u| 0.5 * side * (1.0 + 1e-6) + u);
-        Some((side, std::array::from_fn(|a| c[a] - half[a]), std::array::from_fn(|a| c[a] + half[a])))
+        let boxes = CellBoxes::new(&gas, snap.meta.box_size_kpc);
+        Some(Self { gas, bvh, h_max, boxes })
     }
 
     /// `(cell, side, s0, s1)` of the part of the ray inside grid cell `i`. A cell owns its lower
     /// faces and not its upper ones, so a ray along a face or an edge has one owner.
     fn cell_chord(&self, snap: &GasSnapshot, i: usize, o: [f64; 3], dir: [f64; 3], length_kpc: f64) -> Option<(usize, f64, f64, f64)> {
-        let (side, lo, hi) = self.cell_box(snap, i)?;
+        let (side, lo, hi) = self.boxes.ray_box(snap, i)?;
         let (mut s0, mut s1) = (0.0_f64, length_kpc);
         for a in 0..3 {
             if dir[a] == 0.0 {

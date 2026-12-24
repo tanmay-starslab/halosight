@@ -2033,6 +2033,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 .and_then(|v| v.as_str())
                 .unwrap_or("fast")
                 .to_string(),
+            deposition_reason: body.get("deposition_reason").and_then(|v| v.as_str()).map(str::to_string),
             unit: body
                 .get("unit")
                 .and_then(|v| v.as_str())

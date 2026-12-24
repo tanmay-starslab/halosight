@@ -986,7 +986,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
-                "smoothing_preset": smoothing_preset(method, hsml_fac, kernel_support), "cell_set": cell_set,
+                "smoothing_preset": if map.deposition.starts_with("grid_cells") { "none" } else { smoothing_preset(method, hsml_fac, kernel_support) },
+                "cell_set": cell_set,
                 "cell_set_label": cell_set_label, "simcode": simcode,
             });
             let provenance = match (&sel, &bundle, support) {
@@ -1018,6 +1019,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                     Some(p)
                 }
             };
+            if let Some(why) = &map.deposition_reason {
+                settings["deposition_reason"] = serde_json::json!(why);
+            }
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
@@ -1073,6 +1077,9 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
         .collect();
     if let Some(code) = settings["simcode"].as_str().filter(|c| !c.is_empty()) {
         cards.push(("SIMCODE".into(), code.into()));
+    }
+    if let Some(why) = settings["deposition_reason"].as_str() {
+        cards.push(("DEPWHY".into(), why.into()));
     }
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
     let ls = &settings["provenance"]["load_sampling"];

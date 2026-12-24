@@ -888,10 +888,12 @@ pub async fn export_fits_2d_handler(
             axis.ctypes(),
             redshift,
         );
-        meta.comments.push(format!(
-            "2D M4 cubic-spline projection along {}-axis (source: {source})",
-            axis.label()
-        ));
+        let how = if snap.meta.gas_kernel.as_ref().is_some_and(|g| g.is_grid()) {
+            "projection of grid cells as their own boxes (grid_cells_exact)"
+        } else {
+            "M4 cubic-spline projection"
+        };
+        meta.comments.push(format!("2D {how} along {}-axis (source: {source})", axis.label()));
         meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
