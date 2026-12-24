@@ -388,7 +388,10 @@ async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
     let bytes = snap.to_cgs1_bytes().unwrap();
     let mut local = GasSnapshot::from_cgs1_bytes(&bytes, "local".into()).unwrap();
     assert!(local.apply_eeos_cold_phase() > 100);
-    let stored = GasSnapshot::from_cgs1_bytes(&bytes, "stored".into()).unwrap();
+    // gas that is not on an effective equation of state keeps its temperature and its recorded H I
+    let mut stored = GasSnapshot::from_cgs1_bytes(&bytes, "stored".into()).unwrap();
+    stored.meta.sf_gas = crate::hosted_raycast::hosted_gas_record("x/agora_arepo_mw/gas.cgs1").sf_gas;
+    assert_eq!(stored.apply_eeos_cold_phase(), 0);
     let ray = cgs_core::raycast::RaySpec {
         origin_kpc: [2.0, 3.0, -300.0],
         direction: [0.0, 0.0, 1.0],
@@ -439,10 +442,8 @@ async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
             let got = run_job(&state, map_body(raw, field)).await.unwrap_or_else(|e| panic!("{raw} {field}: {e:?}"));
             assert!(got.map.cold_phase.starts_with(rule_text), "{raw}: {}", got.map.cold_phase);
             assert_eq!(got.settings["cold_phase"], json!(got.map.cold_phase));
-            let mut cells = if std::ptr::eq(*want, &rule) { local.clone() } else { stored.clone() };
-            // the columns above already prove the rule; the reference map needs the same record
-            cells.meta.sf_gas = crate::hosted_raycast::hosted_gas_record(&base).sf_gas;
-            let want_map = direct_map_of(&cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
+            let cells = if std::ptr::eq(*want, &rule) { &local } else { &stored };
+            let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
             assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
         }
     }

@@ -34,6 +34,21 @@ def test_the_document_table_is_the_saved_result():
             assert r["cells_cooled_percent"] == 0.0, suite
 
 
+def test_the_document_quotes_the_hosted_against_local_check():
+    doc = " ".join((ROOT / "docs/IONS_AND_LINES.md").read_text().split())
+    r = json.loads((ROOT / "benchmarks/results/cold_phase_hosted_vs_local.json").read_text())["objects"]
+    equal = [o for o in r.values() if o["rays_hosted_vs_local_max_relative"] <= 1e-11 and o["maps_identical_to_local"]]
+    untouched = [o for o in r.values() if o["rays_identical_to_before"] and o["maps_identical_to_before"]]
+    assert all(o["rule"].startswith("none") for o in untouched)
+    assert f"{len(r)} suites, one object each" in doc and f"in the {len(equal)} suites" in doc
+    assert f"The {len(untouched)} of them without" in doc
+    tng = r["CGM TNG50-1"]
+    med, lo, hi = zip(*(tng["after_minus_before_dex_median_min_max"][i] for i in ("HI", "MgII", "SiIII")))
+    assert f"{med[0]:+.2f} dex in H I, {med[1]:+.2f} in Mg II and {med[2]:.2f} in Si III" in doc
+    assert f"up to {hi[0]:.2f}, {hi[1]:.2f} and {-lo[2]:.2f}" in doc
+    assert f"agrees to {tng['hosted_vs_numpy_max_dex']['all_ions']:.4f} dex" in doc
+
+
 def test_on_eos_follows_the_engine_rule():
     c = dict(nh=np.array([0.01, 0.11, 0.2, 0.2, 5.0]), temp=np.array([1e4, 1.1e4, 2e4, 3e7, 9e4]), x_h=np.full(5, 0.76), sfr=None)
     assert on_eos(c, "SpringelHernquist03")[0].tolist() == [False, True, True, False, True]

@@ -112,6 +112,11 @@ from the recorded fraction (computed by the run at the effective temperature).
 - **Before.** Up to 0.9.4 hosted objects skipped the rule. The table gives H I and Mg II of the objects read as hosted then,
   over what they are now, summed over all cells (`scripts/cold_phase_by_suite.py`,
   [saved results](../benchmarks/results/cold_phase_by_suite.json)).
+- **Check.** 27 suites, one object each, 20 sightlines and maps of all 16 ions
+  ([saved results](../benchmarks/results/cold_phase_hosted_vs_local.json)). Hosted equals the same file opened locally to 1e-11
+  (rays) and bit for bit (maps) in the 23 suites whose file names the model the suite states. The 11 of them without an
+  effective equation of state give the same bits as before. On TNG50 488530 a separate numpy sum agrees to 0.0006 dex for every
+  ion; there the change is +0.53 dex in H I, +0.47 in Mg II and -1.69 in Si III (median), up to 1.16, 1.08 and 3.14.
 - **Not covered.** The pre-computed 3D ion cubes and the library spectra of the Trident objects were made without the rule.
   A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files follow
   the TNG rule there.
