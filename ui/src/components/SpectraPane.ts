@@ -9049,7 +9049,7 @@ export class SpectraPane {
       });
       if (unavailable?.unreachable) this.watchForServer();
     } finally {
-      window.clearTimeout(clearTimer);
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer);
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
       }
