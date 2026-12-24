@@ -58,7 +58,7 @@ const CASES: [Lab, () => Modal, RegExp[], string[]][] = [
   [
     'rockstar',
     () => new RockstarToolkitModal(),
-    [/Rvir ?309\.5/],
+    [/Rvir ?309\.5/, /Real Upstream \(pynbody v2\.8\.0\)/],
     ['6D Halos vs 3D FOF (built-in)', 'Formation Redshift z50 (built-in)', 'Subhalo Mass Function (built-in)', 'Consistent-Trees MAH (built-in)'],
   ],
   [

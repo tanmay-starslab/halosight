@@ -26,7 +26,7 @@ import {
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
 import { openPopoutWindow } from '../lib/popoutWindow';
-import { engineModeOf, markQuantities, quantityNote } from '../lib/engineProvenanceLine';
+import { engineModeOf, isEngineProvenanceRecord, markQuantities, quantityNote } from '../lib/engineProvenanceLine';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -880,6 +880,8 @@ export class RockstarToolkitModal {
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private envReady = false;
   private upstreamVersion: string | null = null;
+  /** The package the last run used, once there is one. */
+  private ranPackage: string | null = null;
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private uploadedRawBase64: string | null = null;
@@ -1455,7 +1457,7 @@ export class RockstarToolkitModal {
 
   private currentProvenance() {
     const s = this.status;
-    const pkgLabel = s?.rockstar_available
+    const pkgLabel = this.ranPackage ?? (s?.rockstar_available
       ? 'rockstar'
       : s?.ytree_available && s?.pynbody_available
         ? 'ytree + pynbody'
@@ -1465,7 +1467,7 @@ export class RockstarToolkitModal {
             ? 'pynbody'
             : this.envReady
               ? 'ytree + pynbody'
-              : 'rockstar / ytree';
+              : 'rockstar / ytree');
     const upstreamInstalled = Boolean(s?.external_bridge_ready || this.envReady);
     const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.pynbody_version ?? null;
     return formatEngineProvenance({
@@ -1739,6 +1741,7 @@ export class RockstarToolkitModal {
       this.upstreamResult = data as Record<string, unknown>;
       if (resp.ok && data.ok && data.engine_mode === 'upstream') {
         this.activeEngineMode = 'upstream';
+        this.ranPackage = data.package ?? null;
         this.upstreamVersion = data.version ?? this.status?.ytree_version ?? this.status?.pynbody_version ?? null;
         this.renderEngineBadge();
         this.renderUpstreamPanel();
@@ -1892,6 +1895,8 @@ export class RockstarToolkitModal {
       this.result = data;
       this.params = { ...data.params };
       this.activeEngineMode = engineModeOf(data);
+      const ran = (data as { engine_provenance?: unknown }).engine_provenance;
+      this.ranPackage = isEngineProvenanceRecord(ran) && ran.kind === 'upstream' ? ran.package : null;
       this.upstreamResult = null;
       this.upstreamVersion = data.upstream_version ?? null;
       this.renderEngineBadge();
