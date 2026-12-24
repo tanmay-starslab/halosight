@@ -593,6 +593,23 @@ a:focus-visible {
   }
 }
 
+.word-list {
+  display: grid;
+  grid-template-columns: minmax(130px, 210px) minmax(0, 1fr);
+  gap: 10px 18px;
+  margin: 0;
+}
+
+.word-list dt {
+  font-weight: 600;
+  scroll-margin-top: 80px;
+}
+
+.word-list dd {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
 /* Cards & Callouts */
 .card-grid {
   display: grid;

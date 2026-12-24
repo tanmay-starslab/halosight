@@ -220,7 +220,7 @@ export const PRESET_DEFAULTS: Record<EmceeDynestyPresetId, EmceeDynestyParams> =
     preset: 'exoplanet_rv',
     model: 'exoplanet_rv',
     nWalkers: 24,
-    nSteps: 360,
+    nSteps: 1200, // the server's limit; 360 left no preset converged
     burnInFrac: 0.3,
     stretchA: 2.0,
     nLive: 60,
@@ -234,7 +234,7 @@ export const PRESET_DEFAULTS: Record<EmceeDynestyPresetId, EmceeDynestyParams> =
     preset: 'galaxy_rotation',
     model: 'galaxy_rotation',
     nWalkers: 24,
-    nSteps: 360,
+    nSteps: 1200,
     burnInFrac: 0.3,
     stretchA: 2.0,
     nLive: 60,
@@ -248,7 +248,7 @@ export const PRESET_DEFAULTS: Record<EmceeDynestyPresetId, EmceeDynestyParams> =
     preset: 'schechter_lf',
     model: 'schechter_lf',
     nWalkers: 24,
-    nSteps: 360,
+    nSteps: 1200,
     burnInFrac: 0.3,
     stretchA: 2.0,
     nLive: 60,
@@ -262,7 +262,7 @@ export const PRESET_DEFAULTS: Record<EmceeDynestyPresetId, EmceeDynestyParams> =
     preset: 'powerlaw_sed',
     model: 'powerlaw_sed',
     nWalkers: 24,
-    nSteps: 360,
+    nSteps: 1200,
     burnInFrac: 0.3,
     stretchA: 2.0,
     nLive: 60,
@@ -501,7 +501,7 @@ export class EmceeDynestyToolkitModal {
         [data-theme='light'] .ed-plot-skeleton { background: #f7f7f2; }
         .ed-plot-skeleton[hidden],
         .ed-kpi-skeleton[hidden] { display: none; }
-        @media (max-width: 1024px) {
+        @media (max-width: 900px) {
           .emcee-dynesty-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .emcee-dynesty-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .emcee-dynesty-body .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
@@ -544,8 +544,8 @@ export class EmceeDynestyToolkitModal {
               <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" data-cursor="pointer" />
             </label>
             <label class="slider-row">
-              <span>Steps <strong data-val="nSteps">360</strong></span>
-              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" data-cursor="pointer" />
+              <span>Steps <strong data-val="nSteps">1200</strong></span>
+              <input type="range" min="120" max="1200" step="40" value="1200" data-param="nSteps" data-cursor="pointer" />
             </label>
             <label class="slider-row">
               <span>Burn-in Fraction <strong data-val="burnInFrac">0.30</strong></span>
@@ -1425,7 +1425,7 @@ export class EmceeDynestyToolkitModal {
 
     setKpi('logZ', `${fmtFinite(s.nested_log_z, 2)} \u00b1 ${fmtFinite(s.nested_log_z_err, 2)}`);
     setKpi('deltaLogZ', `${fmtSigned(s.delta_log_z, 2)}`);
-    setKpi('rHat', fmtFinite(s.mcmc_max_r_hat, 3));
+    setKpi('rHat', `${fmtFinite(s.mcmc_max_r_hat, 3)}${s.mcmc_converged ? '' : ' not converged'}`);
     setKpi('tauInt', fmtFinite(s.mcmc_mean_tau_int, 1));
     setKpi('acceptance', `${fmtFinite(s.mcmc_acceptance_fraction * 100, 1)}%`);
     setKpi('chi2', fmtFinite(s.reduced_chi2, 2));
@@ -1446,7 +1446,10 @@ export class EmceeDynestyToolkitModal {
           </tr>`,
         )
         .join('');
-      tableWrap.innerHTML = `
+      const notConverged = s.mcmc_converged
+        ? ''
+        : `<p class="ed-not-converged" role="status">The emcee chains have not converged (R-hat ${fmtFinite(s.mcmc_max_r_hat, 2)}, it should be below 1.1). Do not use the emcee numbers. Use the dynesty ones, or try more steps.</p>`;
+      tableWrap.innerHTML = `${notConverged}
         <table class="data-table">
           <thead>
             <tr>

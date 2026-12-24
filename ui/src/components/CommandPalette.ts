@@ -145,7 +145,7 @@ export function paletteQueryTerms(query: string): PaletteQueryTerm[] {
 
 /**
  * Scores one token: title prefix (102-126) > title word (88-106) > title substring (80) >
- * subtitle prefix (70) > other word match (64) > substring (50) > ordered subsequence (<= 48).
+ * subtitle prefix (70) > other word match (64) > substring (50) > title word with letters left out (40).
  * Title tiers sit more than the largest priority bonus (34 x 0.25) above subtitle tiers.
  * Returns -1 for no match.
  */
@@ -172,34 +172,18 @@ function fuzzyTokenScore(
   if (!partial) return -1;
   if (haystack.includes(token)) return 50;
 
-  // Ordered fuzzy subsequence match on title first, then full haystack
-  const subseq = (target: string, bonus: number): number => {
-    let ti = 0;
-    let consecutive = 0;
-    let maxConsecutive = 0;
-    let firstHit = -1;
-    let lastHit = -1;
-    for (let i = 0; i < target.length && ti < token.length; i++) {
-      if (target.charCodeAt(i) === token.charCodeAt(ti)) {
-        if (firstHit < 0) firstHit = i;
-        if (lastHit === i - 1) {
-          consecutive += 1;
-          if (consecutive > maxConsecutive) maxConsecutive = consecutive;
-        } else {
-          consecutive = 1;
-        }
-        lastHit = i;
-        ti += 1;
-      }
-    }
-    if (ti < token.length) return -1;
-    const spanPenalty = Math.min(24, (lastHit - firstHit - token.length + 1) * 0.6);
-    return Math.max(8, bonus + maxConsecutive * 5 - spanPenalty);
-  };
+  // A mistyped word ("setings", "thme") still reaches the one title word it abbreviates, and nothing looser:
+  // letters scattered over a whole description would make every query match something.
+  if (token.length >= 4 && titleLower.split(/[^\p{L}\p{N}]+/u).some((word) => dropsLettersOf(token, word))) return 40;
+  return -1;
+}
 
-  const titleSub = subseq(titleLower, 40);
-  if (titleSub >= 0) return Math.min(titleSub, 48);
-  return Math.min(subseq(haystack, 22), 40);
+/** True when `token` is `word` with some letters left out, first letter kept. */
+function dropsLettersOf(token: string, word: string): boolean {
+  if (word[0] !== token[0]) return false;
+  let ti = 0;
+  for (let i = 0; i < word.length && ti < token.length; i++) if (word[i] === token[ti]) ti += 1;
+  return ti === token.length;
 }
 
 /** Benchmark label built from the object that loads, so the ID shown is the ID selected. */
@@ -2441,7 +2425,7 @@ export class CommandPalette {
         'Actions',
         'Save 3D Snapshot (PNG)',
         'Current 3D view as a PNG',
-        'snapshot screenshot png save export image 3d capture',
+        'snapshot screenshot picture png save export image 3d capture',
         21,
         () => save(),
       );
@@ -3021,7 +3005,10 @@ export class CommandPalette {
         });
         this.input.setAttribute('aria-activedescendant', row.id);
       };
-      row.addEventListener('mouseenter', syncHighlight);
+      // Rows appear under a resting pointer while typing; only a pointer that moves may take the selection.
+      row.addEventListener('mousemove', (e) => {
+        if ((e.movementX || e.movementY) && this.selectedIndex !== idx) syncHighlight();
+      });
       row.addEventListener('focus', syncHighlight);
       row.addEventListener('click', () => {
         if (this.disposed || !store.get().paletteOpen || item.disabled?.() || this.isRowDisabled(row)) {

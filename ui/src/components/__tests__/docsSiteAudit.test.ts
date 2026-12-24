@@ -90,8 +90,9 @@ describe('docs-site: search index coverage, keyboard shortcuts, mobile responsiv
   it('indexes all 46 toolkits, 34 CLI subcommands, and 56 MCP tools without concatenated tag tokens', () => {
     const { doc, searchApi, close } = mountDocsSite();
     try {
-      const index = searchApi.getIndex();
-      assert.equal(index.length, 42, 'Expected all 42 section/subsection entries indexed');
+      // The words of the word list are indexed too; they have no table-of-contents link of their own.
+      const index = searchApi.getIndex().filter((e) => !e.id.startsWith('word-'));
+      assert.equal(index.length, 44, 'Expected all 44 section/subsection entries indexed');
 
       // 1-to-1 match between TOC links and search index entries, zero broken anchors
       const tocIds = Array.from(doc.querySelectorAll('.toc-link')).map((a) =>

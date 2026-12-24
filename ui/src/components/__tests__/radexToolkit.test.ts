@@ -189,7 +189,7 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
     assert.ok(modalSrc.includes('data-radex-install-env'), 'must expose 1-click env install');
     assert.ok(modalSrc.includes('data-radex-input="target_name"'), 'must expose target_name input');
     assert.ok(modalSrc.includes('max="2000"'), 'T_kin slider must match backend max 2000 K');
-    assert.ok(cssSrc.includes('@media (max-width: 1024px)'), 'responsive breakpoint must live in stylesheet');
+    assert.ok(cssSrc.includes('@media (max-width: 900px)'), 'responsive breakpoint must live in stylesheet');
     assert.ok(!cssSrc.includes('!important'), 'stylesheet must not use !important overrides');
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {

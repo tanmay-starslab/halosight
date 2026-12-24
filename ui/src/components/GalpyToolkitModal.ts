@@ -1,5 +1,6 @@
 import { quantityNote } from '../lib/engineProvenanceLine';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { labInputRangeError } from '../lib/labInputRange';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -669,6 +670,8 @@ function ensureStyles(): void {
   color: #fecaca;
   font-size: 12px;
 }
+.galpy-tk-main.is-out-of-date > :is(#galpy-kpis, #galpy-stage) { opacity: 0.35; }
+.galpy-tk-input[aria-invalid="true"] { border-color: #f87171; }
 [data-theme="light"] .galpy-tk-error {
   background: rgba(220, 38, 38, 0.10);
   border-color: rgba(185, 28, 28, 0.42);
@@ -1191,10 +1194,15 @@ export class GalpyToolkitModal {
     });
     this.q('#galpy-tk-export-py')?.addEventListener('click', () => this.downloadPythonScript());
     this.q('#galpy-tk-export-bib')?.addEventListener('click', () => void this.copyBibtex());
-    this.q('#galpy-run-btn')?.addEventListener('click', () => {
+    const runWithInputs = () => {
       this.upstreamResult = null;
       this.readInputsIntoRequest();
       void this.runSimulation();
+    };
+    this.q('#galpy-run-btn')?.addEventListener('click', runWithInputs);
+    // Changed numbers apply on their own, like the other labs.
+    this.q('.galpy-tk-sidebar')?.addEventListener('change', (e) => {
+      if ((e.target as HTMLElement).id !== 'galpy-preset') runWithInputs();
     });
 
     this.q<HTMLSelectElement>('#galpy-preset')?.addEventListener('change', (e) => {
@@ -1393,7 +1401,16 @@ export class GalpyToolkitModal {
     this.runAbort = ac;
     const gen = ++this.runRequestGen;
 
-    this.errorMessage = null;
+    this.errorMessage = labInputRangeError(this.q('.galpy-tk-sidebar'));
+    if (this.errorMessage) {
+      this.setColdLoading(false);
+      this.renderError();
+      this.updateStatusLine('Not run');
+      this.isRunning = false;
+      const btn = this.q<HTMLButtonElement>('#galpy-run-btn');
+      if (btn) btn.disabled = false;
+      return;
+    }
     this.isRunning = true;
     const runBtn = this.q<HTMLButtonElement>('#galpy-run-btn');
     if (runBtn) runBtn.disabled = true;
@@ -1451,6 +1468,8 @@ export class GalpyToolkitModal {
   }
 
   private renderError(): void {
+    // The numbers and plots on screen belong to the last run that worked, not to these settings.
+    this.q('.galpy-tk-main')?.classList.toggle('is-out-of-date', Boolean(this.errorMessage));
     const box = this.q<HTMLDivElement>('#galpy-error-box');
     if (!box) return;
     if (this.errorMessage) {

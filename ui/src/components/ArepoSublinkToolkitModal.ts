@@ -425,10 +425,12 @@ export class ArepoSublinkToolkitModal {
         .arepo-body.arepo-body-lab .arepo-plot-wrap,
         .arepo-body.arepo-body-lab .arepo-lower-grid { display: none; }
         @media (max-width: 1024px) {
+          .arepo-lower-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 900px) {
           .arepo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .arepo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
           .arepo-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-          .arepo-lower-grid { grid-template-columns: 1fr !important; }
         }
       `;
       document.head.appendChild(style);

@@ -1457,34 +1457,80 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
     });
   });
 
-  it('switches light-theme science modals to single-column layout at @media (max-width: 1120px) and keeps >= 24px controls', async () => {
-    const modals = [
-      { sheet: 'cosmo-evolution-modal.css', body: '.cosmo-evo-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.cosmo-evo-close-btn', 'button.cosmo-evo-play-btn', 'button.cosmo-evo-step-btn', 'button.cosmo-evo-epoch-chip'] },
-      { sheet: 'reionization-modal.css', body: '.reion-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.reion-close-btn'] },
-      { sheet: 'stellar-evo-modal.css', body: '.stevo-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.stevo-close-btn'] },
+  it('keeps lab controls beside the plots at 1024 px and stacks them only below 900 px', async () => {
+    const modals: Array<[sheet: string, body: string, buttons?: string[]]> = [
+      ['blazar-neutrino', '.blz-body'],
+      ['cmb-spectra', '.cmb-body'],
+      ['cosmo-evolution', '.cosmo-evo-body', ['button.cosmo-evo-close-btn', 'button.cosmo-evo-play-btn', 'button.cosmo-evo-step-btn']],
+      ['exoplanet-spec', '.exospec-body'],
+      ['galactic-dynamics', '.gal-dyn-body'],
+      ['grb-afterglow', '.grb-body'],
+      ['habitability-ebm', '.hab-body'],
+      ['lss-bao', '.lss-body'],
+      ['mock-sps', '.sps-body'],
+      ['neutron-star', '.ns-body'],
+      ['pdr-astrochem', '.pdr-body'],
+      ['proto-disk', '.pdisk-body'],
+      ['reionization', '.reion-body', ['button.reion-close-btn']],
+      ['stellar-evo', '.stevo-body', ['button.stevo-close-btn']],
+      ['stellar-wind', '.swind-body'],
+      ['transients', '.trn-body'],
+      ['xray-binary', '.xrb-body'],
     ];
-
-    for (const m of modals) {
+    for (const width of [1440, 1024, 819]) {
       await withDom(
         ({ document }) => {
-          loadSheets(document, ['studio.css', m.sheet]);
-          const bodyCs = getComputedStyle(nest(document, m.body));
-          assert.equal(bodyCs.gridTemplateColumns, m.colsWide, `${m.sheet} wide gridTemplateColumns`);
-          for (const btnSel of m.buttons) {
-            assertMinTargetSize(nest(document, btnSel), btnSel);
+          for (const [name, body, buttons = []] of modals) {
+            document.head.replaceChildren();
+            document.body.replaceChildren();
+            const sheet = `${name}-modal.css`;
+            loadSheets(document, ['studio.css', sheet]);
+            const cs = getComputedStyle(nest(document, body));
+            if (width > 900) assert.match(cs.gridTemplateColumns, /^2\d\dpx minmax\(0, 1fr\)$/, `${sheet} at ${width}`);
+            else {
+              assert.equal(cs.gridTemplateColumns, '1fr', `${sheet} at ${width}`);
+              assert.equal(cs.overflowY, 'auto', `${sheet} at ${width}`);
+            }
+            for (const btn of buttons) assertMinTargetSize(nest(document, btn), btn);
+            // One header row does not fit these at 1024 px; the preset label used to print over the title.
+            const header = { 'exoplanet-spec': '.exospec-header', 'mock-sps': '.sps-header', 'neutron-star': '.ns-header', reionization: '.reion-header' }[name];
+            if (header) assert.equal(getComputedStyle(nest(document, header)).flexWrap === 'wrap', width < 1120, `${header} at ${width}`);
           }
         },
-        { width: 1440, height: 900 },
+        { width, height: 768 },
       );
+    }
+  });
 
+  it('never lets a full lens lab column squeeze the picture away', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'lenstronomy-toolkit-modal.css']);
+      assert.equal(getComputedStyle(nest(document, '.lenstronomy-stage', '.lenstronomy-canvas-wrap')).flexShrink, '0');
+    });
+  });
+
+  it('draws native controls in the theme of the app, not of the computer', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css']);
+      const root = document.documentElement;
+      for (const theme of ['dark', 'light']) {
+        root.setAttribute('data-theme', theme);
+        assert.equal(getComputedStyle(root).getPropertyValue('color-scheme'), theme);
+      }
+    });
+  });
+
+  it('drops the search shortcut chip at the widths where the header would overlap', async () => {
+    for (const [width, chip, name] of [[931, false, false], [1024, true, true], [1190, false, true], [1280, true, true]] as const) {
       await withDom(
         ({ document }) => {
-          loadSheets(document, ['studio.css', m.sheet]);
-          const bodyCs = getComputedStyle(nest(document, m.body));
-          assert.equal(bodyCs.gridTemplateColumns, '1fr', `${m.sheet} <= 1120px gridTemplateColumns`);
-          assert.equal(bodyCs.overflowY, 'auto', `${m.sheet} <= 1120px overflowY`);
+          loadSheets(document, ['studio.css']);
+          const kbd = nest(document, '.top-header', '.header-breadcrumb', '.crumb-kbd');
+          assert.equal(getComputedStyle(kbd).display !== 'none', chip, `shortcut chip at ${width}`);
+          document.body.replaceChildren();
+          assert.equal(getComputedStyle(nest(document, '.brand-title')).display !== 'none', name, `name at ${width}`);
         },
-        { width: 1024, height: 800 },
+        { width, height: 698 },
       );
     }
   });

@@ -598,10 +598,6 @@
 }
 
 @media (max-width: 1120px) {
-  .pdr-body {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
-  }
   .pdr-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -610,5 +606,13 @@
   }
   .pdr-tall-wrap {
     height: 380px;
+  }
+}
+
+/* Controls stay beside the plots down to a 1024 px laptop. */
+@media (max-width: 900px) {
+  .pdr-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
   }
 }
