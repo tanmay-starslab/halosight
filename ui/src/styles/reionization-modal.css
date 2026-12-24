@@ -511,6 +511,9 @@
 }
 
 @media (max-width: 1120px) {
+  .reion-header {
+    flex-wrap: wrap;
+  }
   .reion-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }

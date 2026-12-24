@@ -165,7 +165,12 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
         for (const [dE, reliable] of [[1.32, false], [2e-6, true]] as const) {
           const res = {
             preset: 'exoplanet_resonant', time_unit: 'yr', length_unit: 'AU', time: [], rel_energy_error: [], rel_angmom_error: [],
-            megno_series: [], megno_mean_series: [], bodies: [], warnings: [], run_rebound_py: '', bibtex: '', elapsed_ms: 1,
+            megno_series: [], megno_mean_series: [], warnings: [], run_rebound_py: '', bibtex: '', elapsed_ms: 1,
+            bodies: [{
+              name: 'Planet d', mass: 1e-5, color: '#fff', x: [], y: [], z: [],
+              a_series: [], e_series: [], inc_deg_series: [], omega_deg_series: [], big_omega_deg_series: [],
+              final_elements: { a: 626478, e: 0.5, inc_deg: 1, omega_deg: 1, big_omega_deg: 1, kozai_integral: 1 },
+            }],
             execution_mode: 'analytical_preview', tracked_body_index: 1,
             diagnostics: {
               total_steps: 2500, max_rel_energy_error: dE, max_rel_angmom_error: 8e-11, megno_mean_final: 354.06,
@@ -183,6 +188,7 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
           const warning = modal.el.querySelector('[data-slot="warnings"]')!.textContent!;
           assert.equal(kpis.includes('Chaotic'), reliable);
           assert.equal(kpis.includes('2.490'), reliable);
+          assert.equal(modal.el.textContent!.includes('626478'), reliable, 'final elements table');
           assert.equal(/not reliable: energy drifted by 1\.32/.test(warning), !reliable, warning);
           modal.close();
         }
@@ -295,6 +301,10 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.equal(json.provenance.execution_mode, 'analytical_preview');
     assert.equal(json.provenance.env_group, 'dyn');
     assert.equal(json.warnings.length, 1);
+
+    const bad = { ...sampleResp, diagnostics: { ...sampleResp.diagnostics, max_rel_energy_error: 1.32 } };
+    assert.match(buildReboundCsvExport(bad), /^# This orbit is not reliable/);
+    assert.match((buildReboundJsonExport(bad).warnings as string[])[0], /not reliable/);
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
     await assertModalShell({ name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), tabs: 4, liveRegion: true, tooltips: false });

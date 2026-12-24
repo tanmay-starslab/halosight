@@ -1448,7 +1448,7 @@ export class EmceeDynestyToolkitModal {
         .join('');
       const notConverged = s.mcmc_converged
         ? ''
-        : `<p class="ed-not-converged" role="status">The emcee chains have not converged (R-hat ${fmtFinite(s.mcmc_max_r_hat, 2)}, it should be below 1.1). Do not use the emcee numbers. Try more steps or walkers.</p>`;
+        : `<p class="ed-not-converged" role="status">The emcee chains have not converged (R-hat ${fmtFinite(s.mcmc_max_r_hat, 2)}, it should be below 1.1). Do not use the emcee numbers. Use the dynesty ones, or try more steps.</p>`;
       tableWrap.innerHTML = `${notConverged}
         <table class="data-table">
           <thead>

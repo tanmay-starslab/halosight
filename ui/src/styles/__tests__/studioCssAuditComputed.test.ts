@@ -1492,6 +1492,9 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
               assert.equal(cs.overflowY, 'auto', `${sheet} at ${width}`);
             }
             for (const btn of buttons) assertMinTargetSize(nest(document, btn), btn);
+            // One header row does not fit these at 1024 px; the preset label used to print over the title.
+            const header = { 'exoplanet-spec': '.exospec-header', 'mock-sps': '.sps-header', 'neutron-star': '.ns-header', reionization: '.reion-header' }[name];
+            if (header) assert.equal(getComputedStyle(nest(document, header)).flexWrap === 'wrap', width < 1120, `${header} at ${width}`);
           }
         },
         { width, height: 768 },

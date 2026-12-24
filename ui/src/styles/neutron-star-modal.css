@@ -626,6 +626,9 @@
 }
 
 @media (max-width: 1120px) {
+  .ns-header {
+    flex-wrap: wrap;
+  }
   .ns-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }

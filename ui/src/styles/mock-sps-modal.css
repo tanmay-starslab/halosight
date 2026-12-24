@@ -476,6 +476,9 @@
 }
 
 @media (max-width: 1120px) {
+  .sps-header {
+    flex-wrap: wrap;
+  }
   .sps-kpi-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }

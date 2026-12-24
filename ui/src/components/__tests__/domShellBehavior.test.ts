@@ -64,6 +64,12 @@ describe('Shell DOM behavior (happy-dom)', () => {
         again.destroy();
         resizeTo(1024);
         assert.equal(store.get().railCollapsed, true, 'no listener left behind');
+        const wide = new ScaleRail({}); // closed while narrow, opened again in a wide window
+        assert.equal(store.get().railCollapsed, false, 'the fold does not outlive the narrow window');
+        wide.destroy();
+        store.patch({ railCollapsed: true }); // closed on purpose
+        new ScaleRail({}).destroy();
+        assert.equal(store.get().railCollapsed, true, 'a drawer closed by hand stays closed');
       } finally {
         globalThis.matchMedia = origMatch;
         store.patch({ railCollapsed: false });
