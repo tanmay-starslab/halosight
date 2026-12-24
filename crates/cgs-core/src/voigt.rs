@@ -1537,13 +1537,13 @@ pub const LINE_ABUNDANCE_SOLAR_SCALED: &str = "solar_scaled";
 /// `abundance_source` of a hydrogen line: the cell's hydrogen density itself.
 pub const LINE_ABUNDANCE_HYDROGEN: &str = "hydrogen";
 
-/// log10 (X/H) of the metals of the stage table that have no engine ion: Grevesse, Asplund,
-/// Sauval & Scott (2010, Ap&SS 328, 179), CLOUDY `abundances GASS10`, the values of
-/// `LOG_ABUND_GASS10` in `scripts/cloudy_c23_fg20_grid.py`. The other elements take
+/// Solar log10 (n_X / n_H) per metal, one cited row each: Grevesse, Asplund, Sauval & Scott (2010,
+/// Ap&SS 328, 179), photospheric, copied by `scripts/build_solar_abundances.py` from the file
+/// CLOUDY's `abundances GASS10` reads. Elements with an engine ion take
 /// `IonSpec::solar_abundance`, so a line and its engine ion share one number.
 /// shortcut: metals only (every entry scales with Z); the list has no helium line. A helium
-/// line needs He/H without the Z factor before it is added here.
-const LOG_ABUND_GASS10_NO_ENGINE_ION: [(&str, f64); 1] = [("S", -4.88)];
+/// line needs He/H without the Z factor before it is added there.
+const SOLAR_ABUNDANCES_TSV: &str = include_str!("../data/solar_abundances_gass10.tsv");
 
 /// How a line of the list gets its absorber density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1588,12 +1588,22 @@ fn solar_abundance_of(element: &str) -> Option<f64> {
     engine_ion_of_element(element)
         .map(|ion| ion.spec().solar_abundance)
         .or_else(|| {
-            LOG_ABUND_GASS10_NO_ENGINE_ION
-                .iter()
-                .find(|(el, _)| *el == element)
-                .map(|(_, log_a)| 10f64.powf(*log_a))
+            SOLAR_ABUNDANCES_TSV
+                .lines()
+                .find_map(|row| row.strip_prefix(element)?.strip_prefix('\t'))
+                .and_then(|rest| rest.split('\t').next()?.parse::<f64>().ok())
+                .map(|log_a| 10f64.powf(log_a))
         })
 }
+
+/// Stages the table holds but lines do not use, with the reason a request gets. Ni II: the largest
+/// column changes on the validation rays (`scripts/trace_ni2_ion_balance.py`; 0.95 dex is for the
+/// upper limit of the reverse rate). The other 20 solar-scaled ions move by at most 0.15 dex.
+const UNRELIABLE_STAGES: [(&str, u8, &str); 1] = [(
+    "Ni",
+    2,
+    "the Ni II fraction rests on one estimated rate, charge exchange of Ni III with H: a factor of 3 in it moves the column by up to 0.56 dex, and the reverse rate CLOUDY lacks could lower it by up to 0.95 dex",
+)];
 
 /// Where `line` takes its density under `model`, or the plain reason it cannot be synthesised.
 /// The reason is what the API returns with status 400: the model is never switched silently.
@@ -1617,6 +1627,12 @@ pub fn line_density_source(
             line.id, line.element, line.stage
         ));
     };
+    if let Some((_, _, why)) = UNRELIABLE_STAGES
+        .iter()
+        .find(|(el, stage, _)| *el == line.element && *stage == line.stage)
+    {
+        return Err(format!("{}: {why}", line.id));
+    }
     if solar_abundance_of(line.element).is_none() {
         return Err(format!(
             "{}: no solar abundance on file for {}",
@@ -1696,8 +1712,33 @@ pub struct LineDensities {
     /// One of the `LINE_ABUNDANCE_*` labels.
     pub abundance_source: &'static str,
     /// Caveats that apply to this line on this ray (`density_follows_hi_source`,
-    /// `no_dust_depletion`, `below_grid_T`, `gamma_lower_limit`, `multiplet_mean`).
+    /// `no_dust_depletion`, `strongly_depleted`, `below_grid_T`, `gamma_lower_limit`,
+    /// `multiplet_mean`).
     pub notes: Vec<&'static str>,
+}
+
+/// Caveats that hold for `line` on every ray; `GET /api/lines` lists them.
+pub fn line_notes(line: &LineSpec) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    // H I is the snapshot's own neutral fraction unless the request set `hi_model`; the ion
+    // model does not decide it. The response's `hi_source` says which.
+    if line.element == "H" {
+        notes.push("density_follows_hi_source");
+    }
+    if line.gamma_kind == GammaKind::SingleBranch {
+        notes.push("gamma_lower_limit");
+    }
+    if line.multiplet {
+        notes.push("multiplet_mean");
+    }
+    // The tables keep every atom in the gas phase. The second group is mostly in grains in cool
+    // gas (Jenkins 2009 for Ti, Cr, Mn, Fe and Ni), so its real columns can be much lower.
+    if matches!(line.element, "Mg" | "Si" | "Na" | "P" | "Ar" | "Zn") {
+        notes.push("no_dust_depletion");
+    } else if matches!(line.element, "Al" | "Ca" | "Ti" | "Cr" | "Mn" | "Fe" | "Ni") {
+        notes.extend(["no_dust_depletion", "strongly_depleted"]);
+    }
+    notes
 }
 
 /// Density of `line` in every sample of a ray cast at `redshift`.
@@ -1759,22 +1800,7 @@ pub fn line_number_densities(
                 .collect()
         }
     };
-    let mut notes = Vec::new();
-    // H I is the snapshot's own neutral fraction unless the request set `hi_model`; the ion
-    // model does not decide it. The response's `hi_source` says which.
-    if line.element == "H" {
-        notes.push("density_follows_hi_source");
-    }
-    if line.gamma_kind == GammaKind::SingleBranch {
-        notes.push("gamma_lower_limit");
-    }
-    if line.multiplet {
-        notes.push("multiplet_mean");
-    }
-    // Refractory elements: the tables keep every atom in the gas phase (Jenkins 2009).
-    if matches!(line.element, "Mg" | "Si" | "Fe") {
-        notes.push("no_dust_depletion");
-    }
+    let mut notes = line_notes(line);
     // The grids stop at 1e3 K; colder gas is evaluated at the grid edge.
     if samples
         .iter()
@@ -3252,7 +3278,9 @@ mod tests {
                 );
             }
         }
-        // GASS10, as in LOG_ABUND_GASS10 of scripts/cloudy_c23_fg20_grid.py.
+        // GASS10, photospheric: the eight elements of LOG_ABUND_GASS10 in
+        // scripts/cloudy_c23_fg20_grid.py, then the ten that only the stage table holds. The
+        // meteoritic values differ by 0.02 dex or more for all of these ten but Cr.
         for (el, log_a) in [
             ("C", -3.57),
             ("N", -4.17),
@@ -3262,12 +3290,25 @@ mod tests {
             ("Si", -4.49),
             ("S", -4.88),
             ("Fe", -4.50),
+            ("Na", -5.76),
+            ("Al", -5.55),
+            ("P", -6.59),
+            ("Ar", -5.60),
+            ("Ca", -5.66),
+            ("Ti", -7.05),
+            ("Cr", -6.36),
+            ("Mn", -6.57),
+            ("Ni", -5.78),
+            ("Zn", -7.44),
         ] {
             let a = solar_abundance_of(el).unwrap();
             assert!((a.log10() - log_a).abs() < 0.003, "{el}: {a:e} against 10^{log_a}");
         }
-        assert_eq!(solar_abundance_of("Na"), None);
+        for l in crate::line_catalog::line_catalog() {
+            assert!(l.element == "H" || solar_abundance_of(l.element).is_some(), "{}", l.id);
+        }
         assert_eq!(solar_abundance_of("He"), None, "helium must not be scaled with Z");
+        assert_eq!(solar_abundance_of("K"), None, "not on file");
     }
 
     /// tau_0 = sqrt(pi) e^2 f lambda N / (m_e c b) (e.g. Draine 2011, eq. 9.10).

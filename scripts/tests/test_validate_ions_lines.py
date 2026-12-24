@@ -213,6 +213,75 @@ def test_saved_tables_and_figure_are_the_ones_the_json_gives(tmp_path):
         assert (RESULTS / f"{vil.STEM}.{suffix}").stat().st_size > 10_000
 
 
+def saved_solar_scaled() -> dict:
+    return json.loads((RESULTS / f"{vil.SOLAR_SCALED_STEM}.json").read_text())
+
+
+def test_solar_scaled_results_meet_the_same_tolerances_and_use_the_engine_table():
+    rep, cat = saved_solar_scaled(), catalog()
+    ten = {"Na", "Al", "P", "Ar", "Ca", "Ti", "Cr", "Mn", "Ni", "Zn"}
+    assert set(vil.LOG_ABUND_NO_ENGINE_ION) == ten | {"S"}
+    assert {cat[i]["element"] for i in vil.SOLAR_SCALED_LINES} == ten - {"Ni"}
+    assert [r["impact_kpc"] for r in rep["rays"]] == list(vil.IMPACTS_KPC)
+    for ray in rep["rays"]:
+        assert [r["line_id"] for r in ray["rows"]] == vil.SOLAR_SCALED_LINES
+        for r in ray["rows"]:
+            assert r["f"] == float(cat[r["line_id"]]["f"]) and r["abundance_source"] == "solar_scaled"
+            assert "no_dust_depletion" in r["notes"], r["line_id"]
+            assert abs(r["closure_dex"]) <= vil.CLOSURE_TOL_DEX, r["line_id"]
+            # Lines Trident's list lacks have no Trident f and say so.
+            assert ("f_trident" in r) != r.get("trident_line_missing", False), r["line_id"]
+            if vil.tests_synthesis(r):
+                assert abs(r["ew_synthesis_ratio"] - 1.0) <= vil.SYNTH_TOL, r["line_id"]
+    assert rounded(rep["summary"]) == rounded(vil.summarize(rep["rays"]))
+    assert rep["provenance"]["stage_table_raw_sha256"] == vil.StageTable().meta["raw_sha256"]
+
+
+def test_the_document_quotes_the_solar_scaled_and_nickel_results():
+    doc, rep = document(), saved_solar_scaled()
+    s, rows = rep["summary"], [{r["line_id"]: r for r in ray["rows"]} for ray in rep["rays"]]
+    na, solar = rows[0]["NaI_5891"], rep["provenance"]["trident_solar_abundance"]
+    fits = sum(vil.tests_synthesis(r) for ray in rows for r in ray.values())
+    ni = json.loads((RESULTS / "ni2_ion_balance.json").read_text())
+    node, shift, rays = ni["log_fractions"], dict(ni["largest_shift_dex"]), ni["rays"]
+    off = max(abs(r["logN"]["Ni II"]["no_charge_exchange"] - r["logN"]["Ni II"]["direct"]) for r in rays.values())
+    moved = {b: max(abs(r["logN"]["Ni II"][v] - r["logN"]["Ni II"]["direct"])
+                    for v in ("rates_times_3", "rates_over_3")) for b, r in rays.items()}
+    ti, cr, zn = (node["CHIANTI ioneq, collisional"][k] - node["c23.01"][k] for k in ("Ti II", "Cr II", "Zn II"))
+    ni2 = shift.pop("Ni II")
+    back, lower = dict(ni["largest_shift_reverse_dex"]), {b: r["logN"]["Ni II"]["direct"] - r["logN"]["Ni II"]["with_reverse_rates"]
+                                                          for b, r in rays.items()}
+    assert back.pop("Ni II") == pytest.approx(max(lower.values()), abs=0.002) and max(back.values()) < ni["max_shift_dex"]
+    assert ni2 > ni["max_shift_dex"] > max(v for k, v in shift.items() if k != "Fe II")
+    for quoted in (
+        f"{s['arm_a_metal_comparisons']} comparisons with log N above 11: median |difference| "
+        f"{s['arm_a_median_abs_dlogN']:.2f} dex, largest {s['arm_a_max_abs_dlogN']:.2f} dex, "
+        f"{s['arm_a_within_0p3_dex']} within 0.3 dex",
+        f"{fits} of the {s['comparisons']} line and ray pairs", f"largest {100 * s['arm_b_max_abs_ew_diff']:.2f}%",
+        f"Na I at 20 kpc is {na['dlogN']:.2f} dex, of which {na['dlogN_abundance']:.2f} dex is abundance",
+        "Al II {}, Al III {}, Ca II {}, Zn II {}".format(*(", ".join(f"{r[i]['dlogN']:+.2f}" for r in rows) for i in
+                                                          ("AlII_1670", "AlIII_1854", "CaII_3934", "ZnII_2026"))),
+        f"Na/H = {solar['Na']:.2e}".replace("e-06", "e-6"),
+        f"moves by up to {ni2:.2f} dex (150 kpc; {moved['100.0']:.2f} dex at 100 kpc, {moved['20.0']:.2f} dex at 20 kpc)",
+        f"and by {off:.2f} dex at 100 kpc with charge exchange off",
+        f"The other {len(shift) - 1} ions move by at most {max(shift.values()):.2f} dex (Cr III)",
+        f"falls by {lower['150.0']:.2f} dex at 150 kpc, {lower['100.0']:.2f} dex at 100 kpc and {lower['20.0']:.2f} dex at 20 kpc; "
+        f"the other {len(back) - 1} ions move by at most {max(back.values()):.2f} dex (Cr III)",
+        f"rate added | {node['c23.01, with reverse rates']['Ni II']:.2f} |",
+        f"| Shipped table | {node['shipped table']['Ni II']:.2f} |",
+        f"no charge exchange | {node['c23.01, no charge exchange']['Ni II']:.2f} |",
+        f"(no charge exchange) | {node['CHIANTI ioneq, collisional']['Ni II']:.2f} |",
+        f"Mazzotta et al. (1998) collisional equilibrium | {node['Mazzotta et al. 1998, collisional']['Ni II']:.2f} |",
+        f"slab 100 pc deep | {node['c23.01, 100 pc slab']['Ni II']:.2f} |",
+        f"| Trident `hm2012_ss_hr` | {node['Trident hm2012_ss_hr']['Ni II']:.2f} |",
+        f"(log f = {node['Trident hm2012_ss_hr']['H I']:.2f} in Trident's table, {node['shipped table']['H I']:.2f} here)",
+        "{:.2e} s^-1 against {:.2e} s^-1".format(*(ni["ni2_ionization_rate_s"][k] for k in
+                                                  ("c23.01, 100 pc slab", "c23.01"))).replace("e-08", "e-8"),
+        f"Ti II, Cr II and Zn II are {ti:.2f}, {cr:.2f} and {zn:.2f} dex lower",
+    ):
+        assert quoted in doc, quoted
+
+
 def test_a_line_black_across_the_window_does_not_count_as_a_synthesis_test():
     full = vil.window_ma(1215.67)
     row = {"lambda_a": 1215.67, "ew_synthesis_ratio": 1.0}
@@ -333,14 +402,16 @@ def test_the_document_counts_the_line_list_as_it_is():
     ground = [r for r in rows if float(r["e_lower_cm1"]) == 0]
     ions = json.loads((vil.DATA / "cloudy_ions_c23_fg20_meta.json").read_text())["ions"]
     c17 = [r for r in ground if r["element"] + vil.ROMAN[int(r["stage"]) - 1] in ions]
+    assert all(r["element"] in abundance for r in ground)
+    assert {r["stage"] for r in ground if r["element"] == "Ni"} == {"2"}
     pinned = (ROOT / "crates/cgs-core/tests/data/line_catalog/disagreements_v1.tsv").read_text().splitlines()
     for quoted in (
         f"{len(rows)} lines of {len({(r['element'], r['stage']) for r in rows})} ions of "
         f"{len({r['element'] for r in rows})} elements, {min(lam):.2f} to {max(lam):.2f} A",
         f"Table 2 | {by['Morton2003']} |", f"Table 1 | {by['Verner1996']} |", f"Database 5.12 | {by['NIST_ASD']} |",
-        f"{sum(r['element'] in abundance for r in ground)} lines under `c23-fg20`, {len(c17)} under `c17-fg11`",
+        f"{sum(r['element'] in abundance and r['element'] != 'Ni' for r in ground)} lines under `c23-fg20`, {len(c17)} under `c17-fg11`",
         f"{len(excited)} absorb from an excited level",
-        f"{sum(r['element'] not in abundance for r in ground)} belong to ten elements",
+        f"{sum(r['element'] == 'Ni' for r in ground)} are Ni II lines",
         f"{Counter(r['gamma_kind'] for r in rows)['A_ki']} lines carry only", f"{kind['multiplet']} are unresolved",
         f"({sum(not line.startswith('#') for line in pinned) - 1} rows)",
     ):
@@ -420,6 +491,7 @@ def test_the_document_quotes_the_saved_numbers():
     sources = {
         "line_synthesis.rs": ROOT / "crates/cgs-core/tests/line_synthesis.rs",
         "stage_table.rs": ROOT / "crates/cgs-core/tests/stage_table.rs",
+        "thor_salsa_validation.rs": ROOT / "crates/cgs-core/tests/thor_salsa_validation.rs",
         "line_catalog.rs": ROOT / "crates/cgs-core/tests/line_catalog.rs",
         "tracked_abundances.rs": ROOT / "crates/cgs-core/tests/tracked_abundances.rs",
         "hi_ionization_consistency.rs": ROOT / "crates/cgs-core/tests/hi_ionization_consistency.rs",
