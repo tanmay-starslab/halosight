@@ -5365,7 +5365,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=zscale")
+                    .uri("/api/local-viz/manifest_v2.json?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5385,7 +5385,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L1/nH.u8.gz?n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5423,7 +5423,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/vx.u8.gz?n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
