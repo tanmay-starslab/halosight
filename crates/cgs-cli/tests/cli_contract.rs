@@ -70,7 +70,7 @@ fn radial_stats_accepts_negative_threshold() {
 fn table_rows(stdout: &str) -> Vec<(String, Vec<String>)> {
     stdout
         .lines()
-        .skip(3)
+        .skip(4)
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let toks: Vec<&str> = l.split_whitespace().collect();

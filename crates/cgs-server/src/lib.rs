@@ -312,6 +312,9 @@ fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
     }
     push_f64(&mut buf, snap.meta.rvir_kpc);
     push_f64(&mut buf, snap.meta.redshift);
+    // The star-forming gas rule changes temperatures and H I that the 16 cells sampled below can miss.
+    buf.extend_from_slice(snap.cold_phase().as_bytes());
+    buf.push(0);
     for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
         for c in vec3 {
             push_f64(&mut buf, c);
@@ -3404,6 +3407,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-height"),
         axum::http::HeaderName::from_static("x-cgs-hi"),
         axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-cold-phase"),
         axum::http::HeaderName::from_static("x-cgs-eps-ref"),
         axum::http::HeaderName::from_static("x-cgs-ionization-model"),
         axum::http::HeaderName::from_static("x-cgs-level-ranges"),

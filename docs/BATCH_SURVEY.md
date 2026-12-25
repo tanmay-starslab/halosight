@@ -132,7 +132,7 @@ Azimuth is uniform in [0, 360).
 
 There is no per-survey shielding option. Self-shielding of the UV background is part of the embedded CLOUDY
 tables (the Rahmati et al. 2013 attenuation prescription named in the engine), and the same tables serve every
-ray. `methods.tex` says so and names the `hi_source` the server reported.
+ray. `methods.tex` says so and names the `hi_source` and the star-forming gas rule (`cold_phase`) the server reported.
 
 Attribution covers one ion per survey. Another ion needs another survey.
 

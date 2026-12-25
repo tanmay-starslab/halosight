@@ -503,6 +503,8 @@ def test_the_document_quotes_the_saved_numbers():
         "hi_ionization_consistency.rs": ROOT / "crates/cgs-core/tests/hi_ionization_consistency.rs",
         "ionization.rs": ROOT / "crates/cgs-core/src/ionization.rs",
         "voigt.rs": ROOT / "crates/cgs-core/src/voigt.rs",
+        "snapshot.rs": ROOT / "crates/cgs-core/src/snapshot.rs",
+        "maps_hosted/tests.rs": ROOT / "crates/cgs-server/src/maps_hosted/tests.rs",
         "test_validate_ions_lines.py": Path(__file__),
         "test_cloudy_c23_fg20_grid.py": ROOT / "scripts/tests/test_cloudy_c23_fg20_grid.py",
     }

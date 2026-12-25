@@ -60,6 +60,7 @@ fn make_meta(name: &str, num_cells: usize, redshift: f64, box_size_kpc: f64, rvi
         file_to_local_basis: None,
         sanitized_counts: Default::default(),
         gas_kernel: None,
+        sf_gas: None,
     }
 }
 

@@ -5902,6 +5902,7 @@ pub fn convert_to_gas_snapshot(
             file_to_local_basis: native_ref.and_then(|nat| nat.meta.file_to_local_basis),
             sanitized_counts: Default::default(),
             gas_kernel: native_ref.and_then(|nat| nat.meta.gas_kernel.clone()),
+            sf_gas: native_ref.and_then(|nat| nat.meta.sf_gas.clone()),
         },
         x_kpc,
         y_kpc,
@@ -6347,7 +6348,8 @@ fn load_native_snapshot_capped(
         .unwrap_or("")
         .to_ascii_lowercase();
     let (snap, stats) = if path.is_file() && ext == "bin" && is_cgs1_bin_file(path) {
-        let raw = GasSnapshot::load_cgs1_file(path).map_err(|e| {
+        // as stored: `filter_subvolume` applies the cold-phase rule to the cells it keeps
+        let raw = GasSnapshot::load_cgs1_file_as_stored(path).map_err(|e| {
             UniversalImportError::InvalidFormat(format!("Native CGS1 loader failed: {e}"))
         })?;
         raw.filter_subvolume(&filter)

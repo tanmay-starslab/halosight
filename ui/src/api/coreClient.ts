@@ -4140,6 +4140,7 @@ export async function fetchLineSpectra(
       ...mapRustSpectraPayload([{ ...r, ion_id: l.id, label: l.label }])[0],
       atom: { lam0_A: Number(r.lambda_a), f: Number(r.f_osc), gamma_s: Number(r.gamma_s) },
       ...(typeof json.estimator?.id === 'string' ? { estimator: json.estimator.id } : {}),
+      ...(typeof json.cold_phase === 'string' ? { coldPhase: json.cold_phase } : {}),
       line: {
         ionModel: String(r.ion_model ?? ''),
         atomicSource: String(r.atomic_source ?? ''),
@@ -4441,9 +4442,12 @@ function parseRustRayCastResponse(
   fallbackReason?: string,
 ): CastSightlineResult {
   const estimator = typeof json.estimator?.id === 'string' ? json.estimator.id : undefined;
-  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>).map((sp) =>
-    estimator ? { ...sp, estimator } : sp,
-  );
+  const coldPhase = typeof json.cold_phase === 'string' ? json.cold_phase : undefined;
+  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>).map((sp) => ({
+    ...sp,
+    ...(estimator ? { estimator } : {}),
+    ...(coldPhase ? { coldPhase } : {}),
+  }));
   const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
   const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
   const parsedLos: LosProfileSample[] = [];

@@ -642,6 +642,10 @@ fn collect_all(
                     .map(String::from)
             })
             .collect(),
+        cold_phases: recs
+            .iter()
+            .filter_map(|r| r["cold_phase"].as_str().filter(|c| !c.is_empty()).map(String::from))
+            .collect(),
         estimators: recs
             .iter()
             .filter_map(|r| r["estimator"].as_str().filter(|e| !e.is_empty()).map(String::from))
@@ -685,13 +689,14 @@ fn collect_all(
         let id = r["object_id"].as_str().unwrap_or("").to_string();
         let e = data.entry(id.clone()).or_insert_with(|| {
             json!({"object_id": id, "source": r["source"], "suite": r["suite"], "provenance": r["provenance"],
-                   "data_provenance": r["data_provenance"], "bundle_urls": [], "cache_status": [], "hi_source": [], "estimator": [],
+                   "data_provenance": r["data_provenance"], "bundle_urls": [], "cache_status": [], "hi_source": [], "cold_phase": [], "estimator": [],
                    "abundance_source": [], "ionization_model": [], "n_rays": 0})
         });
         for (k, f) in [
             ("bundle_urls", "bundle_url"),
             ("cache_status", "cache_status"),
             ("hi_source", "hi_source"),
+            ("cold_phase", "cold_phase"),
             ("estimator", "estimator"),
             ("abundance_source", "abundance_source"),
             ("ionization_model", "model"),

@@ -7373,7 +7373,7 @@ with h5py.File(path, "w") as f:
         let lines: Vec<&str> = csv_text.lines().collect();
         assert_eq!(
             lines[0],
-            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator"
+            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator,cold_phase"
         );
         assert_eq!(lines.len(), 1 + catalog.len());
 
@@ -7478,8 +7478,66 @@ with h5py.File(path, "w") as f:
         assert_eq!(json["provenance"]["column_estimator"], "nearest_cell");
         let csv = post(particles.clone(), "/api/survey/absorber-catalog?format=csv", serde_json::json!({"num_rays": 16})).await.1;
         let mut lines = csv.lines();
-        assert!(lines.next().unwrap().ends_with(",estimator"));
-        assert!(lines.all(|l| l.ends_with(",kernel_integral")));
+        assert!(lines.next().unwrap().ends_with(",estimator,cold_phase"));
+        assert!(lines.all(|l| l.contains(",kernel_integral,")));
+    }
+
+    /// Every hosted object with cells has a sourced statement of its star-forming gas model, and gas
+    /// that is not on an effective equation of state is never cooled.
+    #[test]
+    fn every_hosted_suite_states_its_star_forming_gas_model() {
+        use cgs_core::SfGasModel::{self, *};
+        let objects: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json")).unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut own_threshold = 0;
+        for o in &objects {
+            let suite = format!("{} {}", o["scale"].as_str().unwrap(), o["suite"].as_str().unwrap());
+            // No cell bundle is hosted for the IGM boxes and the DREAMS halos.
+            if suite.starts_with("IGM") || suite.contains("DREAMS") {
+                continue;
+            }
+            let url = format!("any/resolve/main/{}/gas.cgs1", o["rawId"].as_str().unwrap());
+            let r = crate::hosted_raycast::hosted_gas_record(&url).sf_gas.unwrap_or_else(|| panic!("{suite}: no sf_gas record"));
+            assert!(r.source.len() > 20, "{suite}");
+            // a lower value would be reported in the reply and change nothing
+            assert!(r.nh_threshold_cm3.is_none_or(|t| t >= 0.10), "{suite}");
+            // Auriga runs whose gas joins the equation of state far below the cut
+            let raw = o["rawId"].as_str().unwrap();
+            if raw.starts_with("AuD") || raw.starts_with("AuL") || raw == "Au38_L3" {
+                assert!(r.model.is_none() && r.source.contains("near n_H = 0.0"), "{raw}: {r:?}");
+                own_threshold += 1;
+                continue;
+            }
+            assert_eq!(*seen.entry(suite.clone()).or_insert((r.model, r.nh_threshold_cm3)), (r.model, r.nh_threshold_cm3), "{suite} {raw}");
+        }
+        assert_eq!(own_threshold, 22);
+        let with = |m: Option<SfGasModel>| -> Vec<&str> {
+            seen.iter().filter(|(_, v)| v.0 == m).map(|(k, _)| k.as_str()).collect()
+        };
+        assert_eq!(with(Some(SpringelHernquist03)), [
+            "CGM Auriga", "CGM CAMELS-Astrid", "CGM CAMELS-IllustrisTNG", "CGM Illustris-1", "CGM TNG100-1", "CGM TNG300-1",
+            "CGM TNG50-1", "ICM TNG-Cluster", "ICM TNG300-1", "ISM CosmicGrainII-GADGET4-CG10",
+        ]);
+        assert_eq!(with(Some(SimbaPressurizedIsm)), ["CGM CAMELS-SIMBA", "CGM SIMBA-100", "CGM SIMBA-25", "ICM SIMBA-100"]);
+        assert_eq!(with(Some(EaglePolytrope)), ["CGM CAMELS-Swift-EAGLE"]);
+        assert_eq!(with(Option::None), ["CGM CAMELS-GZ28"]);
+        assert_eq!(with(Some(SfGasModel::None)), [
+            "CGM AGORA-AREPO", "CGM CAMELS-CROCODILE", "CGM FIRE-2", "ISM Dhandha2024-AREPO-M57", "ISM Dhandha2024-AREPO-S57",
+            "ISM FIRE-2", "ISM SILCC", "ISM STARFORGE", "ISM TIGRESS-R8", "ISM TheWell-supernova_explosion_64",
+            "ISM TheWell-turbulence_gravity_cooling", "ISM WibkingKrumholz2023-GIZMO-HYDRO", "ISM WibkingKrumholz2023-GIZMO-MHD",
+        ]);
+        let own: Vec<_> = seen.iter().filter_map(|(k, v)| Some((k.as_str(), v.1?))).collect();
+        assert_eq!(own, [("CGM Illustris-1", 0.13)]);
+    }
+
+    /// Cubes on disk made under another star-forming gas rule are not reused, also when the sampled cells agree.
+    #[test]
+    fn the_snapshot_fingerprint_follows_the_star_forming_gas_rule() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(500, 3);
+        let before = snapshot_content_fingerprint(&snap);
+        snap.meta.sf_gas = Some(cgs_core::SfGasRecord::as_given("why"));
+        assert_ne!(before, snapshot_content_fingerprint(&snap));
     }
 
     /// The hosted files carry no kernel record: it comes from the registry, by object.
