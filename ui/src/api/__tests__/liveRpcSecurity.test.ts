@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { initLiveRpcSync, LiveRpcClient, liveRpcClient, resolveLiveWsUrl } from '../liveRpc';
 import { configureEmbeddedServer, getDesktopBackendError, initDesktopBackend } from '../client';
+import { takeRetiredPresetNote } from '../../data/catalog';
 import { store } from '../../state/store';
 import { workspaceRouter } from '../../state/workspaceRouter';
 import { buildWorkflowShareUrl } from '../../state/workflowEngine';
@@ -432,6 +433,63 @@ describe('live_token and OAuth code URL scrubbing', () => {
       workspaceRouter.runWithRemoteSyncSuppression(() => store.patch({ activeField: 'nH' }));
       assert.equal(sentPayloads.length, 0);
 
+      // Another tab shows its own galaxy. Notebooks drive the page used last, whichever that is.
+      const mine = store.get().activeObject.id;
+      const other = 'cgs-tab-2/cgs-tab-2a';
+      const theirs = { ...own, sequence: 8, scale: remoteScale, object_id: 'cgm-elsewhere', field: 'OVI', projection: 'perspective' };
+      windowEvents.length = 0;
+      push({ change: 'field', origin: other, state: theirs });
+      push({ change: 'field', state: { ...theirs, sequence: 9, field: 'Z' } });
+      push({ change: 'camera', state: { ...theirs, sequence: 10, camera: { projection: 'ortho', fov: 20 } } });
+      assert.equal(store.get().activeObject.id, mine);
+      assert.equal(store.get().activeField, 'nH');
+      assert.deepEqual(windowEvents, []);
+
+      // A slab or projection change here never mixes with the other tab's galaxy.
+      liveRpcClient.pushUiState({ start_dist: 0, dist_max: 1 });
+      assert.equal((sentPayloads.pop()!.params as Record<string, unknown>).object_id, mine);
+
+      // The user comes back to this window: it says so, with its own projection, and is driven again.
+      liveRpcClient.windowFocused();
+      assert.equal(sentPayloads.length, 1);
+      const back = sentPayloads.pop()!.params as Record<string, unknown>;
+      assert.equal(back.origin, origin);
+      assert.equal(back.projection, 'ortho');
+      assert.equal(back.object_id, mine);
+      for (const sequence of [11, 12]) push({ change: 'field', origin, state: { ...own, sequence, field: 'nH', projection: 'ortho' } });
+      liveRpcClient.windowFocused();
+      assert.equal(sentPayloads.length, 0, 'once is enough');
+      takeRetiredPresetNote();
+      const realNow = Date.now;
+      Date.now = () => realNow() + 60_000;
+      try {
+        push({ change: 'field', state: { ...own, sequence: 12, field: 'Z', projection: 'ortho' } });
+        assert.equal(store.get().activeField, 'Z');
+        assert.equal(takeRetiredPresetNote(), 'A notebook or script is controlling this page');
+        push({ change: 'field', state: { ...own, sequence: 13, field: 'nH', projection: 'ortho' } });
+        assert.equal(takeRetiredPresetNote(), null, 'said once for a run of changes');
+      } finally {
+        Date.now = realNow;
+      }
+
+      // The page used last was closed: another one takes its place, unless a third has done so already.
+      const left = (who: string) => liveRpcClient.pageLeft(who);
+      const timers: Array<() => void> = [];
+      mockWindow.setTimeout = ((fn: () => void) => timers.push(fn)) as never;
+      push({ change: 'field', origin: other, state: theirs });
+      left('cgs-tab-9/cgs-tab-9a');
+      assert.equal(timers.length, 0, 'someone else leaving does not matter');
+      left(other);
+      push({ change: 'field', origin: 'cgs-tab-3/cgs-tab-3a', state: theirs });
+      timers.shift()!();
+      assert.equal(sentPayloads.length, 0);
+      left('cgs-tab-3/cgs-tab-3a');
+      timers.shift()!();
+      assert.equal(sentPayloads.length, 1);
+      push({ change: 'field', origin, state: { ...own, sequence: 14, field: 'nH' } });
+      sentPayloads.length = 0;
+      mockWindow.setTimeout = () => 1;
+
       // Opening a link whose galaxy is still being looked up: the stand-in on screen is nobody else's business.
       const standIn = store.isStandInShown;
       store.isStandInShown = () => true;
@@ -451,7 +509,9 @@ describe('live_token and OAuth code URL scrubbing', () => {
       store.patch({ nativeSnapshots: [{ ...prevObject, id: 'native-ours' }] });
       try {
         push({ change: 'field', origin: 'other', state: { ...own, sequence: 8, object_id: 'native-theirs' } });
-        assert.deepEqual(lost, ['native-theirs']);
+        push({ change: 'field', origin: other, state: { ...own, sequence: 8, object_id: 'native-theirs' } });
+        assert.deepEqual(lost, ['native-theirs', 'native-theirs']);
+        lost.pop();
         for (const active_snapshot of [{ name: 'fire' }, null, { name: 'demo-cgm (halo)' }]) {
           globalThis.fetch = (async () => Response.json({ active_snapshot })) as typeof fetch;
           sock.emit('open');

@@ -11,7 +11,7 @@ import {
   sanitizeApiErrorText,
   scheduleManagedTimeout,
 } from './client';
-import { CATALOG_OBJECTS } from '../data/catalog';
+import { CATALOG_OBJECTS, queueOpenNote } from '../data/catalog';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -87,6 +87,12 @@ const scrubbedLiveTokens = new WeakMap<object, string>();
 const MAX_CONSECUTIVE_HANDSHAKE_FAILURES = 5;
 /** How long a change made here outranks changes from others while its own echo is on the way. */
 const OWN_CHANGE_WAIT_MS = 2000;
+/** Every page signs with this; a notebook or script does not. */
+const PAGE_ORIGIN_PREFIX = 'cgs-tab-';
+/** How long the page that was driven last has to come back before another one answers for it. */
+const TAKE_OVER_MS = 500;
+/** A run of outside changes is announced once; after this long a pause, again. */
+const DRIVEN_NOTE_GAP_MS = 30_000;
 const RPC_SENSITIVE_DATA_KEY_RE =
   /^(?:token|secret|password|api[-_]?key|auth(?:orization)?|credential|session|cookie)$/i;
 
@@ -219,6 +225,11 @@ export class LiveRpcClient {
   private awaitedEchoes = 0;
   private lastPushAt = 0;
   private wasConnected = false;
+  /** Origin of the page used last, on any browser. Notebooks and scripts drive that one. */
+  private lastPage: string | null = null;
+  private lastDrivenAt = 0;
+  /** Projection and depth slab of this window, sent along when it becomes the page used last. */
+  private shown = { projection: 'perspective', start_dist: 0, dist_max: 1 };
   private listeners = new Set<StateUpdateListener>();
   private pending = new Map<
     number,
@@ -385,19 +396,66 @@ export class LiveRpcClient {
     start_dist?: number;
     dist_max?: number;
   }): void {
+    if (partial.projection !== undefined) this.shown.projection = partial.projection;
+    if (partial.start_dist !== undefined) this.shown.start_dist = partial.start_dist;
+    if (partial.dist_max !== undefined) this.shown.dist_max = partial.dist_max;
+    if (partial.object_id === undefined && !this.isLastPage()) {
+      // Sent alone, this would mix with the object of the page used before.
+      this.announce();
+      return;
+    }
     if (!this.isConnected()) return;
     try {
       this.ws!.send(
         JSON.stringify({
           jsonrpc: '2.0',
           method: 'sync_ui_state',
-          params: { ...partial, origin: workspaceRouter.getSenderId() },
+          params: { ...partial, origin: workspaceRouter.getOrigin() },
         }),
       );
       this.awaitedEchoes += 1;
       this.lastPushAt = Date.now();
     } catch {
       // ignore transient socket errors
+    }
+  }
+
+  /** The user came to this window: notebooks and scripts now drive it. */
+  windowFocused(): void {
+    if (!this.isLastPage()) this.announce();
+  }
+
+  private isLastPage(): boolean {
+    return this.lastPage !== null && workspaceRouter.isSameWindow(this.lastPage);
+  }
+
+  announce(withView = !this.isLastPage()): void {
+    // A stand-in is not what this page is about to show.
+    if (store.isStandInShown()) return;
+    const cur = store.get();
+    this.pushUiState({
+      ...(withView ? this.shown : {}),
+      scale: cur.activeScale,
+      halo: cur.activeObject.id,
+      object_id: cur.activeObject.id,
+      field: cur.activeField,
+    });
+  }
+
+  /** A page of this browser was closed. shortcut: one in another browser is not noticed until a page left is clicked. */
+  pageLeft(origin: string): void {
+    if (origin === this.lastPage) this.replaceLastPage();
+  }
+
+  /** The page used last has gone. Its own window answers first, then any other. */
+  private replaceLastPage(): void {
+    const mine = this.isLastPage();
+    this.lastPage = null;
+    if (mine) this.announce();
+    else {
+      scheduleManagedTimeout(() => {
+        if (this.lastPage === null) this.announce();
+      }, TAKE_OVER_MS);
     }
   }
 
@@ -434,17 +492,13 @@ export class LiveRpcClient {
       opened = true;
       this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
-      if (this.wasConnected) void this.checkLocalFile();
+      if (this.wasConnected) {
+        void this.checkLocalFile();
+        this.replaceLastPage();
+      } else {
+        this.announce(!workspaceRouter.isCompanion());
+      }
       this.wasConnected = true;
-      const cur = store.get();
-      // Announcing a stand-in would move every other window to it and drop their sightline.
-      if (store.isStandInShown()) return;
-      this.pushUiState({
-        scale: cur.activeScale,
-        halo: cur.activeObject.id,
-        object_id: cur.activeObject.id,
-        field: cur.activeField,
-      });
     });
 
     sock.addEventListener('message', (ev) => {
@@ -562,6 +616,7 @@ export class LiveRpcClient {
       !Array.isArray(params.state)
     ) {
       this.lastState = params.state as LiveSessionState;
+      if (workspaceRouter.isCompanion()) this.rememberView(this.lastState);
       return;
     }
 
@@ -574,10 +629,18 @@ export class LiveRpcClient {
       const change = typeof params.change === 'string' ? params.change : 'unknown';
       const origin = typeof params.origin === 'string' ? params.origin : '';
       const nextState = params.state as LiveSessionState;
-      const prevState = this.lastState;
+      const fromPage = origin.startsWith(PAGE_ORIGIN_PREFIX);
       this.lastState = nextState;
       if (change === 'resync') this.awaitedEchoes = 0;
-      if (origin && origin === workspaceRouter.getSenderId()) {
+      if (fromPage) this.lastPage = origin;
+      if (fromPage && !workspaceRouter.isSameWindow(origin)) {
+        // Another tab shows what it likes. The open file is the server's, though: a new one there closes ours.
+        if (nextState.object_id?.startsWith('native-')) {
+          workspaceRouter.runWithRemoteSyncSuppression(() => store.localFileLost(nextState.object_id));
+        }
+      } else if (!fromPage && this.lastPage && !this.isLastPage()) {
+        // A notebook or script drives the page used last, and that is another one.
+      } else if (origin === workspaceRouter.getOrigin()) {
         // Our own change coming back: it is already on screen, and applying it would undo a newer one.
         this.awaitedEchoes = Math.max(0, this.awaitedEchoes - 1);
       } else if (
@@ -587,11 +650,12 @@ export class LiveRpcClient {
       ) {
         // The server took this one before ours, so ours is the later change and stands.
       } else {
+        if (!fromPage && change !== 'resync') this.noteDriven();
         this.applyingRemoteStateDepth += 1;
         try {
           // Neither channel may send on what the other one delivered, or two tabs feed each other for ever.
           workspaceRouter.runWithRemoteSyncSuppression(() =>
-            this.applyStateToStudio(change, nextState, prevState, workspaceRouter.hasPeer(origin)),
+            this.applyStateToStudio(change, nextState, workspaceRouter.hasPeer(origin)),
           );
         } finally {
           this.applyingRemoteStateDepth -= 1;
@@ -607,6 +671,12 @@ export class LiveRpcClient {
     }
   }
 
+  private noteDriven(): void {
+    const now = Date.now();
+    if (now - this.lastDrivenAt > DRIVEN_NOTE_GAP_MS) queueOpenNote('A notebook or script is controlling this page');
+    this.lastDrivenAt = now;
+  }
+
   /** Back after a break: a server that restarted holds no file, or its own demo gas. */
   private async checkLocalFile(): Promise<void> {
     if (!store.get().nativeSnapshots.length) return;
@@ -620,13 +690,22 @@ export class LiveRpcClient {
     }
   }
 
-  /** `objectFromPeer`: a tab of this browser sent it, and its object already came over the tab channel. */
+  private rememberView(state: LiveSessionState): void {
+    this.shown = {
+      projection: state.projection ?? this.shown.projection,
+      start_dist: state.depth_bounds?.start_dist ?? this.shown.start_dist,
+      dist_max: state.depth_bounds?.dist_max ?? this.shown.dist_max,
+    };
+  }
+
+  /** `objectFromPeer`: this window's own pop-out or parent sent it, and its object already came over their channel. */
   private applyStateToStudio(
     change: string,
     state: LiveSessionState,
-    prev: LiveSessionState | null,
     objectFromPeer: boolean,
   ): void {
+    const prev = this.shown;
+    this.rememberView(state);
     if (
       (change === 'projection_bounds' || change === 'resync') &&
       state.depth_bounds &&
@@ -717,7 +796,7 @@ export class LiveRpcClient {
       // Only a real change: setting the projection again cancels a camera move that is under way.
       if (
         (state.projection === 'ortho' || state.projection === 'perspective') &&
-        state.projection !== prev?.projection
+        state.projection !== prev.projection
       ) {
         const projMode = state.projection === 'ortho' ? 'ortho' : 'persp';
         // No FOV here: the server only knows an FOV sent by set_camera.
@@ -735,8 +814,7 @@ export class LiveRpcClient {
         typeof state.depth_bounds === 'object' &&
         Number.isFinite(state.depth_bounds.start_dist) &&
         Number.isFinite(state.depth_bounds.dist_max) &&
-        (state.depth_bounds.start_dist !== prev?.depth_bounds?.start_dist ||
-          state.depth_bounds.dist_max !== prev?.depth_bounds?.dist_max)
+        (state.depth_bounds.start_dist !== prev.start_dist || state.depth_bounds.dist_max !== prev.dist_max)
       ) {
         const near = state.depth_bounds.start_dist;
         const far = state.depth_bounds.dist_max;
@@ -775,20 +853,19 @@ export function initLiveRpcSync(token?: string): () => void {
     return () => {};
   }
   liveRpcClient.connect(token);
-  const unsub = store.subscribe((state, changed) => {
+  const unsub = store.subscribe((_state, changed) => {
     if (liveRpcClient.isApplyingRemoteState() || workspaceRouter.isApplyingRemoteSync()) return;
-    if (store.isStandInShown()) return;
     if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
-      liveRpcClient.pushUiState({
-        scale: state.activeScale,
-        halo: state.activeObject.id,
-        object_id: state.activeObject.id,
-        field: state.activeField,
-      });
+      liveRpcClient.announce();
     }
   });
+  const unsubLeft = workspaceRouter.onPageLeft((origin) => liveRpcClient.pageLeft(origin));
+  const onFocus = () => liveRpcClient.windowFocused();
+  window.addEventListener?.('focus', onFocus);
   return () => {
     unsub();
+    unsubLeft();
+    window.removeEventListener?.('focus', onFocus);
     liveRpcClient.disconnect();
   };
 }

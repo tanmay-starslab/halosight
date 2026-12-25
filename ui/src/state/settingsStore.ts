@@ -1,6 +1,7 @@
 import type { ExperienceMode, ScaleId, ThemeMode } from '../types';
 import { applyClientCacheQuota } from '../api/coreClient';
 import { setObservatoryPreset } from '../lib/observatories';
+import { WINDOW_GROUP } from '../lib/popoutWindow';
 import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -2158,6 +2159,47 @@ function parsePersistedSettingsPayload(rawJson: string): Record<string, unknown>
   }
 }
 
+/**
+ * Settings that change what a tab shows. Other tabs keep their own; the rest (theme, sound, tooltips, AI provider
+ * and so on) is shared by every tab. A new tab starts from the values chosen last.
+ */
+const VIEW_SETTINGS = [
+  'workspaceLayoutPreset',
+  'uiDensity',
+  'defaultSpectraSplitPct',
+  'defaultScale',
+  'defaultCameraProjection',
+  'viewportExposure',
+  'gpuTier',
+  'rendererPreference',
+  'svoBrickBudgetMb',
+  'defaultInstrument',
+  'lsfMode',
+  'velocityFrame',
+  'ionizationTable',
+  'continuumOrder',
+  'cosmologyPreset',
+] as const satisfies readonly (keyof StudioSettings)[];
+
+/** Set on the first start with CLOUDY c23.01 / FG20 as default, so nobody is moved to it twice. */
+export const ION_MODEL_MOVED_KEY = 'cgs.ion-model-moved';
+
+/**
+ * Up to 0.9.4 every start saved c17.03 / FG11, chosen or not, so a saved FG11 is moved once.
+ * True when it was. Imported settings, sessions and links do not come through here.
+ */
+function moveToNewIonModel(persisted: Partial<StudioSettings>): boolean {
+  try {
+    if (localStorage.getItem(ION_MODEL_MOVED_KEY) !== null) return false;
+    localStorage.setItem(ION_MODEL_MOVED_KEY, '1');
+  } catch {
+    return false;
+  }
+  if (persisted.ionizationTable !== 'fg11') return false;
+  persisted.ionizationTable = 'fg20';
+  return true;
+}
+
 function readPersistedSettings(): Partial<StudioSettings> {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -2194,10 +2236,12 @@ export class SettingsStore {
   private mediaQueryLegacy = false;
   private domContentLoadedHandler: (() => void) | null = null;
   private lastPersistError: string | null = null;
+  private ionModelMoved = false;
 
   constructor() {
     const defaults = getDefaultSettings();
     const persistedRaw = readPersistedSettings();
+    this.ionModelMoved = moveToNewIonModel(persistedRaw);
     this.expandWorkspaceLayoutPreset(persistedRaw);
     const persisted = normalizeAiSettingsPatch(persistedRaw, defaults);
     const liveStudio = store.get();
@@ -2312,11 +2356,21 @@ export class SettingsStore {
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
         const fresh = parsePersistedSettingsPayload(ev.newValue);
         if (fresh && Object.keys(fresh).length > 0) {
+          const { group, keys } = (fresh.viewChange ?? {}) as { group?: unknown; keys?: unknown };
+          const own = group === WINDOW_GROUP && Array.isArray(keys) ? keys : [];
+          for (const key of VIEW_SETTINGS) if (!own.includes(key)) delete fresh[key];
           this.applyStorageUpdate(fresh);
         }
       };
       window.addEventListener('storage', this.storageHandler);
     }
+  }
+
+  /** True once after a saved c17.03 / FG11 was replaced by the new default. */
+  takeIonModelMoved(): boolean {
+    const moved = this.ionModelMoved;
+    this.ionModelMoved = false;
+    return moved;
   }
 
   getLastPersistError(): string | null {
@@ -2441,12 +2495,10 @@ export class SettingsStore {
     // Drop the per-browser Show/Hide Explanations override before notifying subscribers.
     writeShowExplanationsPreference(null);
     const defaults = getDefaultSettings();
-    const changed = this.applyInternalPatch(defaults);
-    if (!changed) {
-      // Heal DOM attributes and localStorage even when in-memory state already matches defaults.
-      this.applyDomAttributes();
-      this.persist();
-    }
+    this.applyInternalPatch(defaults);
+    // Heal DOM attributes and localStorage even when in-memory state already matches defaults.
+    this.applyDomAttributes();
+    this.persist();
   }
 
   dispose(): void {
@@ -2634,7 +2686,7 @@ export class SettingsStore {
     this.state = nextState;
     this.applyDomAttributes();
     if (!opts.skipPersist) {
-      this.persist();
+      this.persist(changed);
     }
 
     const epoch = this.disposeEpoch;
@@ -2903,15 +2955,23 @@ export class SettingsStore {
     this.applyDocumentBrandDom(s);
   }
 
-  private persist(): boolean {
+  /** With `changed`, view settings this tab did not touch stay as another tab saved them. */
+  private persist(changed?: ReadonlySet<keyof StudioSettings>): boolean {
     try {
       if (typeof localStorage === 'undefined') return true;
+      const saved: Partial<StudioSettings> = changed ? readPersistedSettings() : {};
+      const kept = Object.fromEntries(
+        VIEW_SETTINGS.filter((key) => !changed?.has(key) && saved[key] !== undefined).map((key) => [key, saved[key]]),
+      );
       localStorage.setItem(
         SETTINGS_STORAGE_KEY,
         JSON.stringify({
           schemaVersion: SETTINGS_SCHEMA_VERSION,
           schema: SETTINGS_SCHEMA_ID,
           ...this.state,
+          ...kept,
+          // Lets this window's own pop-outs follow.
+          viewChange: { group: WINDOW_GROUP, keys: VIEW_SETTINGS.filter((key) => changed?.has(key)) },
         }),
       );
       localStorage.setItem(EXPERIENCE_MODE_STORAGE_KEY, this.state.experienceMode);

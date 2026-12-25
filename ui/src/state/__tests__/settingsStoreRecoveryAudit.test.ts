@@ -27,6 +27,7 @@ import {
   getWorkspaceLayoutPresetSpec,
   isAiToolAllowed,
   migratePersistedSettings,
+  ION_MODEL_MOVED_KEY,
   sanitizeAiProviderProfile,
   sanitizeAiToolAllowlist,
   sanitizeBackendModeByToolkit,
@@ -35,6 +36,7 @@ import {
   setAiProviderApiKey,
   settingsStore,
 } from '../settingsStore';
+import { WINDOW_GROUP } from '../../lib/popoutWindow';
 import { store } from '../store';
 
 class MemoryStorage implements Storage {
@@ -252,6 +254,7 @@ describe('settingsStore recovery audit: corrupt, malformed, and partial localSto
           aiToolPolicy: 'read_only_auto',
         }),
       );
+      env.local.setItem(ION_MODEL_MOVED_KEY, '1');
       const s = new SettingsStore();
       assert.equal(s.get().themePreference, 'light');
       assert.equal(s.get().theme, 'light');
@@ -334,6 +337,121 @@ describe('settingsStore recovery audit: corrupt, malformed, and partial localSto
       s.dispose();
     } finally {
       settingsStore.reset();
+      env.restore();
+    }
+  });
+});
+
+describe('settings and other tabs', () => {
+  const saved = (env: ReturnType<typeof installFakeEnv>) =>
+    JSON.parse(env.local.getItem(SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
+
+  it('a view setting of another tab is not taken over, a shared preference is', () => {
+    const env = installFakeEnv();
+    try {
+      const s = new SettingsStore();
+      env.fireStorageEvent(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          ...getDefaultSettings(),
+          ionizationTable: 'fg11',
+          velocityFrame: 'observed',
+          uiDensity: 'compact',
+          workspaceLayoutPreset: 'compact',
+          fontScale: 110,
+          viewChange: { group: 'cgs-tab-other', keys: ['ionizationTable', 'velocityFrame', 'uiDensity', 'workspaceLayoutPreset'] },
+        }),
+      );
+      assert.equal(s.get().ionizationTable, 'fg20');
+      assert.equal(s.get().velocityFrame, 'rest');
+      assert.equal(s.get().uiDensity, getDefaultSettings().uiDensity);
+      assert.equal(s.get().workspaceLayoutPreset, getDefaultSettings().workspaceLayoutPreset);
+      assert.equal(s.get().fontScale, 110);
+
+      // This window's own pop-out follows what its parent just changed, and only that.
+      env.fireStorageEvent(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          ...getDefaultSettings(),
+          ionizationTable: 'fg11',
+          velocityFrame: 'observed',
+          viewChange: { group: WINDOW_GROUP, keys: ['velocityFrame'] },
+        }),
+      );
+      assert.equal(s.get().velocityFrame, 'observed');
+      assert.equal(s.get().ionizationTable, 'fg20');
+      s.dispose();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('saving a change in one tab does not undo the view setting another tab saved', () => {
+    const env = installFakeEnv();
+    try {
+      const a = new SettingsStore();
+      const b = new SettingsStore();
+      a.update({ ionizationTable: 'fg11' });
+      assert.deepEqual(saved(env).viewChange, { group: WINDOW_GROUP, keys: ['ionizationTable'] });
+      b.update({ fontScale: 110 });
+      assert.equal(b.get().ionizationTable, 'fg20');
+      assert.equal(saved(env).ionizationTable, 'fg11');
+      assert.equal(saved(env).fontScale, 110);
+      b.reset();
+      assert.equal(saved(env).ionizationTable, 'fg20', 'a reset covers every setting');
+      a.dispose();
+      b.dispose();
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe('move to CLOUDY c23.01 / FG20', () => {
+  // What 0.9.4 saved on every start, whether or not the user had touched the model ('hm12' before 0.9.3).
+  const old = (table: string) =>
+    JSON.stringify({ schemaVersion: 2, schema: 'cgs.settings.v2', ...getDefaultSettings(), ionizationTable: table });
+
+  for (const table of ['fg11', 'hm12']) {
+    it(`moves a saved ${table} once, and never after the user went back`, () => {
+      const env = installFakeEnv();
+      try {
+        env.local.setItem(SETTINGS_STORAGE_KEY, old(table));
+        const first = new SettingsStore();
+        assert.equal(first.get().ionizationTable, 'fg20');
+        assert.equal(first.takeIonModelMoved(), true);
+        assert.equal(first.takeIonModelMoved(), false, 'the notice is shown once');
+        first.update({ ionizationTable: 'fg11' });
+        first.dispose();
+        const next = new SettingsStore();
+        assert.equal(next.get().ionizationTable, 'fg11');
+        assert.equal(next.takeIonModelMoved(), false);
+        next.dispose();
+      } finally {
+        env.restore();
+      }
+    });
+  }
+
+  it('leaves new users, CIE users and imported settings alone', () => {
+    const env = installFakeEnv();
+    try {
+      const fresh = new SettingsStore();
+      assert.equal(fresh.takeIonModelMoved(), false);
+      const res = fresh.importJson(old('fg11'));
+      assert.equal(res.ok, true);
+      assert.equal(fresh.get().ionizationTable, 'fg11', 'a file that names a model keeps it');
+      fresh.dispose();
+      const again = new SettingsStore();
+      assert.equal(again.get().ionizationTable, 'fg11', 'a choice made on the new version stays');
+      again.dispose();
+      env.local.clear();
+      env.local.setItem(SETTINGS_STORAGE_KEY, old('cie'));
+      const cie = new SettingsStore();
+      assert.equal(cie.get().ionizationTable, 'cie');
+      assert.equal(cie.takeIonModelMoved(), false);
+      cie.dispose();
+    } finally {
       env.restore();
     }
   });

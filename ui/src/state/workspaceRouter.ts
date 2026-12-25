@@ -2,7 +2,7 @@ import { normalizeDeepLinkLabId } from '../lib/deepLinks';
 import { normalizeToolkitId } from '../lib/toolkitIds';
 import type { CosmicObject, LayoutMode, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { isValidScale, isValidTheme } from './store';
-import { openPopoutWindow } from '../lib/popoutWindow';
+import { newTabId, openPopoutWindow, WINDOW_GROUP } from '../lib/popoutWindow';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';
 
@@ -94,6 +94,8 @@ export interface WorkspaceSyncPayload {
 
 export interface WorkspaceSyncMessage {
   senderId: string;
+  /** The window and its pop-outs. Tabs of another group are not followed. */
+  group: string;
   ts: number;
   kind: 'state-sync' | 'hello' | 'hello-ack' | 'bye';
   payload?: WorkspaceSyncPayload;
@@ -673,11 +675,6 @@ function defaultChannelFactory(name: string): BroadcastChannelLike | null {
   }
 }
 
-function generateTabId(): string {
-  const rand = Math.random().toString(36).slice(2, 10);
-  return `cgs-tab-${Date.now().toString(36)}-${rand}`;
-}
-
 function isExplicitTauriDesktopWindow(): boolean {
   if (typeof window === 'undefined') return false;
   const win = window as unknown as Record<string, unknown>;
@@ -694,6 +691,7 @@ export class WorkspaceRouter {
   private active: WorkspaceId;
   private activeToolkit: string | null;
   private readonly senderId: string;
+  private readonly group: string;
   private readonly companion: boolean;
   private channel: BroadcastChannelLike | null = null;
   private readonly peers = new Set<string>();
@@ -701,6 +699,7 @@ export class WorkspaceRouter {
   private readonly toolkitListeners = new Set<(toolkitId: string | null) => void>();
   private readonly syncListeners = new Set<(payload: WorkspaceSyncPayload) => void>();
   private readonly peerListeners = new Set<(peerCount: number) => void>();
+  private readonly leftListeners = new Set<(origin: string) => void>();
   private stateProvider: (() => WorkspaceSyncPayload | null | undefined) | null = null;
   private unloadHandler: (() => void) | null = null;
   private applyingRemote = false;
@@ -713,6 +712,7 @@ export class WorkspaceRouter {
     initialToolkit?: string | null;
     channelFactory?: BroadcastChannelFactory;
     senderId?: string;
+    group?: string;
     autoConnect?: boolean;
     /** A pop-out or toolkit window mirrors the window that opened it from the start. Read from the address if unset. */
     companion?: boolean;
@@ -728,7 +728,8 @@ export class WorkspaceRouter {
     this.senderId =
       typeof opts?.senderId === 'string' && opts.senderId.trim()
         ? opts.senderId.trim()
-        : generateTabId();
+        : newTabId();
+    this.group = opts?.group ?? WINDOW_GROUP;
     this.companion =
       opts?.companion ??
       (Boolean(this.activeToolkit) ||
@@ -745,6 +746,20 @@ export class WorkspaceRouter {
     return this.senderId;
   }
 
+  /** How this page signs what it sends to the server. */
+  getOrigin(): string {
+    return `${this.group}/${this.senderId}`;
+  }
+
+  /** True for this page, its pop-outs and the window it was popped out of. */
+  isSameWindow(origin: string): boolean {
+    return origin.startsWith(`${this.group}/`);
+  }
+
+  isCompanion(): boolean {
+    return this.companion;
+  }
+
   getActive(): WorkspaceId {
     return this.active;
   }
@@ -757,9 +772,9 @@ export class WorkspaceRouter {
     return this.peers.size;
   }
 
-  /** True when that window shares this browser's channel, so its object and sightline arrive there. */
-  hasPeer(senderId: string): boolean {
-    return this.peers.has(senderId);
+  /** True when that page is on this window's channel, so its object and sightline arrive there. */
+  hasPeer(origin: string): boolean {
+    return this.isSameWindow(origin) && this.peers.has(origin.slice(this.group.length + 1));
   }
 
   runWithRemoteSyncSuppression(fn: () => void): void {
@@ -853,6 +868,14 @@ export class WorkspaceRouter {
     this.peerListeners.add(fn);
     return () => {
       this.peerListeners.delete(fn);
+    };
+  }
+
+  /** Called with the origin of any page of this browser that is closed, whichever window it belonged to. */
+  onPageLeft(fn: (origin: string) => void): () => void {
+    this.leftListeners.add(fn);
+    return () => {
+      this.leftListeners.delete(fn);
     };
   }
 
@@ -1013,10 +1036,10 @@ export class WorkspaceRouter {
     }
   }
 
-  private postRaw(msg: WorkspaceSyncMessage): boolean {
+  private postRaw(msg: Omit<WorkspaceSyncMessage, 'group'>): boolean {
     if (!this.channel) return false;
     try {
-      this.channel.postMessage(msg);
+      this.channel.postMessage({ ...msg, group: this.group } satisfies WorkspaceSyncMessage);
       return true;
     } catch {
       return false;
@@ -1046,11 +1069,13 @@ export class WorkspaceRouter {
       if (this.peers.delete(senderId)) {
         this.notifyPeerListeners();
       }
+      if (typeof msg.group === 'string') for (const fn of this.leftListeners) fn(`${msg.group}/${senderId}`);
       return;
     }
 
+    const sameWindow = hasOwn(msg, 'group') && msg.group === this.group;
     const prevPeers = this.peers.size;
-    this.peers.add(senderId);
+    if (sameWindow) this.peers.add(senderId);
     if (this.peers.size !== prevPeers) {
       this.notifyPeerListeners();
     }
@@ -1077,8 +1102,8 @@ export class WorkspaceRouter {
     let payload = sanitizeSyncPayload(rawPayload);
     if (!payload) return;
 
-    if (kind === 'hello-ack' && !this.companion) {
-      // An ordinary tab shows what its own address says; it only learns about files that are open.
+    if (!sameWindow || (kind === 'hello-ack' && !this.companion)) {
+      // Another tab, or a tab just opened, keeps what it shows; it only learns which file the server holds.
       if (!payload.nativeSnapshot) return;
       payload = { nativeSnapshot: payload.nativeSnapshot };
     }

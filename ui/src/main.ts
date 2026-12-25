@@ -951,6 +951,11 @@ function bootstrap(): () => void {
   window.addEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote);
   disposers.push(() => window.removeEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote));
   flushRetiredPresetNote();
+  if (settingsStore.takeIonModelMoved()) {
+    showToast('Spectra now use the newer ionization model. Numbers change slightly. Change in Settings.', undefined, {
+      tone: 'notice',
+    });
+  }
   store.setSnapshotOpener(async (obj) => {
     if (!obj.hdf5Path || !obj.openedWith) throw new Error('Open the file again with File, Open Snapshot');
     showToast('Loading simulation…', obj.name);
@@ -5810,6 +5815,8 @@ function bootstrap(): () => void {
       payload.nativeSnapshot.id.length > 0 &&
       typeof payload.nativeSnapshot.name === 'string'
     ) {
+      // Another tab opened it: the server no longer holds the file on screen here.
+      if (!payload.objectId) store.localFileLost(payload.nativeSnapshot.id);
       const existing = store
         .get()
         .nativeSnapshots.filter((o) => o.id !== payload.nativeSnapshot!.id);
