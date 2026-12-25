@@ -12722,6 +12722,9 @@ EOF
 
         let key_dir_before = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
         let key_s0_before = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+        // Ion cubes and profiles on disk belong to one interpolation rule of the ion tables.
+        let rule = format!("|ion_rule={}", cgs_core::ionization::ION_INTERPOLATION_RULE);
+        assert!(key_dir_before.query_params.ends_with(&rule), "{}", key_dir_before.query_params);
 
         // Mutate shard 1 in-place (same byte length, bumped mtime)
         std::fs::write(&shard1, b"SHARD_ONE__V2").unwrap();
