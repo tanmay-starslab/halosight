@@ -193,6 +193,21 @@ fn maps_of_a_grid_code_have_the_same_bits_on_any_number_of_threads() {
     }
 }
 
+/// Both sums need more cells than the test above has before they are cut into several parts.
+#[test]
+fn the_galaxy_frame_and_bulk_velocity_have_the_same_bits_on_any_number_of_threads() {
+    let mut s = GasSnapshot::generate_synthetic_cgm(150_000, 7);
+    s.meta.vsys_kms = None;
+    let sums = |n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| (text(solve_galaxy_frame(&s, &FrameOpts::default())), text(s.bulk_velocity_kms())))
+    };
+    let one = sums(1);
+    for n in POOLS {
+        assert_eq!(sums(n), one, "{n} threads");
+    }
+}
+
 /// The same on a real file: `CGS_THREAD_SNAP=cutout.hdf5 cargo test --release --test thread_count_bits -- --ignored --nocapture`
 #[test]
 #[ignore = "needs a simulation file"]
