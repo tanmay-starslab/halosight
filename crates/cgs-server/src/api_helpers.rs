@@ -182,6 +182,22 @@ pub fn need_field(snap: &cgs_core::GasSnapshot, field: cgs_core::VolumeField) ->
     }
 }
 
+/// A reply with `sfr_estimate` beside its own keys when it shows rates the file does not record.
+#[derive(serde::Serialize)]
+pub struct WithSfrEstimate<T> {
+    #[serde(flatten)]
+    pub reply: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfr_estimate: Option<&'static str>,
+}
+
+/// The same sentence for a reply whose body is raw voxels.
+pub fn insert_sfr_estimate(headers: &mut axum::http::HeaderMap, sfr_estimate: Option<&'static str>) {
+    if let Some(note) = sfr_estimate {
+        headers.insert("x-cgs-sfr-estimate", axum::http::HeaderValue::from_static(note));
+    }
+}
+
 /// The labs assume a rate when a snapshot has none; only a demo may show it.
 pub fn need_sfr(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
     if is_demo(snap) || snap.sfr_msun_yr.iter().any(|&s| s > 0.0) {

@@ -1956,11 +1956,12 @@ fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_targe
     let p99_str = fmt_opt_sci(body.get("p99").and_then(|v| v.as_f64()));
     let unit = body.get("unit").and_then(|v| v.as_str()).unwrap_or("");
     let is_log = body.get("log").and_then(|v| v.as_bool()).unwrap_or(false);
+    let estimate = body.get("sfr_estimate").and_then(|v| v.as_str()).map_or(String::new(), |s| format!("\n         {s}"));
 
     format!(
         "2D Map | snapshot={snap_name} | field={field} | weight={weight} | method={method} | view={view} | size={width}x{height} ({cells_used} cells, {elapsed_ms:.2} ms)\n\
          Extent:  half_extent={half_extent:.2} kpc | pixel_scale={pixel_scale:.3} kpc/px | model={model}\n\
-         Range:   min={min_str} | max={max_str} | p5={p5_str} | p99={p99_str} [{unit}] (log={is_log})"
+         Range:   min={min_str} | max={max_str} | p5={p5_str} | p99={p99_str} [{unit}] (log={is_log}){estimate}"
     )
 }
 
@@ -2076,6 +2077,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 _ => "",
             },
             cold_phase: body.get("cold_phase").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            sfr_estimate: body.get("sfr_estimate").and(Some(cgs_core::SFR_ESTIMATE)),
             uvb_warning: body
                 .get("uvb_warning")
                 .and_then(|v| v.as_str())
@@ -2099,7 +2101,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             .get("values")
             .and_then(|v| v.as_array())
             .ok_or_else(|| CliError::Runtime("Map response missing 'values'".to_string()))?;
-        let mut out = String::new();
+        let mut out = body.get("sfr_estimate").and_then(|v| v.as_str()).map_or(String::new(), |s| format!("# {s}\n"));
         for row in values_arr.chunks(width.max(1)) {
             for (idx, v) in row.iter().enumerate() {
                 if idx > 0 {
@@ -6722,6 +6724,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 "max_val": cube.max_val,
                 "units": cube.units,
             });
+            let sfr_estimate = vol_field.sfr_estimate(&snap);
+            if let Some(note) = sfr_estimate {
+                summary["sfr_estimate"] = note.into();
+            }
             let written = if let Some(out_path) = out.as_deref() {
                 let ext = out_path
                     .extension()
@@ -6812,6 +6818,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     cube.max_val,
                     cube.units
                 );
+                if let Some(note) = sfr_estimate {
+                    println!("{note}");
+                }
                 if let Some((path, bytes, fmt)) = written {
                     println!("Wrote: {} ({bytes} bytes, {fmt})", path.display());
                 }

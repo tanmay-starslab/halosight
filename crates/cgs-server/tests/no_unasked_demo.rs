@@ -395,3 +395,79 @@ async fn a_missing_file_is_named_in_plain_words() {
         assert!(e.contains("'gone.hdf5' was not found") && !e.contains("os error") && !e.contains("no-such-folder"), "{uri}: {e}");
     }
 }
+
+const SFR_ESTIMATE: &str = "Star formation rate estimated from gas density";
+
+/// Rates made from dense, cool gas are a model of the user's own gas: they are answered, and named as an estimate in
+/// the reply, the header, the text and the name of every file. Rates the file records are left as they were.
+#[tokio::test]
+async fn an_estimated_star_formation_rate_is_named_everywhere() {
+    let map = |field: &str, weight: &str| json!({ "field": field, "weight": weight, "n_pix": 32 });
+    let export = |format: &str| json!({ "field": "SFR", "n_pix": 32, "format": format, "vmin": -8.0, "vmax": 0.0 });
+    let posts = [
+        ("/api/maps/render", map("SFR", "mass")),
+        ("/api/maps/render", json!({ "field": "T", "weight": "SFR", "n_pix": 32, "method": "weighted" })),
+        ("/api/maps/panel-grid", json!({ "panels": ["nH", "SFR"], "resolution": 32 })),
+        ("/api/maps/fits", map("SFR", "mass")),
+        ("/api/maps/export", export("fits")),
+        ("/api/maps/export", export("png")),
+        ("/api/maps/export", export("npy")),
+        ("/api/export/fits-2d", json!({ "field": "SFR", "axis": "z", "nx": 32, "ny": 32 })),
+        ("/api/export/fits-cube", json!({ "field": "SFR", "grid_n": 16 })),
+        ("/api/volume", json!({ "field": "SFR", "resolution": 16, "encoding": "json" })),
+        ("/api/volume/multilevel", json!({ "field": "SFR", "resolution": 16, "encoding": "json" })),
+        ("/api/volume/compare", json!({ "field_a": "nH", "field_b": "SFR", "resolution": 16 })),
+        ("/api/volume/svo-manifest", json!({ "field": "SFR", "max_depth": 2 })),
+        ("/api/volume/svo-bricks", json!({ "field": "SFR", "max_depth": 2 })),
+        ("/api/volume/svo-zoom-plan", json!({ "field": "SFR", "max_depth": 2 })),
+        ("/api/local-viz/clipmap", json!({ "field": "SFR", "dim": 16, "half_size_kpc": 20.0 })),
+        ("/api/local-viz/superres", json!({ "field": "SFR", "width": 16, "height": 16, "eye_kpc": [0.0, 0.0, 200.0], "target_kpc": [0.0, 0.0, 0.0] })),
+        ("/api/analysis/hih2", json!({ "model": "K13" })),
+    ];
+    let cubes = ["/api/volume?field=SFR&resolution=16&encoding=u8", "/api/local-viz/gas/L0/SFR.u8.gz?n=16"];
+    for (record, estimated) in [("none", true), ("rates", false), ("zeros", false)] {
+        let state = state(&format!("sfr-{record}"));
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.meta.name = "cutout_7".into();
+        match record {
+            "none" => snap.sfr_msun_yr.clear(),
+            "zeros" => snap.sfr_msun_yr.fill(0.0),
+            _ => {}
+        }
+        open(&state, snap, "cutout_7.hdf5");
+        for (uri, body) in &posts {
+            let (status, name, bytes) = call(&state, Method::POST, uri, body).await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{record} {uri}: {}", &text[..text.len().min(200)]);
+            if !name.contains(".npy") {
+                assert_eq!(text.contains(SFR_ESTIMATE), estimated, "{record} {uri} {body}");
+            }
+            if !name.is_empty() {
+                assert_eq!(name.contains("SFR_estimated_from_gas_density"), estimated, "{record} {uri} is named {name}");
+            }
+            if let Some(j) = serde_json::from_slice::<Value>(&bytes).ok().filter(|_| !uri.ends_with("panel-grid")) {
+                assert_eq!(j["sfr_estimate"], if estimated { json!(SFR_ESTIMATE) } else { Value::Null }, "{record} {uri}");
+            }
+            if uri.ends_with("hih2") {
+                assert_eq!(j_str(&bytes, "csv").contains(SFR_ESTIMATE), estimated, "{record}");
+            }
+        }
+        for uri in cubes {
+            let resp = build_router(state.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let note = resp.headers().get("x-cgs-sfr-estimate").map(|v| v.to_str().unwrap());
+            assert_eq!(note, estimated.then_some(SFR_ESTIMATE), "{record} {uri}");
+        }
+        let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
+        let field = serde_json::from_slice::<Value>(&bytes).unwrap()["gas"]["fields"]["SFR"].clone();
+        assert_eq!(field["label"], if estimated { SFR_ESTIMATE } else { "SFR" }, "{record}: the legend of the 3D view");
+        // nothing else is called an estimate
+        let (_, _, bytes) = call(&state, Method::POST, "/api/maps/render", &map("nH", "mass")).await;
+        assert!(!String::from_utf8_lossy(&bytes).contains(SFR_ESTIMATE));
+    }
+}
+
+fn j_str(bytes: &[u8], key: &str) -> String {
+    serde_json::from_slice::<Value>(bytes).unwrap()[key].as_str().unwrap_or_default().to_string()
+}

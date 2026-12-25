@@ -848,12 +848,13 @@ pub async fn export_fits_2d_handler(
     }
     let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
+    let sfr_estimate = if let Fits2DField::Derived(f) = field { f.sfr_estimate(&loaded.snapshot) } else { None };
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
     let redshift_req = req.redshift;
     let layer_name = field.layer_name();
-    let slug = sanitize_slug(&layer_name);
+    let slug = sanitize_slug(&layer_name) + sfr_estimate.map_or("", |_| cgs_core::SFR_ESTIMATE_FILE);
 
     let res = tokio::task::spawn_blocking(move || {
         let snap = &loaded.snapshot;
@@ -899,6 +900,7 @@ pub async fn export_fits_2d_handler(
             axis.label()
         ));
         meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
+        meta.comments.extend(sfr_estimate.map(String::from));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
@@ -1041,11 +1043,12 @@ pub async fn export_fits_cube_handler(
     }
     let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
+    let sfr_estimate = vfield.sfr_estimate(&loaded.snapshot);
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
     let redshift_req = req.redshift;
-    let slug = sanitize_slug(&layer_name);
+    let slug = sanitize_slug(&layer_name) + sfr_estimate.map_or("", |_| cgs_core::SFR_ESTIMATE_FILE);
 
     let res = tokio::task::spawn_blocking(move || {
         let snap = &loaded.snapshot;
@@ -1084,6 +1087,7 @@ pub async fn export_fits_cube_handler(
             cube.active_cells_used
         ));
         meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
+        meta.comments.extend(sfr_estimate.map(String::from));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)

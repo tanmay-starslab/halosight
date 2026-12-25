@@ -446,6 +446,10 @@ async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
             let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
             assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
         }
+        // hosted cells carry no rates either, and the map of them says what it shows
+        let got = run_job(&state, map_body(raw, "SFR")).await.unwrap_or_else(|e| panic!("{raw} SFR: {e:?}"));
+        assert_eq!(got.map.sfr_estimate, Some(cgs_core::SFR_ESTIMATE), "{raw}");
+        assert_eq!(got.settings["sfr_estimate"], json!(cgs_core::SFR_ESTIMATE));
     }
 }
 
