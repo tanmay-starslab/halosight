@@ -2531,15 +2531,9 @@ pub(crate) async fn simulation_cast_survey_handler(
         Err(resp) => return *resp,
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
-    let Some(loaded) = loaded_opt else {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
-            })),
-        )
-            .into_response();
+    let loaded = match crate::routes_spectra::resolve_snapshot_for_request(&state, None, None, None, None).await {
+        Ok((l, _)) => l,
+        Err(resp) => return *resp,
     };
 
     let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
@@ -2771,15 +2765,9 @@ pub(crate) async fn survey_absorber_catalog_handler(
         ));
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
-    let Some(loaded) = loaded_opt else {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
-            })),
-        )
-            .into_response();
+    let loaded = match crate::routes_spectra::resolve_snapshot_for_request(&state, None, None, None, None).await {
+        Ok((l, _)) => l,
+        Err(resp) => return *resp,
     };
 
     let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
@@ -3904,6 +3892,8 @@ with h5py.File(sf_path, "w") as f:
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();

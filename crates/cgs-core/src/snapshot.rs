@@ -4657,7 +4657,10 @@ mod tests {
         let path_ok = write_npz(&[
             ("Coordinates.npy", coords_npy.clone()),
             ("Velocities.npy", vels_npy),
-            ("nh_cm3.npy", nh_npy),
+            ("nh_cm3.npy", nh_npy.clone()),
+            ("temp_k.npy", nh_npy.clone()),
+            ("hsml_kpc.npy", nh_npy.clone()),
+            ("mass_msun.npy", nh_npy),
         ]);
         let snap = GasSnapshot::load_npz_file(&path_ok).expect("Fortran-order NPZ should load");
         let _ = std::fs::remove_file(&path_ok);
@@ -4780,7 +4783,15 @@ mod tests {
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
-            for (name, data) in [("Coordinates.npy", coords_npy), ("Velocities.npy", vels_npy)] {
+            let gas = build_npy_bytes("<f4", false, "(2,)", &to_le_f32(&[1.0, 1.0]));
+            for (name, data) in [
+                ("Coordinates.npy", coords_npy),
+                ("Velocities.npy", vels_npy),
+                ("nh_cm3.npy", gas.clone()),
+                ("temp_k.npy", gas.clone()),
+                ("hsml_kpc.npy", gas.clone()),
+                ("mass_msun.npy", gas),
+            ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();
             }
@@ -4871,6 +4882,7 @@ mod tests {
             ("cell_radius_kpc", "hsml_kpc"),
         ] {
             let mut entries = xyz();
+            entries.extend(gas.iter().filter(|g| **g != want).map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
             entries.push((format!("{native}.npy"), col(&[0.02, 0.02])));
             let p = write(native, &entries);
             let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
@@ -5153,6 +5165,7 @@ mod tests {
                 ("y_kpc.npy", vec![0.0_f32, 1.0e25_f32, 2.0_f32]),
                 ("z_kpc.npy", vec![0.0_f32, 0.0_f32, -1.0_f32]),
                 ("nh_cm3.npy", vec![-1.0_f32, f32::NAN, 1.0e-3_f32]),
+                ("temp_k.npy", vec![1.0e4_f32; 3]),
                 ("hsml_kpc.npy", vec![0.0_f32, f32::INFINITY, 1.0_f32]),
                 ("mass_msun.npy", vec![-5.0_f32, f32::NAN, 1.0e4_f32]),
             ] {
@@ -5633,6 +5646,14 @@ mod tests {
                 ),
                 (
                     "temp_k.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+                (
+                    "hsml_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+                (
+                    "mass_msun.npy",
                     build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
                 ),
             ],

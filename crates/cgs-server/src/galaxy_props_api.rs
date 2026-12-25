@@ -266,14 +266,13 @@ async fn resolve_snapshot_or_demo(
     state: &AppState,
     fallback_preset: Option<&str>,
 ) -> Result<(SnapshotRef, String, bool), Response> {
-    if let Ok(guard) = state.loaded.read() {
-        if let Some(loaded) = guard.as_ref() {
-            return Ok((
-                SnapshotRef::Loaded(Arc::clone(loaded)),
-                loaded.source.clone(),
-                is_demo(&loaded.snapshot),
-            ));
+    match state.active_snapshot() {
+        Ok(loaded) => {
+            let (source, demo) = (loaded.source.clone(), is_demo(&loaded.snapshot));
+            return Ok((SnapshotRef::Loaded(loaded), source, demo));
         }
+        Err(NoData::Snapshot) => {}
+        Err(e) => return Err(e.into_response()),
     }
     let preset = canonical_fallback_preset(fallback_preset).ok_or_else(|| NoData::Snapshot.into_response())?;
 

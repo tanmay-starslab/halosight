@@ -1317,9 +1317,13 @@ pub(crate) async fn analysis_radial_profiles_handler(
         mstar_msun: req.mstar_msun,
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
     let demo_scale = req.demo_scale.clone();
     let names_demo = demo_scale.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let loaded_opt = match state.active_snapshot() {
+        Ok(l) => Some(l),
+        Err(crate::NoData::NotGas) if !names_demo => return crate::NoData::NotGas.into_response(),
+        Err(_) => None,
+    };
     // `halo_meta` says which object is on screen: a hosted one has no cells here, whatever snapshot is open
     let hosted = req.engine_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"));
     if !names_demo && (loaded_opt.is_none() || hosted) {
@@ -1886,7 +1890,10 @@ pub(crate) async fn resolve_snapshot_for_request(
     match state.active_snapshot() {
         Ok(loaded) => Ok((loaded, "rust-loaded".to_string())),
         // 412, not the 409 of the other routes: clients read this status as "the file is closed"
-        Err(e) => Err(Box::new((StatusCode::PRECONDITION_FAILED, Json(e.body())).into_response())),
+        Err(crate::NoData::Snapshot) => {
+            Err(Box::new((StatusCode::PRECONDITION_FAILED, Json(crate::NoData::Snapshot.body())).into_response()))
+        }
+        Err(e) => Err(Box::new(e.into_response())),
     }
 }
 

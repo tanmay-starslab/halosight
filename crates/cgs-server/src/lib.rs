@@ -1674,9 +1674,13 @@ impl AppState {
         self
     }
 
-    /// The opened snapshot, or why there is none.
+    /// The opened snapshot to compute with, or why there is none.
     pub(crate) fn active_snapshot(&self) -> Result<Arc<LoadedSnapshot>, NoData> {
-        self.loaded.read().ok().and_then(|g| g.clone()).ok_or(NoData::Snapshot)
+        let loaded = self.loaded.read().ok().and_then(|g| g.clone()).ok_or(NoData::Snapshot)?;
+        match loaded.snapshot.meta.format {
+            cgs_core::SimFormat::FitsCube => Err(NoData::NotGas),
+            _ => Ok(loaded),
+        }
     }
 
     /// The opened snapshot when the request asks for it, `None` when it asks for something else.

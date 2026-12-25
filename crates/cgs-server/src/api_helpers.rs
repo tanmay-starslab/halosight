@@ -43,13 +43,15 @@ pub enum NoData {
     Stars,
     /// The opened snapshot has no black hole particles.
     BlackHoles,
+    /// The opened file is a FITS cube: brightness, laid out as cells only to be drawn in 3D.
+    NotGas,
 }
 
 impl NoData {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Object(_) => StatusCode::NOT_FOUND,
-            Self::Stars | Self::BlackHoles => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Stars | Self::BlackHoles | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::CONFLICT,
         }
     }
@@ -63,6 +65,7 @@ impl NoData {
             Self::Catalog => "no_catalog",
             Self::Stars => "no_stars",
             Self::BlackHoles => "no_black_holes",
+            Self::NotGas => "not_gas",
         }
     }
 
@@ -85,6 +88,7 @@ impl std::fmt::Display for NoData {
             Self::Catalog => f.write_str("No loaded catalogue has cluster radii and velocities. Load one first, or choose a model cluster."),
             Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
             Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
+            Self::NotGas => f.write_str("The open FITS cube holds brightness, not gas cells. Open a simulation file for this."),
         }
     }
 }

@@ -1138,19 +1138,11 @@ pub async fn columnar_export_handler(
         }
     };
 
-    let loaded_opt = match state.loaded.read() {
-        Ok(g) => g.clone(),
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": "Snapshot state lock poisoned" })),
-            )
-                .into_response();
-        }
+    let loaded_opt = match state.active_snapshot() {
+        Ok(l) => Some(l),
+        Err(crate::NoData::Snapshot) if req.demo => None,
+        Err(e) => return e.into_response(),
     };
-    if loaded_opt.is_none() && !req.demo {
-        return crate::NoData::Snapshot.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || {
         let fallback_snap;
         let snap: &GasSnapshot = if let Some(loaded) = &loaded_opt {
@@ -2526,6 +2518,8 @@ x,y,z,n_H,T_K,sfr_msun_yr
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();

@@ -604,7 +604,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
 
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_drawable(
         &state,
         req.object_id,
         req.scale,
@@ -795,6 +795,22 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     headers.insert("x-cgs-dtype", HeaderValue::from_static(dtype));
 
     (StatusCode::OK, headers, body).into_response()
+}
+
+/// [`resolve_snapshot_for_request`], and also an opened FITS cube: it can be drawn, though it is no gas to compute with.
+async fn resolve_drawable(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    if object_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
+            return Ok((loaded, "rust-loaded".to_string()));
+        }
+    }
+    resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await
 }
 
 pub(crate) async fn volume_voxelize_handler(
@@ -1023,7 +1039,7 @@ pub(crate) async fn volume_compare_handler(
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::ZScale);
 
-    let (loaded_a, _) = match resolve_snapshot_for_request(
+    let (loaded_a, _) = match resolve_drawable(
         &state,
         req.object_id_a,
         req.scale_a,
@@ -1043,7 +1059,7 @@ pub(crate) async fn volume_compare_handler(
         .filter(|s| !s.is_empty())
         .is_some()
     {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
             req.object_id_b,
             req.scale_b,
@@ -1384,7 +1400,7 @@ async fn execute_multilevel_volume_request(
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
 
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_drawable(
         &state,
         req.object_id,
         req.scale,
@@ -2026,7 +2042,7 @@ pub(crate) async fn local_viz_superres_handler(
             }
         }
     } else if has_object_id {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
             trimmed_object_id.clone(),
             req.scale,
@@ -2443,7 +2459,7 @@ pub(crate) async fn local_viz_clipmap_handler(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
     {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
             req.object_id,
             req.scale,

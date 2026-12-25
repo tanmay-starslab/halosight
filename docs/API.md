@@ -17,6 +17,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
 | `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
+| `not_gas` | `422` | The opened file is a FITS cube. It holds brightness, so it can be drawn in 3D but not computed with. |
 | `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
 
 `/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.

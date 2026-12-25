@@ -223,6 +223,32 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
     assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_black_holes")));
 }
 
+/// A FITS cube is opened as cells whose density and temperature stand for brightness. It is drawn, never computed with.
+#[tokio::test]
+async fn a_fits_cube_is_not_read_as_gas() {
+    let state = state("fits-cube");
+    let mut snap = GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
+    snap.meta.format = SimFormat::FitsCube;
+    open(&state, snap, "m61_co21.fits");
+    for (uri, body) in [
+        ("/api/raycast", json!({ "ray": ray() })),
+        ("/api/spectrum", json!({ "ray": ray() })),
+        ("/api/export/fits-2d", json!({ "field": "nH", "axis": "z" })),
+        ("/api/maps/render", json!({ "field": "nH", "n_pix": 32 })),
+        ("/api/projections/map", json!({})),
+        ("/api/analysis/radial-profiles", json!({})),
+        ("/api/analysis/hih2", json!({})),
+        ("/api/selection/evaluate", json!({})),
+        ("/api/import/columnar/export", json!({})),
+    ] {
+        let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("not_gas")), "{uri} {j}");
+    }
+    let (status, _, _) = call(&state, Method::GET, "/api/volume?field=nH&resolution=16", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "it is still drawn");
+}
+
 #[tokio::test]
 async fn a_missing_file_is_named_in_plain_words() {
     let state = state("missing-file");
