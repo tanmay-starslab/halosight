@@ -5044,8 +5044,9 @@ mod tests {
     #[test]
     fn a_loop_over_cells_gets_the_same_bits_before_and_after_it_switches_to_the_slice() {
         // Each redshift and model is asked 5,000 times in a row; the switch comes after 2,048.
-        for model in ALL_IONIZATION_MODELS {
-            for z in [0.0, 0.1, 1.7] {
+        // The model changes at an unchanged redshift, so a switch that ignored it would show.
+        for z in [0.0, 0.1, 1.7] {
+            for model in ALL_IONIZATION_MODELS {
                 let slice = FixedRedshiftCloudyLut::new(z, model, &ALL_IONS);
                 for i in 0..5_000u32 {
                     let u = f64::from(i) / 5_000.0;
