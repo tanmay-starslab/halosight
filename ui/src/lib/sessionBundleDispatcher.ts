@@ -178,6 +178,7 @@ export async function handleImportSessionAction(
 
     const sid = typeof session.selectedSightlineId === 'string' ? session.selectedSightlineId : null;
     if (session.customRayActive === true) {
+      store.setRayBaseId(typeof session.movedFromSightlineId === 'string' ? session.movedFromSightlineId : null);
       store.updateRay({ ...rayPatch, custom: true });
     } else if (sid) {
       store.selectSightline(sid, rayPatch);
@@ -734,6 +735,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
   const halfBoxPhys = obj.boxSize * 0.5;
   const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
   const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+  const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
   const activeTab = host.getActiveRightTab(host.spectra.el);
 
   return {
@@ -744,7 +746,8 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     ionModel: host.spectra.getShownIonModel(),
     model: st.cloudyModel,
     estimator: st.spectraControls.estimator,
-    bKpc,
+    // The stored ray's own b: the sliders keep the default until the first spectrum is drawn.
+    bKpc: host.spectra.getDrawnImpactKpc?.() ?? bKpc,
     rVirKpc,
     redshift: obj.redshift,
     activeField: st.activeField,
@@ -753,8 +756,12 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     rUV: st.spectraControls.rUV,
     snr: st.spectraControls.snr,
     bTurbKms: st.spectraControls.bTurbKms,
+    velWindow: st.spectraControls.velWindow,
     azimuthDeg: st.ray.azimuthDeg,
     inclinationDeg: st.ray.inclinationDeg,
+    rayEnds: host.spectra.getCastEnds?.() ?? undefined,
+    hostedBaseUrl: isLocal ? undefined : (obj.baseUrl ?? ''),
+    spectraReady: () => host.spectra.whenDrawn?.() ?? Promise.resolve(),
     capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),
     captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
       const curTab = host.getActiveRightTab(host.spectra.el);
@@ -797,6 +804,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
         ray: { ...cur.ray },
         selectedSightlineId: store.getSelectedSightlineId(),
         customRayActive: store.isCustomRayActive(),
+        movedFromSightlineId: store.getLinkedView().movedFrom ?? null,
         spectraControls: { ...cur.spectraControls, estimator: cur.spectraControls.estimator ?? 'auto' },
         observatoryId: observatory.presetId,
         observedRedshift: observatory.zObs,

@@ -4,6 +4,7 @@
  * Address fields (after `#scale=&obj=&layout=&theme=`), also stored as one string in the saved workspace:
  *   sl    catalogue sightline id. A catalogue ray is this id; its angles alone do not reproduce it
  *   ray   impactB,azimuthDeg,inclinationDeg (impactB as a fraction of the half box). Without `sl` it is a cast ray
+ *   from  catalogue sightline a cast ray was moved from: three angles alone name another line
  *   r     resolving power in the UV. Present in every new link: without it the instrument is unknown (old link)
  *   snr   signal to noise
  *   reuv, rx, vw, bt, lsf, obs, z   written only when they differ from the defaults below
@@ -22,6 +23,8 @@ export interface LinkedInstrument {
 export interface LinkedView {
   sightlineId: string | null;
   customRay: boolean;
+  /** Catalogue sightline the cast ray was moved from. */
+  movedFrom?: string | null;
   ray?: RayGeometry;
   instrument?: LinkedInstrument;
 }
@@ -39,6 +42,7 @@ export function writeViewParams(view: LinkedView, defaultVelWindow: number): str
     const { impactB, azimuthDeg, inclinationDeg } = view.ray;
     sp.set('ray', [fixed(impactB, 6), fixed(azimuthDeg, 4), fixed(inclinationDeg, 4)].join(','));
   }
+  if (view.customRay && !view.sightlineId && view.movedFrom) sp.set('from', view.movedFrom);
   if (view.instrument) {
     const { controls: c, observatoryId, zObs } = view.instrument;
     sp.set('r', String(Math.round(c.rUV ?? 0)));
@@ -61,15 +65,24 @@ export function readViewParams(params: URLSearchParams): LinkedView | null {
     const n = raw === '' ? Number.NaN : Number(raw);
     return Number.isFinite(n) ? n : undefined;
   };
-  const rawSid = (params.get('sl') ?? '').trim();
-  const sightlineId = rawSid.length <= MAX_SIGHTLINE_ID_LEN && /^[^\s\p{Cc}<>"'\\]+$/u.test(rawSid) ? rawSid : null;
+  const id = (key: string): string | null => {
+    const raw = (params.get(key) ?? '').trim();
+    return raw.length <= MAX_SIGHTLINE_ID_LEN && /^[^\s\p{Cc}<>"'\\]+$/u.test(raw) ? raw : null;
+  };
+  const sightlineId = id('sl');
   const parts = (params.get('ray') ?? '').split(',').map((x) => (x.trim() === '' ? Number.NaN : Number(x)));
   const ray =
     parts.length === 3 && parts.every(Number.isFinite)
       ? { impactB: parts[0], azimuthDeg: parts[1], inclinationDeg: parts[2] }
       : undefined;
   const rUV = num('r');
-  const view: LinkedView = { sightlineId, customRay: !sightlineId && Boolean(ray), ...(ray ? { ray } : {}) };
+  const movedFrom = !sightlineId && ray ? id('from') : null;
+  const view: LinkedView = {
+    sightlineId,
+    customRay: !sightlineId && Boolean(ray),
+    ...(movedFrom ? { movedFrom } : {}),
+    ...(ray ? { ray } : {}),
+  };
   if (rUV !== undefined) {
     view.instrument = {
       controls: sanitizeSpectraControlsImport({

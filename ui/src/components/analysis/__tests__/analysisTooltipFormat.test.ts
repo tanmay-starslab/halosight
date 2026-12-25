@@ -26,7 +26,6 @@ function makeRadialPoint(overrides: Partial<RadialSightlinePoint> = {}): RadialS
     logN: 14.32,
     isActive: false,
     isStarred: false,
-    isEstimated: false,
     nComp: 2,
     ...overrides,
   };
@@ -131,8 +130,6 @@ describe('analysisTooltipFormat', () => {
       logNX: 13.8,
       logNY: 14.3,
       logRatio: 0.5,
-      isEstimatedX: false,
-      isEstimatedY: false,
     };
     const band = {
       ionNum: 'OVI',

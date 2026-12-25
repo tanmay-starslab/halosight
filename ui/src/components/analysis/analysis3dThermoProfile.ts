@@ -1,3 +1,4 @@
+import { castLineFor } from '../../lib/customRays';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
 import { defaultRayLengthKpc, getPhysicalRayBounds, type HostedCatalog } from '../../api/client';
 import type { PhaseParcelPoint } from '../../types';
@@ -143,6 +144,17 @@ export function computeRayCastGeometry(input: RayCastGeometryInput): RayCastGeom
         rayDir = [vx / vlen, vy / vlen, vz / vlen];
         rayLengthKpc = vlen;
       }
+    }
+  }
+
+  const line = activeSid ? null : castLineFor(obj.id, ray);
+  if (line) {
+    const v = line.p1.map((x, i) => x - line.p0[i]);
+    const len = Math.hypot(...v);
+    if (len > 1e-6) {
+      originKpc = [...line.p0];
+      rayDir = [v[0] / len, v[1] / len, v[2] / len];
+      rayLengthKpc = len;
     }
   }
 
