@@ -2161,7 +2161,8 @@ function parsePersistedSettingsPayload(rawJson: string): Record<string, unknown>
 
 /**
  * Settings that change what a tab shows. Other tabs keep their own; the rest (theme, sound, tooltips, AI provider
- * and so on) is shared by every tab. A new tab starts from the values chosen last.
+ * and so on) is shared by every tab. A new tab starts from the values chosen last; a reload and a pop-out keep
+ * those of their window.
  */
 const VIEW_SETTINGS = [
   'workspaceLayoutPreset',
@@ -2180,6 +2181,31 @@ const VIEW_SETTINGS = [
   'continuumOrder',
   'cosmologyPreset',
 ] as const satisfies readonly (keyof StudioSettings)[];
+
+type ViewSettings = Partial<Pick<StudioSettings, (typeof VIEW_SETTINGS)[number]>>;
+
+/** View settings per window group, newest last. */
+const WINDOW_VIEWS_KEY = 'cgs.window-views';
+/** shortcut: with more windows than this open, the one unchanged for longest reloads with the last saved values. */
+const MAX_WINDOW_VIEWS = 32;
+
+function readWindowViews(): Array<[string, unknown]> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(WINDOW_VIEWS_KEY) ?? '[]');
+    return Array.isArray(raw) ? raw.filter((e) => Array.isArray(e) && typeof e[0] === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function pickViewSettings(from: Partial<StudioSettings>): ViewSettings {
+  return Object.fromEntries(VIEW_SETTINGS.filter((key) => from[key] !== undefined).map((key) => [key, from[key]]));
+}
+
+function readWindowView(group: string): ViewSettings {
+  const own = readWindowViews().find(([id]) => id === group)?.[1];
+  return own && typeof own === 'object' ? pickViewSettings(sanitizeSettingsPatch(own as Record<string, unknown>)) : {};
+}
 
 /** Set on the first start with CLOUDY c23.01 / FG20 as default, so nobody is moved to it twice. */
 export const ION_MODEL_MOVED_KEY = 'cgs.ion-model-moved';
@@ -2238,10 +2264,11 @@ export class SettingsStore {
   private lastPersistError: string | null = null;
   private ionModelMoved = false;
 
-  constructor() {
+  constructor(private readonly group: string = WINDOW_GROUP) {
     const defaults = getDefaultSettings();
     const persistedRaw = readPersistedSettings();
     this.ionModelMoved = moveToNewIonModel(persistedRaw);
+    Object.assign(persistedRaw, readWindowView(this.group));
     this.expandWorkspaceLayoutPreset(persistedRaw);
     const persisted = normalizeAiSettingsPatch(persistedRaw, defaults);
     const liveStudio = store.get();
@@ -2280,7 +2307,7 @@ export class SettingsStore {
       ]),
     );
     this.applyDomAttributes();
-    this.persist();
+    this.persist(new Set(this.ionModelMoved ? ['ionizationTable'] : []));
 
     // Bidirectional sync from StudioStore -> SettingsStore
     this.unsubStore = store.subscribe((st, changed) => {
@@ -2356,10 +2383,8 @@ export class SettingsStore {
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
         const fresh = parsePersistedSettingsPayload(ev.newValue);
         if (fresh && Object.keys(fresh).length > 0) {
-          const { group, keys } = (fresh.viewChange ?? {}) as { group?: unknown; keys?: unknown };
-          const own = group === WINDOW_GROUP && Array.isArray(keys) ? keys : [];
-          for (const key of VIEW_SETTINGS) if (!own.includes(key)) delete fresh[key];
-          this.applyStorageUpdate(fresh);
+          for (const key of VIEW_SETTINGS) delete fresh[key];
+          this.applyStorageUpdate({ ...fresh, ...readWindowView(this.group) });
         }
       };
       window.addEventListener('storage', this.storageHandler);
@@ -2959,9 +2984,13 @@ export class SettingsStore {
   private persist(changed?: ReadonlySet<keyof StudioSettings>): boolean {
     try {
       if (typeof localStorage === 'undefined') return true;
-      const saved: Partial<StudioSettings> = changed ? readPersistedSettings() : {};
-      const kept = Object.fromEntries(
-        VIEW_SETTINGS.filter((key) => !changed?.has(key) && saved[key] !== undefined).map((key) => [key, saved[key]]),
+      const kept = changed ? pickViewSettings(readPersistedSettings()) : {};
+      for (const key of VIEW_SETTINGS) if (changed?.has(key)) delete kept[key];
+      // Before the settings themselves: their storage event makes this window's pop-outs read it.
+      const others = readWindowViews().filter(([id]) => id !== this.group);
+      localStorage.setItem(
+        WINDOW_VIEWS_KEY,
+        JSON.stringify([...others, [this.group, pickViewSettings(this.state)]].slice(-MAX_WINDOW_VIEWS)),
       );
       localStorage.setItem(
         SETTINGS_STORAGE_KEY,
@@ -2970,8 +2999,6 @@ export class SettingsStore {
           schema: SETTINGS_SCHEMA_ID,
           ...this.state,
           ...kept,
-          // Lets this window's own pop-outs follow.
-          viewChange: { group: WINDOW_GROUP, keys: VIEW_SETTINGS.filter((key) => changed?.has(key)) },
         }),
       );
       localStorage.setItem(EXPERIENCE_MODE_STORAGE_KEY, this.state.experienceMode);

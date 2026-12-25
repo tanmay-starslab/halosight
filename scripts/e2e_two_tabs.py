@@ -17,8 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _cgs_http_common import validate_base_url  # noqa: E402
+from _cgs_http_common import validate_base_url
 
 OBJECTS = '[data-slot="object-select"]'
 STATE_JS = """() => {
@@ -174,11 +173,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             pop.wait_for_load_state("domcontentloaded")
             pop.wait_for_function("(id) => new URLSearchParams(location.hash.slice(1)).get('obj') === id", arg=obj_a)
             pop.wait_for_timeout(1500)
+            check(state(pop)["ion"] == "fg20", "a pop-out has the ion model of its window", state(pop))
             check("group=" not in pop.url, "the pop-out address can be copied without its parent", pop.url)
             for reload in (False, True):
                 if reload:
                     a.reload(wait_until="domcontentloaded")
                     settle(a)
+                    check(state(a)["ion"] == "fg20", "a reload keeps the ion model of the tab", state(a))
                 obj_a = pick(a, 6 if reload else 5)
                 when = " after a reload of its window" if reload else ""
                 check(comes_to(pop, obj_a), f"a pop-out follows its window{when}", state(pop))

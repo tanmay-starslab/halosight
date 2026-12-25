@@ -36,7 +36,6 @@ import {
   setAiProviderApiKey,
   settingsStore,
 } from '../settingsStore';
-import { WINDOW_GROUP } from '../../lib/popoutWindow';
 import { store } from '../store';
 
 class MemoryStorage implements Storage {
@@ -277,7 +276,7 @@ describe('settingsStore recovery audit: corrupt, malformed, and partial localSto
           defaultSpectraSplitPct: 51,
         }),
       );
-      const overrideStore = new SettingsStore();
+      const overrideStore = new SettingsStore('cgs-tab-new');
       assert.equal(overrideStore.get().workspaceLayoutPreset, 'compact');
       assert.equal(overrideStore.get().defaultSpectraSplitPct, 51);
       assert.equal(overrideStore.get().uiDensity, 'compact');
@@ -359,7 +358,6 @@ describe('settings and other tabs', () => {
           uiDensity: 'compact',
           workspaceLayoutPreset: 'compact',
           fontScale: 110,
-          viewChange: { group: 'cgs-tab-other', keys: ['ionizationTable', 'velocityFrame', 'uiDensity', 'workspaceLayoutPreset'] },
         }),
       );
       assert.equal(s.get().ionizationTable, 'fg20');
@@ -368,39 +366,40 @@ describe('settings and other tabs', () => {
       assert.equal(s.get().workspaceLayoutPreset, getDefaultSettings().workspaceLayoutPreset);
       assert.equal(s.get().fontScale, 110);
 
-      // This window's own pop-out follows what its parent just changed, and only that.
-      env.fireStorageEvent(
-        SETTINGS_STORAGE_KEY,
-        JSON.stringify({
-          ...getDefaultSettings(),
-          ionizationTable: 'fg11',
-          velocityFrame: 'observed',
-          viewChange: { group: WINDOW_GROUP, keys: ['velocityFrame'] },
-        }),
-      );
-      assert.equal(s.get().velocityFrame, 'observed');
-      assert.equal(s.get().ionizationTable, 'fg20');
       s.dispose();
     } finally {
       env.restore();
     }
   });
 
-  it('saving a change in one tab does not undo the view setting another tab saved', () => {
+  it('keeps the view settings of each window through a reload and in its pop-outs', () => {
     const env = installFakeEnv();
+    const tell = () => env.fireStorageEvent(SETTINGS_STORAGE_KEY, env.local.getItem(SETTINGS_STORAGE_KEY) ?? '');
     try {
-      const a = new SettingsStore();
-      const b = new SettingsStore();
-      a.update({ ionizationTable: 'fg11' });
-      assert.deepEqual(saved(env).viewChange, { group: WINDOW_GROUP, keys: ['ionizationTable'] });
-      b.update({ fontScale: 110 });
-      assert.equal(b.get().ionizationTable, 'fg20');
+      const a = new SettingsStore('cgs-tab-a');
+      const b = new SettingsStore('cgs-tab-b');
+      b.update({ ionizationTable: 'fg11' });
+      tell();
+      assert.equal(a.get().ionizationTable, 'fg20');
+
+      // Saving something else in one tab does not undo what another chose last.
+      a.update({ fontScale: 110 });
       assert.equal(saved(env).ionizationTable, 'fg11');
       assert.equal(saved(env).fontScale, 110);
-      b.reset();
+
+      const reloaded = new SettingsStore('cgs-tab-b');
+      const popOut = new SettingsStore('cgs-tab-a');
+      const fresh = new SettingsStore('cgs-tab-c');
+      assert.deepEqual([popOut, reloaded, fresh].map((s) => s.get().ionizationTable), ['fg20', 'fg11', 'fg11']);
+      assert.equal(saved(env).ionizationTable, 'fg11', 'starting changes nothing for later tabs');
+
+      a.update({ velocityFrame: 'observed' });
+      tell();
+      assert.deepEqual([popOut, reloaded, fresh].map((s) => s.get().velocityFrame), ['observed', 'rest', 'rest']);
+
+      a.reset();
       assert.equal(saved(env).ionizationTable, 'fg20', 'a reset covers every setting');
-      a.dispose();
-      b.dispose();
+      for (const s of [a, b, popOut, reloaded, fresh]) s.dispose();
     } finally {
       env.restore();
     }
@@ -421,9 +420,12 @@ describe('move to CLOUDY c23.01 / FG20', () => {
         assert.equal(first.get().ionizationTable, 'fg20');
         assert.equal(first.takeIonModelMoved(), true);
         assert.equal(first.takeIonModelMoved(), false, 'the notice is shown once');
+        const second = new SettingsStore('cgs-tab-second');
+        assert.equal(second.get().ionizationTable, 'fg20', 'the next tab starts on the new model too');
+        second.dispose();
         first.update({ ionizationTable: 'fg11' });
         first.dispose();
-        const next = new SettingsStore();
+        const next = new SettingsStore('cgs-tab-new');
         assert.equal(next.get().ionizationTable, 'fg11');
         assert.equal(next.takeIonModelMoved(), false);
         next.dispose();
@@ -442,7 +444,7 @@ describe('move to CLOUDY c23.01 / FG20', () => {
       assert.equal(res.ok, true);
       assert.equal(fresh.get().ionizationTable, 'fg11', 'a file that names a model keeps it');
       fresh.dispose();
-      const again = new SettingsStore();
+      const again = new SettingsStore('cgs-tab-new');
       assert.equal(again.get().ionizationTable, 'fg11', 'a choice made on the new version stays');
       again.dispose();
       env.local.clear();
