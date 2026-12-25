@@ -5,9 +5,7 @@
 //! thermodynamic summary statistics, subset-isolated 16-ion LOS column densities, `64^3`/`128^3`
 //! `u8` GPU 3D occupancy mask voxelizer, and CSV/JSON exporters.
 
-use crate::ionization::{
-    ion_number_density, FixedRedshiftCloudyLut, IonId, IonizationModel, ALL_IONS, NUM_IONS,
-};
+use crate::ionization::{all_16_ion_densities, ion_number_density, IonId, ALL_IONS, NUM_IONS};
 use crate::raycast::RayCellSample;
 use crate::snapshot::GasSnapshot;
 use crate::voigt::{
@@ -1330,14 +1328,13 @@ pub fn evaluate_subsets_with_vel_grid(
     let mut ray_samples: Vec<RayCellSample> = Vec::with_capacity(los_parcels.len());
     let mut s_cum_kpc = 0.0_f64;
 
-    let lut = FixedRedshiftCloudyLut::all_ions(z_red, IonizationModel::default());
     for (idx, parcel) in los_parcels.iter().enumerate() {
         let nh = exp10_fast(parcel.log_nh).max(1e-12);
         let t = exp10_fast(parcel.log_t).max(10.0);
         let z = exp10_fast(parcel.log_z).max(1e-6);
         let dl_kpc = parcel.dl_kpc.max(1e-6);
         let dl_cm = dl_kpc * KPC_CM;
-        let ion_n = lut.all_16_ion_densities(nh, t, z);
+        let ion_n = all_16_ion_densities(nh, t, z, z_red);
         let matched = los_mask.get(idx).copied().unwrap_or(false);
         if matched {
             matched_los_indices.push(idx);

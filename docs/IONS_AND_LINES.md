@@ -113,26 +113,26 @@ validation scripts all read the table through it.
 
 Up to 0.9.4 all four axes were linear.
 
-**Against CLOUDY itself** (measured). Single CLOUDY c23.01 / FG20 models with the grid's deck, at
-cells drawn by their share of the column of each of the 16 ions, on 40 rays each through TNG50-1
-488530 and FIRE-2 m12i (rays with log N above 11). Mean and 95% of table minus CLOUDY, in dex:
+**Against CLOUDY itself** (measured: `crates/cgs-core/tests/ion_table_direct_cloudy.rs`, with its data
+in `tests/data/ion_table_direct_cloudy.tsv`). Single CLOUDY models with the grid's deck, at cells that
+carry the columns: for FG20 up to 8 per ion and redshift for each of the 16 ions, drawn by their share
+of the column on rays through TNG50-1 488530 and FIRE-2 m12i; for FG11 40 each of C IV, O VI, Si IV and
+Mg II on published SALSA sightlines. Mean and 95% of table minus CLOUDY, in dex:
 
-| z | Models | Linear, up to 0.9.4 | Cubic in ln(1 + z) | Present rule |
-| :-- | --: | :-- | :-- | :-- |
-| 0 (a node) | 755 | -0.010, 0.042 | -0.000, 0.020 | -0.000, 0.020 |
-| 0.1 | 1,017 | -0.032, 0.096 | -0.009, 0.061 | +0.000, 0.026 |
-| 0.25 | 970 | -0.046, 0.130 | -0.012, 0.070 | -0.001, 0.026 |
-| 0.75 | 445 | -0.011, 0.081 | -0.009, 0.030 | +0.001, 0.015 |
-| 1.5 | 438 | +0.040, 0.235 | +0.023, 0.054 | +0.002, 0.032 |
-| 2.5 | 450 | -0.013, 0.093 | -0.021, 0.054 | -0.003, 0.044 |
+| Table | z | Models | Linear, up to 0.9.4 | Present rule |
+| :-- | --: | --: | :-- | :-- |
+| c23.01 / FG20 | 0 | 128 | -0.011, 0.045 | -0.000, 0.019 |
+| c23.01 / FG20 | 0.1 | 128 | -0.030, 0.089 | +0.001, 0.032 |
+| c23.01 / FG20 | 0.25 | 128 | -0.046, 0.135 | +0.003, 0.036 |
+| c23.01 / FG20 | 0.75 | 122 | -0.004, 0.083 | +0.003, 0.019 |
+| c23.01 / FG20 | 1.5 | 116 | +0.059, 0.242 | +0.000, 0.051 |
+| c23.01 / FG20 | 2.5 | 120 | -0.008, 0.090 | -0.002, 0.038 |
+| c17.03 / FG11 | 0.0994 | 160 | -0.032, 0.101 | -0.003, 0.021 |
 
-The storage step alone allows 0.024 dex. A subset of 742 of these models, and 160 with c17.03 / FG11
-at the cells of published SALSA sightlines (z = 0.099: mean -0.032 to -0.003, 95% 0.101 to 0.021), is
-kept as a test (`crates/cgs-core/tests/ion_table_direct_cloudy.rs`). The plain cubic moved O I further
-from CLOUDY than the linear rule (mean +0.013 to -0.036 dex at z = 0.1) and Fe II too (-0.022 to
--0.040). A monotone cubic was no better than the plain one (95% 0.063 and 0.112 at z = 0.1 and 1.5),
-and the global spline temet uses overshoots between z = 0 and 0.5 on these five nodes (95% 0.130 dex
-at z = 0.1).
+One storage step allows 0.024 dex by itself. The full set (4,781 models), and the comparison with a
+plain cubic, a monotone cubic and the global spline temet uses, are in pull request #3319 and not
+pinned by a test. The plain cubic moved O I and Fe II further from CLOUDY than the linear rule did,
+and the spline overshoots between z = 0 and 0.5 on these five nodes.
 
 **At the nodes** the table is the CLOUDY result to half a storage step: 18 direct single-model
 runs, 4,770 values above the floor, worst difference 0.0235 dex, every stage outside the 16-ion
@@ -164,7 +164,8 @@ gives log f = -2.96 and CLOUDY gives -2.89.
 - Very thin gas at 0 < z < 1: below log nH = -6.75 the shifted density leaves the grid. In 240 models
   at log nH from -7 to -6 the 95% error there is 0.27 dex, as with the linear rule; above it the
   error is 0.04 to 0.10 dex instead of 0.27 to 0.32. Voids of the intergalactic medium reach this corner.
-- O I and Fe II at z = 0.1 and 0.25 keep a mean of +0.02 to +0.03 dex and 95% of 0.04 to 0.07 dex.
+- O I and Fe II at z = 0.1 and 0.25 keep a mean of +0.02 to +0.03 dex and 95% of 0.05 to 0.08 dex, H I 95% of 0.05 dex.
+- The electron density and the O II, O III, N II and H II rows use the same rule and were not compared between nodes.
 - The c17.03 / FG11 table was run with CLOUDY's default trimming and drops from log f of about -4 to
   the floor within one step where Ne VIII (log T = 5.55) and Fe XVII (6.15) set in. The cubic is up
   to 0.4 dex too high on that step, at fractions near 1e-3. The default table has no such step.

@@ -44,6 +44,9 @@ def test_python_and_rust_give_the_same_fractions():
 
 
 def test_the_background_rates_are_the_ones_of_the_grid_script():
+    # FG11: the published rates the thin-gas H I test of ionization.rs uses, to their two digits.
+    fg11 = 10 ** iti.log_gamma_hi("fg11", np.array([0.0, 0.5, 1.0, 2.0, 3.0]))
+    np.testing.assert_allclose(fg11, [3.8e-14, 1.4e-13, 3.4e-13, 6.6e-13, 6.0e-13], rtol=0.12)
     # 3.52e-14 and 2.33e-13 s^-1 (FG20, z = 0 and 0.5) are pinned to the spectrum file in
     # test_validate_ions_lines.py::test_the_document_states_the_fg20_rates.
     np.testing.assert_allclose(10 ** iti.log_gamma_hi("fg20", np.array([0.0, 0.5])), [3.52e-14, 2.33e-13], rtol=5e-3)
@@ -67,3 +70,15 @@ def test_an_ion_that_follows_the_ionisation_parameter_is_exact():
     z = np.array([0.1, 0.25, 0.8, 1.5, 2.6])
     got = iti.interpolate_logf(grid, "fg20", z_axis, nh, met, t, z, np.full(5, -2.93), np.zeros(5), np.full(5, 4.44))
     np.testing.assert_allclose(got, field(z, -2.93), atol=1e-12)
+
+
+def test_the_document_quotes_the_direct_models():
+    doc = (ROOT / "docs" / "IONS_AND_LINES.md").read_text(encoding="utf-8")
+    for model, name in (("c23-fg20", "c23.01 / FG20"), ("c17-fg11", "c17.03 / FG11")):
+        mine = [r for r in rows() if r["model"] == model]
+        for z in sorted({float(r["z"]) for r in mine}):
+            at = [r for r in mine if float(r["z"]) == z]
+            errors = [np.array([float(r[k]) - float(r["cloudy"]) for r in at]) for k in ("linear", "table")]
+            quoted = " | ".join(f"{e.mean():+.3f}, {np.percentile(np.abs(e), 95):.3f}" for e in errors)
+            row = f"| {name} | {z:.3g} | {len(at)} | {quoted} |"
+            assert row in doc, row

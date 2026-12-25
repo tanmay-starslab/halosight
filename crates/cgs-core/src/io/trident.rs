@@ -8,7 +8,7 @@
 //! The resulting [`RayCastResult`] feeds straight into `synthesize_all_16_ions(...)`,
 //! Multi-Instrument LSF overlay, Curve-of-Growth, Velocity XCorr, and the $T / b_{\rm nt}$ Thermometer.
 
-use crate::ionization::{FixedRedshiftCloudyLut, IonId, IonizationModel, NUM_IONS};
+use crate::ionization::{all_16_ion_densities_with_model, IonId, IonizationModel, NUM_IONS};
 use crate::raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, MAX_LOS_SAMPLES};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -207,7 +207,7 @@ pub fn parse_trident_lightray_json(raw: &str) -> Result<TridentLightRayPayload, 
 ///
 /// Pre-computed ion number densities in `payload.precomputed_ions` (and `x_hi * nh_cm3` for HI
 /// when `H_p0_number_density` is absent) are honored verbatim; any remaining ions are populated
-/// via `FixedRedshiftCloudyLut::all_ions(z, ionization_model)`.
+/// via `all_16_ion_densities_with_model(..., ionization_model)`.
 pub fn trident_lightray_to_raycast(
     payload: &TridentLightRayPayload,
     ionization_model: IonizationModel,
@@ -350,7 +350,6 @@ pub fn trident_lightray_to_raycast(
     };
     let has_bfield = b_los_slice.is_some();
 
-    let lut = FixedRedshiftCloudyLut::all_ions(z_red, ionization_model);
     let bad_dl_count = AtomicUsize::new(0);
     let bad_s_count = AtomicUsize::new(0);
     let bad_nh_count = AtomicUsize::new(0);
@@ -412,7 +411,8 @@ pub fn trident_lightray_to_raycast(
                 None => 0.0,
             };
 
-            let mut ion_densities = lut.all_16_ion_densities(nh_cm3, temp_k, z_met);
+            let mut ion_densities =
+                all_16_ion_densities_with_model(nh_cm3, temp_k, z_met, z_red, ionization_model);
             for density in &mut ion_densities {
                 if !density.is_finite() || *density < 0.0 {
                     bad_ion_out_count.fetch_add(1, Ordering::Relaxed);

@@ -1171,17 +1171,15 @@ impl SpatialIndex {
             self.trace(snapshot, &estimator, spec.origin_kpc, dir, spec.length_kpc, periodic, period)
         };
 
-        let owned_lut;
-        let cloudy_lut = match shared_lut {
-            Some(lut) => lut,
-            None => {
-                owned_lut = crate::ionization::FixedRedshiftCloudyLut::all_ions(
-                    z_red,
-                    crate::ionization::IonizationModel::default(),
-                );
-                &owned_lut
-            }
-        };
+        // Long rays read the slice of their redshift; short ones switch to it by themselves when
+        // the redshift repeats, so a ray at a redshift of its own does not pay for one.
+        let owned_lut = (shared_lut.is_none() && coalesced.len() >= 512).then(|| {
+            crate::ionization::FixedRedshiftCloudyLut::all_ions(
+                z_red,
+                crate::ionization::IonizationModel::default(),
+            )
+        });
+        let cloudy_lut = shared_lut.or(owned_lut.as_deref());
 
         // Compute cell physical properties & all 16 ion densities (avoiding nested/short Rayon overhead)
         let eval_segment = |(cell_idx, s_mid, dl_kpc): (usize, f64, f64)| -> RayCellSample {
@@ -1195,7 +1193,7 @@ impl SpatialIndex {
             let ion_densities = snapshot.cell_ion_densities_with_hi_model(
                 cell_idx,
                 z_red,
-                Some(cloudy_lut),
+                cloudy_lut,
                 hi_model,
             );
 
