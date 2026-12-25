@@ -223,7 +223,7 @@ fn preset_ray(preset: &str) -> Vec<RayCellSample> {
 
 /// What the new default changes on the CGM preset ray: `(ion, EW at 5 km/s, EW at 0)` in mA.
 /// The metals moved by -0.6 to +6.8% with the interpolation of the ion tables (Ne VIII 142.4 to 152.1).
-/// The frequency profile moved them by at most 1e-4 (Ne VIII).
+/// The profile in frequency moved them by up to 1.0e-4; a sum over the ray's cells with scipy's `wofz` gives the metals to 3e-5.
 #[test]
 fn equivalent_widths_of_the_old_and_new_default() {
     let ray = preset_ray("cgm");
