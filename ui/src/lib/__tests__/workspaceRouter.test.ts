@@ -454,7 +454,41 @@ test('an ordinary tab opened from a link keeps its own object and only learns wh
   linked.disconnectChannel();
 });
 
-test('two tabs that pick at the same moment settle on the later pick', () => {
+test('two tabs show two galaxies, and each pop-out follows the window it came from', () => {
+  const factory = new MockBroadcastHub().createFactory();
+  const file = { id: 'native-1', name: 'snap', suite: 'AREPO', redshift: 0, scale: 'CGM', boxSize: 100, unit: 'kpc', cells: 10, hdf5Path: '/d/snap.hdf5' };
+  const got: Record<string, WorkspaceSyncPayload[]> = {};
+  const page = (senderId: string, group: string, companion = false) => {
+    const router = new WorkspaceRouter({ senderId, group, companion, autoConnect: false });
+    got[senderId] = [];
+    router.onRemoteSync((payload) => got[senderId].push(payload));
+    router.connectChannel(factory);
+    return router;
+  };
+  const a = page('a', 'cgs-tab-1');
+  const b = page('b', 'cgs-tab-2');
+  const popA = page('pop-a', 'cgs-tab-1', true);
+  const popB = page('pop-b', 'cgs-tab-2', true);
+  assert.deepEqual([a, b, popA, popB].map((r) => r.getPeerCount()), [1, 1, 1, 1], 'other tabs are not counted as synced');
+  assert.equal(a.hasPeer(popA.getOrigin()), true);
+  assert.equal(a.hasPeer(popB.getOrigin()), false);
+
+  a.broadcastState({ objectId: 'cgm-1', ray: { impactB: 0.4, azimuthDeg: 1, inclinationDeg: 2 } });
+  popB.broadcastState({ objectId: 'cgm-2' });
+  assert.deepEqual(got['pop-a'].map((p) => p.objectId), ['cgm-1']);
+  assert.deepEqual(got.b.map((p) => p.objectId), ['cgm-2']);
+  assert.deepEqual([got.a, got['pop-b']], [[], []]);
+
+  // The server holds one file for all tabs, so that much is still told, and nothing else.
+  b.broadcastState({ objectId: 'native-1', nativeSnapshot: file as never });
+  assert.deepEqual(got.a.map((p) => Object.keys(p)), [['nativeSnapshot']]);
+  const left: string[] = [];
+  a.onPageLeft((origin) => left.push(origin));
+  for (const r of [popB, popA, b, a]) r.disconnectChannel();
+  assert.deepEqual(left, ['cgs-tab-2/pop-b', 'cgs-tab-1/pop-a', 'cgs-tab-2/b']);
+});
+
+test('a window and its pop-out that pick at the same moment settle on the later pick', () => {
   const queue: Array<() => void> = [];
   const hub = new MockBroadcastHub();
   const direct = hub.deliver.bind(hub);

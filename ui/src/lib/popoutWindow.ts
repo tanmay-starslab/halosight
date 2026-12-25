@@ -5,6 +5,45 @@ export const POPOUT_MIN = { w: 1100, h: 760 } as const;
 /** A remembered size may be smaller than the default, but never smaller than this. */
 export const POPOUT_FLOOR = { w: 720, h: 520 } as const;
 export const POPOUT_MEMORY_PARAM = 'pw';
+/** Names the window a pop-out belongs to, so it follows that one and no other tab. */
+export const WINDOW_GROUP_PARAM = 'group';
+const WINDOW_GROUP_KEY = 'cgs.window-group';
+const WINDOW_GROUP_RE = /^cgs-tab-[a-z0-9-]{1,48}$/;
+
+export function newTabId(): string {
+  return `cgs-tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * The group from the address (a pop-out), or the one this tab had before a reload, or a new one.
+ * It leaves the address, so a copied link does not follow this window. A duplicated tab inherits the
+ * storage but is not a reload, so it gets its own.
+ */
+export function readWindowGroup(): string {
+  let group = '';
+  try {
+    const url = new URL(window.location.href);
+    const linked = url.searchParams.get(WINDOW_GROUP_PARAM);
+    if (linked !== null) {
+      url.searchParams.delete(WINDOW_GROUP_PARAM);
+      window.history.replaceState(window.history.state, '', url.toString());
+    }
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    group = linked ?? (nav?.type === 'reload' ? window.sessionStorage.getItem(WINDOW_GROUP_KEY) : '') ?? '';
+  } catch {
+    // no address or storage here
+  }
+  if (!WINDOW_GROUP_RE.test(group)) group = newTabId();
+  try {
+    window.sessionStorage.setItem(WINDOW_GROUP_KEY, group);
+  } catch {
+    // a reload then starts a new group
+  }
+  return group;
+}
+
+/** This window and its pop-outs share one group. */
+export const WINDOW_GROUP = readWindowGroup();
 
 export interface Area {
   left: number;
@@ -208,6 +247,7 @@ export function openPopoutWindow(url: string, keepHandle = false): Window | null
 
   const kind = popoutKind(parsed.toString());
   parsed.searchParams.set(POPOUT_MEMORY_PARAM, '1');
+  parsed.searchParams.set(WINDOW_GROUP_PARAM, WINDOW_GROUP);
   // Let window.open() throws propagate so workspaceRouter can distinguish a hard
   // failure from WebView2's synchronous null return on NewWindowRequested deferral.
   const win = window.open(parsed.toString(), '_blank', popoutFeatures(kind, keepHandle));
