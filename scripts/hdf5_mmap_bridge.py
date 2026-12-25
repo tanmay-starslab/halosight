@@ -51,6 +51,7 @@ Z_SOLAR = 0.0127
 MSUN_G = 1.988409870698051e33        # exact IAU 2015 nominal solar mass in g (matches universal_import.rs)
 UNIT_MASS_G = 1.0e10 * MSUN_G        # 10^10 Msun in g
 UNIT_LENGTH_CM = 3.0856775814913673e21  # 1 kpc in cm (exact IAU 2012, matches universal_import.rs)
+LENGTH_UNIT_ROUNDING = 2.0e-4  # 3.086e21 for a kpc is 1.04e-4 off
 UNIT_VEL_CMS = 1.0e5                 # 1 km/s in cm/s
 YR_TO_S = 3.15576e7
 # Tiny positive guard so degenerate/coincident cells never yield 0.0 kpc metadata,
@@ -884,6 +885,7 @@ def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
         return None
     if cgs is None or cgs <= 0.0:
         return None
+    cgs = _exact_length_unit(cgs)
     aexp = _first_finite_attr(("aexp-scale-exponent", "a_scale_exponent", "a-scale exponent"), 0.0)
     hexp = _first_finite_attr(("h-scale-exponent", "h_scale_exponent", "h-scale exponent"), 0.0)
     if isinstance(a, bool) or isinstance(h, bool):
@@ -906,6 +908,17 @@ def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
     if not isinstance(factor, float) or not math.isfinite(factor) or factor <= 0.0:
         return None
     return factor
+
+
+def _exact_length_unit(cm: float) -> float:
+    """A file's length unit [cm], exact when the file wrote a rounded pc, kpc or Mpc.
+
+    TNG writes 3.085678e21 for its kpc, 1.36e-7 too long. Taken literally, that moves cells at 50 Mpc from the box
+    corner by 7 pc against a centre given in ckpc/h or kpc."""
+    for exact in (1.0e-3 * UNIT_LENGTH_CM, UNIT_LENGTH_CM, 1.0e3 * UNIT_LENGTH_CM):
+        if abs(cm / exact - 1.0) <= LENGTH_UNIT_ROUNDING:
+            return exact
+    return cm
 
 
 def _local_scale(dset, a: float, h: float, denom: float, fallback: float) -> float:
@@ -1090,6 +1103,8 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         unit_mass_g = unit(("UnitMass_in_g", "UnitMass_In_CGS"), UNIT_MASS_G, "1e10 Msun/h")
         unit_vel_cms = unit(("UnitVelocity_in_cm_per_s", "UnitVelocity_In_CGS"), UNIT_VEL_CMS, "km/s")
         unit_time_s = unit_len_cm / max(unit_vel_cms, 1.0)
+    if not units_from_hydro:  # RAMSES unit_l is a true physical length, never a rounded kpc
+        unit_len_cm = _exact_length_unit(unit_len_cm)
 
     h_raw = lookup("HubbleParam")
     if h_raw is None:

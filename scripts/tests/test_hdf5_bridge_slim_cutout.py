@@ -152,3 +152,27 @@ def test_cutout_completeness_warnings_suppressed_by_header_or_group(
     _meta, _arrays, _stars, stats = br.load_parttype0_multifile(str(path))
     joined = "\n".join(stats["unit_warnings"])
     assert "incomplete" not in joined, f"unexpected completeness warning: {joined}"
+
+
+@pytest.mark.parametrize("unit_cm", [3.085678e21, 3.0857e21, 3.086e21, 3.0856775814913673e21])
+def test_cells_and_centres_share_one_kpc(br, tmp_path: Path, unit_cm: float) -> None:
+    """TNG writes its kpc rounded. Cells near the far corner of the box must not move against a centre in ckpc/h or kpc."""
+    a, h, box = 1.0, 0.6774, 35000.0
+    centre = np.array([28238.4, 19726.8, 4721.01])
+    offsets = np.random.default_rng(3).uniform(-40.0, 40.0, (500, 3))
+    offsets[0] = 0.0
+    path = tmp_path / "cutout.hdf5"
+    _write(path, centre + offsets, box, source="TNG50-1 snapshot 99", header_extra={"HubbleParam": h, "ComovingIntegrationOn": 1})
+    with h5py.File(path, "r+") as f:
+        f["Header"].attrs["UnitLength_in_cm"] = unit_cm
+        f["PartType0/Coordinates"][...] = centre + offsets
+        sel = json.loads(f["CutoutInfo"].attrs["Selection"])
+        f["CutoutInfo"].attrs["Selection"] = json.dumps({**sel, "center_ckpc_h": centre.tolist()})
+    for typed in (None, tuple(centre * a / h)):
+        meta, arrays = br.load_parttype0_multifile(str(path), center_kpc=typed)[:2]
+        local = np.stack([arrays[k] for k in ("x_kpc", "y_kpc", "z_kpc")], 1).astype(np.float64)
+        got = local @ np.asarray(meta["file_to_local_basis"])
+        want = offsets * a / h
+        assert got.shape == want.shape
+        assert np.abs(got - want).max() < 2e-5, f"cells lie {np.abs(got - want).max() * 1e3:.2f} pc off (centre typed: {typed is not None})"
+        np.testing.assert_allclose(meta["center_kpc"], centre * a / h, rtol=1e-12)

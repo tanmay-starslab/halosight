@@ -37,7 +37,7 @@ pub const LOG10_4PI_ARCSEC2_PER_SR: f64 = 11.7280614585;
 /// Solid angle conversion: $1\,\mathrm{sr} = 4.254517\times 10^{10}\,\mathrm{arcsec^2}$.
 pub const ARCSEC2_PER_SR: f64 = 4.254517e10;
 /// Centimeters per kiloparsec.
-pub const CM_PER_KPC: f64 = 3.08567758e21;
+pub const CM_PER_KPC: f64 = crate::universal_import::KPC_CM;
 
 pub const CLOUDY_PROVENANCE: &str =
     "CLOUDY c17.03 (z = 0 FG11 UVB, GASS10 solar abundances, temet self-shielding)";

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
-const MSUN_G: f64 = 1.98847e33;
-const KPC_CM: f64 = 3.08567758e21;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
+const KPC_CM: f64 = crate::universal_import::KPC_CM;
 const MSUN_OVER_KPC3: f64 = MSUN_G / (KPC_CM * KPC_CM * KPC_CM);
 const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
 

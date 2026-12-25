@@ -35,6 +35,12 @@ pub const MPC_CM: f64 = 3.085_677_581_491_367e24;
 pub const PC_CM: f64 = 3.085_677_581_491_367e18;
 pub const MSUN_G: f64 = crate::cosmology::MSUN_G;
 pub const M_PROTON_G: f64 = 1.672_621_923_69e-24;
+
+/// A file's length unit [cm], exact when the file wrote a rounded pc, kpc or Mpc (TNG: 3.085678e21).
+/// Same rule as `_exact_length_unit` in `scripts/hdf5_mmap_bridge.py`.
+fn exact_length_unit(cm: f64) -> f64 {
+    [PC_CM, KPC_CM, MPC_CM].into_iter().find(|exact| (cm / exact - 1.0).abs() <= 2.0e-4).unwrap_or(cm)
+}
 pub const K_BOLTZMANN_CGS: f64 = 1.380_649e-16;
 pub const KELVIN_PER_EV: f64 = 11_604.518_121_550_082;
 pub const DEFAULT_GAMMA: f64 = 5.0 / 3.0;
@@ -3111,7 +3117,7 @@ pub fn parse_gadget_swift_json(
     };
 
     if let Some(ul) = parse_positive_unit(&["UnitLength_in_cm", "Unit length in cgs (U_L)"])? {
-        units.unit_length_cm = ul;
+        units.unit_length_cm = exact_length_unit(ul);
     }
     if let Some(um) = parse_positive_unit(&["UnitMass_in_g", "Unit mass in cgs (U_M)"])? {
         units.unit_mass_g = um;
