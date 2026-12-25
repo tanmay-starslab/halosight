@@ -57,6 +57,8 @@ pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
 /// CGS1 v4 optional metadata trailer: smoothing-kernel record of particle gas
 /// ([`crate::kernel_ray::GasKernel`]) as UTF-8 JSON, preceded by its byte length [u32].
 pub const CGS1_FLAG_GAS_KERNEL: u32 = 1 << 14;
+/// CGS1 v4 bitmask without a block of its own: the file records no star ages, the age column holds one assumed value.
+pub const CGS1_FLAG_STAR_AGES_ASSUMED: u32 = 1 << 15;
 /// Largest accepted kernel record [bytes].
 const MAX_GAS_KERNEL_JSON: u32 = 16 * 1024;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
@@ -1128,6 +1130,12 @@ impl GasSnapshot {
         n > 0 && self.ne_cm3.len() == n
     }
 
+    /// True when the file records no star ages and the reader filled in one value (`sanitized_counts` has every star).
+    pub fn star_ages_assumed(&self) -> bool {
+        let n = self.stars.as_ref().map_or(0, StarParticles::len);
+        n > 0 && self.meta.sanitized_counts.get("stars.age_gyr").is_some_and(|&c| c >= n)
+    }
+
     /// True if explicit star formation rate `sfr_msun_yr` is populated.
     #[inline]
     pub fn has_sfr(&self) -> bool {
@@ -1811,6 +1819,9 @@ impl GasSnapshot {
         if self.meta.gas_kernel.is_some() {
             flags |= CGS1_FLAG_GAS_KERNEL;
         }
+        if self.star_ages_assumed() {
+            flags |= CGS1_FLAG_STAR_AGES_ASSUMED;
+        }
         flags
     }
 
@@ -2329,6 +2340,11 @@ impl GasSnapshot {
         } else {
             None
         };
+
+        if version >= 4 && (flags & CGS1_FLAG_STAR_AGES_ASSUMED != 0) {
+            let n = stars.as_ref().map_or(0, StarParticles::len);
+            sanitized_counts.insert("stars.age_gyr".to_string(), n);
+        }
 
         let gas_kernel = if version >= 4 && (flags & CGS1_FLAG_GAS_KERNEL != 0) {
             let len = r.read_u32::<LittleEndian>()?;

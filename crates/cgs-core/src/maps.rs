@@ -517,6 +517,9 @@ pub struct FieldMap {
     pub hi_source: &'static str,
     /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
     pub cold_phase: String,
+    /// [`crate::hih2::SFR_ESTIMATE`] when the field or the weight is a rate the file does not record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfr_estimate: Option<&'static str>,
     /// Explicit warning when an emission-line surface brightness map uses the embedded `z = 0`
     /// FG11 UVB CLOUDY emissivity table at `z > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +529,11 @@ pub struct FieldMap {
     /// snapshot `x_HI` directly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
+}
+
+fn map_sfr_estimate(snap: &GasSnapshot, field: MapField, weight: MapWeight) -> Option<&'static str> {
+    let drawn = if let MapField::Cell(f) = field { f.sfr_estimate(snap) } else { None };
+    drawn.or_else(|| if let MapWeight::Field(f) = weight { f.sfr_estimate(snap) } else { None })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1731,6 +1739,7 @@ fn render_field_map_opts_impl(
         model_label: effective_model.label(),
         hi_source: snap.hi_source(),
         cold_phase: snap.cold_phase(),
+        sfr_estimate: map_sfr_estimate(snap, field, req.weight),
         uvb_warning: if is_sb {
             crate::emissivity::sb_line_warning(z, req.model)
         } else {
@@ -1775,7 +1784,9 @@ pub fn export_field_map_fits_with(map: &FieldMap, extra: &[(String, String)]) ->
         view: map.view.clone(),
         deposition: (map.deposition != "fast").then(|| map.deposition.clone()),
     };
-    crate::io::fits_writer::write_image_fits_2d_with_cards(&map.values, map.width, map.height, &meta, extra)
+    let mut cards = extra.to_vec();
+    cards.extend(map.sfr_estimate.map(|note| ("SFRNOTE".to_string(), note.to_string())));
+    crate::io::fits_writer::write_image_fits_2d_with_cards(&map.values, map.width, map.height, &meta, &cards)
 }
 
 /// Galactic `N_H / A_V` ratio at solar metallicity [cm^-2 mag^-1] (Bohlin+78; Güver & Özel 2009).
@@ -3838,6 +3849,7 @@ pub fn render_panel_grid(
                     },
                     hi_source,
                     cold_phase: cold_phase.clone(),
+                    sfr_estimate: map_sfr_estimate(snap, fp.field, fp.weight),
                     uvb_warning: if is_sb {
                         crate::emissivity::sb_line_warning(z, req.model)
                     } else {
