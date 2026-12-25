@@ -3,12 +3,15 @@
 
     python scripts/cold_phase_by_suite.py OUT.json BUNDLE.cgs1 [BUNDLE.cgs1 ...]
     python scripts/cold_phase_by_suite.py --against-sfr OUT.json CUTOUT.hdf5 [CUTOUT.hdf5 ...]
+    python scripts/cold_phase_by_suite.py --below-cut OUT.json BUNDLE.cgs1 [BUNDLE.cgs1 ...]
 
 Each BUNDLE is a hosted `gas.cgs1` whose file name is the object's id (`<rawId>.cgs1`), so that its suite and that
 suite's `sf_gas` record can be looked up. Reads the cells with numpy only and evaluates the shipped CLOUDY c23.01 /
 FG20 table at z = 0. "before" is what hosted objects gave up to 0.9.4: star-forming gas at its stored temperature.
 
 The second form checks the density cut used without a star formation rate against TNG cutouts that record one.
+The third form gives the share of gas at n_H = 0.03 to 0.08 cm^-3 that is warmer than 10^4.3 K (and below the hot limit):
+near 0 where the cut fits a run, near 100 where the run puts gas on its equation of state at a lower density.
 """
 
 from __future__ import annotations
@@ -66,11 +69,13 @@ def on_eos(c, model, nh_threshold=None):
 
 
 def suites_and_records():
-    """(scale, suite) by object id, and what the registry states about each suite's star-forming gas."""
+    """(scale, suite) by object id, what the registry states about each suite's star-forming gas, and about single objects."""
     objects = json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
     suites = {o[k]: (o["scale"], o["suite"]) for o in objects for k in ("id", "rawId")}
     datasets = json.loads((REPO / "data/dataset_registry.json").read_text())["datasets"]
-    return suites, {(d["scale"], d["suite"]): d.get("sf_gas") for d in datasets}
+    stated = {i: v["sf_gas"] for d in datasets for i, v in d.get("object_overrides", {}).items() if "sf_gas" in v}
+    own = {o[k]: stated[o["id"]] for o in objects if o["id"] in stated for k in ("id", "rawId")}
+    return suites, {(d["scale"], d["suite"]): d.get("sf_gas") for d in datasets}, own
 
 
 def server_temp(path, object_id=None):
@@ -79,8 +84,8 @@ def server_temp(path, object_id=None):
     if object_id is None:
         rec = {"model": BY_CODE.get(c["code"])}
     else:
-        suites, records = suites_and_records()
-        rec = records[suites[object_id]] or {}
+        suites, records, own = suites_and_records()
+        rec = own.get(object_id) or records[suites[object_id]] or {}
     sel, cold = on_eos(c, rec.get("model"), rec.get("nh_threshold_cm3"))
     return np.where(sel, np.minimum(c["temp"], cold), c["temp"])
 
@@ -144,13 +149,29 @@ def against_sfr(argv):
     print(json.dumps(res, indent=1))
 
 
+def below_cut(argv):
+    """Whether the density cut fits a run: gas just below it is near 10^4 K unless the run's own threshold is lower."""
+    res = {}
+    for path in argv[1:]:
+        c = read_cells(path)
+        near = (c["nh"] >= 0.03) & (c["nh"] < 0.08) & (c["temp"] <= HOT_K)
+        warm = near & (c["temp"] > 10**4.3)
+        res[Path(path).stem] = {"cells": int(near.sum()), "warm_percent": round(100 * warm.sum() / near.sum(), 1)}
+    Path(argv[0]).write_text(json.dumps(res, indent=1) + "\n")
+    print(json.dumps(res, indent=1))
+
+
 def main(argv):
     if argv[0] == "--against-sfr":
         return against_sfr(argv[1:])
+    if argv[0] == "--below-cut":
+        return below_cut(argv[1:])
     out, files = Path(argv[0]), argv[1:]
-    suites, records = suites_and_records()
+    suites, records, own = suites_and_records()
     table, tot = Table(), collections.defaultdict(collections.Counter)
     for f in sorted(files):
+        if Path(f).stem in own:
+            raise SystemExit(f"{f}: has a record of its own, so it does not belong in its suite's row")
         suite, c = suites[Path(f).stem], read_cells(f)
         rec = records[suite] or {}
         sel, cold = on_eos(c, rec.get("model"), rec.get("nh_threshold_cm3"))

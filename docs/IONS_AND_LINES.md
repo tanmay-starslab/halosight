@@ -105,6 +105,12 @@ from the recorded fraction (computed by the run at the effective temperature).
   The format number inside a bundle does not: AGORA, CROCODILE and GZ28 bundles all carry the number of TNG. Codes that follow
   cold gas explicitly are left as they are. GZ28 has an effective equation of state whose threshold varies from zoom to zoom
   and is not in its bundles, so nothing is cooled there and the reply and the page say so.
+- **Auriga dwarfs.** 22 of the 67 Auriga objects (the 12 `AuD` and 9 `AuL` runs and `Au38_L3`) put gas on the equation of state
+  from n_H = 0.016 (`AuD`) or 0.005 cm^-3 (the others), not at the 0.13 the papers state, and record no star formation rate. A
+  cut at 0.10 would cool a small part of that gas and call it done, so their own records say "not applied". The sign is gas just
+  below the cut: at n_H = 0.03 to 0.08 cm^-3, 100 percent of it is warmer than 10^4.3 K in these 22, and at most 21.6 percent in
+  the other 324 hosted objects that use the cut (`scripts/cold_phase_by_suite.py --below-cut`,
+  [saved results](../benchmarks/results/cold_phase_below_cut.json)). The table row is for the main haloes.
 - **Where.** In the CGS1 loader and in the assembly of bricked packs, so hosted rays, hosted maps, local files, surveys and
   exports share it (`snapshot.rs::every_cgs1_reader_gives_the_same_gas_state`,
   `maps_hosted/tests.rs::hosted_cells_follow_the_cold_phase_rule_of_their_suite`). None of the
@@ -123,13 +129,13 @@ from the recorded fraction (computed by the run at the effective temperature).
 - **Pressure and H2.** They are computed from the same cooled temperature, on every route, so they are lower in these cells than
   the pressure the simulation followed. The hosted H2 map of 488530 held 1.296 times what it holds now.
 - **Not covered.** The pre-computed 3D ion cubes and the library spectra of the Trident objects were made without the rule.
-  A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files follow
-  the TNG rule there.
+  A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files and
+  the 22 Auriga objects above follow the TNG rule there.
 
 | Suite | Rule, cold temperature | Cells (n_H in cm^-3) | Objects read | Cells cooled (%) | H I in them (%) | H I before / after | Mg II before / after |
 | :-- | :-- | :-- | --: | --: | --: | --: | --: |
 | CGM AGORA-AREPO | none | - | 1 | 0.000 | 0.0 | 1.003 | 1.000 |
-| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.211 | 21.7 | 0.818 | 0.708 |
+| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.926 | 24.9 | 0.787 | 0.670 |
 | CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.640 | 0.609 |
 | CGM CAMELS-CROCODILE | none | - | 4 | 0.000 | 0.0 | 1.071 | 1.000 |
 | CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.968 | 1.000 |

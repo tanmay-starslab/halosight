@@ -12,10 +12,10 @@
  "CGM Auriga": {
   "model": "SpringelHernquist03",
   "objects": 3,
-  "cells_cooled_percent": 6.211,
-  "hi_in_cooled_percent": 21.7,
-  "hi_before_over_after": 0.818,
-  "mg2_before_over_after": 0.708,
+  "cells_cooled_percent": 6.926,
+  "hi_in_cooled_percent": 24.9,
+  "hi_before_over_after": 0.787,
+  "mg2_before_over_after": 0.67,
   "dense_cells_above_limit_percent": 0.0,
   "hi_without_limit_over_with": 1.0
  },

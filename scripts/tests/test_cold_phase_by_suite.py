@@ -91,3 +91,18 @@ def test_server_temp_follows_the_suite_not_the_format_number(tmp_path):
     assert _mod.server_temp(path, "488530").tolist() == cooled
     assert _mod.server_temp(path, "agora_arepo_mw").tolist() == stored
     assert _mod.server_temp(path, "camels_gz28_3").tolist() == stored
+    assert _mod.server_temp(path, "Au16").tolist() == cooled
+    assert _mod.server_temp(path, "AuD2").tolist() == _mod.server_temp(path, "cgm-AuD2").tolist() == stored
+
+
+def test_runs_that_join_the_equation_of_state_below_the_cut_have_their_own_record():
+    saved = json.loads((ROOT / "benchmarks/results/cold_phase_below_cut.json").read_text())
+    warm = {k: r["warm_percent"] for k, r in saved.items() if r["warm_percent"] is not None}
+    low = {k.split("/")[-1] for k, w in warm.items() if w > 50}
+    _, _, own = _mod.suites_and_records()
+    assert low == {i for i in own if not i.startswith("cgm-")}
+    assert all(own[i]["model"] is None for i in low)
+    rest = max(w for k, w in warm.items() if k.split("/")[-1] not in low)
+    doc = " ".join((ROOT / "docs/IONS_AND_LINES.md").read_text().split())
+    assert min(warm[k] for k in warm if k.split("/")[-1] in low) == 100
+    assert f"100 percent of it is warmer than 10^4.3 K in these {len(low)}, and at most {rest} percent in the other {len(saved) - len(low)} hosted" in doc
