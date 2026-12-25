@@ -391,9 +391,9 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
     assert left_out == [("HI_1215", 20.0), ("OI_1302", 150.0), ("SII_1259", 150.0), ("FeII_1608", 150.0)]
     mid = json.loads((RESULTS / f"{vil.STEM}_grid_midpoints.json").read_text())["rows"]
     err = [(r["table"] - r["direct"], r) for r in mid if r["redshift"] == 0.25]
-    assert f"(mean {np.mean([e for e, _ in err]):.2f} dex)" in doc
+    assert f"(mean {np.mean([e for e, _ in err]):.3f} dex)" in doc
     worst = max(err, key=lambda x: abs(x[0]))[1]
-    assert (worst["element"], worst["stage"], worst["log_nh"], worst["log_t"]) == ("O", 4, -2.9, 4.25)
+    assert (worst["element"], worst["stage"], worst["log_nh"], worst["log_t"]) == ("Fe", 4, -4.9, 4.25)
     assert f"log f = {worst['table']:.2f} and CLOUDY gives {worst['direct']:.2f}" in doc
 
 
@@ -470,8 +470,8 @@ def test_the_document_states_the_fg20_rates():
             in doc)
     zs = np.arange(0.0, 3.001, 0.02)
     exact = [math.log10(grid.fg20_photoion_params(float(z))[0]) for z in zs]
-    err = np.abs(np.interp(zs, list(rate), [math.log10(v) for v in rate.values()]) - exact)
-    assert f"{err.max():.3f} dex in log Gamma_HI at z = {zs[err.argmax()]:.2f}" in doc
+    err = np.abs(vil.log_gamma_hi("fg20", zs) - exact)
+    assert f"within {err.max():.3f} dex of its spectrum" in doc
 
 
 def test_the_document_quotes_the_saved_numbers():
