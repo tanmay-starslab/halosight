@@ -23,7 +23,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `not_gas` | `422` | The opened file is a FITS cube. It holds brightness, so it can be drawn in 3D but not computed with. |
 | `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
 
-Fields that a file does not support are `null`: `stars` in the 3D manifest without star particles, `rm_abs_rad_m2` of `/api/frb/halo-profile` without a magnetic field, and `disperse` of `/api/analysis/environment` without a DisPerSE catalogue. An unknown preset name in the lensing, cosmic ray, blind finder, morphology and environment routes is a `400` that lists the valid names.
+`stars.levels` in the 3D manifest is empty for a file without star particles. Fields that a file does not support are `null`: `rm_abs_rad_m2` of `/api/frb/halo-profile` without a magnetic field, and `disperse` of `/api/analysis/environment` without a DisPerSE catalogue. An unknown preset name in the lensing, cosmic ray, blind finder, morphology and environment routes is a `400` that lists the valid names.
 
 `/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
 

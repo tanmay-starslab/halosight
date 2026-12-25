@@ -230,7 +230,8 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
     }
     // the 3D view reads the manifest to offer its star layer
     let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["stars"], Value::Null);
+    let layer = serde_json::from_slice::<Value>(&bytes).unwrap()["stars"].clone();
+    assert_eq!((&layer["levels"], &layer["cubes"]), (&json!([]), &json!({})), "the shape the viewer reads as no stars");
     snap.stars = stars;
     open(&state, snap, "no_holes.hdf5");
     let (status, _, bytes) = call(&state, Method::POST, "/api/agn/scaling", &json!({ "use_active_snapshot": true })).await;
