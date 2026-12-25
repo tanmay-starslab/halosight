@@ -1105,8 +1105,8 @@ export class TimeSeriesStudioModal {
         <div class="ts-subbar">
           <div class="ts-controls-row">
             <select class="ts-select" data-cursor="pointer" data-slot="preset-select" aria-label="Evolution Sequence Preset">
-              <option value="evolving_cgm_outflow">Evolving CGM Outflow (z = 2.0 -&gt; 0.0)</option>
-              <option value="cluster_merger_shock">Cluster Merger Shock (z = 1.5 -&gt; 0.0)</option>
+              <option value="evolving_cgm_outflow">Demo: evolving CGM outflow (z = 2.0 -&gt; 0.0)</option>
+              <option value="cluster_merger_shock">Demo: cluster merger shock (z = 1.5 -&gt; 0.0)</option>
               <option value="local">Load Local Snapshot Directory / Glob...</option>
             </select>
 
@@ -1682,6 +1682,7 @@ export class TimeSeriesStudioModal {
 
   private async openSequence(localOpts?: { paths?: string[]; dir_glob?: string }): Promise<void> {
     if (this.destroyed || !this.openState) return;
+    if (this.preset === 'local' && !localOpts) return; // no files named yet, and no demo asked for
     if (this.statusPill) this.statusPill.textContent = 'Building sequence...';
     if (!this.activeFrame && this.viewportSkeleton) {
       this.viewportSkeleton.hidden = false;
@@ -1698,7 +1699,7 @@ export class TimeSeriesStudioModal {
     } else if (localOpts?.dir_glob) {
       body.dir_glob = localOpts.dir_glob;
     } else {
-      body.demo_preset = this.preset === 'local' ? 'evolving_cgm_outflow' : this.preset;
+      body.demo_preset = this.preset;
     }
 
     this.openAbort?.abort();

@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { setObservedRedshift } from '../../lib/observatories';
+import { sanitizeProjectBundle } from '../../lib/projectBundle';
+import { store } from '../../state/store';
+import { withDom } from '../../test/domHarness';
+import { ArchiveCollectorModal } from '../ArchiveCollectorModal';
+import { DiskIsmModal } from '../DiskIsmModal';
+import { LyaMcrtModal } from '../LyaMcrtModal';
+import { ProjectBundleModal } from '../ProjectBundleModal';
+
+type Call = { url: string; body: Record<string, unknown> };
+
+const reply = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const settle = () => new Promise((r) => setTimeout(r, 40));
+
+const origFetch = globalThis.fetch;
+const origObject = store.get().activeObject;
+
+function serve(answer: (url: string) => Response): Call[] {
+  const calls: Call[] = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    calls.push({ url: String(input), body: typeof init?.body === 'string' ? JSON.parse(init.body) : {} });
+    return answer(String(input));
+  }) as typeof fetch;
+  return calls;
+}
+
+afterEach(() => {
+  globalThis.fetch = origFetch;
+  store.patch({ activeObject: origObject });
+});
+
+const NO_STARS = 'The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name.';
+
+describe('the page asks for no demo the user did not choose', () => {
+  it('Save / Share link carries sightline, R, S/N and redshift like File, Copy Link', async () => {
+    await withDom(async ({ document }) => {
+      serve(() => reply({ templates: [] }));
+      store.updateSpectraControls({ rUV: 450, snr: 66 });
+      setObservedRedshift(0.75);
+      const capture = () => sanitizeProjectBundle({ title: 'Mine' }).bundle;
+      const other = capture();
+      other.dataset.halo_id = 'Another Halo';
+      let copied = '';
+      for (const [bundle, live] of [[capture(), true], [other, false]] as const) {
+        const modal = new ProjectBundleModal({
+          captureCurrentBundle: capture,
+          applyProjectBundle: () => {},
+          onCopyText: async (text: string) => {
+            copied = text;
+            return true;
+          },
+        });
+        document.body.appendChild(modal.el);
+        modal.open('save-restore');
+        (modal as unknown as { draftBundle: typeof bundle }).draftBundle = bundle;
+        modal.el.querySelector<HTMLButtonElement>('[data-action="copy-deeplink"]')?.click();
+        await settle();
+        const fields = new URLSearchParams(copied.split('#')[1] ?? '');
+        if (live) {
+          assert.equal(`#${copied.split('#')[1]}`, store.getShareableHash());
+          assert.deepEqual([fields.get('r'), fields.get('snr'), fields.get('z')], ['450', '66', '0.75']);
+        } else {
+          assert.ok(!copied.includes('#'), 'a project from the library does not get the view on screen');
+        }
+        modal.dispose();
+      }
+    });
+  });
+
+  it('opening the archive window sends no search, and no demo search', async () => {
+    await withDom(async ({ document }) => {
+      const calls = serve((url) => reply(url.includes('providers') ? { providers: [], presets: [], cached: [] } : {}));
+      const modal = new ArchiveCollectorModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      await settle();
+      assert.deepEqual(calls.filter((c) => c.url.includes('cone-search')), []);
+      assert.match(modal.el.textContent ?? '', /Demo rows/);
+      modal.close();
+    });
+  });
+
+  it('Disk ISM asks for the open file only, and shows its gas when it has no stars', async () => {
+    await withDom(async ({ document }) => {
+      const calls = serve((url) =>
+        url.includes('galaxy-kinematics')
+          ? reply({ error: NO_STARS, code: 'no_stars' }, 422)
+          : reply({ snapshot_name: 'gas_only', redshift: 0.1, model: 'br06', model_name: 'BR06', m_hi_msun: 1e9, m_h2_msun: 1e8, f_h2: 0.1, radial_profile: [], ks_pixels: [], ks_reference_lines: [], is_demo_fallback: false }),
+      );
+      const modal = new DiskIsmModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      await settle();
+      assert.equal(calls.length, 2);
+      for (const c of calls) assert.ok(!('fallback_preset' in c.body), c.url);
+      const text = modal.el.textContent ?? '';
+      assert.ok(text.includes(NO_STARS), 'the reason is shown');
+      assert.ok(text.includes('gas_only') && text.includes('Pixels'), 'the gas half is shown');
+      modal.destroy();
+    });
+  });
+
+  it('an opened file is not sent as an object id', async () => {
+    await withDom(async ({ document }) => {
+      const calls = serve(() => reply({ error: 'x' }, 409));
+      for (const [obj, id] of [
+        [{ ...origObject, id: 'native-7', hdf5Path: '/data/cutout_7.hdf5' }, undefined],
+        [{ ...origObject, id: 'cgm-488530', hdf5Path: undefined }, 'cgm-488530'],
+      ] as const) {
+        store.patch({ activeObject: obj as typeof origObject });
+        const modal = new LyaMcrtModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await settle();
+        calls.length = 0;
+        const select = [...modal.el.querySelectorAll('select')].find((s) => s.querySelector('[value="active_snapshot"]'))!;
+        select.value = 'active_snapshot';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 400));
+        const sent = calls.find((c) => c.url.includes('run-snapshot'));
+        assert.ok(sent, 'the snapshot run was asked for');
+        assert.equal(sent.body.object_id, id);
+        modal.close();
+      }
+    });
+  });
+});

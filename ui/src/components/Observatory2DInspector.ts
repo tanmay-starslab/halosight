@@ -3527,7 +3527,7 @@ export class Observatory2DInspector {
           },
           map_width: map.width,
           map_height: map.height,
-          use_demo_if_unloaded: true,
+          use_demo_if_unloaded: false,
           redshift: map.redshift ?? 0.05,
           distance_mpc: map.distanceMpc,
           ch_min: map.chMin,

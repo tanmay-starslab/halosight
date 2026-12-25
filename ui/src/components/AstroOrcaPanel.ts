@@ -2474,11 +2474,11 @@ export class AstroOrcaPanel {
     modeSelect.setAttribute('data-orca-execution-mode', '');
     modeSelect.setAttribute(
       'data-tooltip',
-      'Choose Simulated preview (deterministic synthetic outputs) or Live execution (real local/Slurm tools)',
+      'A dry run lists the steps and runs nothing. A live run uses the real local or Slurm tools',
     );
     const simOpt = document.createElement('option');
     simOpt.value = 'simulated';
-    simOpt.textContent = 'Simulated (Preview)';
+    simOpt.textContent = 'Dry run';
     simOpt.selected = this.selectedExecutionMode === 'simulated';
     const liveOpt = document.createElement('option');
     liveOpt.value = 'live';
@@ -3528,7 +3528,7 @@ export class AstroOrcaPanel {
           artSimulated ? 'simulated' : 'live',
         );
         artModeBadge.textContent = artSimulated
-          ? 'Simulated Artifact (synthetic preview)'
+          ? 'Dry run, no result'
           : 'Live Execution Artifact';
         const summary = document.createElement('p');
         summary.className = 'astro-orca-muted';

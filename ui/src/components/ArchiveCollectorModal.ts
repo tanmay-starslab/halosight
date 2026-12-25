@@ -768,10 +768,6 @@ export class ArchiveCollectorModal {
       await this.refreshProviders();
       if (this.destroyed || !this.openState) return;
     }
-    if (!this.activeTable && this.activeTab !== 'spectra' && this.openState && !this.destroyed) {
-      // Auto-load initial COS-Halos sample via offline mirror for immediate zero-wait inspection
-      await this.runConeSearch({ forceOfflineOnInitial: true });
-    }
   }
 
   private async refreshObsCatalog(): Promise<void> {
@@ -900,7 +896,7 @@ export class ArchiveCollectorModal {
     void this.runConeSearch();
   }
 
-  private async runConeSearch(opts?: { forceOfflineOnInitial?: boolean }): Promise<void> {
+  private async runConeSearch(): Promise<void> {
     const { controller, gen, busyGen } = this.beginOp('coneSearch', {
       setsBusy: true,
       supersede: ['adql'],
@@ -920,7 +916,7 @@ export class ArchiveCollectorModal {
           dec_deg: this.decDeg,
           radius_arcmin: this.radiusArcmin,
           max_rows: this.maxRows,
-          prefer_offline: this.preferOffline || Boolean(opts?.forceOfflineOnInitial),
+          prefer_offline: this.preferOffline,
         }),
       });
       const data = await readJsonResponse<TapTableResult>(resp);
@@ -1147,7 +1143,7 @@ export class ArchiveCollectorModal {
         ? 'Live TAP'
         : table.source_mode === 'disk_cache'
           ? 'SHA-256 Disk Cache'
-          : 'Curated Offline Mirror';
+          : 'Demo rows';
 
     return `
       <div class="arch-section">
@@ -1251,9 +1247,9 @@ export class ArchiveCollectorModal {
         <div class="arch-section">
           <div class="arch-section-head">
             <h3 class="arch-section-title">Curated Observational TAP Presets (6 Real-Catalog Targets)</h3>
-            <label class="arch-check-label" data-tip-title="Offline Mirror Mode" data-tip="Use built-in curated observational mirrors immediately (ideal for air-gapped HPC compute nodes).">
+            <label class="arch-check-label" data-tooltip="Made-up example rows, not from the archive">
               <input type="checkbox" data-bind="prefer-offline" ${this.preferOffline ? 'checked' : ''} />
-              <span>Prefer Offline Mirror</span>
+              <span>Demo rows</span>
             </label>
           </div>
           <div class="arch-preset-grid">${presetCards}</div>
@@ -1323,7 +1319,7 @@ export class ArchiveCollectorModal {
             </div>
             <label class="arch-check-label">
               <input type="checkbox" data-bind="prefer-offline" ${this.preferOffline ? 'checked' : ''} />
-              <span>Offline Mirror</span>
+              <span>Demo rows</span>
             </label>
             <button type="button" class="arch-btn primary" data-action="run-adql" ${this.busy ? 'disabled' : ''}>
               ${this.busy ? 'Executing...' : 'Execute ADQL'}
@@ -1562,7 +1558,7 @@ export class ArchiveCollectorModal {
             <h3 class="arch-section-title">Curated Public Quasar &amp; Galaxy Spectra</h3>
             <label class="arch-check-label">
               <input type="checkbox" data-bind="obs-prefer-offline" ${this.obsPreferOffline ? 'checked' : ''} />
-              <span>Offline Curated Mode</span>
+              <span>Demo spectrum</span>
             </label>
           </div>
           <div class="arch-actions-bar">

@@ -422,7 +422,7 @@ export class DmHaloLabModal {
           <div class="dmh-header-controls">
             <select class="dmh-select" data-slot="dmh-source" aria-label="Galaxy halo preset or SPARC benchmark">
               <option value="fire2_cored_dwarf" selected>FIRE-2 Cored Dwarf</option>
-              <option value="tng50_mw_nfw">TNG50 MW Cuspy NFW</option>
+              <option value="tng50_mw_nfw">Model: MW, cuspy NFW</option>
               <option value="sparc_hsb_spiral">SPARC HSB Spiral</option>
               <option value="active">Active Snapshot</option>
               <option value="sparc_ddo154">SPARC: DDO 154 (Dwarf)</option>

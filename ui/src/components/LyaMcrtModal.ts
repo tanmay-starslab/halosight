@@ -1014,7 +1014,8 @@ export class LyaMcrtModal {
           headers: { 'Content-Type': 'application/json' },
           signal: ctrl.signal,
           body: JSON.stringify({
-            object_id: active.id,
+            // an opened file is the server's own snapshot, not an object it can look up
+            ...(active.hdf5Path || active.id.startsWith('native-') ? {} : { object_id: active.id }),
             scale: active.scale,
             suite: active.suite,
             n_shells: 14,

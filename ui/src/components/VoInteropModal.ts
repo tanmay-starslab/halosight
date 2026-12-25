@@ -626,6 +626,11 @@ function safeJsonFromResponse(res: Response): Promise<unknown> {
   return res.json().catch(() => null);
 }
 
+/** An opened file is the server's own snapshot, not an object it can look up by id. */
+function serverObjectId(obj: { id: string; hdf5Path?: string | null }): { object_id?: string } {
+  return obj.hdf5Path || obj.id.startsWith('native-') ? {} : { object_id: obj.id };
+}
+
 export class VoInteropModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -1412,7 +1417,7 @@ export class VoInteropModal {
     const body: Record<string, unknown> = {
       kind,
       response_format: responseFormat,
-      object_id: obj.id,
+      ...serverObjectId(obj),
       object_name: obj.name,
       scale: st.activeScale,
       suite: obj.suite,
@@ -1713,7 +1718,7 @@ export class VoInteropModal {
       mtype,
       votable_kind: votKind,
       map_kind: mapKind,
-      object_id: obj.id,
+      ...serverObjectId(obj),
       object_name: obj.name,
       scale: st.activeScale,
       suite: obj.suite,

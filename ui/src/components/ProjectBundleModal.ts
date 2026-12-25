@@ -996,7 +996,7 @@ export class ProjectBundleModal {
   private renderValidationState(): void {
     const rep = this.latestReport;
     const query = rep?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
-    this.deepLinkPreviewEl.textContent = buildSafeDeepLinkUrl(query);
+    this.deepLinkPreviewEl.textContent = this.currentDeepLinkUrl(query);
 
     if (rep) {
       const fp = typeof rep.computed_fingerprint === 'string' ? rep.computed_fingerprint : '';
@@ -1143,10 +1143,17 @@ export class ProjectBundleModal {
     }
   }
 
+  /** The project link with the address fields of File, Copy Link: sightline, R, S/N, redshift. */
+  private currentDeepLinkUrl(query: string): string {
+    // a project picked from the library is not what the workspace shows: its link stays its own
+    const live = this.draftBundle.dataset.halo_id === this.opts.captureCurrentBundle().dataset.halo_id;
+    return buildSafeDeepLinkUrl(query) + (live ? store.getShareableHash() : '');
+  }
+
   private async copyCurrentDeepLink(): Promise<void> {
     if (this.destroyed) return;
     const query = this.latestReport?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
-    const fullUrl = buildSafeDeepLinkUrl(query);
+    const fullUrl = this.currentDeepLinkUrl(query);
     const ok = await this.copyTextSafely(fullUrl);
     if (this.destroyed) return;
     uisfx.play(ok ? 'select' : 'click');

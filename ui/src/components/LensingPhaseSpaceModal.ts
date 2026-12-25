@@ -1284,8 +1284,8 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Cluster dataset">
-            <button type="button" class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'tng_cluster' ? 'true' : 'false'}" data-ps-preset="tng_cluster" data-cursor="pointer">TNG-Cluster Halo</button>
-            <button type="button" class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'virgo_group' ? 'true' : 'false'}" data-ps-preset="virgo_group" data-cursor="pointer">Virgo-like Group</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'tng_cluster' ? 'true' : 'false'}" data-ps-preset="tng_cluster" data-cursor="pointer">Model cluster</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'virgo_group' ? 'true' : 'false'}" data-ps-preset="virgo_group" data-cursor="pointer">Model group</button>
             <button type="button" class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'session_catalog' ? 'true' : 'false'}" data-ps-preset="session_catalog" data-cursor="pointer">Session Catalog</button>
           </div>
           <label class="lp-check-lbl" data-cursor="pointer">
