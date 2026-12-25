@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -83,3 +84,17 @@ def test_star_hsml_from_missing_file_fails_cleanly(tmp_path: Path) -> None:
     assert proc.returncode == 1
     assert proc.stdout == b""
     assert b"deferred star hsml failed" in proc.stderr
+
+
+@pytest.mark.parametrize("with_ages", [True, False])
+def test_stars_without_formation_times_are_flagged(tmp_path: Path, with_ages: bool) -> None:
+    snap = tmp_path / "cutout.hdf5"
+    _write_with_stars(snap)
+    if not with_ages:
+        with h5py.File(snap, "a") as f:
+            del f["PartType4/GFM_StellarFormationTime"]
+    proc = _run("--emit-stats", "--", str(snap))
+    flags = struct.unpack_from("<I", proc.stdout, 4 + 4 + 8 + 48 + 4)[0]
+    assert bool(flags & 1 << 15) is not with_ages
+    assert flags & 1 << 4, "masses and velocities are still there"
+    assert any("age 5 Gyr assumed" in w for w in _stats(proc)["unit_warnings"]) is not with_ages

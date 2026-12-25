@@ -239,7 +239,7 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
     for (uri, body) in [("/api/nebular/sed", json!({})), ("/api/chem/metal-budget", json!({ "source": "active" }))] {
         let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
         let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_stars")), "{uri}");
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_star_ages")), "{uri}");
     }
     snap.stars = stars;
     open(&state, snap, "no_holes.hdf5");
@@ -470,4 +470,62 @@ async fn an_estimated_star_formation_rate_is_named_everywhere() {
 
 fn j_str(bytes: &[u8], key: &str) -> String {
     serde_json::from_slice::<Value>(bytes).unwrap()[key].as_str().unwrap_or_default().to_string()
+}
+
+/// The reader gives stars without formation times 5 Gyr, so that their masses and motions can be used. A spectrum or
+/// a metal budget must not be made from that age.
+#[tokio::test]
+async fn stars_of_an_hdf5_file_without_ages_have_no_spectrum_and_no_metal_budget() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file = std::env::temp_dir().join(format!("cgs-star-ages-{}.hdf5", std::process::id()));
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let run = |args: &[&std::ffi::OsStr]| std::process::Command::new(&python).args(args).output();
+    let written = run(&[root.join("scripts/tests/hdf5_fixture.py").as_os_str(), file.as_os_str(), "tng".as_ref(), "2000".as_ref()]);
+    if !written.as_ref().is_ok_and(|o| o.status.success()) {
+        assert!(std::env::var_os("CGS_REQUIRE_H5").is_none(), "no fixture: {written:?}");
+        eprintln!("skipping (needs python3 + h5py): {written:?}");
+        return;
+    }
+    for ages in [true, false] {
+        if !ages {
+            let drop = "import h5py, sys; f = h5py.File(sys.argv[1], 'a'); del f['PartType4/GFM_StellarFormationTime']";
+            assert!(run(&["-c".as_ref(), drop.as_ref(), file.as_os_str()]).unwrap().status.success());
+        }
+        let (mut snap, _) = cgs_core::load_hdf5_subvolume(&file, &cgs_core::SubvolumeFilter::default()).unwrap();
+        assert_eq!(snap.star_ages_assumed(), !ages);
+        // the fixture has no rates, which the nebular lab refuses first
+        snap.sfr_msun_yr = vec![0.1; snap.len()];
+        // a saved snapshot remembers it
+        let saved = GasSnapshot::from_cgs1_bytes(&snap.to_cgs1_bytes().unwrap(), "saved".into()).unwrap();
+        for (snap, kind) in [(snap, "opened"), (saved, "saved")] {
+            let state = state(&format!("ages-{ages}-{kind}"));
+            open(&state, snap, "cutout.hdf5");
+            for (uri, body) in [
+                ("/api/nebular/sed", json!({})),
+                ("/api/nebular-sed/analyze", json!({ "size": 32 })),
+                ("/api/chem/metal-budget", json!({ "source": "active" })),
+                ("/api/chem/evolve", json!({ "source": "active" })),
+            ] {
+                let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+                let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if ages {
+                    assert_eq!(status, StatusCode::OK, "{kind} {uri}: {}", j["error"]);
+                } else {
+                    assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_star_ages")), "{kind} {uri}");
+                    assert!(j["error"].as_str().unwrap().contains("ages of its stars"), "{j}");
+                }
+            }
+            // what needs no ages still works
+            for (uri, body) in [
+                ("/api/nebular/bpt", json!({ "size": 32 })),
+                ("/api/analysis/galaxy-kinematics", json!({})),
+                ("/api/dm-halos/analyze", json!({ "source": "active" })),
+                ("/api/maps/render", json!({ "particle": "star", "field": "mass", "n_pix": 32 })),
+            ] {
+                let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+                assert_eq!(status, StatusCode::OK, "{kind} {uri}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(200)]));
+            }
+        }
+    }
+    std::fs::remove_file(&file).ok();
 }

@@ -41,6 +41,8 @@ pub enum NoData {
     Catalog,
     /// The opened snapshot has no star particles, or too few for this route.
     Stars,
+    /// The opened snapshot has stars, and its file records no ages for them.
+    StarAges,
     /// The opened snapshot has no black hole particles.
     BlackHoles,
     /// The opened snapshot has no magnetic field.
@@ -57,7 +59,7 @@ impl NoData {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Object(_) => StatusCode::NOT_FOUND,
-            Self::Stars | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::HotGas | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Stars | Self::StarAges | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::HotGas | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::CONFLICT,
         }
     }
@@ -70,6 +72,7 @@ impl NoData {
             Self::History => "no_history",
             Self::Catalog => "no_catalog",
             Self::Stars => "no_stars",
+            Self::StarAges => "no_star_ages",
             Self::BlackHoles => "no_black_holes",
             Self::Bfield => "no_bfield",
             Self::Sfr => "no_sfr",
@@ -96,6 +99,7 @@ impl std::fmt::Display for NoData {
             Self::History => f.write_str("No merger tree is loaded. Load a tree file first, or choose a demo tree."),
             Self::Catalog => f.write_str("No loaded catalogue has cluster radii and velocities. Load one first, or choose a model cluster."),
             Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
+            Self::StarAges => f.write_str("The open snapshot does not record the ages of its stars. Open a file with star formation times, or choose a demo by name."),
             Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
             Self::Bfield => f.write_str("The open snapshot has no magnetic field. Open a file with one, or choose a demo by name."),
             Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, set a rate if this lab takes one, or choose a demo by name."),
@@ -157,10 +161,11 @@ pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData
 
 /// Stars with the masses, ages and metallicities that the labs otherwise replace by a scaling relation.
 pub fn need_star_populations(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
-    if is_demo(snap) || snap.stars.as_ref().is_some_and(|s| !s.is_empty() && s.has_kinematics()) {
-        Ok(())
-    } else {
-        Err(NoData::Stars)
+    match &snap.stars {
+        _ if is_demo(snap) => Ok(()),
+        Some(s) if s.has_phase_space_kinematics() && (s.age_gyr.is_empty() || snap.star_ages_assumed()) => Err(NoData::StarAges),
+        Some(s) if s.has_kinematics() => Ok(()),
+        _ => Err(NoData::Stars),
     }
 }
 

@@ -17,6 +17,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
 | `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
+| `no_star_ages` | `422` | The file records no ages for its stars: the spectrum of `/api/nebular/sed` and `/api/nebular-sed/analyze`, and the metal budget of `/api/chem/*` on the snapshot. |
 | `no_bfield` | `422` | The opened snapshot has no magnetic field: maps, volumes, FITS exports and brick trees of `Bmag` or `PlasmaBeta`, `/api/mhd/*`, `/api/radio/synchrotron`, `/api/radio/fits`, `/api/dust-pol/*` on the snapshot, and `/api/cr/*` on the snapshot without `b0_ug`. |
 | `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/analyze` and `/api/outflows/loading` without `sfr_override_msun_yr`, `/api/nebular*` when the file records no rates, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
 | `no_hot_gas` | `422` | The opened snapshot has fewer than 128 cells, no hot gas at its centre, or gas cooler than 0.8 keV, the lowest temperature that `/api/xrism/*` models. |
@@ -27,7 +28,7 @@ A route that has nothing real to answer with says so. It never answers with made
 
 `/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
 
-A snapshot file is held to the same rule. An `.npz` without `nh_cm3`, `temp_k`, `hsml_kpc` or `mass_msun`, or an HDF5 snapshot whose gas has no density, mass, or temperature and internal energy, is refused with the name of the missing field. Velocities (0 km/s), gas metallicity (0.3 solar), star ages (5 Gyr) and star metallicity (solar) may be assumed; each assumption is listed in `streaming_stats.unit_warnings` of the reply. Stars without a mass are left out.
+A snapshot file is held to the same rule. An `.npz` without `nh_cm3`, `temp_k`, `hsml_kpc` or `mass_msun`, or an HDF5 snapshot whose gas has no density, mass, or temperature and internal energy, is refused with the name of the missing field. Velocities (0 km/s), gas metallicity (0.3 solar), star ages (5 Gyr) and star metallicity (solar) may be assumed; each assumption is listed in `streaming_stats.unit_warnings` of the reply. The nebular spectrum and the metal budget refuse assumed ages (`no_star_ages`). Stars without a mass are left out.
 
 A file whose gas records no star formation rates still has an `SFR` field, estimated from its dense, cool gas (Springel and Hernquist 2003). Every reply that shows it says so in `sfr_estimate`: "Star formation rate estimated from gas density" (header `x-cgs-sfr-estimate` on cubes, `SFRNOTE` card or comment in FITS files, `cgs-settings` in PNG files, first lines of CSV files, and the file name). The key is absent when the file records rates. In the 3D manifest it is in `gas.fields.SFR`.
 
