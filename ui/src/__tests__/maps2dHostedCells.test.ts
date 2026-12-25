@@ -344,7 +344,8 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       }) as typeof fetch;
       fw.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')!.click();
       await until(() => notes.length > 0);
-      assert.equal(notes.at(-1), ION_CUBE_NOTE);
+      assert.equal(notes.slice(-2).join(' '), ION_CUBE_NOTE);
+      assert.ok(notes.slice(-2).every((n) => n.length <= 72), 'each sentence fits one FITS card');
       store.patch({ activeField: 'nH' });
       await until(() => shown(fw)?.note === undefined);
       assert.equal(cellNote(fw), '');

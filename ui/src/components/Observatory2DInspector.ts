@@ -3943,7 +3943,8 @@ export class Observatory2DInspector {
           field: map.fieldName || map.label || this.opts.scopeId,
           object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
           simcode: map.simcode,
-          notes: map.note ? [...(map.settings ?? []), map.note] : map.settings,
+          // one sentence per COMMENT card: a longer note would be cut inside a word
+          notes: map.note ? [...(map.settings ?? []), ...map.note.split(/(?<=\.) /)] : map.settings,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
           ...directFitsSkyFields(map),
