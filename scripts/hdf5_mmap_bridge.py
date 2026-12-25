@@ -5709,6 +5709,22 @@ def amr_cells_from_yt(
         names["mass"] = (ptype, "particle_mass")
         names["cell_volume"] = (ptype, "smoothing_length")
     fields = set(getattr(ds, "derived_field_list", ()) or ())
+    mu_note = []
+    if ptype is None and ("gas", "temperature") not in fields and {("gas", "pressure"), ("gas", "density")} <= fields:
+        # yt gives a Cholla file without `mu` its pressure but no temperature
+        from yt.units import kboltz, mh
+
+        # fully ionized H and He, as for internal energies without ElectronAbundance in the HDF5 path
+        xh = XH_DEFAULT if x_h is None else float(x_h)
+        mu = 4.0 / (1.0 + 3.0 * xh + 4.0 * xh * 1.16)
+        ds.add_field(
+            ("gas", "temperature"),
+            function=lambda field, data: mu * mh * data["gas", "pressure"] / data["gas", "density"] / kboltz,
+            sampling_type="cell",
+            units="K",
+        )
+        fields.add(("gas", "temperature"))
+        mu_note = [f"Temperature from pressure and density with an assumed mean molecular weight {mu:.3f}"]
     missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
     if missing:
         hint = ""
@@ -5899,6 +5915,7 @@ def amr_cells_from_yt(
             f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
             for k, d in defaulted
         ]
+        + mu_note
         + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else [])
         + stride_warnings
         + no_halo,

@@ -1,5 +1,6 @@
 import '../styles/xrism-sz-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1212,6 +1213,7 @@ export class XrismSzModal {
 
       this.specData = spec;
       this.szData = sz;
+      setLabRefusal(this.el, '.xrism-main', null);
       this.benchmarks = bench;
       this.setColdLoadingSkeletons(false);
       if (this.preset === 'active_snapshot') {
@@ -1255,6 +1257,9 @@ export class XrismSzModal {
       this.setBusy(false);
       this.setColdLoadingSkeletons(false);
       const msg = safeErrorText(err);
+      this.specData = null;
+      this.szData = null;
+      setLabRefusal(this.el, '.xrism-main', msg);
       if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;

@@ -1359,6 +1359,7 @@ export class BlindFinderModal {
     } catch (err) {
       if (!isCurrent()) return;
       this.errorMsg = formatErrorMessage(err);
+      this.result = null;
       this.setStatus(`<span style="color:var(--red,#ef4444);">Error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
       if (!this.destroyed && seq === this.requestSeq) {

@@ -1,5 +1,6 @@
 import '../styles/mock-sps-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1147,6 +1148,7 @@ export class MockSpsModal {
       }
       const result = raw as unknown as MockSpsResult;
       this.data = result;
+      setLabRefusal(this.el, '.sps-main', null);
       if (this.statusEl) {
         const telName = typeof result.telescope?.name === 'string' ? result.telescope.name : 'SPS';
         this.statusEl.textContent = `${telName}, ${safeFixed(result.elapsed_ms, 1, '--')} ms`;
@@ -1158,6 +1160,8 @@ export class MockSpsModal {
       this.scheduleRedraw();
     } catch (err) {
       if (!isCurrent() || isAbortError(err)) return;
+      this.data = null;
+      setLabRefusal(this.el, '.sps-main', fmtErrorMessage(err));
       if (this.statusEl) {
         this.statusEl.textContent = `Error: ${fmtErrorMessage(err)}`;
       }

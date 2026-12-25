@@ -4283,3 +4283,19 @@ body.rail-resizing {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Results of a lab whose request was refused, see lib/labRefusal.ts */
+.lab-refused {
+  position: relative;
+}
+.lab-refused > * {
+  visibility: hidden !important;
+}
+.lab-refused[data-refused]::after {
+  content: attr(data-refused);
+  position: absolute;
+  inset: 40% 24px auto;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+}

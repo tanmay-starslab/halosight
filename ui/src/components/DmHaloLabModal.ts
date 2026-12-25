@@ -2,6 +2,7 @@ import '../styles/dm-halo-lab-modal.css';
 import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -982,6 +983,7 @@ export class DmHaloLabModal {
       }
       if (this.destroyed || seq !== this.reqSeq) return;
       this.data = json;
+      setLabRefusal(this.el, '.dmh-kpi-strip, .dmh-grid', null);
       this.statusEl.textContent = `${json.decomposed.length} pts\u2003${safeFixed(json.elapsed_ms, 1, '0.0')} ms`;
       this.renderKpis();
       this.renderScorecard();
@@ -991,6 +993,8 @@ export class DmHaloLabModal {
       if ((err as Error)?.name === 'AbortError' || this.destroyed || seq !== this.reqSeq) return;
       const msg = errMessage(err);
       this.statusEl.textContent = 'Fit error';
+      this.data = null;
+      setLabRefusal(this.el, '.dmh-kpi-strip, .dmh-grid', msg);
       if (!this.data) {
         this.scoreReadoutEl.textContent = 'Fit error';
         this.scoreFootEl.innerHTML = `<div class="dmh-score-meta" role="alert">${escapeHtml(msg)}</div>`;

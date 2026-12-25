@@ -5,10 +5,21 @@ import { sanitizeProjectBundle } from '../../lib/projectBundle';
 import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import { ArchiveCollectorModal } from '../ArchiveCollectorModal';
+import { ChemEvoModal } from '../ChemEvoModal';
+import { CosmicRaysModal } from '../CosmicRaysModal';
 import { DiskIsmModal } from '../DiskIsmModal';
+import { DmHaloLabModal } from '../DmHaloLabModal';
+import { DustPolarizationModal } from '../DustPolarizationModal';
 import { FitsWorkspace } from '../FitsWorkspace';
+import { JwstAlmaModal } from '../JwstAlmaModal';
 import { LyaMcrtModal } from '../LyaMcrtModal';
+import { MhdTopologyModal } from '../MhdTopologyModal';
+import { MlPhaseSpaceModal } from '../MlPhaseSpaceModal';
+import { MockSpsModal } from '../MockSpsModal';
+import { OutflowsLabModal } from '../OutflowsLabModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
+import { RadioObservatoryModal } from '../RadioObservatoryModal';
+import { XrismSzModal } from '../XrismSzModal';
 
 type Call = { url: string; body: Record<string, unknown> };
 
@@ -142,5 +153,28 @@ describe('the page asks for no demo the user did not choose', () => {
         modal.close();
       }
     });
+  });
+
+  it('a refused source takes the figures of the source before it off the screen', async () => {
+    const labs = {
+      ChemEvoModal, CosmicRaysModal, DmHaloLabModal, DustPolarizationModal, JwstAlmaModal, LyaMcrtModal,
+      MhdTopologyModal, MlPhaseSpaceModal, MockSpsModal, OutflowsLabModal, RadioObservatoryModal, XrismSzModal,
+    };
+    for (const [name, Lab] of Object.entries(labs)) {
+      await withDom(async ({ document }) => {
+        serve(() => reply({ error: NO_STARS, code: 'no_stars' }, 422));
+        const modal = new (Lab as new () => { el: HTMLElement; open: () => void; close: () => void })();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await settle();
+        const select = [...modal.el.querySelectorAll('select')].find((s) => s.querySelector('[value^="active"]'))!;
+        select.value = select.querySelector<HTMLOptionElement>('[value^="active"]')!.value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 400));
+        const pane = modal.el.querySelector<HTMLElement>('.lab-refused[data-refused]');
+        assert.ok(pane?.dataset.refused?.includes('too few star particles'), `${name}: ${pane?.dataset.refused}`);
+        modal.close();
+      });
+    }
   });
 });

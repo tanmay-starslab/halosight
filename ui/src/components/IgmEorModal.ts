@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -1014,6 +1015,7 @@ export class IgmEorModal {
 
   // Ly-alpha parameters
   private lyaSource: IgmSourceId = 'synthetic_igm';
+  private lyaShown: IgmSourceId = 'synthetic_igm';
   private lyaRedshift = 3.0;
   private lyaSkewers = 64;
   private kMinSKm: number | null = null;
@@ -1989,11 +1991,12 @@ export class IgmEorModal {
           ...(this.kMaxSKm !== null ? { k_max_s_km: this.kMaxSKm } : {}),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = normalizeLyaResult(await resp.json());
       if (!json) throw new Error('Invalid Ly-alpha response payload');
       if (this.destroyed || seq !== this.lyaSeq) return;
       this.lyaData = json;
+      this.lyaShown = this.lyaSource;
       this.statusEl.textContent = `Ly-alpha ready (${safeFixed(json.elapsed_ms, 1, '0.0')} ms)`;
       this.renderLyaCards();
       this.updateKpiStrip();
@@ -2001,6 +2004,10 @@ export class IgmEorModal {
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || this.destroyed || seq !== this.lyaSeq) return;
       this.lyaError = errMessage(err);
+      // the forest on screen stays, so the menu goes back to its source
+      this.lyaSource = this.lyaShown;
+      const sourceMenu = this.el.querySelector<HTMLSelectElement>('[data-igm-lya-source]');
+      if (sourceMenu) sourceMenu.value = this.lyaShown;
       this.statusEl.textContent = `Error: ${this.lyaError}`;
       if (!this.lyaData) {
         const msg = escapeHtml(this.lyaError);

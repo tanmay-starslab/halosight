@@ -234,6 +234,10 @@ pub async fn radio_synchrotron_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // without a field the sky would be a map of zeros
+    if let Err(e) = crate::api_helpers::need_bfield(&loaded.snapshot) {
+        return e.into_response();
+    }
     let sync_req = match build_sync_request(&req, default_half_ext) {
         Ok(r) => r,
         Err(msg) => {
@@ -315,6 +319,10 @@ pub async fn radio_fits_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // without a field the sky would be a map of zeros
+    if let Err(e) = crate::api_helpers::need_bfield(&loaded.snapshot) {
+        return e.into_response();
+    }
     let sync_req = SynchrotronRequest {
         band,
         cre_model,

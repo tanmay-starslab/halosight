@@ -11,6 +11,8 @@
  */
 
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
+import { setLabRefusal } from '../lib/labRefusal';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -1005,6 +1007,8 @@ export class LyaMcrtModal {
         const active = store.get()?.activeObject;
         if (!active || !active.id) {
           if (seq === this.runSeq && !this.destroyed && this.openState) {
+            this.result = null;
+            setLabRefusal(this.el, '.lya-main', 'No active snapshot selected for CGM radial profile');
             this.statusEl.textContent = 'No active snapshot selected for CGM radial profile';
           }
           return;
@@ -1044,7 +1048,7 @@ export class LyaMcrtModal {
 
       if (seq !== this.runSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(await readApiErrorMessage(resp));
       }
       const data = (await resp.json()) as LyaMcrtResult;
       if (seq !== this.runSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
@@ -1052,6 +1056,7 @@ export class LyaMcrtModal {
         throw new Error('Invalid MCRT response');
       }
       this.result = data;
+      setLabRefusal(this.el, '.lya-main', null);
       this.runtimeBadgeEl.textContent = `${safeRoundLocale(data.n_photons)} ph, ${safeFixed(data.elapsed_ms, 1)} ms`;
       this.statusEl.textContent = `${typeof data.source_label === 'string' ? data.source_label : 'Model'}, tau_0 = ${safeExp(data.tau0_line_center, 2)}, x_crit = ${safeFixed(data.x_crit, 2)}`;
       this.renderKpis();
@@ -1060,6 +1065,8 @@ export class LyaMcrtModal {
       if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
       if (seq !== this.runSeq || this.destroyed || !this.openState) return;
       const msg = err instanceof Error ? err.message : String(err);
+      this.result = null;
+      setLabRefusal(this.el, '.lya-main', msg);
       this.statusEl.setAttribute?.('data-state', 'error');
       this.statusEl.textContent = `MCRT error: ${msg}`;
     } finally {

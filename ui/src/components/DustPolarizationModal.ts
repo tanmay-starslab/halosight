@@ -1,5 +1,6 @@
 import '../styles/dust-polarization-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1218,6 +1219,7 @@ export class DustPolarizationModal {
 
       this.synthData = synth;
       this.hroDcfData = hroDcf;
+      setLabRefusal(this.el, '.dustpol-main', null);
       const synthMapN = Math.min(2048, Math.floor(synth.map_size));
       if (
         this.hoverPixel &&
@@ -1263,6 +1265,9 @@ export class DustPolarizationModal {
       } else if (this.benchTableBodyEl) {
         this.benchTableBodyEl.innerHTML = '<tr><td colspan="8">Polarimetric benchmarks unavailable.</td></tr>';
       }
+      this.synthData = null;
+      this.hroDcfData = null;
+      setLabRefusal(this.el, '.dustpol-main', msg);
       if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('Dust Polarization API error', msg);
     } finally {

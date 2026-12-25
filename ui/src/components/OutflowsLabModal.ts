@@ -1,6 +1,7 @@
 import '../styles/outflows-lab-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1207,6 +1208,7 @@ export class OutflowsLabModal {
         throw new Error('Invalid outflows analysis response');
       }
       this.data = payload;
+      setLabRefusal(this.el, '.of-kpi-strip, .of-grid', null);
       this.cachedMapKey = '';
       if (this.statusEl) this.statusEl.textContent = `${safeFixed(payload.elapsed_ms, 0, '0')} ms`;
       this.renderKpiStrip();
@@ -1217,6 +1219,7 @@ export class OutflowsLabModal {
       if ((err as Error)?.name === 'AbortError') return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.data = null;
+      setLabRefusal(this.el, '.of-kpi-strip, .of-grid', this.errorMsg);
       this.cachedMapKey = '';
       if (this.statusEl) this.statusEl.textContent = 'Error';
       this.renderKpiStrip();

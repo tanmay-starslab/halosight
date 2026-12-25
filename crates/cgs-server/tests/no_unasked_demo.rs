@@ -253,6 +253,8 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
         ("/api/mhd/rm-synthesis", json!({}), "no_bfield"),
         ("/api/dust-pol/analyze", json!({ "preset": "active_snapshot" }), "no_bfield"),
         ("/api/dust-pol/export", json!({ "params": { "preset": "active_snapshot" } }), "no_bfield"),
+        ("/api/radio/synchrotron", json!({}), "no_bfield"),
+        ("/api/radio/fits", json!({}), "no_bfield"),
         ("/api/cr/transport", json!({ "preset": "active", "sfr_msun_yr": 2.0 }), "no_bfield"),
         ("/api/cr/transport", json!({ "preset": "active", "b0_ug": 1.0 }), "no_sfr"),
         ("/api/cr/export", json!({ "format": "csv", "request": { "preset": "active" } }), "no_bfield"),

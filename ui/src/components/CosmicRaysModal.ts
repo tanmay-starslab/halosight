@@ -1,5 +1,6 @@
 import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1342,6 +1343,7 @@ export class CosmicRaysModal {
       }
       const clean = sanitizeTransportResult(data);
       this.result = clean;
+      setLabRefusal(this.el, '.cr-canvas-pane', null);
       this.latexCache = '';
       if (this.statusPillEl) {
         const regime = typeof clean.summary.dominant_support_regime === 'string' ? clean.summary.dominant_support_regime : 'Ready';
@@ -1353,6 +1355,8 @@ export class CosmicRaysModal {
       if (ctrl.signal.aborted || this.disposed || isAbortError(err) || seq !== this.fetchSeq) return;
       const errMsg = (err instanceof Error ? err.message : String(err)) || 'Unknown error';
       if (this.statusPillEl) this.statusPillEl.textContent = 'Server Error';
+      this.result = null;
+      setLabRefusal(this.el, '.cr-canvas-pane', errMsg);
       if (this.captionEl) this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
       if (!this.result && this.sidePaneEl) {
         this.sidePaneEl.innerHTML = `<div class="cr-section-box" role="alert">Failed to run Cosmic Ray solver: ${escapeHtml(errMsg)}</div>`;

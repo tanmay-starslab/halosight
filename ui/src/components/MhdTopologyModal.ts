@@ -1,6 +1,7 @@
 import '../styles/mhd-topology-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -917,6 +918,7 @@ export class MhdTopologyModal {
       }
       this.data = json;
       this.rmData = json.rm_synthesis ?? null;
+      setLabRefusal(this.el, '.mhd-kpi-strip, .mhd-grid', null);
       this.licCacheKey = '';
       this.setCanvasSkeletonsVisible(false);
       const gridN =
@@ -940,6 +942,9 @@ export class MhdTopologyModal {
       if (this.statusEl) {
         this.statusEl.textContent = `Analysis failed: ${msg}`;
       }
+      this.data = null;
+      this.rmData = null;
+      setLabRefusal(this.el, '.mhd-kpi-strip, .mhd-grid', msg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }

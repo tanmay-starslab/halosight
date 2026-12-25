@@ -1,5 +1,7 @@
 import '../styles/ml-phase-space-modal.css';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
+import { setLabRefusal } from '../lib/labRefusal';
 import { selectionStore } from '../state/selection';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
@@ -1060,7 +1062,7 @@ export class MlPhaseSpaceModal {
       ]);
 
       if (!clusterResp.ok) {
-        throw new Error(`Cluster API returned HTTP ${clusterResp.status}`);
+        throw new Error(await readApiErrorMessage(clusterResp));
       }
       const data = (await clusterResp.json()) as MlClusterResult;
       const anomData = anomResp.ok ? ((await anomResp.json()) as MlAnomalyResult) : null;
@@ -1070,6 +1072,7 @@ export class MlPhaseSpaceModal {
       }
 
       this.result = data;
+      setLabRefusal(this.el, '.mlps-kpi-strip, .mlps-grid', null);
       this.anomalyResult = anomData && typeof anomData === 'object' ? anomData : null;
       this.loading = false;
       this.syncControlStates();
@@ -1085,6 +1088,9 @@ export class MlPhaseSpaceModal {
       if (ctrl.signal.aborted || this.abortCtrl !== ctrl) return;
       this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : String(err || 'ML analysis failed');
+      this.result = null;
+      this.anomalyResult = null;
+      setLabRefusal(this.el, '.mlps-kpi-strip, .mlps-grid', this.errorMsg);
       if (this.statusTextEl) {
         this.statusTextEl.textContent = `Error: ${this.errorMsg}`;
       }

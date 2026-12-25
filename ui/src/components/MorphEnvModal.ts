@@ -9,6 +9,7 @@ import {
   type PopulationGalaxyPoint,
 } from '../api/client';
 import { store } from '../state/store';
+import { setLabRefusal } from '../lib/labRefusal';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
@@ -1059,10 +1060,14 @@ export class MorphEnvModal {
         this.decodedCutoutRgb = decodeBase64Bytes(morph.cutout_rgb_base64);
       }
       this.envData = env as unknown as EnvironmentAnalysisResponse;
+      setLabRefusal(this.el, '.me-grid', null);
       this.syncDomSummaries();
       this.scheduleDrawAll();
     } catch (err) {
       if (this.destroyed || !this.openState || dSeq !== this.dataReqSeq) return;
+      this.morphData = null;
+      this.envData = null;
+      setLabRefusal(this.el, '.me-grid', fmtErrorMessage(err));
       if (this.subtitleEl && mSeq === this.morphReqSeq) {
         this.subtitleEl.textContent = `Error: ${fmtErrorMessage(err)}`;
       }

@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText, escapeHtml } from '../utils/mathFormat';
@@ -1289,7 +1290,7 @@ export class ShocksCavitiesModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiErrorMessage(res));
       const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!isValidShockResult(data)) {
@@ -1345,7 +1346,7 @@ export class ShocksCavitiesModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiErrorMessage(res));
       const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!isValidRpsResult(data)) {
@@ -1398,7 +1399,7 @@ export class ShocksCavitiesModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiErrorMessage(res));
       const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!isValidCavityResult(data)) {

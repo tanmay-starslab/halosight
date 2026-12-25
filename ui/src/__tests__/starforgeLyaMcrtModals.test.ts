@@ -660,8 +660,15 @@ describe('LyaMcrtModal hardening', () => {
         modal.el.querySelector<HTMLButtonElement>('[data-action="rerun"]')?.click();
         await new Promise((r) => setTimeout(r, 15));
         const statusEl = modal.el.querySelector<HTMLElement>('[data-slot="status"]')!;
-        assert.match(statusEl.textContent ?? '', /MCRT error: HTTP 502/);
+        assert.match(statusEl.textContent ?? '', /MCRT error: nope/);
         assert.equal(statusEl.getAttribute('data-state'), 'error');
+
+        const refusedAt = signals.length;
+        modal.el.querySelector<HTMLButtonElement>('[data-action="copy-latex"]')?.click();
+        assert.equal(signals.length, refusedAt, 'a refused run leaves nothing to export');
+        mode = 'ok';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="rerun"]')?.click();
+        await new Promise((r) => setTimeout(r, 15));
 
         mode = 'hang';
         const sigBefore = signals.length;

@@ -1,6 +1,7 @@
 import '../styles/chem-evo-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1117,6 +1118,7 @@ export class ChemEvoModal {
         throw new Error('Malformed chemical evolution payload');
       }
       this.evo = json;
+      setLabRefusal(this.el, '.ce-kpi-strip, .ce-body', null);
       const ms = Number.isFinite(json.elapsed_ms) ? json.elapsed_ms.toFixed(1) : '--';
       if (this.statusEl) this.statusEl.textContent = `${json.steps.length} steps\u2003${ms} ms`;
       this.renderKpis();
@@ -1130,6 +1132,8 @@ export class ChemEvoModal {
         this.statusEl.textContent = failure;
         this.statusEl.dataset.tooltip = failure;
       }
+      this.evo = null;
+      setLabRefusal(this.el, '.ce-kpi-strip, .ce-body', failure);
     } finally {
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
