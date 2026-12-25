@@ -23,6 +23,8 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 SH03_NH, SIMBA_NH, HOT_K, X_H = 0.10, 0.13, 5.0e5, 0.76
+# model of a file without a suite record, by its format number
+BY_CODE = {0: "SpringelHernquist03", 1: "SpringelHernquist03", 3: "SimbaPressurizedIsm", 4: "EaglePolytrope", 13: "EaglePolytrope"}
 MG = 5  # position of Mg among the element columns C N O Ne Mg Si Fe X_H, counted from 1
 
 
@@ -61,6 +63,26 @@ def on_eos(c, model, nh_threshold=None):
         return (c["sfr"] > 0) & (nh >= 0.085), 1.0e3
     sel = (nh >= SH03_NH) & (temp <= HOT_K)
     return (sel & (nh * X_H / c["x_h"] >= nh_threshold) if nh_threshold else sel), 1.0e3
+
+
+def suites_and_records():
+    """(scale, suite) by object id, and what the registry states about each suite's star-forming gas."""
+    objects = json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
+    suites = {o[k]: (o["scale"], o["suite"]) for o in objects for k in ("id", "rawId")}
+    datasets = json.loads((REPO / "data/dataset_registry.json").read_text())["datasets"]
+    return suites, {(d["scale"], d["suite"]): d.get("sf_gas") for d in datasets}
+
+
+def server_temp(path, object_id=None):
+    """Cell temperatures the server uses: the suite's rule for a hosted object, else the rule of the file's format."""
+    c = read_cells(path)
+    if object_id is None:
+        rec = {"model": BY_CODE.get(c["code"])}
+    else:
+        suites, records = suites_and_records()
+        rec = records[suites[object_id]] or {}
+    sel, cold = on_eos(c, rec.get("model"), rec.get("nh_threshold_cm3"))
+    return np.where(sel, np.minimum(c["temp"], cold), c["temp"])
 
 
 class Table:
@@ -126,21 +148,14 @@ def main(argv):
     if argv[0] == "--against-sfr":
         return against_sfr(argv[1:])
     out, files = Path(argv[0]), argv[1:]
-    suites = {
-        o["rawId"]: (o["scale"], o["suite"]) for o in json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
-    }
-    records = {
-        (d["scale"], d["suite"]): d.get("sf_gas")
-        for d in json.loads((REPO / "data/dataset_registry.json").read_text())["datasets"]
-    }
+    suites, records = suites_and_records()
     table, tot = Table(), collections.defaultdict(collections.Counter)
-    by_code = {0: "SpringelHernquist03", 1: "SpringelHernquist03", 3: "SimbaPressurizedIsm"}
     for f in sorted(files):
         suite, c = suites[Path(f).stem], read_cells(f)
         rec = records[suite] or {}
         sel, cold = on_eos(c, rec.get("model"), rec.get("nh_threshold_cm3"))
         # before: the model came from the format number alone, only to set the recorded H I aside
-        was, _ = on_eos(dict(c, temp=np.minimum(c["temp"], 1.0e4)), by_code.get(c["code"]))
+        was, _ = on_eos(dict(c, temp=np.minimum(c["temp"], 1.0e4)), BY_CODE.get(c["code"]))
         new = ion_mass(c, table, sel, np.where(sel, np.minimum(c["temp"], cold), c["temp"]))
         old = ion_mass(c, table, was, c["temp"])
         t = tot[" ".join(suite)]
