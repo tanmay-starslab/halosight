@@ -86,7 +86,7 @@ describe('publication figure', () => {
       try {
         for (const note3d of [ION_CUBE_NOTE, '']) {
           words.length = 0;
-          draw.compositeFigure(canvas, 1, 'dark', { ...base, note3d }, null, []);
+          draw.compositeFigure(canvas, 1, 'dark', { ...base, note3d: () => note3d }, null, []);
           assert.ok(words.some((w) => w.startsWith('(a) 3D')), 'the figure is drawn');
           assert.equal(words.includes(ION_CUBE_NOTE), Boolean(note3d));
         }

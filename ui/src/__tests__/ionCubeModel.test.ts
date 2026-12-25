@@ -94,7 +94,7 @@ describe('ion model of the hosted cubes, from their own records', () => {
   });
 
   it('the 3D badge names the model of the manifest, and exported figures get the line of the field the 3D page draws', async () => {
-    await withDom(async ({ document }) => {
+    await withDom(async ({ window, document }) => {
       const prevFetch = globalThis.fetch, prev = store.get();
       const manifest = { schema: 'tng50-viz/2', levels: {}, ...of('cgm-tng50-1') };
       const served = { ...manifest, gas: { levels: [], ...manifest.gas } };
@@ -109,17 +109,19 @@ describe('ion model of the hosted cubes, from their own records', () => {
         for (let k = 0; k < 100 && !/HM2012/.test(badge()?.textContent ?? ''); k++) await new Promise((r) => setTimeout(r, 10));
         assert.match(badge()?.textContent ?? '', /Trident HM2012/);
         assert.equal(badge()?.getAttribute('data-tooltip'), ION_CUBE_NOTE);
-        // The figure dialogs ask what the 3D page itself draws: here an ion picked inside it.
+        // The figure dialogs take the line from the captured frame: here an ion picked inside the 3D page, another origin.
         store.patch({ activeField: 'nH' });
         const line = document.createElement('p') as unknown as HTMLElement;
-        line.id = 'v3-ion-note';
-        line.textContent = ION_CUBE_NOTE;
-        const page = { getElementById: (id: string) => (id === line.id ? line : null) };
-        Object.defineProperty(vp.el.querySelector('iframe')!, 'contentDocument', { value: page, configurable: true });
-        portal.showIonNote(line, served, 'OVI');
-        assert.equal(vp.shownIonNote(), ION_CUBE_NOTE);
-        portal.showIonNote(line, served, 'nH');
-        assert.equal(vp.shownIonNote(), '', 'gas density');
+        const frame = vp.el.querySelector<HTMLIFrameElement>('iframe')!;
+        const source = frame.contentWindow ?? { postMessage() {} };
+        Object.defineProperty(frame, 'contentWindow', { value: source, configurable: true });
+        const loadId = Number(new URL(frame.src, window.location.href).searchParams.get('load_id') ?? 1);
+        for (const [field, want] of [['OVI', ION_CUBE_NOTE], ['nH', '']] as const) {
+          portal.showIonNote(line, served, field);
+          const data = { type: 'cgs:capture-frame-result', loadId, dataUrl: 'data:image/png;base64,AA==', ionNote: portal.shownIonNote(line) };
+          window.dispatchEvent(new window.MessageEvent('message', { data, origin: window.location.origin, source: source as never }) as never);
+          assert.equal(vp.capturedIonNote(), want, field);
+        }
       } finally {
         vp.dispose();
         globalThis.fetch = prevFetch;

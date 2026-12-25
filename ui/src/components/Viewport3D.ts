@@ -26,7 +26,7 @@ import {
 } from '../lib/cameraHistory';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack, hostedIonModel } from '../lib/hostedVizCube';
-import { ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
+import { ION_CUBE_NOTE, ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
@@ -1029,6 +1029,7 @@ export class Viewport3D {
   private disposed = false;
   private captureSeq = 0;
   private lastColorbarRange: [number, number] | null = null;
+  private lastFrameIonNote = '';
   private pendingCaptures = new Map<
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
@@ -2142,10 +2143,9 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
-  /** The ion model line the 3D page shows for what it draws now (its own field, which the app's may not follow), else ''. */
-  shownIonNote(): string {
-    const line = this.iframe?.contentDocument?.getElementById('v3-ion-note');
-    return line && !line.hidden && line.style.visibility === 'visible' ? (line.textContent ?? '') : '';
+  /** The ion model line of the last captured frame (the 3D page's own field, which the app's may not follow), else ''. */
+  capturedIonNote(): string {
+    return this.lastFrameIonNote;
   }
 
   /** Label hosted ion cubes with the model their manifest records and local cubes with the selected grid. */
@@ -3349,6 +3349,7 @@ export class Viewport3D {
         store.updateLayers(layerPatch);
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
+      this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
       if (
         Array.isArray(msg.fieldRange) &&
         msg.fieldRange.length === 2 &&

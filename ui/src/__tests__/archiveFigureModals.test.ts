@@ -524,7 +524,7 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
   it('says under the 3D view that its ions use an older model, only when they do', async () => {
     await withDom(async ({ document }) => {
       for (const note3d of [ION_CUBE_NOTE, '', undefined]) {
-        const modal = new FigureComposerModal({ getContext: () => makeComposerContext({ note3d }) });
+        const modal = new FigureComposerModal({ getContext: () => makeComposerContext({ note3d: note3d === undefined ? undefined : () => note3d }) });
         document.body.appendChild(modal.el);
         try {
           modal.open();

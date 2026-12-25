@@ -31,3 +31,6 @@ export function showIonNote(el, manifest, field) {
   el.hidden = !Object.keys(manifest?.gas?.fields ?? {}).some(note);
   el.style.visibility = note(field) ? "visible" : "hidden";
 }
+
+/** The line if it is showing now, for a picture of the view. */
+export const shownIonNote = el => (el && !el.hidden && el.style.visibility === "visible" ? ION_CUBE_NOTE : "");

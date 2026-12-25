@@ -64,8 +64,8 @@ with c17.03 / FG11 keep that label until they are regenerated.
 `hm2012_ss_hr` table and a solar metal pattern scaled by the metallicity; their H I is the
 simulation's own neutral fraction, and in the DREAMS cubes the HM2012 one; none follows the rule for
 star-forming gas (section 3). Up to 0.9.4 the app and the server called them `c17-fg11`. For the same
-gas Mg II differs from the spectra by a factor of about 1.7 through the table alone; the abundances
-move N V by a factor of up to about 3, about 2 in TNG50 and next to nothing in Auriga. The 3D View and 2D maps drawn from cubes say so for each ion this
+gas Mg II differs from the spectra by a factor of about 1.7 through the table alone; through the
+abundances N V differs by about 2 in TNG50 and by about 1.2 in Auriga. The 3D View and 2D maps drawn from cubes say so for each ion this
 touches, and so do exported figures of the 3D View. The model does not touch gas density,
 temperature, metallicity and velocity, nor real-cell maps, sightlines and opened files. The rule reads the object's `viz/manifest_v2.json`
 (`ui/src/lib/ionCubeModel.ts`, `portals/shared/js/ion_cube_model.js`): a rebuilt pack names its model

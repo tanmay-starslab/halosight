@@ -35,8 +35,8 @@ export interface FigureComposerContext {
   theme: 'dark' | 'light';
   topIons: Array<{ label: string; logN: number; ewMa?: number }>;
   capture3dDataUrl: () => Promise<string | null>;
-  /** What the reader must know about the ions of the 3D view; '' for none. */
-  note3d?: string;
+  /** What the reader must know about the ions of the last 3D capture; '' for none. */
+  note3d?: () => string;
   captureSpectraCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
   captureAnalysisCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
 }
@@ -886,8 +886,7 @@ export class FigureComposerModal {
       `Multi-panel HaloSight synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
       `R_200c = ${formatNum(ctx.rVirKpc, 0)} kpc) along sightline b = ${formatNum(ctx.bKpc, 1)} kpc ` +
       `(R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}, S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}). ` +
-      `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.` +
-      (ctx.note3d ? ` ${ctx.note3d}` : '');
+      `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.`;
 
     this.titleInputEl.value = this.figureTitle;
     this.captionInputEl.value = this.figureCaption;
@@ -1294,7 +1293,7 @@ export class FigureComposerModal {
       g.fillText(cbMeta.maxLabel, cbX + cbW, cbY + cbH + Math.round(2 * scale));
       g.textAlign = 'left';
       g.fillStyle = '#e5e7eb';
-      noteLines(ctx.note3d).forEach((line, k) => {
+      noteLines(ctx.note3d?.()).forEach((line, k) => {
         g.fillText(line, r.x + innerPad, r.y + topClear + Math.round((2 + 12 * k) * scale), r.w - 2 * innerPad);
       });
       return;
@@ -1475,7 +1474,7 @@ export class FigureComposerModal {
     const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}`);
     const env = spec.latexEnv;
     const widthSpec = env === 'figure*' ? '\\textwidth' : '\\columnwidth';
-    const captionEsc = escapeLatexText(this.figureCaption.trim() || this.figureTitle);
+    const captionEsc = escapeLatexText([this.figureCaption.trim() || this.figureTitle, ctx.note3d?.()].filter(Boolean).join(' '));
 
     return [
       `\\begin{${env}}[htbp]`,
@@ -1569,7 +1568,7 @@ export class FigureComposerModal {
         parts.push(
           `<text x="${cbX + cbW}" y="${cbY + 18}" text-anchor="end" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.maxLabel)}</text>`,
         );
-        noteLines(ctx.note3d).forEach((line, k) => {
+        noteLines(ctx.note3d?.()).forEach((line, k) => {
           parts.push(
             `<text x="${r.x + 12}" y="${r.y + 42 + 12 * k}" fill="#e5e7eb" font-size="8.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(line)}</text>`,
           );

@@ -60,8 +60,8 @@ export interface ExportContext {
   /** Settles when the spectra of the current ray are drawn, or failed. */
   spectraReady?: () => Promise<void>;
   capture3dDataUrl: () => Promise<string | null>;
-  /** What the reader must know about the ions of the 3D view, drawn under it; '' for none. */
-  note3d?: string;
+  /** What the reader must know about the ions of the last 3D capture, drawn under it; '' for none. */
+  note3d?: () => string;
   captureRightCanvases: (theme?: ExportTheme) => HTMLCanvasElement[];
   serializeSession: () => Record<string, unknown>;
   getCatalogRows?: () => Array<Record<string, string | number>>;
@@ -3207,7 +3207,8 @@ export class ExportModal {
     const stageX = leftX + stagePad;
     const stageY = bodyTop + labelStripH + stagePad;
     const stageW = leftW - stagePad * 2;
-    const stageH = bodyH - labelStripH - stagePad * 2 - (ctx.note3d ? 18 : 0);
+    const note3d = ctx.note3d?.();
+    const stageH = bodyH - labelStripH - stagePad * 2 - (note3d ? 18 : 0);
 
     g.fillStyle = pal.stageBg;
     g.fillRect(stageX, stageY, stageW, stageH);
@@ -3224,12 +3225,12 @@ export class ExportModal {
     g.strokeStyle = pal.border;
     g.lineWidth = 1;
     g.strokeRect(stageX + 0.5, stageY + 0.5, stageW - 1, stageH - 1);
-    if (ctx.note3d) {
+    if (note3d) {
       g.fillStyle = pal.inkMuted;
       g.font = `500 11px ${SANS_FONT}`;
       g.textAlign = 'left';
       g.textBaseline = 'middle';
-      g.fillText(ctx.note3d, stageX, stageY + stageH + 13, stageW);
+      g.fillText(note3d, stageX, stageY + stageH + 13, stageW);
     }
 
     // Panel (b): Right-panel Canvases (Spectra or Analysis)
