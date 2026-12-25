@@ -456,8 +456,9 @@ async fn resolve_svo_snapshot(
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
+    field: VolumeField,
 ) -> Result<(Arc<crate::LoadedSnapshot>, String), crate::NoData> {
-    if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let (loaded, snap_key) = if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
         let scale_clean = scale.map(str::trim).unwrap_or("");
         let suite_clean = suite.map(str::trim).unwrap_or("");
         let box_key = box_size_kpc
@@ -467,7 +468,7 @@ async fn resolve_svo_snapshot(
         let loaded = state
             .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
             .await?;
-        Ok((loaded, snap_key))
+        (loaded, snap_key)
     } else {
         let existing = state.active_snapshot()?;
         let snap_key = format!(
@@ -478,8 +479,10 @@ async fn resolve_svo_snapshot(
             existing.snapshot.meta.box_size_kpc.to_bits(),
             existing.snapshot.len()
         );
-        Ok((existing, snap_key))
-    }
+        (existing, snap_key)
+    };
+    crate::api_helpers::need_field(&loaded.snapshot, field)?;
+    Ok((loaded, snap_key))
 }
 
 fn make_svo_cache_key(
@@ -648,6 +651,7 @@ pub async fn svo_manifest_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
     .await
     {
@@ -858,6 +862,7 @@ pub async fn svo_bricks_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
     .await
     {
@@ -1036,6 +1041,7 @@ pub async fn svo_benchmark_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
     .await
     {
@@ -1270,6 +1276,7 @@ pub async fn svo_zoom_plan_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
     .await
     {

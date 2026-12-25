@@ -931,3 +931,19 @@ fn a_snapshot_must_be_named() {
     assert_eq!(code(&out), 0);
     assert!(text(&out.stderr).contains("is demo gas, not a simulation"), "{}", text(&out.stderr));
 }
+
+/// A cube of stars or of the magnetic field of a file that holds neither is an error, not a cube of gas.
+#[test]
+fn voxelize_refuses_what_the_file_does_not_hold() {
+    let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
+    snap.meta.format = cgs_core::SimFormat::ArepoTng;
+    snap.stars = None;
+    (snap.bx_ug, snap.by_ug, snap.bz_ug) = (Vec::new(), Vec::new(), Vec::new());
+    let path = std::env::temp_dir().join(format!("cgs-gas-only-{}.cgs-snap", std::process::id()));
+    std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+    for (field, want) in [("nH", 0), ("stars", 2), ("Bmag", 2)] {
+        let out = cgs(&["voxelize", "--snapshot", path.to_str().unwrap(), "--field", field, "--resolution", "16", "--json"]);
+        assert_eq!(code(&out), want, "{field}: {}", text(&out.stderr));
+    }
+    let _ = std::fs::remove_file(&path);
+}

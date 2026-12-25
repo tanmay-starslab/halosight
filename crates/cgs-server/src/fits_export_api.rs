@@ -841,6 +841,11 @@ pub async fn export_fits_2d_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if let Fits2DField::Derived(f) = field {
+        if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, f) {
+            return e.into_response();
+        }
+    }
     let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
 
@@ -1031,6 +1036,9 @@ pub async fn export_fits_cube_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, vfield) {
+        return e.into_response();
+    }
     let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
 
