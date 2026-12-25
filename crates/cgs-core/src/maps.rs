@@ -1585,12 +1585,12 @@ fn render_field_map_opts_impl(
                 continue;
             }
             g.a[p] = match acc {
-                Acc::Sum => g.a[p] + grid.from_block(&g.a, q, d),
+                Acc::Sum => g.a[p] + grid.block_share(&g.a, q, d),
                 Acc::Max => g.a[p].max(g.a[q]),
                 Acc::Min => g.a[p].min(g.a[q]),
             };
             if !is_column {
-                g.b[p] += if acc == Acc::Sum { grid.from_block(&g.b, q, d) } else { g.b[q] };
+                g.b[p] += if acc == Acc::Sum { grid.block_share(&g.b, q, d) } else { g.b[q] };
             }
         }
         [&mut g.a, &mut g.b, &mut g.c].into_iter().for_each(|v| v.truncate(n_pix));

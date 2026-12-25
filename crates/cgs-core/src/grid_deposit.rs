@@ -158,7 +158,7 @@ impl GridDeposit {
     }
 
     /// Share of a pixel `d` from the middle of the block with entry `q`, from the caller's grid.
-    pub(crate) fn from_block(&self, grid: &[f64], q: usize, d: [f64; 2]) -> f64 {
+    pub(crate) fn block_share(&self, grid: &[f64], q: usize, d: [f64; 2]) -> f64 {
         let n = self.f.blocks().1;
         grid[q] + if self.has_slopes() { grid[q + n] * d[0] + grid[q + 2 * n] * d[1] } else { 0.0 }
     }
@@ -341,7 +341,7 @@ impl GridDeposit {
         let mut hit = false;
         let mut emit = |iy: usize, shares: &[f64], open: &[std::ops::Range<usize>], row: &mut dyn FnMut(usize, &[f64])| {
             let mut from = xs.start;
-            for r in open.iter().cloned().chain([xs.end..xs.end]) {
+            for r in open.iter().cloned().chain(std::iter::once(xs.end..xs.end)) {
                 let part = &shares[from - xs.start..r.start - xs.start];
                 if part.iter().any(|v| *v > 0.0) {
                     row(iy * f.gx + from, part);
@@ -876,7 +876,7 @@ mod tests {
         }
         for p in 0..n {
             if let Some((q, d)) = grid.f.block_of(p % grid.f.gx, p / grid.f.gx) {
-                out[p] += grid.from_block(&out, q, d);
+                out[p] += grid.block_share(&out, q, d);
             }
         }
         out.truncate(n);
@@ -1223,7 +1223,7 @@ mod tests {
         let grid = SkyGrid::new(64, 32);
         for side in [0.05, 0.3, 0.9] {
             for _ in 0..40 {
-                let (lon, z, dist) = (6.283 * r.next(), 1.9 * (r.next() - 0.5), 5.0 + 5.0 * r.next());
+                let (lon, z, dist) = (std::f64::consts::TAU * r.next(), 1.9 * (r.next() - 0.5), 5.0 + 5.0 * r.next());
                 let q = (1.0_f64 - z * z).sqrt();
                 let c: V3 = [q * lon.cos(), q * lon.sin(), z].map(|v| dist * v - 0.5 * side);
                 let s = snapshot(&[(c, side)], [0.0; 3], 1.0, |_| 1.0);
