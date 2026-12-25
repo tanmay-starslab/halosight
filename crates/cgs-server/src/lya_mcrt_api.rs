@@ -73,17 +73,12 @@ pub async fn lya_mcrt_run_snapshot_handler(
         state
             .get_or_build_object_snapshot_async(oid, req.scale.as_deref(), req.suite.as_deref(), None)
             .await
-    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
-        existing
     } else {
-        state
-            .get_or_build_object_snapshot_async(
-                "native-tng50-472",
-                Some("CGM"),
-                Some("TNG50-1"),
-                Some(320.0),
-            )
-            .await
+        state.active_snapshot()
+    };
+    let loaded = match loaded {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || run_lya_snapshot_mcrt(&loaded.snapshot, &req)).await;
@@ -262,7 +257,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "scale": "CGM",
                             "suite": "TNG50-1",
                             "n_shells": 10,

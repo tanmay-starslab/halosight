@@ -57,6 +57,8 @@ pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
 /// CGS1 v4 optional metadata trailer: smoothing-kernel record of particle gas
 /// ([`crate::kernel_ray::GasKernel`]) as UTF-8 JSON, preceded by its byte length [u32].
 pub const CGS1_FLAG_GAS_KERNEL: u32 = 1 << 14;
+/// CGS1 v4 bitmask without a block of its own: the file records no star ages, the age column holds one assumed value.
+pub const CGS1_FLAG_STAR_AGES_ASSUMED: u32 = 1 << 15;
 /// Largest accepted kernel record [bytes].
 const MAX_GAS_KERNEL_JSON: u32 = 16 * 1024;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
@@ -1134,6 +1136,12 @@ impl GasSnapshot {
         n > 0 && self.ne_cm3.len() == n
     }
 
+    /// True when the file records no star ages and the reader filled in one value (`sanitized_counts` has every star).
+    pub fn star_ages_assumed(&self) -> bool {
+        let n = self.stars.as_ref().map_or(0, StarParticles::len);
+        n > 0 && self.meta.sanitized_counts.get("stars.age_gyr").is_some_and(|&c| c >= n)
+    }
+
     /// True if explicit star formation rate `sfr_msun_yr` is populated.
     #[inline]
     pub fn has_sfr(&self) -> bool {
@@ -1817,6 +1825,9 @@ impl GasSnapshot {
         if self.meta.gas_kernel.is_some() {
             flags |= CGS1_FLAG_GAS_KERNEL;
         }
+        if self.star_ages_assumed() {
+            flags |= CGS1_FLAG_STAR_AGES_ASSUMED;
+        }
         flags
     }
 
@@ -2336,6 +2347,11 @@ impl GasSnapshot {
             None
         };
 
+        if version >= 4 && (flags & CGS1_FLAG_STAR_AGES_ASSUMED != 0) {
+            let n = stars.as_ref().map_or(0, StarParticles::len);
+            sanitized_counts.insert("stars.age_gyr".to_string(), n);
+        }
+
         let gas_kernel = if version >= 4 && (flags & CGS1_FLAG_GAS_KERNEL != 0) {
             let len = r.read_u32::<LittleEndian>()?;
             if len > MAX_GAS_KERNEL_JSON {
@@ -2706,8 +2722,8 @@ impl GasSnapshot {
         Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut Vec::new())
     }
 
-    /// [`Self::load_npz_file`] plus one message per column that was missing and filled with a
-    /// placeholder value.
+    /// [`Self::load_npz_file`] plus one message per column that was missing and got a stated
+    /// assumption (velocity, metallicity). A file without density, temperature, size or mass is refused.
     pub fn load_npz_file_reporting(path: &Path) -> Result<(Self, Vec<String>), SnapshotError> {
         let mut defaulted = Vec::new();
         let snap =
@@ -2815,7 +2831,7 @@ impl GasSnapshot {
         let mut read_checked_col = |label: &str,
                                     names: &[&str],
                                     native: &[&str],
-                                    default_val: f32|
+                                    default_val: Option<f32>|
          -> Result<Vec<f32>, SnapshotError> {
             match read_npy(names)? {
                 Some(col) => {
@@ -2836,9 +2852,14 @@ impl GasSnapshot {
                             )));
                         }
                     }
+                    let Some(default_val) = default_val else {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ column '{label}' is missing. Add it to the file: gas values are not made up"
+                        )));
+                    };
                     if label != "x_hi" {
                         defaulted.push(format!(
-                            "NPZ column {label} not found; placeholder {default_val} for every cell"
+                            "NPZ column {label} not found; {default_val} assumed for every cell"
                         ));
                     }
                     Ok(vec![default_val; n])
@@ -2846,26 +2867,26 @@ impl GasSnapshot {
             }
         };
 
-        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], 1e-4)?;
-        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], 1e5)?;
+        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], None)?;
+        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], None)?;
         let metallicity_zsun = read_checked_col(
             "metallicity_zsun",
             &["metallicity_zsun", "Z", "Z_Zsun"],
             &["Metallicity"],
-            0.3,
+            Some(0.3),
         )?;
         let hsml_kpc = read_checked_col(
             "hsml_kpc",
             &["hsml_kpc", "hsml"],
             &["SmoothingLength", "cell_radius_kpc"],
-            2.0,
+            None,
         )?;
-        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], 1e5)?;
+        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], None)?;
         let x_hi = read_checked_col(
             "x_hi",
             &["x_hi", "NeutralHydrogenAbundance", "xHI"],
             &[],
-            0.0,
+            Some(0.0),
         )?;
 
         let name = path
@@ -4661,7 +4682,10 @@ mod tests {
         let path_ok = write_npz(&[
             ("Coordinates.npy", coords_npy.clone()),
             ("Velocities.npy", vels_npy),
-            ("nh_cm3.npy", nh_npy),
+            ("nh_cm3.npy", nh_npy.clone()),
+            ("temp_k.npy", nh_npy.clone()),
+            ("hsml_kpc.npy", nh_npy.clone()),
+            ("mass_msun.npy", nh_npy),
         ]);
         let snap = GasSnapshot::load_npz_file(&path_ok).expect("Fortran-order NPZ should load");
         let _ = std::fs::remove_file(&path_ok);
@@ -4784,7 +4808,15 @@ mod tests {
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
-            for (name, data) in [("Coordinates.npy", coords_npy), ("Velocities.npy", vels_npy)] {
+            let gas = build_npy_bytes("<f4", false, "(2,)", &to_le_f32(&[1.0, 1.0]));
+            for (name, data) in [
+                ("Coordinates.npy", coords_npy),
+                ("Velocities.npy", vels_npy),
+                ("nh_cm3.npy", gas.clone()),
+                ("temp_k.npy", gas.clone()),
+                ("hsml_kpc.npy", gas.clone()),
+                ("mass_msun.npy", gas),
+            ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();
             }
@@ -4802,7 +4834,7 @@ mod tests {
     }
 
     #[test]
-    fn test_npz_refuses_native_names_and_reports_placeholder_columns() {
+    fn test_npz_refuses_native_names_and_missing_gas_columns() {
         let col = |v: &[f32]| {
             let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
             build_npy_bytes("<f4", false, &format!("({},)", v.len()), &raw)
@@ -4834,12 +4866,24 @@ mod tests {
             ]
         };
 
-        // Only coordinates: every physical column is a placeholder, and each one is reported.
-        let p = write("bare", &xyz());
+        // A gas column that is missing is named, never filled in.
+        let gas = ["nh_cm3", "temp_k", "hsml_kpc", "mass_msun"];
+        for missing in gas {
+            let mut entries = xyz();
+            entries.extend(gas.iter().filter(|g| **g != missing).map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
+            let p = write("missing", &entries);
+            let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(&format!("'{missing}' is missing")), "{err}");
+        }
+        // Velocity and metallicity are assumed, and each assumption is reported.
+        let mut entries = xyz();
+        entries.extend(gas.iter().map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
+        let p = write("assumed", &entries);
         let (_snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         let joined = defaulted.join("\n");
-        for label in ["velocities", "nh_cm3", "temp_k", "metallicity_zsun", "hsml_kpc", "mass_msun"] {
+        for label in ["velocities", "metallicity_zsun"] {
             assert!(joined.contains(label), "{label} missing from {defaulted:?}");
         }
 
@@ -4863,6 +4907,7 @@ mod tests {
             ("cell_radius_kpc", "hsml_kpc"),
         ] {
             let mut entries = xyz();
+            entries.extend(gas.iter().filter(|g| **g != want).map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
             entries.push((format!("{native}.npy"), col(&[0.02, 0.02])));
             let p = write(native, &entries);
             let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
@@ -5145,6 +5190,7 @@ mod tests {
                 ("y_kpc.npy", vec![0.0_f32, 1.0e25_f32, 2.0_f32]),
                 ("z_kpc.npy", vec![0.0_f32, 0.0_f32, -1.0_f32]),
                 ("nh_cm3.npy", vec![-1.0_f32, f32::NAN, 1.0e-3_f32]),
+                ("temp_k.npy", vec![1.0e4_f32; 3]),
                 ("hsml_kpc.npy", vec![0.0_f32, f32::INFINITY, 1.0_f32]),
                 ("mass_msun.npy", vec![-5.0_f32, f32::NAN, 1.0e4_f32]),
             ] {
@@ -5625,6 +5671,14 @@ mod tests {
                 ),
                 (
                     "temp_k.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+                (
+                    "hsml_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+                (
+                    "mass_msun.npy",
                     build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
                 ),
             ],

@@ -474,7 +474,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
     vec![
         CrHaloPresetSpec {
             id: "fire2_m12i".to_string(),
-            name: "FIRE-2 MW-Mass CR Halo (m12i)".to_string(),
+            name: "Model: FIRE-2 MW-Mass CR Halo (m12i)".to_string(),
             short_label: "FIRE-2 m12i (MW)".to_string(),
             category: "L* Spiral CGM".to_string(),
             description: "Milky Way-mass halo with fiducial FIRE-2 CR diffusion (kappa_par = 3e29 cm^2/s, epsilon_CR = 0.10) showing strong non-thermal CGM support (P_CR/P_th ~ 2 to 8) and boosted O VI covering fractions.".to_string(),
@@ -498,7 +498,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "m82_starburst".to_string(),
-            name: "M82 Nuclear Starburst Calorimeter".to_string(),
+            name: "Model: M82 Nuclear Starburst Calorimeter".to_string(),
             short_label: "M82 Starburst".to_string(),
             category: "Starburst Calorimeter".to_string(),
             description: "Compact nuclear starburst with high Sigma_gas, intense 60 uG magnetic fields, fast 350 km/s wind, and strong Fermi-LAT hadronic gamma-ray calorimetry (f_cal ~ 0.35 to 0.50).".to_string(),
@@ -522,7 +522,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "dwarf_m11".to_string(),
-            name: "Dwarf Galaxy CR-Dominated CGM (m11)".to_string(),
+            name: "Model: Dwarf Galaxy CR-Dominated CGM (m11)".to_string(),
             short_label: "Dwarf m11 (CR-Dom)".to_string(),
             category: "Low-Mass Dwarf".to_string(),
             description: "Low-mass dwarf halo (M_200c = 8e10 Msun) where shallow potential and low thermal pressure allow CRs to dominate halo support out to R_200c while remaining strongly sub-calorimetric in gamma rays.".to_string(),
@@ -546,7 +546,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "thermal_control".to_string(),
-            name: "Thermal-Only Control (No CR)".to_string(),
+            name: "Model: Thermal-Only Control (No CR)".to_string(),
             short_label: "Thermal Control".to_string(),
             category: "No-CR Baseline".to_string(),
             description: "Matched Milky Way-mass halo with zero CR injection (epsilon_CR = 0) demonstrating unmodified thermal instability (t_cool/t_ff < 10) and baseline Mg II / C IV / O VI covering fractions.".to_string(),
@@ -940,7 +940,7 @@ fn build_preset_background(
         .sfr_msun_yr
         .filter(|v| v.is_finite())
         .unwrap_or(preset.sfr_msun_yr)
-        .clamp(0.005, 1000.0);
+        .clamp(0.0, 1.0e6);
     let sigma_gas = req
         .sigma_gas_msun_pc2
         .filter(|v| v.is_finite())
@@ -1137,8 +1137,29 @@ fn build_snapshot_background(
         }
     }
 
+    // a shell without cells takes the gas of the nearest shell that has some, never the preset's
+    let filled: Vec<usize> = (0..n).filter(|&k| w_sum[k] > 0.0).collect();
+    for k in 0..n {
+        let Some(&j) = filled.iter().min_by_key(|j| j.abs_diff(k)) else { break };
+        if j != k {
+            bg.nh_cm3[k] = bg.nh_cm3[j];
+            bg.ne_cm3[k] = bg.ne_cm3[j];
+            bg.temp_k[k] = bg.temp_k[j];
+            if use_snap_b0 {
+                bg.b_ug[k] = bg.b_ug[j];
+            }
+            if use_snap_vadv {
+                bg.v_adv_kms[k] = bg.v_adv_kms[j];
+            }
+        }
+    }
+
     bg.source_id = "active".to_string();
-    bg.source_label = source_label.to_string();
+    bg.source_label = if filled.len() == n {
+        source_label.to_string()
+    } else {
+        format!("{source_label}; {} of {n} shells have no gas cells and take the nearest shell's gas", n - filled.len())
+    };
     bg.r200c_kpc = r200;
     // Virial mass scaling M_200c ~ (R_200c / 210 kpc)^3 * 1e12 Msun
     bg.m200c_msun = (1.0e12 * (r200 / 210.0).powi(3)).clamp(1.0e9, 3.0e15);
@@ -1146,8 +1167,8 @@ fn build_snapshot_background(
     if z_w > 0.0 {
         bg.metallicity_zsun = (z_acc / z_w).clamp(0.02, 2.5);
     }
-    if req.sfr_msun_yr.filter(|v| v.is_finite()).is_none() && total_sfr > 1.0e-3 {
-        bg.sfr_msun_yr = total_sfr.clamp(0.005, 1000.0);
+    if req.sfr_msun_yr.filter(|v| v.is_finite()).is_none() && total_sfr > 0.0 {
+        bg.sfr_msun_yr = total_sfr;
     }
     if req.sigma_gas_msun_pc2.filter(|v| v.is_finite()).is_none() && inner_gas_mass_msun > 1.0e6 {
         let area_pc2 = PI * (r_disk_kpc * 1.0e3).powi(2);
@@ -1362,7 +1383,7 @@ pub fn compute_gamma_calorimetry(
         .sfr_msun_yr
         .filter(|v| v.is_finite())
         .unwrap_or(preset.sfr_msun_yr)
-        .clamp(0.005, 1000.0);
+        .clamp(0.0, 1.0e6);
     let sigma_gas = req
         .sigma_gas_msun_pc2
         .filter(|v| v.is_finite())
@@ -1815,14 +1836,7 @@ fn compute_cr_energy_spectrum(
 // Main Public Solver Entry Point
 // ---------------------------------------------------------------------------
 
-/// Execute the full Wave 49A Cosmic Ray Transport & Non-Thermal Feedback Studio pipeline.
-pub fn analyze_cosmic_rays(
-    req: &CosmicRayTransportRequest,
-    active_snapshot: Option<(&GasSnapshot, &str)>,
-) -> CosmicRayTransportResult {
-    let t0 = Instant::now();
-
-    let n_shells = req.n_shells.unwrap_or(DEFAULT_N_SHELLS).clamp(16, 256);
+fn shell_limits(req: &CosmicRayTransportRequest) -> (f64, f64) {
     let r_min_kpc = req
         .r_min_kpc
         .filter(|v| v.is_finite())
@@ -1833,6 +1847,29 @@ pub fn analyze_cosmic_rays(
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_R_MAX_KPC)
         .clamp(r_min_kpc * 2.0, 2000.0);
+    (r_min_kpc, r_max_kpc)
+}
+
+/// The radii of the request in kpc when no gas cell lies between them, so that the snapshot has nothing to give.
+pub fn radii_without_gas(snap: &GasSnapshot, req: &CosmicRayTransportRequest) -> Option<(f64, f64)> {
+    let (lo, hi) = shell_limits(req);
+    let c = snap.effective_center_kpc();
+    let inside = (0..snap.len()).any(|i| {
+        let d = [snap.x_kpc[i] as f64 - c[0], snap.y_kpc[i] as f64 - c[1], snap.z_kpc[i] as f64 - c[2]];
+        (lo..=hi).contains(&d.iter().map(|v| v * v).sum::<f64>().sqrt())
+    });
+    (!inside).then_some((lo, hi))
+}
+
+/// Execute the full Wave 49A Cosmic Ray Transport & Non-Thermal Feedback Studio pipeline.
+pub fn analyze_cosmic_rays(
+    req: &CosmicRayTransportRequest,
+    active_snapshot: Option<(&GasSnapshot, &str)>,
+) -> CosmicRayTransportResult {
+    let t0 = Instant::now();
+
+    let n_shells = req.n_shells.unwrap_or(DEFAULT_N_SHELLS).clamp(16, 256);
+    let (r_min_kpc, r_max_kpc) = shell_limits(req);
 
     let preset_raw = req.preset.as_deref().unwrap_or("fire2_m12i").trim();
     let use_active = preset_raw.eq_ignore_ascii_case("active") && active_snapshot.is_some();
@@ -3047,5 +3084,46 @@ mod tests {
                 assert!(rel(pt.l_gamma_cal_erg_s, l_cal_ref) <= 1.0e-12);
             }
         }
+    }
+
+    /// A small rate stays the file's, and shells without cells take gas of the file, not of the preset halo.
+    #[test]
+    fn a_snapshot_is_never_filled_up_from_the_preset() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(2_048, 7);
+        let n = snap.len();
+        (snap.bx_ug, snap.by_ug, snap.bz_ug) = (vec![3.0; n], vec![0.0; n], vec![0.0; n]);
+        snap.nh_cm3 = vec![0.25; n];
+        snap.temp_k = vec![2.0e6; n];
+        snap.sfr_msun_yr = vec![0.0; n];
+        snap.sfr_msun_yr[0] = 5.0e-4;
+        let req = CosmicRayTransportRequest { preset: Some("active".to_string()), ..Default::default() };
+        let res = analyze_cosmic_rays(&req, Some((&snap, "dwarf")));
+        let want = sn_cr_injection_erg_s(5.0e-4, res.epsilon_cr);
+        assert!((res.summary.e_dot_cr_erg_s / want - 1.0).abs() < 1.0e-6, "{} {want}", res.summary.e_dot_cr_erg_s);
+        assert!(res.source_label.contains("shells have no gas cells"), "{}", res.source_label);
+        assert!((res.b0_ug - 3.0).abs() < 1.0e-6, "{}", res.b0_ug);
+        assert!(res.shells.iter().all(|s| (s.nh_cm3 - 0.25).abs() < 1.0e-6 && (s.b_ug - 3.0).abs() < 1.0e-6));
+        assert!(radii_without_gas(&snap, &req).is_none());
+        // the injection and the gamma rays use one rate, whether the file or the request gives it
+        for rate in [1.0e-8, 5.0e-4, 5000.0] {
+            snap.sfr_msun_yr[0] = rate as f32;
+            for sent in [None, Some(rate)] {
+                let res = analyze_cosmic_rays(&CosmicRayTransportRequest { sfr_msun_yr: sent, ..req.clone() }, Some((&snap, "dwarf")));
+                let e_dot = sn_cr_injection_erg_s(rate, res.epsilon_cr);
+                for (got, want) in [
+                    (res.summary.e_dot_cr_erg_s, e_dot),
+                    (res.summary.l_gamma_cal_erg_s, GAMMA_BAND_FRACTION * e_dot),
+                    (res.calorimetry.sfr_msun_yr, rate),
+                ] {
+                    assert!((got / want - 1.0).abs() < 1.0e-6, "{rate} {sent:?}: {got} {want}");
+                }
+            }
+        }
+        // a box of a few pc has no gas at the radii of a halo
+        for v in [&mut snap.x_kpc, &mut snap.y_kpc, &mut snap.z_kpc] {
+            v.iter_mut().for_each(|x| *x *= 1.0e-6);
+        }
+        snap.meta.center_kpc = [0.0; 3];
+        assert_eq!(radii_without_gas(&snap, &req), Some((DEFAULT_R_MIN_KPC, DEFAULT_R_MAX_KPC)));
     }
 }

@@ -243,7 +243,7 @@ def write_cholla_hdf5(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
         f.attrs["gamma"] = np.array([5.0 / 3.0], dtype=np.float64)
         f.attrs["length_unit"] = np.array([KPC_CM], dtype=np.float64)
         f.attrs["mass_unit"] = np.array([MSUN_G], dtype=np.float64)
-        f.attrs["time_unit"] = np.array([3.15576e13], dtype=np.float64)
+        f.attrs["time_unit"] = np.array([KPC_CM / 1e5], dtype=np.float64)  # 1 code velocity = 1 km/s
         f.attrs["density_unit"] = np.array([1e-26], dtype=np.float64)
         f.attrs["velocity_unit"] = np.array([1e5], dtype=np.float64)
         f.attrs["energy_unit"] = np.array([1e-26 * 1e10], dtype=np.float64)

@@ -8,7 +8,7 @@
 //! Automatically joins any loaded IllustrisTNG `stellar_circs` or `hih2_galaxy` catalog rows
 //! matching the active `SubfindID` for side-by-side validation.
 
-use crate::{AppState, LoadedSnapshot};
+use crate::{api_helpers::is_demo, AppState, LoadedSnapshot, NoData};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -247,34 +247,34 @@ impl SnapshotRef {
 static FALLBACK_DEMO_CACHE: OnceLock<RwLock<HashMap<&'static str, Arc<GasSnapshot>>>> =
     OnceLock::new();
 
-fn canonical_fallback_preset(raw: Option<&str>) -> &'static str {
+fn canonical_fallback_preset(raw: Option<&str>) -> Option<&'static str> {
     match raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("demo-icm" | "icm") => "demo-icm",
-        Some("demo-ism" | "ism") => "demo-ism",
-        Some("demo-igm" | "igm") => "demo-igm",
-        _ => "demo-cgm",
+        Some("demo-icm" | "icm") => Some("demo-icm"),
+        Some("demo-ism" | "ism") => Some("demo-ism"),
+        Some("demo-igm" | "igm") => Some("demo-igm"),
+        Some("demo-cgm" | "cgm") => Some("demo-cgm"),
+        _ => None,
     }
 }
 
 async fn resolve_snapshot_or_demo(
     state: &AppState,
     fallback_preset: Option<&str>,
-) -> Result<(SnapshotRef, String, bool), &'static str> {
-    if let Ok(guard) = state.loaded.read() {
-        if let Some(loaded) = guard.as_ref() {
-            return Ok((
-                SnapshotRef::Loaded(Arc::clone(loaded)),
-                loaded.source.clone(),
-                false,
-            ));
+) -> Result<(SnapshotRef, String, bool), Response> {
+    match state.active_snapshot() {
+        Ok(loaded) => {
+            let (source, demo) = (loaded.source.clone(), is_demo(&loaded.snapshot));
+            return Ok((SnapshotRef::Loaded(loaded), source, demo));
         }
+        Err(NoData::Snapshot) => {}
+        Err(e) => return Err(e.into_response()),
     }
-    let preset = canonical_fallback_preset(fallback_preset);
+    let preset = canonical_fallback_preset(fallback_preset).ok_or_else(|| NoData::Snapshot.into_response())?;
 
     let cache = FALLBACK_DEMO_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache.read() {
@@ -287,13 +287,11 @@ async fn resolve_snapshot_or_demo(
         }
     }
 
-    let snap = tokio::task::spawn_blocking(move || {
-        GasSnapshot::load_preset(preset, Some(24_000))
-            .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
-    })
-    .await
-    .map_err(|_| "Fallback preset loader task failed")?
-    .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
+    let snap = tokio::task::spawn_blocking(move || GasSnapshot::load_preset(preset, Some(24_000)))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| crate::api_helpers::internal_error("The demo snapshot could not be made"))?;
     let arc_snap = Arc::new(snap);
     if let Ok(mut guard) = cache.write() {
         let entry = guard.entry(preset).or_insert_with(|| Arc::clone(&arc_snap));
@@ -314,13 +312,7 @@ pub async fn galaxy_kinematics_handler(
     let (snap, source, is_demo_fallback) =
         match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()).await {
             Ok(v) => v,
-            Err(msg) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response();
-            }
+            Err(resp) => return resp,
         };
     let detected_subhalo_id = req
         .subhalo_id
@@ -331,7 +323,8 @@ pub async fn galaxy_kinematics_handler(
             .catalog_store
             .read()
             .ok()
-            .and_then(|store| lookup_catalog_kinematics(&store, sid))
+            .filter(|store| is_demo_fallback || !store.has_demo())
+                .and_then(|store| lookup_catalog_kinematics(&store, sid))
     });
 
     let core_req = GalaxyKinematicsRequest {
@@ -346,6 +339,8 @@ pub async fn galaxy_kinematics_handler(
     .await;
 
     match res {
+        // stand-in stars, drawn because the snapshot has none with velocities
+        Ok(result) if result.stars_synthesized && !is_demo_fallback => NoData::Stars.into_response(),
         Ok(result) => {
             let csv = result.to_csv();
             Json(GalaxyKinematicsApiResponse {
@@ -390,13 +385,7 @@ pub async fn hih2_handler(
     let (snap, source, is_demo_fallback) =
         match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()).await {
             Ok(v) => v,
-            Err(msg) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response();
-            }
+            Err(resp) => return resp,
         };
     let detected_subhalo_id = req
         .subhalo_id
@@ -407,7 +396,8 @@ pub async fn hih2_handler(
             .catalog_store
             .read()
             .ok()
-            .and_then(|store| lookup_catalog_hih2(&store, sid))
+            .filter(|store| is_demo_fallback || !store.has_demo())
+                .and_then(|store| lookup_catalog_hih2(&store, sid))
     });
 
     let pixel_kpc = req.pixel_kpc;
@@ -472,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_galaxy_kinematics_and_hih2_with_catalog_overlay() {
-        let state = AppState::new("ui/dist", crate::test_temp::unique_test_dir("cgs-w30b-test-cache"));
+        let state = AppState::new("ui/dist", crate::test_temp::unique_test_dir("cgs-w30b-test-cache")).with_demo();
         let demo_tables = build_demo_tng50_bundle();
         let first_id = demo_tables[0].row_ids[0];
         let joined = JoinedCatalogStore::join_tables(demo_tables, JoinMode::Left).unwrap();
@@ -559,7 +549,7 @@ mod tests {
         *state.loaded.write().unwrap() = Some(loaded);
 
         let (resolved, source, is_demo) = resolve_snapshot_or_demo(&state, None).await.unwrap();
-        assert!(!is_demo);
+        assert!(is_demo, "a demo that was opened is still a demo");
         assert_eq!(source, "test:zero-copy");
         match &resolved {
             SnapshotRef::Loaded(arc) => {
@@ -590,21 +580,9 @@ mod tests {
             _ => panic!("expected Demo variants"),
         }
 
-        // Arbitrary/unknown preset names must canonicalize to demo-cgm and reuse the same Arc
-        let (invalid1, src_inv1, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-a"))
-            .await
-            .unwrap();
-        let (invalid2, src_inv2, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-b"))
-            .await
-            .unwrap();
-        assert_eq!(src_inv1, "preset:demo-cgm");
-        assert_eq!(src_inv2, "preset:demo-cgm");
-        match (&first, &invalid1, &invalid2) {
-            (SnapshotRef::Demo(base), SnapshotRef::Demo(a), SnapshotRef::Demo(b)) => {
-                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(a));
-                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(b));
-            }
-            _ => panic!("expected Demo variants"),
+        // A name that is no demo is no request for one, and leaves nothing in the cache.
+        for unknown in [None, Some(""), Some("unknown-preset-a")] {
+            assert!(resolve_snapshot_or_demo(&state, unknown).await.is_err());
         }
         let cache_len = FALLBACK_DEMO_CACHE
             .get()

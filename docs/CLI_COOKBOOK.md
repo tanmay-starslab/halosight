@@ -4,7 +4,7 @@ A practical, copy-pasteable recipe book for `cgs` (`crates/cgs-cli`), the standa
 
 > **Conventions**
 > - Examples assume `cgs` is on your `PATH` (or replace `cgs` with `./target/release/cgs` / `./target/debug/cgs`).
-> - Synthetic presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) work offline with no external HDF5 downloads; pass `--snapshot /path/to/snap.hdf5` (or `.cgs-snap`, `.npz`, `snapdir_*`) for real simulation data.
+> - Synthetic presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) are made-up demo gas and work offline. No command falls back to them: without `--snapshot` it stops with exit code 2. Pass `--snapshot /path/to/snap.hdf5` (or `.cgs-snap`, `.npz`, `snapdir_*`) for real simulation data.
 > - Set `CGS_CACHE_DIR=/path/to/cache` to isolate cache and backend mode overrides from `$HOME`.
 
 ---
@@ -102,6 +102,7 @@ Control whether H I uses the snapshot's native `NeutralHydrogenAbundance` (`snap
 ```bash
 # Force CLOUDY c23.01 / FG20 ionization table for all ions including H I
 cgs raycast \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --model c23-fg20 \
   --hi-model cloudy \
@@ -115,23 +116,23 @@ Extract absorption components along the sightline; `--salsa-compat` enables lite
 
 ```bash
 # Default SPICE absorber extraction
-cgs raycast --demo-cells 2000 --absorbers --json
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --absorbers --json
 
 # Literal SALSA-compatible SPICE extraction
-cgs raycast --demo-cells 2000 --salsa-compat --json
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --salsa-compat --json
 ```
 
 ### Hubble Flow, Multi-Component Voigt Fitting, CSV & ApJ LaTeX
 
 ```bash
 # Add cosmological Hubble flow + multi-component Voigt fit
-cgs raycast --demo-cells 2000 --hubble-flow --fit --resolving-power 45000 --snr 30 --json
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --hubble-flow --fit --resolving-power 45000 --snr 30 --json
 
 # RFC-4180 CSV table of 16-ion column densities & kinematics
-cgs raycast --demo-cells 2000 --csv
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --csv
 
 # Publication-ready LaTeX tabular
-cgs raycast --demo-cells 2000 --latex
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --latex
 ```
 
 `--estimator auto|kernel|nearest_cell` chooses how the ray is integrated (`cgs raycast`, `cgs raycast hosted`, `cgs survey`). `auto` integrates the smoothing kernel of SPH and meshless particles, crosses the boxes of grid cells, and uses the nearest cell for moving-mesh data. The JSON, CSV and FITS outputs name the one used. See [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
@@ -169,6 +170,7 @@ cgs raycast hosted \
 
 ```bash
 cgs survey \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --n-rays 16 \
   --b-min 10 \
@@ -184,6 +186,7 @@ cgs survey \
 ```bash
 # Standard SPICE absorber catalog as JSON
 cgs survey \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --n-rays 12 \
   --seed 42 \
@@ -194,6 +197,7 @@ cgs survey \
 
 # Literal SALSA-compatible SPICE absorber catalog as CSV
 cgs survey \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --n-rays 12 \
   --seed 42 \
@@ -223,6 +227,7 @@ Spec grammar, the real-cells versus stand-in gate, outputs and provenance: [BATC
 ```bash
 # Plain text, CSV, JSON, or ApJ AASTeX deluxetable LaTeX
 cgs radial-stats \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --ion OVI \
   --threshold 13.5 \
@@ -241,6 +246,7 @@ cgs radial-stats \
 ```bash
 # Mass-conservative cubic-spline SPH deposition to FITS
 cgs map \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --field nH \
   --n-pix 64 \
@@ -250,6 +256,7 @@ cgs map \
 
 # Ion column map with CLOUDY c23-fg20 and FITS 4.0 TAN WCS celestial coordinates
 cgs map \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --field OVI \
   --model c23-fg20 \
@@ -270,6 +277,7 @@ cgs map \
 ```bash
 # 3D O VI density cube exported as FITS 4.0 WCS (3D)
 cgs volume \
+  --snapshot demo-cgm \
   --demo-cells 2000 \
   --field OVI \
   --model c23-fg20 \
@@ -279,7 +287,7 @@ cgs volume \
   --json
 
 # Derived hydrodynamic field (Mach number)
-cgs volume --demo-cells 2000 --field Mach --resolution 16 --json
+cgs volume --snapshot demo-cgm --demo-cells 2000 --field Mach --resolution 16 --json
 ```
 
 ---
@@ -367,6 +375,6 @@ Every `--json` command adheres to a deterministic exit-code and error envelope c
 
 ```bash
 # Example: pipe JSON output straight into jq
-cgs raycast --demo-cells 2000 --hi-model cloudy --salsa-compat --json \
+cgs raycast --snapshot demo-cgm --demo-cells 2000 --hi-model cloudy --salsa-compat --json \
   | jq '{hi_model, hi_source, salsa_compat, absorbers: (.absorbers | length)}'
 ```

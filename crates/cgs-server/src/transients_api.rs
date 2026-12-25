@@ -180,7 +180,7 @@ pub async fn transients_snr_feedback_handler(
     Json(req): Json<TransientsSnrApiRequest>,
 ) -> Response {
     let core_req = req.into_core();
-    let loaded_snap = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded_snap = state.active_snapshot().ok();
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_env = loaded_snap
@@ -236,7 +236,7 @@ pub async fn transients_export_handler(
         }
     };
     let snr_req = req.snr.unwrap_or_default().into_core();
-    let loaded_snap = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded_snap = state.active_snapshot().ok();
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_env = loaded_snap

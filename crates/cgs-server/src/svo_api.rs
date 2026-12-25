@@ -10,7 +10,7 @@
 //!   fallback bricks first, then fine leaf bricks) with sightline priority boost, strict
 //!   LRU VRAM budget accounting, Beer-Lambert step scales, and packed `(B + 2)^3` ghost-apron stats.
 
-use crate::api_helpers::{bad_request, internal_error, truncate_error_value};
+use crate::api_helpers::{bad_request, internal_error, truncate_error_value, WithSfrEstimate};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -456,8 +456,9 @@ async fn resolve_svo_snapshot(
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
-) -> (Arc<crate::LoadedSnapshot>, String) {
-    if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
+    field: VolumeField,
+) -> Result<(Arc<crate::LoadedSnapshot>, String), crate::NoData> {
+    let (loaded, snap_key) = if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
         let scale_clean = scale.map(str::trim).unwrap_or("");
         let suite_clean = suite.map(str::trim).unwrap_or("");
         let box_key = box_size_kpc
@@ -466,9 +467,10 @@ async fn resolve_svo_snapshot(
         let snap_key = format!("obj:{oid}|{scale_clean}|{suite_clean}|{box_key:.6}");
         let loaded = state
             .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
-            .await;
+            .await?;
         (loaded, snap_key)
-    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
+    } else {
+        let existing = state.active_snapshot()?;
         let snap_key = format!(
             "loaded:{}|v{}|{}|{:016x}|n{}",
             existing.source,
@@ -478,18 +480,9 @@ async fn resolve_svo_snapshot(
             existing.snapshot.len()
         );
         (existing, snap_key)
-    } else {
-        let snap_key = format!("obj:native-tng50-472|CGM|TNG50-1|{:.6}", 320.0);
-        let loaded = state
-            .get_or_build_object_snapshot_async(
-                "native-tng50-472",
-                Some("CGM"),
-                Some("TNG50-1"),
-                Some(320.0),
-            )
-            .await;
-        (loaded, snap_key)
-    }
+    };
+    crate::api_helpers::need_field(&loaded.snapshot, field)?;
+    Ok((loaded, snap_key))
 }
 
 fn make_svo_cache_key(
@@ -652,14 +645,19 @@ pub async fn svo_manifest_handler(
         ..Default::default()
     };
 
-    let (loaded, snap_key) = resolve_svo_snapshot(
+    let (loaded, snap_key) = match resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let (svo, cache_hit) =
         match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg.clone()).await {
@@ -792,7 +790,7 @@ pub async fn svo_manifest_handler(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
 
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 /// `POST /api/volume/svo-bricks` — Stream frustum-culled, priority-ordered ghost-apron bricks.
@@ -858,14 +856,19 @@ pub async fn svo_bricks_handler(
         ..Default::default()
     };
 
-    let (loaded, snap_key) = resolve_svo_snapshot(
+    let (loaded, snap_key) = match resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let (svo, _) = match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg).await {
         Ok(pair) => pair,
@@ -962,7 +965,7 @@ pub async fn svo_bricks_handler(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
 
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 /// Request payload for `POST /api/svo/benchmark` (Wave 62C).
@@ -1032,14 +1035,19 @@ pub async fn svo_benchmark_handler(
         Err(msg) => return bad_request(msg),
     };
 
-    let (loaded, _snap_key) = resolve_svo_snapshot(
+    let (loaded, _snap_key) = match resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let cfg = SvoBenchmarkConfig {
         field,
@@ -1262,14 +1270,19 @@ pub async fn svo_zoom_plan_handler(
         ..Default::default()
     };
 
-    let (loaded, snap_key) = resolve_svo_snapshot(
+    let (loaded, snap_key) = match resolve_svo_snapshot(
         &state,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
+        field,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg).await {
         Ok(pair) => pair,
@@ -1411,7 +1424,7 @@ pub async fn svo_zoom_plan_handler(
         steps,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 #[cfg(test)]
@@ -1469,7 +1482,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "scale": "CGM",
                             "suite": "TNG50-1",
                             "field": "nH",
@@ -1509,7 +1522,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "scale": "CGM",
                             "suite": "TNG50-1",
                             "field": "nH",
@@ -1561,7 +1574,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "scale": "CGM",
                             "suite": "TNG50-1",
                             "field": "nH",
@@ -1601,7 +1614,7 @@ mod tests {
 
     #[tokio::test]
     async fn svo_benchmark_endpoint_returns_200_and_finite_metrics() {
-        let app = build_router(test_state());
+        let app = build_router(test_state().with_demo());
 
         let resp = app
             .oneshot(
@@ -1664,7 +1677,7 @@ mod tests {
     async fn svo_zoom_plan_default_ladder_and_input_caps() {
         let app = build_router(test_state());
         let base = json!({
-            "object_id": "native-tng50-472",
+            "object_id": "demo-native-tng50-472",
             "scale": "CGM",
             "suite": "TNG50-1",
             "max_depth": 4,
@@ -2042,7 +2055,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
-                    "object_id": "native-tng50-472",
+                    "object_id": "demo-native-tng50-472",
                     "scale": "CGM",
                     "suite": "TNG50-1",
                     "box_size_kpc": 320.0,
@@ -2070,7 +2083,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
-                    "object_id": "native-tng50-472",
+                    "object_id": "demo-native-tng50-472",
                     "scale": "IGM",
                     "suite": "TNG50-1",
                     "box_size_kpc": 4000.0,
@@ -2104,7 +2117,7 @@ mod tests {
         let (st_z, val_z) = post_zoom_plan(
             app.clone(),
             json!({
-                "object_id": "native-tng50-472",
+                "object_id": "demo-native-tng50-472",
                 "scale": "IGM",
                 "suite": "TNG50-1",
                 "box_size_kpc": 4000.0,
@@ -2132,7 +2145,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
-                    "object_id": "native-tng50-472",
+                    "object_id": "demo-native-tng50-472",
                     "field": "nH",
                     "max_depth": 3,
                     "brick_size": 8,
@@ -2166,7 +2179,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
-                    "object_id": "native-tng50-472",
+                    "object_id": "demo-native-tng50-472",
                     "field": "nH",
                     "max_depth": 3,
                     "brick_size": 8,
@@ -2339,7 +2352,7 @@ mod tests {
 
     #[tokio::test]
     async fn svo_manifest_and_bricks_reject_malformed_inputs_and_echo_request_budget() {
-        let app = build_router(test_state());
+        let app = build_router(test_state().with_demo());
 
         let bad_manifest_cases = vec![
             json!({ "object_id": "../secret" }),
@@ -2387,7 +2400,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "max_depth": 0,
                             "brick_size": 0,
                             "slice_res": 1,
@@ -2425,7 +2438,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "object_id": "native-tng50-472",
+                            "object_id": "demo-native-tng50-472",
                             "max_depth": 0,
                             "brick_size": 0,
                             "slice_res": 9999,

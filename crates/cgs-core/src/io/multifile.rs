@@ -73,7 +73,7 @@ pub struct StreamingLoadStats {
     pub cropped_by_radius: bool,
     pub strided_by_budget: bool,
     pub elapsed_ms: f64,
-    /// Bridge `unit_warnings`: every unit fallback and every placeholder value used for a missing
+    /// Bridge `unit_warnings`: every unit fallback and every assumed value used for a missing
     /// field, so the load status can show that the data are not all from the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unit_warnings: Vec<String>,
@@ -4661,6 +4661,8 @@ mod tests {
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();

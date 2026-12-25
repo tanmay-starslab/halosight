@@ -591,7 +591,7 @@ fn voigt_synthesis_dv90_matches_kinematics_trapezoidal_cdf() {
 #[test]
 fn demo_spectra_apply_snr_per_pixel_not_resel_snr() {
     for (preset, snr_resel) in [("cos_ovi", 25.0_f64), ("hires_mgii", 35.0_f64)] {
-        let demo = build_demo_spectrum(preset);
+        let demo = build_demo_spectrum(preset).unwrap();
         let dv = (demo.vel_kms[1] - demo.vel_kms[0]).abs();
         let expected_snr_pix = snr_per_pixel(snr_resel, dv, demo.resolving_power);
         // Continuum pixels at the far edge of the velocity window have F_clean ~ 1.0,

@@ -63,38 +63,33 @@ fn get_demo_nebular_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
 fn resolve_nebular_snapshot(
     state: &AppState,
     source_req: Option<&str>,
-) -> (Arc<LoadedSnapshot>, String, Option<f64>) {
+) -> Result<(Arc<LoadedSnapshot>, String, Option<f64>), Response> {
     let key = source_req
         .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
         .unwrap_or_default();
     match key.as_str() {
-        "demo_starburst" | "starburst" | "ulirg" | "demo_starburst_ulirg" => (
+        "demo_starburst" | "starburst" | "ulirg" | "demo_starburst_ulirg" => Ok((
             get_demo_nebular_snapshot("demo_starburst"),
             "demo_starburst".to_string(),
             Some(16.0),
-        ),
-        "demo_nebular_disk" | "demo_disk" | "disk" | "demo_cgm_disk" => (
+        )),
+        "demo_nebular_disk" | "demo_disk" | "disk" | "demo_cgm_disk" => Ok((
             get_demo_nebular_snapshot("demo_nebular_disk"),
             "demo_nebular_disk".to_string(),
             Some(16.0),
-        ),
-        "active" | "" => {
-            if let Ok(guard) = state.loaded.read() {
-                if let Some(loaded) = guard.as_ref() {
-                    return (Arc::clone(loaded), "active".to_string(), None);
-                }
-            }
-            (
-                get_demo_nebular_snapshot("demo_nebular_disk"),
-                "demo_nebular_disk".to_string(),
-                Some(16.0),
-            )
-        }
-        _ => (
-            get_demo_nebular_snapshot("demo_nebular_disk"),
-            "demo_nebular_disk".to_string(),
-            Some(16.0),
-        ),
+        )),
+        // the lines and the dust heating follow the star formation; recorded zeros are a result, no record is not
+        "active" | "" => match state.active_snapshot().and_then(|l| {
+            let recorded = l.snapshot.sfr_msun_yr.len() == l.snapshot.len();
+            if recorded || crate::api_helpers::is_demo(&l.snapshot) { Ok(l) } else { Err(crate::NoData::Sfr) }
+        }) {
+            Ok(l) => Ok((l, "active".to_string(), None)),
+            Err(e) => Err(e.into_response()),
+        },
+        _ => Err(crate::api_helpers::bad_request(format!(
+            "Unknown source '{}'. Use active or demo_nebular_disk, demo_starburst",
+            crate::api_helpers::truncate_error_value(&key, 64)
+        ))),
     }
 }
 
@@ -202,7 +197,14 @@ pub async fn nebular_sed_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<NebularSedApiRequest>,
 ) -> Response {
-    let (loaded, source, default_half_ext) = resolve_nebular_snapshot(&state, req.source.as_deref());
+    let (loaded, source, default_half_ext) = match resolve_nebular_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // the starlight of the spectrum; line ratios alone need none
+    if let Err(e) = crate::api_helpers::need_star_populations(&loaded.snapshot) {
+        return e.into_response();
+    }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
         Ok(r) => r,
         Err(msg) => {
@@ -240,7 +242,10 @@ pub async fn nebular_bpt_handler(
     State(state): State<AppState>,
     Json(req): Json<NebularSedApiRequest>,
 ) -> Response {
-    let (loaded, source, default_half_ext) = resolve_nebular_snapshot(&state, req.source.as_deref());
+    let (loaded, source, default_half_ext) = match resolve_nebular_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
         Ok(r) => r,
         Err(msg) => {
@@ -267,7 +272,14 @@ pub async fn nebular_sed_only_handler(
     State(state): State<AppState>,
     Json(req): Json<NebularSedApiRequest>,
 ) -> Response {
-    let (loaded, source, default_half_ext) = resolve_nebular_snapshot(&state, req.source.as_deref());
+    let (loaded, source, default_half_ext) = match resolve_nebular_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // the starlight of the spectrum; line ratios alone need none
+    if let Err(e) = crate::api_helpers::need_star_populations(&loaded.snapshot) {
+        return e.into_response();
+    }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
         Ok(r) => r,
         Err(msg) => {
@@ -323,7 +335,10 @@ pub async fn nebular_fits_handler(
         _ => DustLaw::Calzetti2000,
     };
 
-    let (loaded, source, default_half_ext) = resolve_nebular_snapshot(&state, req.source.as_deref());
+    let (loaded, source, default_half_ext) = match resolve_nebular_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let core_req = NebularSedRequest {
         size: req.size.unwrap_or(96).clamp(32, 192),
         half_extent_kpc: req.half_extent_kpc.or(default_half_ext),
@@ -333,6 +348,7 @@ pub async fn nebular_fits_handler(
         ..Default::default()
     };
 
+    let demo = if source.starts_with("demo") { "" } else { crate::api_helpers::demo_prefix(&loaded.snapshot) };
     let res = tokio::task::spawn_blocking(move || {
         let bpt = compute_nebular_bpt(&loaded.snapshot, &core_req);
         export_nebular_map_fits(&bpt, layer)
@@ -341,7 +357,7 @@ pub async fn nebular_fits_handler(
 
     match res {
         Ok(bytes) => {
-            let filename = format!("cgs_nebular_{}_{}.fits", source, layer.id());
+            let filename = format!("{demo}cgs_nebular_{}_{}.fits", source, layer.id());
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/fits"));
             if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {

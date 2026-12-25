@@ -64,7 +64,7 @@ At least one is required.
 | `id` | object | Hosted object id, for example `cgm-488530`. |
 | `name` | suite | Label written to the `suite` column. |
 | `ids` | suite | List of object ids. |
-| `source` | both | `hosted` (default): real simulation cells. `procedural`: a demo object, a stand-in that is not simulation data. See the validity gate. |
+| `source` | both | `hosted` (default): real simulation cells. `procedural`: a demo object, a stand-in that is not simulation data; the server is asked for `demo-<id>`. See the validity gate. |
 | `base_url`, `bundle_url` | object | Optional overrides, confined by the server to its allowed Hugging Face prefix. |
 
 ### `[sightlines]`

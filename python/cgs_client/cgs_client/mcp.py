@@ -719,7 +719,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "box_rvir": {"type": "number", "description": "Full box width in units of R_200c."},
                 "width_rvir": {"type": "number", "description": "Image width in units of virial radius."},
                 "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
-                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "demo_scale": {"type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data."},
                 "scale": {"type": "string", "description": "Object scale (ISM, CGM, ICM, IGM)."},
                 "deposition": {
                     "type": "string",
@@ -750,7 +750,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "box_rvir": {"type": "number", "description": "Full box width in units of R_200c."},
                 "width_rvir": {"type": "number", "description": "Image width in units of virial radius."},
                 "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
-                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "demo_scale": {"type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data."},
                 "scale": {"type": "string", "description": "Object scale (ISM, CGM, ICM, IGM)."},
                 "deposition": {
                     "type": "string",
@@ -795,7 +795,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "view": {"type": "string", "description": "Shared camera view preset."},
                 "n_pix": {"type": "integer", "description": "Per-panel square resolution in pixels."},
                 "box_rvir": {"type": "number", "description": "Shared full box width in units of R_200c."},
-                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "demo_scale": {"type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data."},
                 "deposition": {
                     "type": "string",
                     "enum": ["fast", "exact_cubic", "exact_wendland"],

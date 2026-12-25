@@ -446,6 +446,10 @@ async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
             let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
             assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
         }
+        // hosted cells carry no rates either, and the map of them says what it shows
+        let got = run_job(&state, map_body(raw, "SFR")).await.unwrap_or_else(|e| panic!("{raw} SFR: {e:?}"));
+        assert_eq!(got.map.sfr_estimate, Some(cgs_core::SFR_ESTIMATE), "{raw}");
+        assert_eq!(got.settings["sfr_estimate"], json!(cgs_core::SFR_ESTIMATE));
     }
 }
 
@@ -1104,7 +1108,12 @@ async fn request_errors_use_contract_codes() {
     assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap(), "{e}");
     assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
     assert!(e["error"].as_str().unwrap().contains("CGS_MAP_EXACT_BUDGET"), "{e}");
-    // without `source` nothing changes: the demo halo, and no provenance
+    // without `source` the opened snapshot is meant: an error when none is, never a demo halo
+    for ask in [json!({ "n_pix": 32, "object_id": "910012" }), json!({ "n_pix": 32, "source": "cube", "object_id": "910012" })] {
+        let (s, e) = run(&state, ask).await.err().unwrap();
+        assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{e}");
+    }
+    let state = state.with_demo();
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
     assert_ne!(plain.map.snapshot_name, "tng50_sub910012_optionb");
@@ -1785,6 +1794,7 @@ async fn bricked_map_equals_the_bundle_map_and_reads_only_the_view() {
         ("nH", "maxip", "xz", 150.0, [0.0; 3], 0.0),
         ("T", "histo", "face", 80.0, [0.0, 0.0, 5.0], 0.0),
         ("nH", "column", "face", 300.0, [0.0; 3], 0.0),
+        ("Bmag", "weighted", "face", 40.0, [0.0; 3], 0.0),
     ] {
         // depth window of twice the half width, except the last two maps, which take the whole depth
         let depth = if half < 100.0 { json!(2.0 * half) } else { Value::Null };
@@ -2403,7 +2413,7 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
     let snaps = bytes.map(|b| {
         let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
-        snap.apply_eeos_cold_phase();
+        snap.apply_eeos_cold_phase(); // as the bundles of a hosted object are read
         snap
     });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));

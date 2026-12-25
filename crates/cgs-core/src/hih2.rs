@@ -227,6 +227,16 @@ pub fn cell_sfr_density_msun_yr_kpc3(snap: &GasSnapshot, cid: usize) -> f64 {
     (sfr / vol_kpc3.max(1e-12)).max(0.0)
 }
 
+/// What the star formation rate is called wherever [`cell_sfr_msun_yr`] estimates it.
+pub const SFR_ESTIMATE: &str = "Star formation rate estimated from gas density";
+/// [`SFR_ESTIMATE`] in the name of a file.
+pub const SFR_ESTIMATE_FILE: &str = "_SFR_estimated_from_gas_density";
+
+/// [`SFR_ESTIMATE`] when the file of these cells records no rates; `None` when it does, zeros included.
+pub fn sfr_estimate(snap: &GasSnapshot) -> Option<&'static str> {
+    (!snap.is_empty() && !snap.has_sfr()).then_some(SFR_ESTIMATE)
+}
+
 /// Cell-level SFR [$M_\odot\,\mathrm{yr}^{-1}$], using explicit CGS1 v3 `sfr_msun_yr` when populated
 /// and falling back gracefully to a Springel & Hernquist (2003) star-forming threshold estimate.
 #[inline]
@@ -342,6 +352,9 @@ pub struct HiH2Result {
     pub pixel_kpc: f64,
     pub max_radius_kpc: f64,
     pub has_explicit_sfr: bool,
+    /// [`SFR_ESTIMATE`] when the rates, and the K13 and GK11 radiation field made from them, are estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfr_estimate: Option<String>,
     /// Integrated atomic hydrogen mass $M_{\rm HI}$ [$M_\odot$].
     pub m_hi_msun: f64,
     /// Integrated molecular hydrogen mass $M_{\rm H2}$ [$M_\odot$].
@@ -378,6 +391,9 @@ impl HiH2Result {
             2048 + self.radial_profile.len() * 128 + self.ks_pixels.len() * 96,
         );
         out.push_str("# HaloSight - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
+        if let Some(note) = &self.sfr_estimate {
+            let _ = writeln!(out, "# {note}");
+        }
         let _ = writeln!(out, "# snapshot,{}", self.snapshot_name.replace(',', ";"));
         let _ = writeln!(out, "# redshift,{:.4}", self.redshift);
         let _ = writeln!(out, "# model,{}", self.model.canonical_name());
@@ -854,6 +870,7 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
         pixel_kpc: eff_pix_kpc,
         max_radius_kpc,
         has_explicit_sfr: snap.has_sfr(),
+        sfr_estimate: sfr_estimate(snap).map(String::from),
         m_hi_msun,
         m_h2_msun,
         m_neutral_h_msun,

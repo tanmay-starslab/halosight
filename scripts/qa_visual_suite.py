@@ -8482,6 +8482,8 @@ def run_suite(args: argparse.Namespace) -> int:
                             if cam.get("projection") != "ortho":
                                 raise AssertionError(f"set_camera did not switch to ortho: {cam}")
 
+                            # no file is open: the demo has to be asked for by name
+                            client.sync_ui_state(object_id="demo-cgm")
                             frame_res = client.get_frame(nx=8, ny=8, components=("value", "weight"))
                             if len(frame_res.get("value", [])) != 64 or len(frame_res.get("weight", [])) != 64:
                                 raise AssertionError(
@@ -8491,7 +8493,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             # Verify POST /api/roi/histogram and POST /api/ray/bundle HTTP 200
                             roi_hist = client.roi_histogram(
                                 {
-                                    "object_id": "cgm-488530",
+                                    "object_id": "demo-cgm",
                                     "scale": "CGM",
                                     "field": "nH",
                                     "nlin": 2,
@@ -8499,7 +8501,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             )
                             ray_bundle = client.ray_bundle(
                                 {
-                                    "object_id": "cgm-488530",
+                                    "object_id": "demo-cgm",
                                     "scale": "CGM",
                                     "ion": "OVI",
                                     "nlin": 2,
@@ -9058,7 +9060,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             for half_size in (100.0, 10.0):
                                 payload = json.dumps(
-                                    {"center_kpc": [0.0, 0.0, 0.0], "half_size_kpc": half_size, "dim": 32}
+                                    {"center_kpc": [0.0, 0.0, 0.0], "half_size_kpc": half_size, "dim": 32, "demo_voronoi": True}
                                 ).encode("utf-8")
                                 conn.request(
                                     "POST",

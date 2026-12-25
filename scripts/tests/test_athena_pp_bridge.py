@@ -200,9 +200,8 @@ class AthenaMeshLayoutsTest(unittest.TestCase):
 
     def test_isothermal_without_and_with_sound_speed(self):
         with tempfile.TemporaryDirectory() as d:
-            _, (_, arr, _, stats) = self._load(d, dataset=PRIM_ISOTHERMAL, values={"rho": 1.0, "vel1": 0.1})
-            np.testing.assert_allclose(arr["temp_k"], 1e5)
-            self.assertIn("no temperature field", "\n".join(stats["unit_warnings"]))
+            with self.assertRaisesRegex(ValueError, "gas/temperature.*iso_sound_speed"):
+                self._load(d, dataset=PRIM_ISOTHERMAL, values={"rho": 1.0, "vel1": 0.1})
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "athinput.iso"), "w", encoding="utf-8") as fh:
                 fh.write("<hydro>\niso_sound_speed = 0.5\n")

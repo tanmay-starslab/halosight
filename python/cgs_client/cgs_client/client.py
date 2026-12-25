@@ -485,6 +485,8 @@ class CgsError(RuntimeError):
         self.status = status
         self.message = message
         self.payload = payload
+        #: Stable reason the server gives, e.g. ``"no_snapshot"`` or ``"no_object_cells"``.
+        self.code: str | None = payload.get("code") if isinstance(payload, dict) else None
 
 
 class HostedRayCastUnavailableError(CgsError):
@@ -1975,7 +1977,6 @@ class CgsClient:
         r_min_kpc: float | None = None,
         r_max_kpc: float | None = None,
         demo_scale: str | None = None,
-        scale: str | None = None,
         sector: dict[str, Any] | None = None,
         r200c_kpc: float | None = None,
         r500c_kpc: float | None = None,
@@ -1984,11 +1985,14 @@ class CgsClient:
         engine_mode: str | None = None,
         halo_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute thermodynamic & metallic radial shell profiles (`POST /api/analysis/radial-profiles`)."""
+        """Compute thermodynamic & metallic radial shell profiles (`POST /api/analysis/radial-profiles`).
+
+        Reads the opened snapshot; ``demo_scale`` (``"cgm"``, ``"icm"``, ``"ism"``, ``"igm"``) asks for demo gas.
+        ``halo_meta`` names the object on screen; the server answers ``no_object_cells`` for one whose cells it lacks.
+        """
         body: dict[str, Any] = {"n_bins": _validate_positive_int(n_bins, "n_bins")}
-        resolved_demo_scale = demo_scale if demo_scale is not None else scale
-        if resolved_demo_scale is not None:
-            body["demo_scale"] = resolved_demo_scale
+        if demo_scale is not None:
+            body["demo_scale"] = demo_scale
         r_min_val = (
             _validate_finite_float(r_min_kpc, "r_min_kpc", min_val=0.0, exclusive_min=True)
             if r_min_kpc is not None
@@ -2105,7 +2109,7 @@ class CgsClient:
         elif demo is not None:
             body["demo"] = demo
         else:
-            body["demo"] = "muse_halpha"
+            raise ValueError("load_ifu() requires 'path' or 'demo'")
         return self._request_json("POST", "/api/ifu/load", body)
 
     def ifu_moments(

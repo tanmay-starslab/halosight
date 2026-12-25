@@ -5,7 +5,7 @@
 //!
 //! All heavy numerical compute runs inside `tokio::task::spawn_blocking`.
 
-use crate::AppState;
+use crate::{api_helpers::{need_stars, NoData}, AppState};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -24,8 +24,8 @@ pub async fn shocks_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<ShockAnalysisRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let res = tokio::task::spawn_blocking(move || -> Result<ShockAnalysisResult, String> {
+    let loaded = state.active_snapshot();
+    let res = tokio::task::spawn_blocking(move || -> Result<ShockAnalysisResult, NoData> {
         let preset_norm = req
             .preset
             .as_deref()
@@ -42,18 +42,9 @@ pub async fn shocks_analyze_handler(
                 Ok(analyze_shocks(&snap, None, &req, "Demo CGM Outflow"))
             }
             _ => {
-                if let Some(active) = loaded {
-                    let src = format!("Active Snapshot ({})", active.source);
-                    Ok(analyze_shocks(&active.snapshot, Some(&active.index), &req, &src))
-                } else {
-                    let snap = build_demo_icm_merger_snapshot();
-                    Ok(analyze_shocks(
-                        &snap,
-                        None,
-                        &req,
-                        "Demo ICM Merger (no local snapshot loaded)",
-                    ))
-                }
+                let active = loaded?;
+                let src = format!("Active Snapshot ({})", active.source);
+                Ok(analyze_shocks(&active.snapshot, Some(&active.index), &req, &src))
             }
         }
     })
@@ -61,11 +52,7 @@ pub async fn shocks_analyze_handler(
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Shock finder worker failed: {e}") })),
@@ -79,8 +66,8 @@ pub async fn rps_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<RpsAnalysisRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let res = tokio::task::spawn_blocking(move || -> Result<RpsAnalysisResult, String> {
+    let loaded = state.active_snapshot();
+    let res = tokio::task::spawn_blocking(move || -> Result<RpsAnalysisResult, NoData> {
         let preset_norm = req
             .preset
             .as_deref()
@@ -93,17 +80,10 @@ pub async fn rps_analyze_handler(
                 Ok(analyze_rps(&snap, &req, "Demo Jellyfish Galaxy"))
             }
             _ => {
-                if let Some(active) = loaded {
-                    let src = format!("Active Snapshot ({})", active.source);
-                    Ok(analyze_rps(&active.snapshot, &req, &src))
-                } else {
-                    let snap = build_demo_jellyfish_snapshot();
-                    Ok(analyze_rps(
-                        &snap,
-                        &req,
-                        "Demo Jellyfish (no local snapshot loaded)",
-                    ))
-                }
+                let active = loaded?;
+                let src = format!("Active Snapshot ({})", active.source);
+                need_stars(&active.snapshot, 1)?;
+                Ok(analyze_rps(&active.snapshot, &req, &src))
             }
         }
     })
@@ -111,11 +91,7 @@ pub async fn rps_analyze_handler(
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("RPS analyzer worker failed: {e}") })),
@@ -129,8 +105,8 @@ pub async fn xray_cavities_handler(
     State(state): State<AppState>,
     Json(req): Json<XrayCavityRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let res = tokio::task::spawn_blocking(move || -> Result<XrayCavityResult, String> {
+    let loaded = state.active_snapshot();
+    let res = tokio::task::spawn_blocking(move || -> Result<XrayCavityResult, NoData> {
         let preset_norm = req
             .preset
             .as_deref()
@@ -142,14 +118,9 @@ pub async fn xray_cavities_handler(
                 Ok(detect_demo_cluster_cavities(&req))
             }
             _ => {
-                if let Some(active) = loaded {
-                    let src = format!("Active Snapshot ({})", active.source);
-                    Ok(detect_xray_cavities_from_snapshot(&active.snapshot, &req, &src))
-                } else {
-                    let mut out = detect_demo_cluster_cavities(&req);
-                    out.source_label = "Demo Cool-Core Cluster (no local snapshot loaded)".to_string();
-                    Ok(out)
-                }
+                let active = loaded?;
+                let src = format!("Active Snapshot ({})", active.source);
+                Ok(detect_xray_cavities_from_snapshot(&active.snapshot, &req, &src))
             }
         }
     })
@@ -157,11 +128,7 @@ pub async fn xray_cavities_handler(
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("X-ray cavity detector failed: {e}") })),

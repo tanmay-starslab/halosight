@@ -5,7 +5,7 @@
 //!
 //! All heavy numerical compute runs inside `tokio::task::spawn_blocking`.
 
-use crate::{AppState, LoadedSnapshot};
+use crate::{api_helpers::{demo_csv_line, demo_prefix, is_demo}, AppState, LoadedSnapshot, NoData};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -17,20 +17,9 @@ use cgs_core::selection::{
     voxelize_subset_mask, IonColumnContribution, LosParcelInput, PerSubsetSummary,
     SubsetIonFluxOverlay, SubsetSpec, SubsetSummary,
 };
-use cgs_core::snapshot::GasSnapshot;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
-
-static DEMO_CGM_FALLBACK: OnceLock<Arc<GasSnapshot>> = OnceLock::new();
-
-fn demo_cgm_snapshot() -> Arc<GasSnapshot> {
-    Arc::clone(DEMO_CGM_FALLBACK.get_or_init(|| {
-        let mut snap = GasSnapshot::generate_synthetic_cgm(24_000, 42);
-        snap.apply_eeos_cold_phase();
-        Arc::new(snap)
-    }))
-}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SightlinePointInput {
@@ -138,69 +127,34 @@ fn default_max_export_rows() -> usize {
     50_000
 }
 
-enum ResolvedSnapshot {
-    Loaded(Arc<LoadedSnapshot>),
-    Synthetic(Arc<GasSnapshot>),
-}
-
-impl ResolvedSnapshot {
-    fn snapshot(&self) -> &GasSnapshot {
-        match self {
-            Self::Loaded(l) => &l.snapshot,
-            Self::Synthetic(s) => s,
-        }
-    }
-}
-
-async fn pre_resolve_selection_object(
+/// The demo a request names in `preset`, else the opened snapshot, else what `object_id` names; with its label.
+async fn selection_snapshot(
     state: &AppState,
-    loaded_active: &Option<Arc<LoadedSnapshot>>,
     preset: Option<&str>,
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
-) -> Option<Arc<LoadedSnapshot>> {
-    if preset.map(str::trim).is_some_and(|s| !s.is_empty()) || loaded_active.is_some() {
-        return None;
-    }
-    let oid = object_id.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(
-        state
-            .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
-            .await,
-    )
-}
-
-fn resolve_target_snapshot(
-    loaded_active: Option<Arc<LoadedSnapshot>>,
-    object_snap: Option<Arc<LoadedSnapshot>>,
-    preset: Option<&str>,
-    object_id: Option<&str>,
-) -> (ResolvedSnapshot, String, bool) {
+) -> Result<(Arc<LoadedSnapshot>, String), NoData> {
     if let Some(p) = preset.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(snap) = GasSnapshot::load_preset(p, Some(24_000)) {
-            return (
-                ResolvedSnapshot::Synthetic(Arc::new(snap)),
-                format!("Synthetic Preset ({p})"),
-                true,
-            );
+        if !crate::routes_simulation::is_builtin_preset_name(p) {
+            return Err(NoData::Object(p.to_string()));
         }
+        let id = format!("demo-{}", p.to_ascii_lowercase().trim_start_matches("demo-"));
+        let demo = state.get_or_build_object_snapshot_async(&id, None, None, None).await?;
+        return Ok((demo, format!("Synthetic Preset ({p})")));
     }
-    if let Some(active) = loaded_active {
-        let label = format!("Active Snapshot ({})", active.source);
-        return (ResolvedSnapshot::Loaded(active), label, false);
+    match state.active_snapshot() {
+        Ok(active) => {
+            let label = format!("Active Snapshot ({})", active.source);
+            return Ok((active, label));
+        }
+        Err(NoData::Snapshot) => {}
+        Err(e) => return Err(e),
     }
-    if let Some(cached) = object_snap {
-        let oid = object_id.map(str::trim).unwrap_or("object");
-        let label = format!("Hosted Object Model ({oid})");
-        return (ResolvedSnapshot::Loaded(cached), label, true);
-    }
-    (
-        ResolvedSnapshot::Synthetic(demo_cgm_snapshot()),
-        "Synthetic Demo CGM (no local snapshot loaded)".to_string(),
-        true,
-    )
+    let oid = object_id.map(str::trim).filter(|s| !s.is_empty()).ok_or(NoData::Snapshot)?;
+    let demo = state.get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc).await?;
+    Ok((demo, format!("Demo object ({oid})")))
 }
 
 const MAX_SUBSETS: usize = 32;
@@ -259,27 +213,23 @@ pub async fn selection_evaluate_handler(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
             .into_response();
     }
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = pre_resolve_selection_object(
+    let (loaded, source_label) = match selection_snapshot(
         &state,
-        &loaded,
         req.preset.as_deref(),
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || -> SelectionEvaluateResponse {
         let t0 = Instant::now();
-        let (resolved, source_label, is_synthetic_fallback) = resolve_target_snapshot(
-            loaded,
-            object_snap,
-            req.preset.as_deref(),
-            req.object_id.as_deref(),
-        );
-        let snap = resolved.snapshot();
+        let snap = &loaded.snapshot;
         let vel_window = req.vel_window_kms.unwrap_or(500.0);
         let profile_pixels = req.profile_pixels.unwrap_or(201);
         let eval = evaluate_subsets_with_vel_grid(
@@ -320,7 +270,7 @@ pub async fn selection_evaluate_handler(
 
         SelectionEvaluateResponse {
             source_label,
-            is_synthetic_fallback,
+            is_synthetic_fallback: is_demo(snap),
             half_width_kpc: (snap.meta.view_extent_kpc() * 0.5).max(1.0),
             combined: eval.combined,
             per_subset: eval.per_subset,
@@ -354,26 +304,22 @@ pub async fn selection_mask_volume_handler(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
             .into_response();
     }
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = pre_resolve_selection_object(
+    let (loaded, source_label) = match selection_snapshot(
         &state,
-        &loaded,
         req.preset.as_deref(),
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
-        let (resolved, source_label, _) = resolve_target_snapshot(
-            loaded,
-            object_snap,
-            req.preset.as_deref(),
-            req.object_id.as_deref(),
-        );
-        let snap = resolved.snapshot();
+        let snap = &loaded.snapshot;
         let eval = evaluate_subsets(snap, &req.subsets, None);
         let mask_vol = voxelize_subset_mask(snap, &eval.selected_mask, req.dim);
         (mask_vol, eval.combined, source_label)
@@ -427,28 +373,25 @@ pub async fn selection_export_handler(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
             .into_response();
     }
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = pre_resolve_selection_object(
+    let (loaded, source_label) = match selection_snapshot(
         &state,
-        &loaded,
         req.preset.as_deref(),
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
     )
-    .await;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     let fmt = req.format.trim().to_ascii_lowercase();
     let is_json = fmt == "json";
+    let demo = demo_prefix(&loaded.snapshot);
 
     let res = tokio::task::spawn_blocking(move || {
-        let (resolved, source_label, _) = resolve_target_snapshot(
-            loaded,
-            object_snap,
-            req.preset.as_deref(),
-            req.object_id.as_deref(),
-        );
-        let snap = resolved.snapshot();
+        let snap = &loaded.snapshot;
         let eval = evaluate_subsets(snap, &req.subsets, req.los_parcels.as_deref());
         let max_rows = req.max_rows.clamp(1, 200_000);
         if is_json {
@@ -456,7 +399,7 @@ pub async fn selection_export_handler(
             Ok::<_, String>((true, serde_json::to_string_pretty(&body).unwrap_or_default()))
         } else {
             let csv = export_subset_csv(snap, &eval.selected_mask, max_rows);
-            Ok::<_, String>((false, csv))
+            Ok::<_, String>((false, format!("{}{csv}", demo_csv_line(snap))))
         }
     })
     .await;
@@ -468,10 +411,9 @@ pub async fn selection_export_handler(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json; charset=utf-8"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"cgs-subset.json\""),
-            );
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{demo}cgs-subset.json\"")) {
+                headers.insert(header::CONTENT_DISPOSITION, v);
+            }
             (StatusCode::OK, headers, body).into_response()
         }
         Ok(Ok((false, body))) => {
@@ -480,10 +422,9 @@ pub async fn selection_export_handler(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/csv; charset=utf-8"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"cgs-subset.csv\""),
-            );
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{demo}cgs-subset.csv\"")) {
+                headers.insert(header::CONTENT_DISPOSITION, v);
+            }
             (StatusCode::OK, headers, body).into_response()
         }
         Ok(Err(msg)) => (
@@ -519,7 +460,7 @@ mod tests {
                 .as_nanos()
         ));
         let _ = std::fs::create_dir_all(&tmp);
-        let state = AppState::new(&tmp, &tmp);
+        let state = AppState::new(&tmp, &tmp).with_demo();
         let app = build_router(state);
 
         let payload = serde_json::json!({
@@ -658,8 +599,8 @@ mod tests {
             resp3.into_body().collect().await.unwrap().to_bytes().to_vec(),
         )
         .unwrap();
-        assert!(csv_txt.starts_with("cell_index,x_kpc,y_kpc,z_kpc"));
-        assert_eq!(csv_txt.lines().count(), 21);
+        assert!(csv_txt.starts_with("# Demo gas, not a simulation\ncell_index,x_kpc,y_kpc,z_kpc"));
+        assert_eq!(csv_txt.lines().count(), 22);
 
         let exp_json = serde_json::json!({
             "subsets": payload["subsets"],

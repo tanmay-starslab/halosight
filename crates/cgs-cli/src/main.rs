@@ -199,7 +199,7 @@ enum Commands {
     Raycast {
         #[command(subcommand)]
         subcommand: Option<RaycastSubcommand>,
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -299,7 +299,7 @@ enum Commands {
     /// Compute binned radial ensemble column-density and covering-fraction statistics across a halo.
     RadialStats {
         /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -1107,7 +1107,7 @@ struct ToolkitArgs {
 #[derive(clap::Args)]
 struct MapsArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    /// Defaults to demo-cgm, or demo-<scale> when --scale is given without --snapshot.
+    /// Required: there is no default.
     #[arg(short, long)]
     snapshot: Option<String>,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
@@ -1217,7 +1217,7 @@ struct CamelsArgs {
 #[derive(clap::Args)]
 struct VoxelizeArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1259,7 +1259,7 @@ struct SurveyArgs {
     #[command(subcommand)]
     sub: Option<survey_run::SurveySub>,
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1904,19 +1904,6 @@ fn fmt_opt_sci(val: Option<f64>) -> String {
     }
 }
 
-fn resolve_maps_snapshot(args: &MapsArgs) -> String {
-    if let Some(s) = args.snapshot.as_deref() {
-        return s.to_string();
-    }
-    if let Some(scale) = args.scale.as_deref() {
-        let lower = scale.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "cgm" | "icm" | "ism" | "igm") {
-            return format!("demo-{lower}");
-        }
-    }
-    "demo-cgm".to_string()
-}
-
 fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_target: &str) -> String {
     let snap_name = body
         .get("snapshot_name")
@@ -1969,11 +1956,12 @@ fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_targe
     let p99_str = fmt_opt_sci(body.get("p99").and_then(|v| v.as_f64()));
     let unit = body.get("unit").and_then(|v| v.as_str()).unwrap_or("");
     let is_log = body.get("log").and_then(|v| v.as_bool()).unwrap_or(false);
+    let estimate = body.get("sfr_estimate").and_then(|v| v.as_str()).map_or(String::new(), |s| format!("\n         {s}"));
 
     format!(
         "2D Map | snapshot={snap_name} | field={field} | weight={weight} | method={method} | view={view} | size={width}x{height} ({cells_used} cells, {elapsed_ms:.2} ms)\n\
          Extent:  half_extent={half_extent:.2} kpc | pixel_scale={pixel_scale:.3} kpc/px | model={model}\n\
-         Range:   min={min_str} | max={max_str} | p5={p5_str} | p99={p99_str} [{unit}] (log={is_log})"
+         Range:   min={min_str} | max={max_str} | p5={p5_str} | p99={p99_str} [{unit}] (log={is_log}){estimate}"
     )
 }
 
@@ -2090,6 +2078,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 _ => "",
             },
             cold_phase: body.get("cold_phase").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            sfr_estimate: body.get("sfr_estimate").and(Some(cgs_core::SFR_ESTIMATE)),
             uvb_warning: body
                 .get("uvb_warning")
                 .and_then(|v| v.as_str())
@@ -2113,7 +2102,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             .get("values")
             .and_then(|v| v.as_array())
             .ok_or_else(|| CliError::Runtime("Map response missing 'values'".to_string()))?;
-        let mut out = String::new();
+        let mut out = body.get("sfr_estimate").and_then(|v| v.as_str()).map_or(String::new(), |s| format!("# {s}\n"));
         for row in values_arr.chunks(width.max(1)) {
             for (idx, v) in row.iter().enumerate() {
                 if idx > 0 {
@@ -2344,12 +2333,22 @@ impl Drop for PrivateTempDir {
     }
 }
 
-fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, Box<dyn std::error::Error>> {
-    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
-        Ok(s)
-    } else {
-        Ok(GasSnapshot::load_from_path(target)?)
+fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, CliError> {
+    if target.trim().is_empty() {
+        return Err(CliError::Usage(
+            "No snapshot given. Pass --snapshot FILE, or --snapshot demo-cgm for made-up demo gas".into(),
+        ));
     }
+    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
+        eprintln!("note: '{target}' is demo gas, not a simulation");
+        return Ok(s);
+    }
+    GasSnapshot::load_from_path(target).map_err(|e| match e {
+        cgs_core::snapshot::SnapshotError::Io(io) => {
+            CliError::Runtime(cgs_server::security::path_error(target, &io))
+        }
+        other => CliError::Runtime(other.to_string()),
+    })
 }
 
 /// Parse `--bins` as either comma-separated impact-parameter edges in kpc (e.g. `"0,50,100,150,200"`)
@@ -6506,7 +6505,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else {
                 None
             };
-            let snapshot_target = resolve_maps_snapshot(&args);
+            let snapshot_target = args.snapshot.clone().unwrap_or_default();
             let snap = load_snap(&snapshot_target, args.demo_cells)?;
             let state = local_app_state();
             let _ = state.load_snapshot_blocking(snap, snapshot_target.clone());
@@ -6695,6 +6694,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 None => None,
             };
             let snap = load_snap(&snapshot, demo_cells)?;
+    cgs_server::api_helpers::need_field(&snap, vol_field).map_err(|e| CliError::Usage(e.to_string()))?;
             let idx = SpatialIndex::build(&snap);
             let center_kpc = explicit_center.unwrap_or_else(|| snap.effective_center_kpc());
             let vreq = VolumeRequest {
@@ -6725,6 +6725,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 "max_val": cube.max_val,
                 "units": cube.units,
             });
+            let sfr_estimate = vol_field.sfr_estimate(&snap);
+            if let Some(note) = sfr_estimate {
+                summary["sfr_estimate"] = note.into();
+            }
             let written = if let Some(out_path) = out.as_deref() {
                 let ext = out_path
                     .extension()
@@ -6815,6 +6819,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     cube.max_val,
                     cube.units
                 );
+                if let Some(note) = sfr_estimate {
+                    println!("{note}");
+                }
                 if let Some((path, bytes, fmt)) = written {
                     println!("Wrote: {} ({bytes} bytes, {fmt})", path.display());
                 }
@@ -12172,7 +12179,7 @@ mod tests {
         let Commands::Maps(args) = cli.command else {
             panic!("expected Maps");
         };
-        assert_eq!(resolve_maps_snapshot(&args), "demo-icm");
+        assert!(args.snapshot.is_none(), "a scale does not ask for the demo of that scale");
         let body = build_maps_request_body(&args).expect("build maps request body");
         assert_eq!(body["model"], "c23-fg20");
         assert_eq!(body["half_extent_kpc"], 150.0);
@@ -12181,11 +12188,6 @@ mod tests {
         assert_eq!(body["right"], serde_json::json!([1.0, 0.0, 0.0]));
         assert_eq!(body["up"], serde_json::json!([0.0, 1.0, 0.0]));
         assert_eq!(body["los"], serde_json::json!([0.0, 0.0, 1.0]));
-
-        // Explicit --snapshot overrides --scale demo selection
-        let mut with_snap = args;
-        with_snap.snapshot = Some("custom.hdf5".to_string());
-        assert_eq!(resolve_maps_snapshot(&with_snap), "custom.hdf5");
 
         // Partial basis vectors, zero basis vectors, and invalid scalars must fail with Usage
         for bad in [

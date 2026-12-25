@@ -1923,7 +1923,7 @@ fn validate_local_hdf5_path_blocking(
     }
     let canonical = crate::security::validate_confined_local_path(trimmed, allowed_roots, true)
         .map_err(|msg| {
-            if msg.contains("not found or inaccessible") {
+            if crate::security::is_path_error(&msg) {
                 ApiError::not_found(format!(
                     "Local SALSA HDF5 file '{}' not found",
                     crate::security::sanitized_path_label(Path::new(trimmed))

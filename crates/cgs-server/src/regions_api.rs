@@ -4,7 +4,7 @@
 //! - `POST /api/regions/ds9-io` — Lossless SAOImage DS9 v4.1 `.reg` parser and serializer
 //! - `POST /api/regions/contours` — Pure-Rust Marching-Squares iso-contour extraction (linear / log / σ levels)
 
-use crate::AppState;
+use crate::{AppState, NoData};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -72,6 +72,9 @@ pub async fn regions_stats_handler(
     Json(req): Json<RegionStatsRequest>,
 ) -> Response {
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
+    if req.data.is_none() && active_ifu.is_none() {
+        return NoData::Ifu.into_response();
+    }
     let res = tokio::task::spawn_blocking(move || -> Result<RegionStatsResponse, String> {
         let t0 = Instant::now();
         let (values, width, height) = if let Some(raw_data) = req.data {
@@ -100,7 +103,7 @@ pub async fn regions_stats_handler(
                 .collect();
             (vals, w, h)
         } else {
-            let cube = active_ifu.unwrap_or_else(demo_pv_ifu_cube);
+            let cube = active_ifu.ok_or_else(|| NoData::Ifu.to_string())?;
             let (m0, m1, m2) =
                 cube.compute_moments_raw(cube.default_ch_min, cube.default_ch_max, 2.5);
             let grid = match req
@@ -596,24 +599,20 @@ pub async fn regions_pv_slice_handler(
     };
 
     if is_snapshot_mode {
-        // The caller asked for no demo: a demo_scale request or an empty server would cut the built-in demo halo.
-        if req.use_demo_if_unloaded == Some(false) {
-            let has_loaded = state.loaded.read().ok().is_some_and(|g| g.is_some());
-            if req.demo_scale.is_some() || !has_loaded {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": "No snapshot loaded: PV needs a loaded snapshot or IFU cube"
-                    })),
-                )
-                    .into_response();
-            }
-        }
-        let loaded = crate::maps_api::pick_snapshot(
-            &state,
-            req.demo_scale.as_deref(),
-            req.scale.as_deref(),
-        );
+        let demo_allowed = req.use_demo_if_unloaded == Some(true);
+        let picked = match req.demo_scale.as_deref() {
+            Some(d) if req.use_demo_if_unloaded != Some(false) => crate::maps_api::pick_snapshot(&state, Some(d)),
+            Some(_) => Err(NoData::Snapshot),
+            None => state.active_snapshot().or_else(|e| {
+                let icm = req.scale.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("icm"));
+                let demo = demo_allowed.then(|| crate::xray_maps_api::get_demo_snapshot(if icm { "icm" } else { "cgm" }));
+                demo.ok_or(e)
+            }),
+        };
+        let loaded = match picked {
+            Ok(l) => l,
+            Err(e) => return e.into_response(),
+        };
         let res = tokio::task::spawn_blocking(move || -> Result<PvSliceResponse, String> {
             let t0 = Instant::now();
             let camera = crate::xray_maps_api::resolve_camera(
@@ -674,18 +673,12 @@ pub async fn regions_pv_slice_handler(
     }
 
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
-    let allow_demo = req.use_demo_if_unloaded.unwrap_or(true);
+    let allow_demo = req.use_demo_if_unloaded == Some(true);
     let cube = match active_ifu {
         Some(c) => c,
         None if allow_demo => demo_pv_ifu_cube(),
         None => {
-            return (
-                StatusCode::PRECONDITION_FAILED,
-                Json(serde_json::json!({
-                    "error": "No IFU datacube loaded. Call POST /api/ifu/load first or set use_demo_if_unloaded=true."
-                })),
-            )
-                .into_response();
+            return (StatusCode::PRECONDITION_FAILED, Json(NoData::Ifu.body())).into_response();
         }
     };
 
@@ -968,6 +961,9 @@ pub async fn regions_contours_handler(
     Json(req): Json<ContoursRequest>,
 ) -> Response {
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
+    if req.data.is_none() && active_ifu.is_none() {
+        return NoData::Ifu.into_response();
+    }
     let res = tokio::task::spawn_blocking(move || -> Result<ContoursResponse, String> {
         let t0 = Instant::now();
 
@@ -997,7 +993,7 @@ pub async fn regions_contours_handler(
                 .collect();
             (vals, w, h)
         } else {
-            let cube = active_ifu.unwrap_or_else(demo_pv_ifu_cube);
+            let cube = active_ifu.ok_or_else(|| NoData::Ifu.to_string())?;
             let (m0, m1, m2) =
                 cube.compute_moments_raw(cube.default_ch_min, cube.default_ch_max, 2.5);
             let grid_f64 = match req
@@ -1105,12 +1101,15 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_router() -> axum::Router {
-        let state = AppState::new(
+    fn test_state() -> AppState {
+        AppState::new(
             "nonexistent-ui-dir",
             crate::test_temp::unique_test_dir("cgs-w39b-regions-test"),
-        );
-        build_router(state)
+        )
+    }
+
+    fn test_router() -> axum::Router {
+        build_router(test_state())
     }
 
     #[tokio::test]
@@ -1251,7 +1250,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_regions_contours_explicit_and_auto_levels() {
-        let app = test_router();
+        let state = test_state();
+        *state.active_ifu.write().unwrap() = Some(super::demo_pv_ifu_cube());
+        let app = build_router(state);
         let w = 32usize;
         let h = 32usize;
         let mut data = vec![0.0_f64; w * h];
@@ -1937,7 +1938,7 @@ fk5
 
     #[tokio::test]
     async fn pv_slice_snapshot_mode_handles_small_map_dimensions_without_clamp_panic() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
         for (mw, mh) in [(1usize, 1usize), (8, 8), (16, 16), (16, 8)] {
             let body = serde_json::json!({
                 "source_mode": "snapshot",

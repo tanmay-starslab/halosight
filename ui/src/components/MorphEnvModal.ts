@@ -9,6 +9,7 @@ import {
   type PopulationGalaxyPoint,
 } from '../api/client';
 import { store } from '../state/store';
+import { setLabRefusal } from '../lib/labRefusal';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
@@ -1059,10 +1060,14 @@ export class MorphEnvModal {
         this.decodedCutoutRgb = decodeBase64Bytes(morph.cutout_rgb_base64);
       }
       this.envData = env as unknown as EnvironmentAnalysisResponse;
+      setLabRefusal(this.el, '.me-grid', null);
       this.syncDomSummaries();
       this.scheduleDrawAll();
     } catch (err) {
       if (this.destroyed || !this.openState || dSeq !== this.dataReqSeq) return;
+      this.morphData = null;
+      this.envData = null;
+      setLabRefusal(this.el, '.me-grid', fmtErrorMessage(err));
       if (this.subtitleEl && mSeq === this.morphReqSeq) {
         this.subtitleEl.textContent = `Error: ${fmtErrorMessage(err)}`;
       }
@@ -1170,7 +1175,7 @@ export class MorphEnvModal {
         this.disperseBoxEl.innerHTML = `
           <div class="me-disperse-title">
             <span>DisPerSE Compass</span>
-            <span class="mono">${d?.from_catalog ? 'Catalog Match' : 'T-Web Ref'}</span>
+            <span class="mono">${d ? 'Catalog Match' : 'No catalogue'}</span>
           </div>
           <div class="me-disperse-grid">
             <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_skel')}</span><span class="me-kpi-v">${safeFixed(d?.d_skel_mpc_h, 2)} Mpc/h</span></div>

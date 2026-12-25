@@ -2995,7 +2995,7 @@ export class SpectraPane {
         ? 'Live Archive'
         : payload.source_mode === 'disk_cache'
           ? 'Disk Cache'
-          : 'Curated Archive';
+          : 'Made-up demo spectrum';
     const resLabel =
       typeof payload.resolution_r === 'number' && Number.isFinite(payload.resolution_r)
         ? String(Math.round(payload.resolution_r))

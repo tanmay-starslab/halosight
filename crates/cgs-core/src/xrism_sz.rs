@@ -133,11 +133,11 @@ impl XrismClusterPreset {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Perseus => "Perseus (XRISM / Hitomi)",
-            Self::A2029 => "Abell 2029 (XRISM PV)",
-            Self::Coma => "Coma (A1656 / XRISM)",
-            Self::Centaurus => "Centaurus (A3526 / XRISM)",
-            Self::Virgo => "Virgo / M87",
+            Self::Perseus => "Model: Perseus (XRISM / Hitomi)",
+            Self::A2029 => "Model: Abell 2029 (XRISM PV)",
+            Self::Coma => "Model: Coma (A1656 / XRISM)",
+            Self::Centaurus => "Model: Centaurus (A3526 / XRISM)",
+            Self::Virgo => "Model: Virgo / M87",
             Self::ActiveSnapshot => "TNG-Cluster Active Snapshot",
         }
     }
@@ -1237,11 +1237,17 @@ fn gaunt_ff_hard(energy_kev: f64, kt_kev: f64) -> f64 {
 }
 
 /// Extract cluster bulk parameters directly from an active `GasSnapshot` when available.
-fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec {
+/// Whether the cells can supply the cluster that the X-ray lab models.
+pub fn snapshot_is_cluster(snapshot: &GasSnapshot) -> bool {
+    derive_params_from_snapshot(snapshot).is_some()
+}
+
+/// `None` when no hot gas lies within R500 or in the core, or when it is cooler than the 0.8 keV the lines are modelled from.
+fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> Option<XrismClusterPresetSpec> {
     let mut base = XrismClusterPreset::ActiveSnapshot.spec();
     let n = snapshot.len();
     if n == 0 {
-        return base;
+        return None;
     }
     let center = snapshot.effective_center_kpc();
     let rvir = if snapshot.meta.rvir_kpc.is_finite() {
@@ -1328,8 +1334,8 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
     }
     let (w_sum, t_sum, v_sum, v2_sum, z_sum, core_ne_vol, core_vol) = stats;
 
-    if w_sum.is_finite() && w_sum > 0.0 {
-        let kt_raw = t_sum / w_sum;
+    let kt_raw = t_sum / w_sum;
+    if w_sum.is_finite() && w_sum > 0.0 && kt_raw >= 0.8 && core_vol > 0.0 {
         let vb_raw = v_sum / w_sum;
         let zfe_raw = z_sum / w_sum;
         if kt_raw.is_finite() {
@@ -1359,8 +1365,9 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
             base.redshift
         };
         base.label = format!("Active Snapshot ({})", snapshot.meta.name);
+        return Some(base);
     }
-    base
+    None
 }
 
 /// Joint Levenberg-Marquardt fit to the Fe-K complex `(z, y, x, w, Lyα2, Lyα1)` recovering
@@ -1890,7 +1897,7 @@ pub fn synthesize_xrism_fe_k_spectrum(
     let t0 = Instant::now();
     let spec = if req.preset == XrismClusterPreset::ActiveSnapshot {
         if let Some(snap) = snapshot {
-            derive_params_from_snapshot(snap)
+            derive_params_from_snapshot(snap).unwrap_or_else(|| req.preset.spec())
         } else {
             req.preset.spec()
         }
@@ -2192,7 +2199,7 @@ pub fn synthesize_xrism_fe_k_spectrum(
     };
 
     let source_note = if req.preset == XrismClusterPreset::ActiveSnapshot && snapshot.is_some() {
-        "Derived from active 3D GasSnapshot".to_string()
+        format!("Derived from active 3D GasSnapshot; resonant optical depth tau_w = {tau_w} assumed")
     } else {
         spec.citation.clone()
     };
@@ -2255,7 +2262,7 @@ pub fn compute_xrism_sz_hydrostatic(
     let t0 = Instant::now();
     let spec = if req.preset == XrismClusterPreset::ActiveSnapshot {
         if let Some(snap) = snapshot {
-            derive_params_from_snapshot(snap)
+            derive_params_from_snapshot(snap).unwrap_or_else(|| req.preset.spec())
         } else {
             req.preset.spec()
         }
@@ -2628,7 +2635,7 @@ pub fn compute_xrism_sz_hydrostatic(
     let core_bin = &radial_bins[0];
 
     let source_note = if use_active_cells {
-        "Projected directly from active 3D GasSnapshot".to_string()
+        format!("Projected directly from active 3D GasSnapshot; beta-model comparison assumes r_c = {rc_kpc} kpc, beta = {beta}")
     } else {
         spec.citation.clone()
     };
@@ -4597,7 +4604,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(sz.source_note, "Projected directly from active 3D GasSnapshot");
+        assert!(sz.source_note.starts_with("Projected directly from active 3D GasSnapshot; beta-model comparison assumes r_c = 95 kpc"));
         assert!(sz.y500_mpc2 > 0.0 && sz.y500_mpc2.is_finite());
         assert!(sz.lx_erg_s > 0.0 && sz.lx_erg_s.is_finite());
         assert!(sz.m500_true_msun >= sz.m500_hse_msun);
@@ -4639,8 +4646,8 @@ mod tests {
             30.0,
         );
 
-        let p_int = derive_params_from_snapshot(&snap_interior);
-        let p_wrp = derive_params_from_snapshot(&snap_wrapped);
+        let p_int = derive_params_from_snapshot(&snap_interior).unwrap();
+        let p_wrp = derive_params_from_snapshot(&snap_wrapped).unwrap();
         assert!(
             (p_int.kt_kev - p_wrp.kt_kev).abs() < 1e-4,
             "Periodic wrap broke derive_params kT: {} vs {}",
@@ -4949,8 +4956,7 @@ mod tests {
         empty_snap.x_hi.clear();
         empty_snap.meta.num_cells = 0;
 
-        let p_empty = derive_params_from_snapshot(&empty_snap);
-        assert!(p_empty.kt_kev.is_finite() && p_empty.kt_kev > 0.0);
+        assert!(!snapshot_is_cluster(&empty_snap));
         let spec_empty = synthesize_xrism_fe_k_spectrum(
             Some(&empty_snap),
             &XrismSpectrumRequest { preset: XrismClusterPreset::ActiveSnapshot, ..Default::default() },
@@ -4977,7 +4983,7 @@ mod tests {
         poisoned.hsml_kpc[8] = f32::NAN;
         poisoned.mass_msun[8] = 0.0;
         let p_bad = derive_params_from_snapshot(&poisoned);
-        assert!(p_bad.z_fe_solar.is_finite() && p_bad.r500_kpc.is_finite() && p_bad.redshift.is_finite());
+        assert!(p_bad.is_none_or(|p| p.z_fe_solar.is_finite() && p.r500_kpc.is_finite() && p.redshift.is_finite()));
         let sz_bad = compute_xrism_sz_hydrostatic(
             Some(&poisoned),
             &XrismSzHydrostaticRequest { preset: XrismClusterPreset::ActiveSnapshot, map_size: 32, n_radial_bins: 16, ..Default::default() },

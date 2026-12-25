@@ -157,10 +157,10 @@ impl SubstructurePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::MilkyWayTng50 => "Milky Way + TNG50",
-            Self::M31ElvisPair => "M31 / ELVIS Pair",
-            Self::Fire2BaryonicVsDmo => "FIRE-2 Baryonic vs DMO",
-            Self::SagaAnalog => "SAGA Survey Analog",
+            Self::MilkyWayTng50 => "Model: Milky Way + TNG50",
+            Self::M31ElvisPair => "Model: M31 / ELVIS Pair",
+            Self::Fire2BaryonicVsDmo => "Model: FIRE-2 Baryonic vs DMO",
+            Self::SagaAnalog => "Model: SAGA Survey Analog",
         }
     }
 }

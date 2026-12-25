@@ -82,7 +82,8 @@ pub fn request_for(spec: &Spec, plan: &RayPlan) -> (&'static str, Value) {
         Source::Procedural => {
             let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            body.insert("object_id".into(), json!(plan.object.id));
+            // the server makes gas only for an id that asks for the demo
+            body.insert("object_id".into(), json!(format!("demo-{}", plan.object.id)));
             body.insert(
                 "ray".into(),
                 json!({

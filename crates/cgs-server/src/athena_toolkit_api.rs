@@ -223,7 +223,7 @@ fn resolve_confined_athena_dataset(
         |msg| {
             let code = if msg.contains("outside allowed data roots") {
                 StatusCode::FORBIDDEN
-            } else if msg.contains("not found or inaccessible") {
+            } else if crate::security::is_path_error(&msg) {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST

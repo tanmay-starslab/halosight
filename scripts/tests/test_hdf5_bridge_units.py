@@ -42,7 +42,7 @@ def _load(path):
     return meta, arrays, stats
 
 
-def _gas(n=4, coord=0.1, u=None):
+def _gas(n=4, coord=0.1, u=1.0):
     pt0 = {
         "Coordinates": np.full((n, 3), coord) + np.arange(n)[:, None] * 1e-3,
         "Velocities": np.zeros((n, 3)),
@@ -50,8 +50,7 @@ def _gas(n=4, coord=0.1, u=None):
         "Masses": np.full(n, 1e-4),
         "SmoothingLength": np.full(n, 1e-3),
     }
-    if u is not None:
-        pt0["InternalEnergy"] = np.full(n, u)
+    pt0["InternalEnergy"] = np.full(n, u)
     return pt0
 
 
@@ -108,7 +107,8 @@ def test_swift_internal_energy_uses_comoving_a2_and_UL_over_Ut():
             units={"Unit length in cgs (U_L)": MPC_CM, "Unit mass in cgs (U_M)": 1.989e43,
                    "Unit time in cgs (U_t)": MPC_CM / 1e5},
             cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0 / a - 1.0},
-            pt0={**{k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas().items()},
+            pt0={**{k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas().items()
+                    if k != "InternalEnergy"},
                  "InternalEnergies": np.full(4, u_phys_code * a * a)},
         )
         _, arr, _ = _load(p)
@@ -510,15 +510,15 @@ def test_gadget_smoothing_length_is_not_rescaled():
         np.testing.assert_allclose(arr["hsml_kpc"], 1.0, rtol=1e-6)
 
 
-def test_missing_gas_fields_are_reported_as_warnings():
+def test_assumed_gas_fields_are_reported_as_warnings():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "bare.hdf5")
         hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0, "MassTable": [0.0] * 6}
-        pt0 = {"Coordinates": np.random.default_rng(1).random((4, 3)), "SmoothingLength": np.full(4, 1.0)}
+        pt0 = {k: v for k, v in _gas().items() if k != "Velocities"}
         _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0)
         _, _arr, stats = _load(p)
         joined = "\n".join(stats["unit_warnings"])
-        for field in ("Velocities", "Density", "Temperature and InternalEnergy", "Metallicity", "Masses"):
+        for field in ("Velocities", "Metallicity"):
             assert f"Gas {field} not found" in joined, field
 
 
@@ -528,10 +528,11 @@ def test_missing_star_fields_are_reported_as_warnings():
         hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0}
         _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0=_gas(u=1.0))
         with h5py.File(p, "a") as f:
-            f.create_group("PartType4").create_dataset("Coordinates", data=np.full((3, 3), 0.1))
+            f["PartType4/Coordinates"] = np.full((3, 3), 0.1)
+            f["PartType4/Masses"] = np.full(3, 1e-4)
         _, _arr, stats = _load(p)
         joined = "\n".join(stats["unit_warnings"])
-        for field in ("Masses", "formation times", "Metallicity"):
+        for field in ("formation times", "Metallicity"):
             assert f"Star {field} not found" in joined, field
         assert any("M/L" in n for n in stats["unit_notes"])
 

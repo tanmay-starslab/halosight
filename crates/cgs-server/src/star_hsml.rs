@@ -284,11 +284,13 @@ fn install(
 }
 
 /// Async wrapper for handlers that read star smoothing lengths. Returns the snapshot to use:
-/// `loaded` itself unless it is the active snapshot and had to be filled.
+/// `loaded` itself unless it is the active snapshot and had to be filled. A snapshot without stars is refused:
+/// the star layers would draw starlight made from its gas.
 pub async fn ensure(
     state: &AppState,
     loaded: Arc<LoadedSnapshot>,
 ) -> Result<Arc<LoadedSnapshot>, Box<Response>> {
+    crate::api_helpers::need_stars(&loaded.snapshot, 1).map_err(|e| Box::new(e.into_response()))?;
     let err = |code: StatusCode, msg: String| {
         Box::new((code, Json(serde_json::json!({ "error": msg }))).into_response())
     };

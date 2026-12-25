@@ -1,5 +1,7 @@
 import '../styles/dust-polarization-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -578,10 +580,10 @@ export class DustPolarizationModal {
             <label class="dustpol-ctrl-wrap">
               <span class="dustpol-ctrl-label">Model</span>
               <select class="dustpol-select" data-slot="preset-select" data-cursor="pointer" aria-label="Dust polarization preset">
-                <option value="orion_a_alma">Orion A Filament / ALMA Band 7</option>
-                <option value="planck_353_cloud">Planck 353 GHz Molecular Cloud</option>
-                <option value="fire2_spiral_hawc">FIRE-2 Spiral Arm / HAWC+</option>
-                <option value="starforge_core_pol2">STARFORGE Dense Core / POL-2</option>
+                <option value="orion_a_alma">Model: Orion A Filament / ALMA Band 7</option>
+                <option value="planck_353_cloud">Model: Planck 353 GHz Molecular Cloud</option>
+                <option value="fire2_spiral_hawc">Model: FIRE-2 Spiral Arm / HAWC+</option>
+                <option value="starforge_core_pol2">Model: STARFORGE Dense Core / POL-2</option>
                 <option value="active_snapshot">Active Loaded GasSnapshot</option>
               </select>
             </label>
@@ -1200,7 +1202,7 @@ export class DustPolarizationModal {
         throw analyzeSettled?.status === 'rejected' ? analyzeSettled.reason : new Error('Request failed');
       }
       if (!analyzeSettled.value.ok) {
-        throw new Error(`HTTP ${analyzeSettled.value.status}`);
+        throw new Error(await readApiErrorMessage(analyzeSettled.value));
       }
 
       const parsed: unknown = await analyzeSettled.value.json();
@@ -1217,6 +1219,7 @@ export class DustPolarizationModal {
 
       this.synthData = synth;
       this.hroDcfData = hroDcf;
+      setLabRefusal(this.el, '.dustpol-main', null);
       const synthMapN = Math.min(2048, Math.floor(synth.map_size));
       if (
         this.hoverPixel &&
@@ -1262,6 +1265,9 @@ export class DustPolarizationModal {
       } else if (this.benchTableBodyEl) {
         this.benchTableBodyEl.innerHTML = '<tr><td colspan="8">Polarimetric benchmarks unavailable.</td></tr>';
       }
+      this.synthData = null;
+      this.hroDcfData = null;
+      setLabRefusal(this.el, '.dustpol-main', msg);
       if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('Dust Polarization API error', msg);
     } finally {
@@ -1287,7 +1293,7 @@ export class DustPolarizationModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const data: unknown = await resp.json();
       if (this.destroyed || controller.signal.aborted) return;
       if (

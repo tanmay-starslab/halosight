@@ -121,7 +121,7 @@ pub async fn fits_handler(
 }
 
 /// Simulation PPV cube request shared by `/api/ifu/load` (`ppv`) and `/api/science/ppv/fits`.
-/// The active snapshot is used (or the demo halo when none is loaded).
+/// The opened snapshot is used.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PpvCubeRequest {
     pub line: String,
@@ -143,16 +143,14 @@ pub struct PpvCubeRequest {
 impl PpvCubeRequest {
     pub(crate) fn resolve(
         &self,
-        state: &AppState,
-    ) -> Result<(Arc<crate::LoadedSnapshot>, cgs_core::ppv::PpvRequest), String> {
+        snap: &cgs_core::GasSnapshot,
+    ) -> Result<cgs_core::ppv::PpvRequest, String> {
         let width_rvir = self.width_rvir.unwrap_or(2.0);
         if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
             return Err("width_rvir must be in [0.01, 20]".to_string());
         }
-        let loaded = crate::maps_api::pick_snapshot(state, None, None);
-        let snap = &loaded.snapshot;
         let camera = crate::xray_maps_api::resolve_camera(snap, self.view.as_deref(), None, None, None);
-        let req = cgs_core::ppv::PpvRequest {
+        Ok(cgs_core::ppv::PpvRequest {
             line: self.line.clone(),
             camera,
             half_extent_kpc: 0.5 * width_rvir * snap.meta.rvir_kpc.max(1.0),
@@ -161,8 +159,7 @@ impl PpvCubeRequest {
             n_chan: self.n_chan.unwrap_or(128),
             dv_kms: self.dv_kms,
             instrument: self.instrument,
-        };
-        Ok((loaded, req))
+        })
     }
 }
 
@@ -171,6 +168,11 @@ pub async fn ppv_fits_handler(
     State(state): State<AppState>,
     Json(req): Json<PpvCubeRequest>,
 ) -> axum::response::Response {
+    let loaded = match state.active_snapshot() {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
+    let demo = crate::api_helpers::demo_prefix(&loaded.snapshot);
     let permit = match Arc::clone(&state.synthetic_ifu_sem).acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => {
@@ -183,14 +185,14 @@ pub async fn ppv_fits_handler(
     };
     let res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (loaded, ppv) = req.resolve(&state)?;
+        let ppv = req.resolve(&loaded.snapshot)?;
         let cube = cgs_core::ppv::render_ppv_cube(&loaded.snapshot, &ppv)?;
         cgs_core::ppv::ppv_cube_fits(&cube).map(|b| (cube.line_id, cube.redshift, b))
     })
     .await;
     match res {
         Ok(Ok((line, z, bytes))) => {
-            let filename = format!("halosight-ppv-{}-z{z:.4}.fits", line.replace('.', "p"));
+            let filename = format!("{demo}halosight-ppv-{}-z{z:.4}.fits", line.replace('.', "p"));
             (
                 StatusCode::OK,
                 [
@@ -374,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn axum_ppv_fits_download_and_viewer_load() {
-        let state = AppState::new("ui/dist", "/tmp/cgs-ppv-fits-test-cache");
+        let state = AppState::new("ui/dist", "/tmp/cgs-ppv-fits-test-cache").with_demo();
         let app = build_router(state);
         let ppv = serde_json::json!({ "line": "Ha_6563", "n_pix": 16, "n_chan": 48, "dv_kms": 15.0 });
         let resp = app

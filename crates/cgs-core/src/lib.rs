@@ -517,8 +517,8 @@ pub use habitability_ebm::{
 pub use hih2::{
     cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
     cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
-    f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
-    KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
+    f_h2_k13, sfr_estimate, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
+    KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3, SFR_ESTIMATE, SFR_ESTIMATE_FILE,
 };
 pub use igm_eor::{
     comoving_distance_mpc as igm_comoving_distance_mpc, compute_3d_power_spectra,

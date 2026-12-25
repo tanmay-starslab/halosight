@@ -1861,7 +1861,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
                 ms += m;
                 mzs += m * zs * z_sun_snap;
             }
-            (ms.max(1.0e7), mzs)
+            (ms, mzs)
         } else {
             let ms = (m_gas_ism + m_gas_cgm).max(1.0e9) * 0.45;
             let z_mean = if m_gas_ism > 1.0 {

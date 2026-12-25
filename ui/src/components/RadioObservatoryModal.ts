@@ -1,6 +1,8 @@
 import '../styles/radio-observatory-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
@@ -849,8 +851,7 @@ export class RadioObservatoryModal {
         }),
       });
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${truncateErrorText(text, 140)}`);
+        throw new Error(await readApiErrorMessage(res));
       }
       const raw: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.syncReqSeq) return;
@@ -859,6 +860,7 @@ export class RadioObservatoryModal {
       }
       const data = raw;
       this.syncData = data;
+      setLabRefusal(this.el, '.ro-left-col', null);
       this.cachedMapKey = '';
       const label = typeof data.band_label === 'string' && data.band_label.length > 0 ? data.band_label : this.band;
       if (this.statusEl) {
@@ -870,6 +872,8 @@ export class RadioObservatoryModal {
       this.inspector.onMapDataUpdated();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.syncReqSeq) return;
+      this.syncData = null;
+      setLabRefusal(this.el, '.ro-left-col', truncateErrorText(err));
       if (this.statusEl) this.statusEl.textContent = `Radio error: ${truncateErrorText(err)}`;
     } finally {
       if (this.syncAbort === controller) this.syncAbort = null;
@@ -898,8 +902,7 @@ export class RadioObservatoryModal {
         }),
       });
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${truncateErrorText(text, 140)}`);
+        throw new Error(await readApiErrorMessage(res));
       }
       const raw: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.hiReqSeq) return;
@@ -907,11 +910,14 @@ export class RadioObservatoryModal {
         throw new Error('Invalid HI 21 cm response payload');
       }
       this.hiData = raw;
+      setLabRefusal(this.el, '.ro-right-col', null);
       this.drawHiSpectrum();
       this.renderHiKpis();
       this.drawBtfrPlot();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.hiReqSeq) return;
+      this.hiData = null;
+      setLabRefusal(this.el, '.ro-right-col', truncateErrorText(err));
       if (this.hiKpiEl) this.hiKpiEl.textContent = `HI 21 cm error: ${truncateErrorText(err)}`;
     } finally {
       if (this.hiAbort === controller) this.hiAbort = null;

@@ -1132,7 +1132,7 @@ export class MergerHistoryModal {
     if (hist?.meta?.source_kind !== 'demo_sublink') return 'custom';
     if (hist.meta.subhalo_id === 488530) return 'mw_starforming';
     if (hist.meta.subhalo_id === 342447) return 'quenched_elliptical';
-    if (hist.meta.sim_name === 'TNG-Cluster') return 'cluster_bcg';
+    if (hist.meta.sim_name.endsWith('TNG-Cluster')) return 'cluster_bcg';
     return 'custom';
   }
 

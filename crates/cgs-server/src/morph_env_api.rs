@@ -43,20 +43,38 @@ pub struct EnvironmentAnalysisRequest {
     pub subhalo_id: Option<i64>,
 }
 
+/// Same test as `analyze_optical_morphology` and `analyze_environment`: no preset means the opened snapshot.
+fn wants_active(preset: Option<&str>) -> bool {
+    preset.map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("active"))
+}
+
+/// A name that is no model is an error, not the default model.
+fn check_preset(preset: Option<&str>) -> Result<(), &'static str> {
+    let known = |p: &str| ["spiral_disk", "elliptical_bulge", "major_merger"].iter().any(|k| p.trim().eq_ignore_ascii_case(k));
+    if wants_active(preset) || preset.is_some_and(known) {
+        Ok(())
+    } else {
+        Err("Unknown galaxy. Use active, spiral_disk, elliptical_bulge or major_merger")
+    }
+}
+
 /// `POST /api/analysis/morphology`
 pub async fn morphology_analysis_handler(
     State(state): State<AppState>,
     Json(req): Json<MorphologyAnalysisRequest>,
 ) -> Response {
-    let mut loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    // Same test as `analyze_optical_morphology`: the "active" preset images the loaded stars.
-    let uses_snapshot = req
-        .preset
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none_or(|p| p.eq_ignore_ascii_case("active"));
-    if let (true, Some(l)) = (uses_snapshot, loaded.take()) {
+    if let Err(msg) = check_preset(req.preset.as_deref()) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let mut loaded = match state.active_if(wants_active(req.preset.as_deref())) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(l) = loaded.take() {
+        // `project_snapshot_gri_cutout` draws a stand-in galaxy below this count
+        if let Err(e) = crate::api_helpers::need_stars(&l.snapshot, 64) {
+            return e.into_response();
+        }
         match crate::star_hsml::ensure(&state, l).await {
             Ok(l) => loaded = Some(l),
             Err(resp) => return *resp,
@@ -72,7 +90,7 @@ pub async fn morphology_analysis_handler(
         let cat_guard = catalog_arc
             .read()
             .map_err(|_| "Catalog store lock poisoned".to_string())?;
-        let cat_ref = if cat_guard.is_empty() {
+        let cat_ref = if cat_guard.is_empty() || cat_guard.has_demo() {
             None
         } else {
             Some(&*cat_guard)
@@ -101,7 +119,13 @@ pub async fn environment_analysis_handler(
     State(state): State<AppState>,
     Json(req): Json<EnvironmentAnalysisRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    if let Err(msg) = check_preset(req.preset.as_deref()) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let loaded = match state.active_if(wants_active(req.preset.as_deref())) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let catalog_arc = state.catalog_store.clone();
     let preset = req.preset;
     let grid_n = req.grid_n;
@@ -114,7 +138,7 @@ pub async fn environment_analysis_handler(
         let cat_guard = catalog_arc
             .read()
             .map_err(|_| "Catalog store lock poisoned".to_string())?;
-        let cat_ref = if cat_guard.is_empty() {
+        let cat_ref = if cat_guard.is_empty() || cat_guard.has_demo() {
             None
         } else {
             Some(&*cat_guard)
