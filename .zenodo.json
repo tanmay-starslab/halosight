@@ -49,11 +49,6 @@
       "identifier": "https://github.com/tanmay-starslab/halosight",
       "relation": "isSupplementTo",
       "resource_type": "software"
-    },
-    {
-      "identifier": "https://github.com/tanmay-starslab/halosight/blob/main/paper/paper.md",
-      "relation": "isDocumentedBy",
-      "resource_type": "publication-article"
     }
   ],
   "notes": "If you use HaloSight in your research, please cite this software alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."

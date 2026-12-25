@@ -450,20 +450,6 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
             if found_lock != ws_version:
                 violations.append(f"{rel} package {pkg} ({found_lock}) != Cargo.toml ({ws_version})")
 
-    paper_path = root / "paper" / "paper.md"
-    if not _is_within_root(paper_path, root):
-        violations.append("paper/paper.md resolves outside repository root")
-    elif paper_path.is_file():
-        try:
-            paper_text = paper_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            violations.append(f"Failed to read paper/paper.md: {exc}")
-        else:
-            if f"**HaloSight** (v{ws_version}," not in paper_text:
-                violations.append(f"paper/paper.md summary missing **HaloSight** (v{ws_version},")
-            if f"HaloSight v{ws_version}." not in paper_text:
-                violations.append(f"paper/paper.md table caption missing HaloSight v{ws_version}.")
-
     return checked, violations
 
 

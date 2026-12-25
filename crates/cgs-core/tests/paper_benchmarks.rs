@@ -1,5 +1,5 @@
 //! Reproducible Scientific Verification & Performance Benchmarks for the
-//! HaloSight JOSS & ApJS Publication Package (GitHub Issue #222).
+//! The HaloSight verification benchmarks (GitHub Issue #222).
 //!
 //! Run directly with:
 //!   cargo test -p cgs-core --test paper_benchmarks -- --nocapture
