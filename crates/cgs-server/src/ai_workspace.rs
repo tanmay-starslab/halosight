@@ -850,7 +850,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
                         "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
                         "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
-                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "demo_scale": { "type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data." },
                         "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
                         "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
                     }
@@ -880,7 +880,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
                         "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
                         "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
-                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "demo_scale": { "type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data." },
                         "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
                         "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
                     }

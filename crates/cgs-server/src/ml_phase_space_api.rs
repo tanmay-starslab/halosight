@@ -36,9 +36,13 @@ async fn ml_snapshot(
     if preset != MlDatasetPreset::ActiveSnapshot {
         return Ok(None);
     }
-    if let Ok(active) = state.active_snapshot() {
-        let label = format!("Active Snapshot ({})", active.source);
-        return Ok(Some((active, label)));
+    match state.active_snapshot() {
+        Ok(active) => {
+            let label = format!("Active Snapshot ({})", active.source);
+            return Ok(Some((active, label)));
+        }
+        Err(NoData::Snapshot) => {}
+        Err(e) => return Err(e),
     }
     let oid = object_id.map(str::trim).filter(|s| !s.is_empty()).ok_or(NoData::Snapshot)?;
     let demo = state.get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc).await?;

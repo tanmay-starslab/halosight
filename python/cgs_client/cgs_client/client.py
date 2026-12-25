@@ -1988,6 +1988,7 @@ class CgsClient:
         """Compute thermodynamic & metallic radial shell profiles (`POST /api/analysis/radial-profiles`).
 
         Reads the opened snapshot; ``demo_scale`` (``"cgm"``, ``"icm"``, ``"ism"``, ``"igm"``) asks for demo gas.
+        ``halo_meta`` names the object on screen; the server answers ``no_object_cells`` for one whose cells it lacks.
         """
         body: dict[str, Any] = {"n_bins": _validate_positive_int(n_bins, "n_bins")}
         if demo_scale is not None:

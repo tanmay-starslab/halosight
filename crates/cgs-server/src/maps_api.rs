@@ -169,7 +169,7 @@ fn particle_types_json(snap: Option<&cgs_core::snapshot::GasSnapshot>) -> serde_
     let star_fields: Vec<&str> = snap.map_or_else(Vec::new, |s| star_fields(s).iter().map(|q| q.name()).collect());
     let why = |ok: bool, msg: &str| match (ok, snap) {
         (true, _) => serde_json::Value::Null,
-        (_, None) => "no snapshot is open".into(),
+        (_, None) => "no gas snapshot is open".into(),
         _ => msg.into(),
     };
     serde_json::json!([

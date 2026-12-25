@@ -2483,7 +2483,7 @@ pub fn compute_halo_profile_analysis(
             );
             (Some(c), src_name.to_string(), snap.has_bfield())
         } else {
-            (None, "No snapshot is open".to_string(), false)
+            (None, "No gas snapshot is open".to_string(), false)
         };
 
     // Build foreground-halo excess benchmark points from our localized FRB catalog

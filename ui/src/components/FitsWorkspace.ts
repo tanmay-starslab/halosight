@@ -177,6 +177,7 @@ import {
   errorCodeOf,
   hostedErrorInfo,
   HOSTED_CONFIRM_BYTES,
+  HOSTED_GAS_ONLY_LIMIT,
   cellWarning,
   NO_SERVER_NOTE,
   parsePreflight,
@@ -4285,6 +4286,7 @@ export class FitsWorkspace {
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
       if (!hostedBody && !isLocalSnapshot && !this.prefs.serverDemo) {
         // The server draws a catalogue object from its hosted cells or as the chosen demo, nothing else.
+        if (starMap && hasHostedVizPack(obj)) throw new MapHttpError(HOSTED_GAS_ONLY_LIMIT);
         this.showNoMap(obj, meta.label);
         return;
       }

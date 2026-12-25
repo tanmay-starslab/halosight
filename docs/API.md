@@ -13,7 +13,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `code` | Status | Meaning |
 | :--- | :---: | :--- |
 | `no_snapshot` | `409` (`412` on `/api/ray/cast`, `/api/raycast*`, `/api/spectrum`, `/api/export/fits-*`, `/api/roi/*`, `/api/volume*` and `/api/local-viz/superres`) | The route reads the opened snapshot and none is open. Open a file, or name a demo. |
-| `no_object_cells` | `404` | `object_id` names an object whose gas cells this server does not hold. Hosted galaxies: `/api/hosted/raycast`, `/api/maps/*` with `source: "hosted_cells"`. |
+| `no_object_cells` | `404` | `object_id` names an object whose gas cells this server does not hold. Hosted galaxies: `/api/hosted/raycast`, `/api/maps/*` with `source: "hosted_cells"`. `/api/analysis/radial-profiles` answers it for a hosted object named in `halo_meta`. |
 | `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
 | `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |

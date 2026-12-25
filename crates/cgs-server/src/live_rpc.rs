@@ -2737,9 +2737,11 @@ fn render_frame_summary(
     include_data: bool,
 ) -> Result<serde_json::Value, crate::NoData> {
     // the demo galaxy is the one catalogue object the server can draw without a file
-    let loaded = app_state
-        .active_snapshot()
-        .or_else(|_| app_state.get_or_build_object_snapshot(&live.object_id, Some(&live.scale), None, None))?;
+    let opened = app_state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match opened {
+        Some(l) => l,
+        None => app_state.get_or_build_object_snapshot(&live.object_id, Some(&live.scale), None, None)?,
+    };
 
     let snap = &loaded.snapshot;
     let box_kpc = snap.meta.view_extent_kpc().max(1.0);

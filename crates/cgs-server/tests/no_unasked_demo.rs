@@ -171,6 +171,10 @@ async fn files_made_from_an_opened_demo_are_named_demo() {
         ("/api/survey/absorber-catalog?format=csv", json!({ "num_rays": 8 })),
         ("/api/vo/votable", json!({ "kind": "radial_profiles" })),
         ("/api/maps/export", json!({ "field": "nH", "n_pix": 32, "format": "npy" })),
+        ("/api/maps/fits", json!({ "field": "nH", "n_pix": 32 })),
+        ("/api/projections/fits", json!({ "map": "xray_sb", "size": 32 })),
+        ("/api/radio/fits", json!({ "source": "active" })),
+        ("/api/nebular/fits", json!({ "source": "active" })),
         ("/api/import/columnar/export", json!({ "max_rows": 32, "dataset_name": "my table" })),
     ];
     for real in [false, true] {
