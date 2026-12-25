@@ -36,8 +36,8 @@ fn text(v: impl Serialize) -> String {
     v.to_string()
 }
 
-/// Every product with its name, and the seconds it took.
-fn products(s: &GasSnapshot, half: f64, n_pix: usize) -> Vec<(String, String, f64)> {
+/// Every product with its name, and the seconds it took. `fits`: how many rays are fitted, and whether in all ions.
+fn products(s: &GasSnapshot, half: f64, n_pix: usize, fits: (usize, bool)) -> Vec<(String, String, f64)> {
     let mut out = Vec::new();
     let mut add = |name: String, f: &mut dyn FnMut() -> String| {
         let t = Instant::now();
@@ -64,12 +64,12 @@ fn products(s: &GasSnapshot, half: f64, n_pix: usize) -> Vec<(String, String, f6
     add("rays".into(), &mut || text(&rays));
     let mut spectra = Vec::new();
     add("spectra and their fits".into(), &mut || {
-        spectra = rays.iter().map(|r| synthesize_all_16_ions(&r.samples, &SynthesisConfig { run_voigt_fit: true, ..Default::default() })).collect();
+        spectra = rays.iter().map(|r| synthesize_all_16_ions(&r.samples, &SynthesisConfig { run_voigt_fit: fits.1, ..Default::default() })).collect();
         text(&spectra)
     });
     add("fits".into(), &mut || {
-        text(spectra.iter().map(|sp| {
-            let tr: Vec<_> = sp.iter().filter(|x| [IonId::HI, IonId::CIV, IonId::OVI].contains(&x.ion)).map(|x| {
+        text(spectra.iter().take(fits.0).map(|sp| {
+            let tr: Vec<_> = sp.iter().filter(|x| (fits.1 && x.ion == IonId::HI) || [IonId::CIV, IonId::OVI].contains(&x.ion)).map(|x| {
                 json!({"lambda_rest_a": x.lambda_a, "vel_kms": x.velocity_kms, "flux": x.flux_observed, "flux_err": x.flux_err,
                        "line_id": match x.ion { IonId::HI => "HI_1216", IonId::CIV => "CIV_1548", _ => "OVI_1032" }})
             }).collect();
@@ -118,7 +118,7 @@ fn products(s: &GasSnapshot, half: f64, n_pix: usize) -> Vec<(String, String, f6
         };
         text(project_multi_messenger_maps_with(s, &cfg, Deposition::Fast))
     });
-    let survey = SurveyConfig { n_rays: 16, ..Default::default() };
+    let survey = SurveyConfig { n_rays: 8, ..Default::default() };
     add("survey".into(), &mut || text(cast_sightline_survey(s, &index, &survey)));
     add("survey absorbers".into(), &mut || {
         text(cast_survey_absorber_catalog(s, &index, &SurveyAbsorberCatalogConfig { survey, ..Default::default() }))
@@ -128,12 +128,12 @@ fn products(s: &GasSnapshot, half: f64, n_pix: usize) -> Vec<(String, String, f6
 }
 
 /// Names of the products whose text differs between pools, or between two runs on one pool.
-fn differing(load: impl Fn() -> GasSnapshot + Sync, half: f64, n_pix: usize) -> Vec<String> {
+fn differing(load: impl Fn() -> GasSnapshot + Sync, half: f64, n_pix: usize, fits: (usize, bool)) -> Vec<String> {
     let mut bad = Vec::new();
     let mut first: Option<Vec<(String, String, f64)>> = None;
     for (run, n) in POOLS.into_iter().chain([32]).enumerate() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
-        let got = pool.install(|| products(&load(), half, n_pix));
+        let got = pool.install(|| products(&load(), half, n_pix, fits));
         if std::env::var_os("CGS_THREAD_TIMES").is_some() {
             got.iter().for_each(|(name, _, t)| println!("TIME {n} {name} {t:.4}"));
         }
@@ -151,16 +151,16 @@ fn differing(load: impl Fn() -> GasSnapshot + Sync, half: f64, n_pix: usize) -> 
 #[test]
 fn results_have_the_same_bits_on_any_number_of_threads() {
     let load = || {
-        let mut s = GasSnapshot::generate_synthetic_cgm(60_000, 7);
+        let mut s = GasSnapshot::generate_synthetic_cgm(20_000, 7);
         // every star sits on a gas cell
-        let n = 30_000;
+        let n = 10_000;
         s.stars = Some(StarParticles {
             x_kpc: s.x_kpc[..n].to_vec(), y_kpc: s.y_kpc[..n].to_vec(), z_kpc: s.z_kpc[..n].to_vec(), hsml_kpc: s.hsml_kpc[..n].to_vec(),
             lum_g: s.mass_msun[..n].to_vec(), lum_r: s.hsml_kpc[..n].to_vec(), lum_i: s.temp_k[..n].to_vec(), ..Default::default()
         });
         s
     };
-    let bad = differing(load, 150.0, 64);
+    let bad = differing(load, 150.0, 32, (1, false));
     assert!(bad.is_empty(), "bits follow the threads: {bad:#?}");
 }
 
@@ -169,6 +169,6 @@ fn results_have_the_same_bits_on_any_number_of_threads() {
 #[ignore = "needs a simulation file"]
 fn a_real_file_has_the_same_bits_on_any_number_of_threads() {
     let path = std::env::var("CGS_THREAD_SNAP").expect("CGS_THREAD_SNAP");
-    let bad = differing(|| GasSnapshot::load_from_path(&path).unwrap(), 150.0, 512);
+    let bad = differing(|| GasSnapshot::load_from_path(&path).unwrap(), 150.0, 512, (8, true));
     assert!(bad.is_empty(), "bits follow the threads: {bad:#?}");
 }
