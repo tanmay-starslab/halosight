@@ -1496,7 +1496,16 @@ mod kept {
             if let Some(id) = job {
                 b["job"] = id.into();
             }
-            let (s, h, bytes) = call(&self.app, "POST", "/api/maps/export", b).await;
+            // 503: tests running beside this one hold the shared map memory
+            let mut tries = 0;
+            let (s, h, bytes) = loop {
+                let r = call(&self.app, "POST", "/api/maps/export", b.clone()).await;
+                tries += 1;
+                if r.0 != StatusCode::SERVICE_UNAVAILABLE || tries == 600 {
+                    break r;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
             assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
             let header = serde_json::from_str(h["x-cgs-map-settings"].to_str().unwrap()).unwrap();
             (bytes, untimed(header), self.state.kept_map.renders.load(SeqCst) - before)
