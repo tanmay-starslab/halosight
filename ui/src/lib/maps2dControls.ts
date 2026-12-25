@@ -476,8 +476,10 @@ const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'maxip_temet', 'minip_
 const NO_HSML: readonly string[] = ['histo', 'histo_maxip', 'histo_minip', 'voronoi_slice'];
 
 /** What a server map says it used, for the badge on the map; nothing for the defaults. */
-export function mapOptionTags(resp: { smoothing_preset?: unknown; hsml_fac?: unknown; cell_set_label?: unknown }): string[] {
+export function mapOptionTags(resp: { smoothing_preset?: unknown; hsml_fac?: unknown; cell_set_label?: unknown; deposition_reason?: unknown }): string[] {
   const tags: string[] = [];
+  // grid cells the server could not draw as their boxes: the map then shows dots with the period of the cells
+  if (typeof resp?.deposition_reason === 'string') tags.push('Round kernels');
   if (resp?.smoothing_preset === 'temet') tags.push('temet smoothing');
   else if (resp?.smoothing_preset === 'custom' && typeof resp.hsml_fac === 'number' && Number.isFinite(resp.hsml_fac)) {
     tags.push(`Smoothing ${resp.hsml_fac}`);

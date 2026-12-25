@@ -639,6 +639,8 @@ interface BackendFieldMapResponse {
   cell_set_label?: string;
   /** `fast`, `exact_cubic`, `exact_wendland`, `nearest`, or `grid_cells_*` for grid cells drawn as their boxes. */
   deposition?: string;
+  /** Why grid cells were drawn with round kernels all the same. */
+  deposition_reason?: string;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */

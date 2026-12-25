@@ -106,7 +106,7 @@ The answer's `deposition`, the header `X-CGS-Map-Settings` and the FITS card `DE
   on the side of its centre.
 - 3D cubes and spectral cubes still use round kernels on grids.
 
-**Still round, with the reason in `deposition_reason`** (FITS card `DEPWHY`): a smoothing factor or preset was asked
+**Still round, with the reason in `deposition_reason`** (FITS card `DEPWHY`; the app's badge then says Round kernels): a smoothing factor or preset was asked
 for; one cell in `k` was loaded; cells that are not cubes, not whole fractions of the root cell, or below the 0.001 kpc
 floor of the stored size. Of the hosted objects this is only `silcc_s100_swrc_s2000`, whose cells are 0.03 percent
 shorter in z.

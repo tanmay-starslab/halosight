@@ -1300,7 +1300,7 @@ mod tests {
         }
     }
 
-    /// Every other 2D product of the same cells: panels, dust screen, X-ray and SZ maps, quick FITS.
+    /// Every other 2D product of the same cells: panels, X-ray and SZ maps, quick FITS along each axis.
     #[test]
     fn other_products_draw_the_same_boxes() {
         use crate::fits_export::{project_snapshot_2d_fits_field, Fits2DField, FitsProjectionAxis};
@@ -1323,13 +1323,41 @@ mod tests {
             let two = 0.5 * (fits[p / 64 * 128 + p % 64] + fits[p / 64 * 128 + 64 + p % 64]);
             assert!((w / two - 1.0).abs() < 1e-6);
         }
-        let cfg = ProjectionConfig { camera: face(), half_extent_kpc: 6.0, size: 64, maps: vec![ProjectionMapKind::HiColumn], ionization_model: Default::default() };
-        let exact = Deposition::Exact(SphKernel::CubicSpline);
-        let x = crate::sph_deposit::with_exact_budget_s(1e-6, || try_project_multi_messenger_maps_with(&s, &cfg, exact)).unwrap();
-        assert_eq!(x.deposition, DEPOSIT_ALIGNED);
-        let hi = render_field_map_opts(&s, &MapRequest { field: MapField::from_name("HI").unwrap(), ..req }, &at(center)).unwrap();
-        let apart = x.maps[0].values.iter().zip(&hi.values).filter(|v| v.1.is_finite()).map(|(a, b)| (a.log10() - b).abs()).fold(0.0, f32::max);
-        assert!(apart < 2e-5, "{apart}");
+        // the other two axes, on cells whose pattern has no symmetry
+        for (axis, right, up, los) in [(FitsProjectionAxis::X, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), (FitsProjectionAxis::Y, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0])] {
+            let side = render_field_map_opts(&s, &request(ProjectionCamera { right, up, los, view_label: "side" }, 6.0, 64), &at(center)).unwrap();
+            let fits = project_snapshot_2d_fits_field(&s, Fits2DField::NH, axis, 64, 64, 6.0, center, 0.0);
+            assert!(fits.iter().zip(&side.values).all(|(a, b)| (a.log10() - b).abs() < 2e-6), "{axis:?}");
+        }
+        for (camera, name) in [(face(), DEPOSIT_ALIGNED), (tilts()[2], DEPOSIT_TILTED)] {
+            let cfg = ProjectionConfig { camera, half_extent_kpc: 6.0, size: 64, maps: vec![ProjectionMapKind::HiColumn], ionization_model: Default::default() };
+            let exact = Deposition::Exact(SphKernel::CubicSpline);
+            let x = crate::sph_deposit::with_exact_budget_s(1e-6, || try_project_multi_messenger_maps_with(&s, &cfg, exact)).unwrap();
+            assert_eq!(x.deposition, name);
+            let hi = render_field_map_opts(&s, &MapRequest { field: MapField::from_name("HI").unwrap(), camera, ..req }, &at(center)).unwrap();
+            let apart = x.maps[0].values.iter().zip(&hi.values).filter(|v| v.1.is_finite()).map(|(a, b)| (a.log10() - b).abs()).fold(0.0, f32::max);
+            assert!(apart < 2e-5, "{name}: {apart}");
+        }
+    }
+
+    /// The dust screen of a uniform box dims a star by the same factor wherever it stands.
+    #[test]
+    fn the_dust_screen_of_a_uniform_box_is_flat() {
+        let mut s = snapshot(&octree(8, 2.0, [-8.0; 3], 0.3, 31), [-8.0; 3], 2.0, |_| 0.03);
+        s.metallicity_zsun.fill(1.0);
+        for camera in [face(), tilts()[2]] {
+            let mut left = Vec::new();
+            for x in [-1.9_f32, -0.6, 0.3, 1.4] {
+                let one = |v: f32| vec![v];
+                s.stars = Some(crate::snapshot::StarParticles { x_kpc: one(x), y_kpc: one(0.7 * x), z_kpc: one(0.0), hsml_kpc: one(0.15), lum_g: one(1e8), lum_r: one(1e8), lum_i: one(1e8), ..Default::default() });
+                let flux = |dust_screen| {
+                    let req = StellarCompositeRequest { camera, half_extent_kpc: 3.0, box_rvir: None, depth_kpc: Some(4.0), n_pix: 120, dust_screen, asinh_q: 0.0, stretch: 0.0, minimum: 0.0 };
+                    render_stellar_composite(&s, &req).unwrap().total_flux
+                };
+                left.push(flux(true) / flux(false));
+            }
+            assert!(left[0] < 0.99 && left.iter().all(|v| (v / left[0] - 1.0).abs() < 1e-9), "{:?}: {left:?}", camera.los);
+        }
     }
 
     /// Centres stored from face to face (The Well): the cells tile the box, and only maps use it.
