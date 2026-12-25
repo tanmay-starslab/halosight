@@ -4211,6 +4211,14 @@ mod tests {
         let (n, t, text) = run(sh03, Some(0.13));
         assert_eq!((n, t[1]), (2, 1.1e4));
         assert!(text.contains("n_H >= 0.13 cm^-3 at X_H = 0.76"), "{text}");
+        // the same 0.11 cm^-3 is 0.139 at X_H = 0.76 where hydrogen is 0.6 of the mass
+        let mut s = no_sfr_cells();
+        let f = || vec![1.0e-3; 5];
+        s.element_abundances = Some(ElementAbundances {
+            c_frac: f(), n_frac: f(), o_frac: f(), ne_frac: f(), mg_frac: f(), si_frac: f(), fe_frac: f(), h_frac: vec![0.6; 5],
+        });
+        s.meta.sf_gas = Some(SfGasRecord { model: sh03, nh_threshold_cm3: Some(0.13), source: "why".into() });
+        assert_eq!((s.apply_eeos_cold_phase(), s.temp_k[1]), (3, 1.0e3));
         // a recorded SFR is used instead of any threshold
         let mut s = no_sfr_cells();
         s.sfr_msun_yr = vec![0.0, 0.0, 1.0, 0.0, 0.0];

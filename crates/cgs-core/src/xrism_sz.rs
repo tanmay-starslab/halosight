@@ -2192,7 +2192,7 @@ pub fn synthesize_xrism_fe_k_spectrum(
     };
 
     let source_note = if req.preset == XrismClusterPreset::ActiveSnapshot && snapshot.is_some() {
-        "Derived from active 3D GasSnapshot".to_string()
+        format!("Derived from active 3D GasSnapshot; resonant optical depth tau_w = {tau_w} assumed")
     } else {
         spec.citation.clone()
     };
@@ -2628,7 +2628,7 @@ pub fn compute_xrism_sz_hydrostatic(
     let core_bin = &radial_bins[0];
 
     let source_note = if use_active_cells {
-        "Projected directly from active 3D GasSnapshot".to_string()
+        format!("Projected directly from active 3D GasSnapshot; beta-model comparison assumes r_c = {rc_kpc} kpc, beta = {beta}")
     } else {
         spec.citation.clone()
     };
@@ -4597,7 +4597,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(sz.source_note, "Projected directly from active 3D GasSnapshot");
+        assert!(sz.source_note.starts_with("Projected directly from active 3D GasSnapshot; beta-model comparison assumes r_c = 95 kpc"));
         assert!(sz.y500_mpc2 > 0.0 && sz.y500_mpc2.is_finite());
         assert!(sz.lx_erg_s > 0.0 && sz.lx_erg_s.is_finite());
         assert!(sz.m500_true_msun >= sz.m500_hse_msun);

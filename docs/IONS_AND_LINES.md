@@ -122,7 +122,7 @@ from the recorded fraction (computed by the run at the effective temperature).
   from n_H = 0.016 (`AuD`) or 0.005 cm^-3 (the others), not at the 0.13 the papers state, and record no star formation rate. A
   cut at 0.10 would cool a small part of that gas and call it done, so their own records say "not applied". The sign is gas just
   below the cut: at n_H = 0.03 to 0.08 cm^-3, 100 percent of it is warmer than 10^4.3 K in these 22, and at most 21.6 percent in
-  the other 324 hosted objects that use the cut (`scripts/cold_phase_by_suite.py --below-cut`,
+  the other 324 hosted CGM objects that use the cut; the TNG-Cluster packs were not scanned (`scripts/cold_phase_by_suite.py --below-cut`,
   [saved results](../benchmarks/results/cold_phase_below_cut.json)). The table row is for the main haloes.
 - **Where.** In the CGS1 loader and in the assembly of bricked packs, so hosted rays, hosted maps, local files, surveys and
   exports share it (`snapshot.rs::every_cgs1_reader_gives_the_same_gas_state`,
