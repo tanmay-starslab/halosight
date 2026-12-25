@@ -2123,8 +2123,7 @@ pub(crate) fn deepest_start(t: &TransitionSpectrumInput) -> VoigtComponentGuess 
     let err = |i: usize| t.flux_err.get(i).copied().unwrap_or(f64::INFINITY);
     let at = min_idx.max(1);
     let err_sm = (0.25 * err(at - 1)).hypot(0.5 * err(at)).hypot(0.25 * err(at + 1));
-    // `!` so that an error that is not finite counts as noise
-    if !(1.0 - min_sm > WEAK_DETECTED_SIGMA * err_sm) {
+    if err_sm.is_nan() || 1.0 - min_sm <= WEAK_DETECTED_SIGMA * err_sm {
         if let Some((v, width, depth)) = most_significant_window(t).filter(|w| (w.0 - v0).abs() > 0.5 * w.1) {
             (v0, b0, min_sm) = (v, 0.5 * width, 1.0 - depth);
         }
