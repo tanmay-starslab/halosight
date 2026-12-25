@@ -1222,7 +1222,7 @@ mod tests {
     fn tiles_make_the_whole_map() {
         let cells = octree(6, 2.0, [-6.0; 3], 0.35, 41);
         let s = snapshot(&cells, [-6.0; 3], 2.0, |i| 1e-3 * (1 + i % 50) as f32);
-        for cam in [face(), tilts()[2]] {
+        for cam in [face(), tilts()[0], tilts()[2]] {
             for (field, method) in [("nH", MapMethod::Column), ("temperature", MapMethod::Weighted), ("temperature", MapMethod::MaxIp)] {
                 let draw = |half: f64, n: usize, shift: V3| {
                     let req = MapRequest { field: MapField::from_name(field).unwrap(), method, depth_kpc: Some(7.0), ..request(cam, half, n) };
