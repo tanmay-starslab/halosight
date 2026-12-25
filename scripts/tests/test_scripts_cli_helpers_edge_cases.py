@@ -137,8 +137,9 @@ def test_salsa_ion_table_interp_accuracy_and_guards() -> None:
     met_vals = np.linspace(-3.0, 1.0, 2)
     t_vals = np.linspace(3.0, 9.0, 4)
     zz, nnh, mm, tt = np.meshgrid(z_grid, nh_vals, met_vals, t_vals, indexing="ij")
-    # Parabolas in ln(1 + z), log nH and log T and a line in log Z are reproduced exactly.
-    grid = 2.0 * np.log1p(zz) ** 2 + 3.0 * nnh + 5.0 * mm + 0.7 * tt**2
+    # Parabolas in ln(1 + z) and log T and a line in log Z are reproduced exactly; so is one in
+    # log nH on a redshift node (between nodes the density follows the background).
+    grid = 2.0 * np.log1p(zz) ** 2 + 5.0 * mm + 0.7 * tt**2
 
     q_z = np.array([0.5, 2.0, -1.0, 10.0])
     q_nh = np.array([-1.5, 0.0, -9.0, 8.0])
@@ -147,11 +148,13 @@ def test_salsa_ion_table_interp_accuracy_and_guards() -> None:
     got = bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     want = (
         2.0 * np.log1p(np.clip(q_z, 0.0, 3.0)) ** 2
-        + 3.0 * np.clip(q_nh, -7.0, 4.0)
         + 5.0 * np.clip(q_m, -3.0, 1.0)
         + 0.7 * np.clip(q_t, 3.0, 9.0) ** 2
     )
     np.testing.assert_allclose(got, want, atol=1e-12)
+    node = np.array([1.0, 0.0, 3.0, 3.0])
+    got = bsa.interp_ion_table(0.3 * nnh**2, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, node, q_nh, q_m, q_t)
+    np.testing.assert_allclose(got, 0.3 * np.clip(q_nh, -7.0, 4.0) ** 2, atol=1e-12)
 
     empty = np.array([], dtype=np.float64)
     assert bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, empty, empty, empty, empty).size == 0

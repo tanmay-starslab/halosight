@@ -72,10 +72,6 @@ def test_stage_table_decode_returns_node_values_and_interpolates_in_log_f():
     want = float(np.dot([-1, 9, 9, -1], a[0, i_n, i_z, i_t - 1 : i_t + 3])) / 16
     assert abs(want - 0.5 * (node + a[0, i_n, i_z, i_t + 1])) >= 0.0099
     assert np.log10(t.fraction("O", 6, [nh], [mid_t], [z], 0.0)[0]) == pytest.approx(want, abs=1e-9)
-    # Between z = 0 and 0.5: the parabola in ln(1 + z) through the nodes 0, 0.5 and 1.
-    x = np.log1p([0.0, 0.5, 1.0])
-    want = np.polyval(np.polyfit(x, a[:3, i_n, i_z, i_t], 2), np.log1p(0.25))
-    assert np.log10(t.fraction("O", 6, [nh], [temp], [z], 0.25)[0]) == pytest.approx(want, abs=1e-9)
     # All oxygen stages of a CGM cell sum to one within the u8 step.
     total = sum(t.fraction("O", s, [nh], [temp], [z], 0.0)[0] for s in range(1, 10))
     assert total == pytest.approx(1.0, abs=0.06)

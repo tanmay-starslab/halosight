@@ -51,7 +51,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
-from ion_table_interp import cubic, interpolate_logf, linear  # noqa: E402
+from ion_table_interp import cubic, interpolate_logf, linear, log_gamma_hi  # noqa: E402
 
 DATA = REPO / "crates" / "cgs-core" / "data"
 OUT = REPO / "benchmarks" / "results"
@@ -146,8 +146,9 @@ class StageTable:
 
 
 def leave_one_out(values: np.ndarray, live: np.ndarray, coords: np.ndarray, axis: int,
-                  rule=cubic, min_logf: float = -3.0) -> np.ndarray:
+                  rule=cubic, min_logf: float = -3.0, read=None) -> np.ndarray:
     """Error [dex] of predicting each interior node from the others along `axis` with `rule`.
+    `read(k, i)`: node k as it is read for a prediction at node i; the stored values if not given.
 
     The nodes on both sides are twice as far apart as the ones the app interpolates between, so
     this overstates the error inside one shipped interval.
@@ -157,9 +158,21 @@ def leave_one_out(values: np.ndarray, live: np.ndarray, coords: np.ndarray, axis
     for i in range(1, len(coords) - 1):
         rest = np.delete(np.arange(len(coords)), i)
         nodes, w = rule(coords[rest], coords[[i]])
-        err[i - 1] = np.tensordot(w[:, 0], a[rest[nodes[:, 0]]], axes=1) - a[i]
+        err[i - 1] = sum(wk * (read(k, i) if read else a[k]) for k, wk in zip(rest[nodes[:, 0]], w[:, 0])) - a[i]
     keep = ok[:-2] & ok[1:-1] & ok[2:] & (a[1:-1] > min_logf)
     return err[keep]
+
+
+def at_constant_u(table: StageTable, row: int):
+    """Reads redshift node k at the densities where its background gives the Gamma_HI / nH of node i."""
+    logf, nh = table.logf(row), table.axes["log nH"]
+    gamma = log_gamma_hi("fg20", table.axes["redshift"])
+
+    def read(k, i):
+        nodes, w = cubic(nh, nh + gamma[k] - gamma[i])
+        return sum(wm[:, None, None] * logf[k, m] for m, wm in zip(nodes, w))
+
+    return read
 
 
 def grid_interpolation_error(table: StageTable) -> list[dict]:
@@ -167,10 +180,11 @@ def grid_interpolation_error(table: StageTable) -> list[dict]:
     rows = [i for (el, _), i in table.rows.items() if el != "H2"]
     out = []
     for axis, (name, coords) in enumerate(table.axes.items()):
-        x = np.log1p(coords) if name == "redshift" else coords
         rule = linear if name == "log Z" else cubic
-        err = np.abs(np.concatenate(
-            [leave_one_out(table.logf(r), table.q[r] > 0, x, axis, rule) for r in rows]))
+        err = np.abs(np.concatenate([
+            leave_one_out(table.logf(r), table.q[r] > 0, np.log1p(coords), axis, read=at_constant_u(table, r))
+            if name == "redshift" else
+            leave_one_out(table.logf(r), table.q[r] > 0, coords, axis, rule) for r in rows]))
         out.append({
             "axis": name, "nodes": len(coords), "values": int(err.size),
             "median_dex": float(np.median(err)), "p95_dex": float(np.percentile(err, 95)),
