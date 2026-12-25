@@ -22,18 +22,20 @@ use cgs_core::cosmic_rays::{
     CosmicRayTransportResult, GammaCalorimetryRequest,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+
+fn asks_active(req: &CosmicRayTransportRequest) -> bool {
+    req.preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("active"))
+}
 
 /// `POST /api/cr/transport`
 pub async fn cr_transport_handler(
     State(state): State<AppState>,
     Json(req): Json<CosmicRayTransportRequest>,
 ) -> Response {
-    let loaded_opt = state
-        .loaded
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone));
+    let loaded_opt = match state.active_if(asks_active(&req)) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let active_ref = loaded_opt
@@ -99,11 +101,11 @@ pub async fn cr_export_handler(
     Json(req): Json<CrExportRequest>,
 ) -> Response {
     let format = req.format.trim().to_ascii_lowercase();
-    let loaded_opt = state
-        .loaded
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone));
+    let wanted = req.result.is_none() && req.request.as_ref().is_some_and(asks_active);
+    let loaded_opt = match state.active_if(wanted) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(
         move || -> Result<(String, &'static str, &'static str), String> {

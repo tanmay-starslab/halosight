@@ -531,6 +531,22 @@ pub fn sanitize_and_expand_local_path(
     Ok(expanded)
 }
 
+/// Why a path cannot be used, without the system's own words ("No such file or directory (os error 2)").
+pub fn path_error(label: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("'{label}' was not found. It may have been moved or deleted. Check the path")
+        }
+        std::io::ErrorKind::PermissionDenied => format!("'{label}' cannot be read: this account has no permission"),
+        kind => format!("'{label}' cannot be read: {kind}"),
+    }
+}
+
+/// Whether a message is one of [`path_error`]'s, not a refusal of the path itself.
+pub fn is_path_error(msg: &str) -> bool {
+    msg.contains("' was not found. ") || msg.contains("' cannot be read: ")
+}
+
 /// Validate, expand, canonicalize, and confine a user-supplied local path to `allowed_roots`.
 ///
 /// Rejects NUL bytes, `..` traversal components, optional leading `-`, and any file/directory
@@ -545,7 +561,7 @@ pub fn validate_confined_local_path(
     let label = sanitized_path_label(&expanded);
 
     let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| format!("Path '{label}' not found or inaccessible: {e}"))?;
+        .map_err(|e| path_error(&label, &e))?;
 
     if !is_within_allowed_roots(&canonical, allowed_roots) {
         return Err(format!(
@@ -582,7 +598,7 @@ pub fn validate_existing_path_confined(
 ) -> Result<PathBuf, String> {
     let label = sanitized_path_label(path);
     let canonical = std::fs::canonicalize(path)
-        .map_err(|e| format!("Path '{label}' not found or inaccessible: {e}"))?;
+        .map_err(|e| path_error(&label, &e))?;
 
     if !is_within_allowed_roots(&canonical, allowed_roots) {
         return Err(format!("Path '{label}' is outside allowed data roots"));

@@ -394,19 +394,9 @@ pub async fn blind_find_handler(
         && req.text.as_deref().is_none_or(|t| t.trim().is_empty());
 
     let loaded_opt = if wants_active {
-        if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
-            Some(existing)
-        } else {
-            Some(
-                state
-                    .get_or_build_object_snapshot_async(
-                        "native-tng50-472",
-                        Some("CGM"),
-                        Some("TNG50-1"),
-                        Some(320.0),
-                    )
-                    .await,
-            )
+        match state.active_snapshot() {
+            Ok(l) => Some(l),
+            Err(e) => return e.into_response(),
         }
     } else {
         None
@@ -608,12 +598,15 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_router() -> axum::Router {
-        let state = AppState::new(
+    fn test_state() -> AppState {
+        AppState::new(
             "nonexistent-ui-dir",
             crate::test_temp::unique_test_dir("cgs-w54a-blind-finder-test"),
-        );
-        build_router(state)
+        )
+    }
+
+    fn test_router() -> axum::Router {
+        build_router(test_state())
     }
 
     fn assert_json_all_finite(val: &serde_json::Value) {
@@ -639,7 +632,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_blind_finder_all_four_routes_roundtrip() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
 
         // 1. GET /api/spectra/finder-presets
         let resp_presets = app

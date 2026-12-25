@@ -206,12 +206,12 @@ pub enum GmmCovariance {
     Full,
 }
 
-/// Built-in synthetic benchmark preset (used when no active snapshot is requested or by preset choice).
+/// The opened snapshot, or one of the generated demo samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MlDatasetPreset {
-    #[default]
     CgmMultiphase,
+    #[default]
     ActiveSnapshot,
     IsmTurbulent,
     IcmCoolCore,
@@ -444,13 +444,13 @@ pub fn generate_synthetic_ml_dataset(
 
     let (rvir_kpc, label) = match preset {
         MlDatasetPreset::CgmMultiphase | MlDatasetPreset::ActiveSnapshot => {
-            (210.0, "Calibrated Multiphase L* CGM Halo (3 Phases + Outflow + Anomalies)".to_string())
+            (210.0, "Demo sample: multiphase L* CGM halo (3 Phases + Outflow + Anomalies)".to_string())
         }
         MlDatasetPreset::IsmTurbulent => {
-            (0.5, "Multiphase Turbulent ISM Slab (CNM / WNM / SN-HIM + Shock Pockets)".to_string())
+            (0.5, "Demo sample: multiphase turbulent ISM slab (CNM / WNM / SN-HIM + Shock Pockets)".to_string())
         }
         MlDatasetPreset::IcmCoolCore => {
-            (1650.0, "Cool-Core Galaxy Cluster ICM (Cool Core / Bulk ICM / Cavity Rim + Shocks)".to_string())
+            (1650.0, "Demo sample: cool-core cluster ICM (Cool Core / Bulk ICM / Cavity Rim + Shocks)".to_string())
         }
     };
 

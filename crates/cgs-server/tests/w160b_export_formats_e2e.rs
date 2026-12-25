@@ -160,6 +160,7 @@ async fn api_fits_2d_3d_and_spectrum_exports_are_valid_and_finite() {
                 .body(Body::from(
                     serde_json::json!({
                         "field": "nH",
+                        "object_id": "demo-cgm",
                         "axis": "z",
                         "nx": 32,
                         "ny": 32
@@ -190,6 +191,7 @@ async fn api_fits_2d_3d_and_spectrum_exports_are_valid_and_finite() {
                 .body(Body::from(
                     serde_json::json!({
                         "field": "T",
+                        "object_id": "demo-cgm",
                         "grid_n": 16
                     })
                     .to_string(),

@@ -17,7 +17,7 @@
 //!    - **Radial Acceleration Relation (RAR)** (McGaugh, Lelli & Schombert 2016; SPARC 175-galaxy binned locus)
 //!    - **Cusp–Core Inner Slope Relation** (Di Cintio et al. 2014; Tollet et al. 2016)
 //!    - **Concentration–Mass Relation** (Dutton & Macciò 2014 Planck $\Lambda$CDM median $\pm 0.11\,$dex)
-//!    - Built-in presets (*TNG50 MW Cuspy NFW*, *FIRE-2 Cored Dwarf*, *SPARC HSB Spiral*, plus
+//!    - Built-in presets (*Model: MW, cuspy NFW*, *FIRE-2 Cored Dwarf*, *SPARC HSB Spiral*, plus
 //!      representative SPARC galaxies: NGC 2403, NGC 3198, DDO 154, UGC 128, NGC 6503) and
 //!      SPARC `.dat`/CSV parser + CSV & ApJ LaTeX `deluxetable*` exporters.
 
@@ -1894,7 +1894,7 @@ pub fn builtin_dm_templates() -> Vec<SparcGalaxyTemplate> {
     vec![
         SparcGalaxyTemplate {
             id: "tng50_mw_nfw".into(),
-            name: "TNG50 MW Cuspy NFW".into(),
+            name: "Model: MW, cuspy NFW".into(),
             category: "Simulation Preset".into(),
             description: "Milky Way-mass TNG50-like spiral in a cuspy Planck NFW dark matter halo (M200c = 1.25e12 Msun, c200c = 10.6).".into(),
             redshift: 0.0,

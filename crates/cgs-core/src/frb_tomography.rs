@@ -2431,7 +2431,8 @@ pub struct HaloProfileResult {
     pub freq_ghz: f64,
     pub snapshot_source: String,
     pub snapshot_has_bfield: bool,
-    pub snapshot_curve: HaloProfileCurve,
+    /// `None` when no snapshot is open.
+    pub snapshot_curve: Option<HaloProfileCurve>,
     pub regime_curves: Vec<HaloProfileCurve>,
     pub observed_foreground_points: Vec<ForegroundHaloExcessPoint>,
     pub elapsed_ms: f64,
@@ -2480,20 +2481,9 @@ pub fn compute_halo_profile_analysis(
                 req.n_azimuth,
                 req.freq_ghz,
             );
-            (c, src_name.to_string(), snap.has_bfield())
+            (Some(c), src_name.to_string(), snap.has_bfield())
         } else {
-            let demo = synthesize_demo_frb_cgm_snapshot(m200c_msun, 10_000);
-            let demo_idx = SpatialIndex::build(&demo);
-            let label = format!("Demo TNG-CGM 10^{:.1} Msun", req.log_m200c);
-            let c = raytrace_snapshot_halo_profile(
-                &demo,
-                &demo_idx,
-                &label,
-                &rho_grid,
-                req.n_azimuth,
-                req.freq_ghz,
-            );
-            (c, label, true)
+            (None, "No snapshot is open".to_string(), false)
         };
 
     // Build foreground-halo excess benchmark points from our localized FRB catalog

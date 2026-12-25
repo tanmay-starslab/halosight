@@ -1104,7 +1104,12 @@ async fn request_errors_use_contract_codes() {
     assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap(), "{e}");
     assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
     assert!(e["error"].as_str().unwrap().contains("CGS_MAP_EXACT_BUDGET"), "{e}");
-    // without `source` nothing changes: the demo halo, and no provenance
+    // without `source` the opened snapshot is meant: an error when none is, never a demo halo
+    for ask in [json!({ "n_pix": 32, "object_id": "910012" }), json!({ "n_pix": 32, "source": "cube", "object_id": "910012" })] {
+        let (s, e) = run(&state, ask).await.err().unwrap();
+        assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{e}");
+    }
+    let state = state.with_demo();
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
     assert_ne!(plain.map.snapshot_name, "tng50_sub910012_optionb");
@@ -2312,7 +2317,11 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     assert_eq!(status, StatusCode::OK, "{got}");
 
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
-    let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
+    let snaps = bytes.map(|b| {
+        let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
+        snap.apply_eeos_cold_phase(); // as the bundles of a hosted object are read
+        snap
+    });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
     // through text, as the answer went
     let want = serde_json::to_string(&compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();

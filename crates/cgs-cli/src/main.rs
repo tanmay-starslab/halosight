@@ -199,7 +199,7 @@ enum Commands {
     Raycast {
         #[command(subcommand)]
         subcommand: Option<RaycastSubcommand>,
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -299,7 +299,7 @@ enum Commands {
     /// Compute binned radial ensemble column-density and covering-fraction statistics across a halo.
     RadialStats {
         /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -1107,7 +1107,7 @@ struct ToolkitArgs {
 #[derive(clap::Args)]
 struct MapsArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    /// Defaults to demo-cgm, or demo-<scale> when --scale is given without --snapshot.
+    /// Required: there is no default.
     #[arg(short, long)]
     snapshot: Option<String>,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
@@ -1217,7 +1217,7 @@ struct CamelsArgs {
 #[derive(clap::Args)]
 struct VoxelizeArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1259,7 +1259,7 @@ struct SurveyArgs {
     #[command(subcommand)]
     sub: Option<survey_run::SurveySub>,
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1904,19 +1904,6 @@ fn fmt_opt_sci(val: Option<f64>) -> String {
     }
 }
 
-fn resolve_maps_snapshot(args: &MapsArgs) -> String {
-    if let Some(s) = args.snapshot.as_deref() {
-        return s.to_string();
-    }
-    if let Some(scale) = args.scale.as_deref() {
-        let lower = scale.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "cgm" | "icm" | "ism" | "igm") {
-            return format!("demo-{lower}");
-        }
-    }
-    "demo-cgm".to_string()
-}
-
 fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_target: &str) -> String {
     let snap_name = body
         .get("snapshot_name")
@@ -2343,12 +2330,22 @@ impl Drop for PrivateTempDir {
     }
 }
 
-fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, Box<dyn std::error::Error>> {
-    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
-        Ok(s)
-    } else {
-        Ok(GasSnapshot::load_from_path(target)?)
+fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, CliError> {
+    if target.trim().is_empty() {
+        return Err(CliError::Usage(
+            "No snapshot given. Pass --snapshot FILE, or --snapshot demo-cgm for made-up demo gas".into(),
+        ));
     }
+    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
+        eprintln!("note: '{target}' is demo gas, not a simulation");
+        return Ok(s);
+    }
+    GasSnapshot::load_from_path(target).map_err(|e| match e {
+        cgs_core::snapshot::SnapshotError::Io(io) => {
+            CliError::Runtime(cgs_server::security::path_error(target, &io))
+        }
+        other => CliError::Runtime(other.to_string()),
+    })
 }
 
 /// Parse `--bins` as either comma-separated impact-parameter edges in kpc (e.g. `"0,50,100,150,200"`)
@@ -6505,7 +6502,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else {
                 None
             };
-            let snapshot_target = resolve_maps_snapshot(&args);
+            let snapshot_target = args.snapshot.clone().unwrap_or_default();
             let snap = load_snap(&snapshot_target, args.demo_cells)?;
             let state = local_app_state();
             let _ = state.load_snapshot_blocking(snap, snapshot_target.clone());
@@ -12171,7 +12168,7 @@ mod tests {
         let Commands::Maps(args) = cli.command else {
             panic!("expected Maps");
         };
-        assert_eq!(resolve_maps_snapshot(&args), "demo-icm");
+        assert!(args.snapshot.is_none(), "a scale does not ask for the demo of that scale");
         let body = build_maps_request_body(&args).expect("build maps request body");
         assert_eq!(body["model"], "c23-fg20");
         assert_eq!(body["half_extent_kpc"], 150.0);
@@ -12180,11 +12177,6 @@ mod tests {
         assert_eq!(body["right"], serde_json::json!([1.0, 0.0, 0.0]));
         assert_eq!(body["up"], serde_json::json!([0.0, 1.0, 0.0]));
         assert_eq!(body["los"], serde_json::json!([0.0, 0.0, 1.0]));
-
-        // Explicit --snapshot overrides --scale demo selection
-        let mut with_snap = args;
-        with_snap.snapshot = Some("custom.hdf5".to_string());
-        assert_eq!(resolve_maps_snapshot(&with_snap), "custom.hdf5");
 
         // Partial basis vectors, zero basis vectors, and invalid scalars must fail with Usage
         for bad in [

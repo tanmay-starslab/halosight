@@ -113,10 +113,9 @@ pub async fn chem_evolve_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match state.active_if(use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -156,10 +155,9 @@ pub async fn chem_metal_budget_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match state.active_if(use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || -> MetalBudgetResult {
@@ -230,10 +228,9 @@ pub async fn chem_export_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match state.active_if(use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
     let params = req.params;
 

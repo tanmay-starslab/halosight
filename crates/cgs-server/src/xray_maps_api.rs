@@ -86,7 +86,7 @@ fn calibrate_synthetic_cell_volumes(snap: &mut GasSnapshot) {
     }
 }
 
-fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
+pub(crate) fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
     match scale.trim().to_ascii_lowercase().as_str() {
         "cgm" | "demo-cgm" => Arc::clone(DEMO_CGM_SNAP.get_or_init(|| {
             let mut snap = GasSnapshot::generate_synthetic_cgm(DEMO_PROJECTION_CELLS, 42);
@@ -118,19 +118,12 @@ fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
 pub(crate) fn resolve_target_snapshot(
     state: &AppState,
     demo_scale: Option<&str>,
-) -> (Arc<LoadedSnapshot>, String) {
+) -> Result<(Arc<LoadedSnapshot>, String), crate::NoData> {
     let requested = demo_scale.map(|s| s.trim().to_ascii_lowercase());
     match requested.as_deref() {
-        Some("icm") | Some("demo-icm") => (get_demo_snapshot("icm"), "demo-icm".to_string()),
-        Some("cgm") | Some("demo-cgm") => (get_demo_snapshot("cgm"), "demo-cgm".to_string()),
-        _ => {
-            if let Ok(guard) = state.loaded.read() {
-                if let Some(loaded) = guard.as_ref() {
-                    return (Arc::clone(loaded), "active".to_string());
-                }
-            }
-            (get_demo_snapshot("icm"), "demo-icm".to_string())
-        }
+        Some("icm") | Some("demo-icm") => Ok((get_demo_snapshot("icm"), "demo-icm".to_string())),
+        Some("cgm") | Some("demo-cgm") => Ok((get_demo_snapshot("cgm"), "demo-cgm".to_string())),
+        _ => Ok((state.active_snapshot()?, "active".to_string())),
     }
 }
 
@@ -380,7 +373,10 @@ pub async fn projections_map_handler(
         .demo_scale
         .as_deref()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
-    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let (loaded, source) = match resolve_target_snapshot(&state, req.demo_scale.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     if requested_active && source != "active" {
         return (
             StatusCode::CONFLICT,
@@ -482,7 +478,10 @@ pub async fn projections_fits_handler(
         .demo_scale
         .as_deref()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
-    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let (loaded, source) = match resolve_target_snapshot(&state, req.demo_scale.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     if requested_active && source != "active" {
         return (
             StatusCode::CONFLICT,
@@ -498,6 +497,7 @@ pub async fn projections_fits_handler(
     let up = req.up;
     let los = req.los;
 
+    let demo = crate::api_helpers::demo_prefix(&loaded.snapshot);
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
         let half_extent_kpc = resolve_half_extent(&loaded.snapshot, half_req);
@@ -520,7 +520,7 @@ pub async fn projections_fits_handler(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/fits"),
             );
-            let filename = format!("cgs_{}.fits", map_kind.id());
+            let filename = format!("{demo}cgs_{}.fits", map_kind.id());
             if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
                 headers.insert(header::CONTENT_DISPOSITION, val);
             }
@@ -637,7 +637,10 @@ pub async fn projections_column_stats_handler(
         demo.as_deref(),
         Some("icm" | "demo-icm" | "cgm" | "demo-cgm")
     );
-    let (loaded, source) = resolve_target_snapshot(&state, demo.as_deref());
+    let (loaded, source) = match resolve_target_snapshot(&state, demo.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     if source != "active" && !asked_demo {
         return (
             StatusCode::CONFLICT,
@@ -780,7 +783,10 @@ pub async fn xray_microcalorimeter_handler(
         .demo_scale
         .as_deref()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
-    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let (loaded, source) = match resolve_target_snapshot(&state, req.demo_scale.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
     if requested_active && source != "active" {
         return (
             StatusCode::CONFLICT,

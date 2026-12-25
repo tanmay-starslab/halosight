@@ -128,8 +128,11 @@ pub struct DustPolExportApiResponse {
     pub content: String,
 }
 
-fn clone_active_snapshot(state: &AppState) -> Option<Arc<crate::LoadedSnapshot>> {
-    state.loaded.read().ok().and_then(|g| g.as_ref().cloned())
+fn clone_active_snapshot(
+    state: &AppState,
+    preset: DustPolPreset,
+) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    state.active_if(preset == DustPolPreset::ActiveSnapshot)
 }
 
 /// `POST /api/dust-pol/analyze`: atomic single-snapshot synthesis + HRO/DCF analysis.
@@ -147,7 +150,10 @@ pub async fn dust_pol_analyze_handler(
                 .into_response();
         }
     };
-    let active = clone_active_snapshot(&state);
+    let active = match clone_active_snapshot(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = active.as_ref().map(|l| &l.snapshot);
@@ -182,7 +188,10 @@ pub async fn dust_pol_synthesize_handler(
                 .into_response();
         }
     };
-    let active = clone_active_snapshot(&state);
+    let active = match clone_active_snapshot(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = active.as_ref().map(|l| &l.snapshot);
@@ -215,7 +224,10 @@ pub async fn dust_pol_hro_dcf_handler(
                 .into_response();
         }
     };
-    let active = clone_active_snapshot(&state);
+    let active = match clone_active_snapshot(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = active.as_ref().map(|l| &l.snapshot);
@@ -278,7 +290,10 @@ pub async fn dust_pol_export_handler(
                 .into_response();
         }
     };
-    let active = clone_active_snapshot(&state);
+    let active = match clone_active_snapshot(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let (format, ext, preset_id, content) = match fmt_kind {
@@ -505,7 +520,7 @@ mod tests {
             crate::test_temp::unique_test_dir("cgs-dust-pol-analyze-test"),
         );
 
-        // 1. Without loaded snapshot, active_snapshot falls back cleanly to planck_353_cloud.
+        // 1. Without a loaded snapshot active_snapshot is an error, not another cloud.
         let app_no_snap = build_router(state.clone());
         let payload = serde_json::json!({
             "preset": "active_snapshot",
@@ -525,14 +540,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp_fb.status(), StatusCode::OK);
-        let bytes_fb = resp_fb.into_body().collect().await.unwrap().to_bytes();
-        let text_fb = std::str::from_utf8(&bytes_fb).unwrap();
-        assert_no_nan_or_inf(text_fb, "/api/dust-pol/analyze fallback");
-        let json_fb: serde_json::Value = serde_json::from_str(text_fb).unwrap();
-        assert_eq!(json_fb["synth"]["preset_id"], "planck_353_cloud");
-        assert_eq!(json_fb["hro_dcf"]["preset_id"], "planck_353_cloud");
-        assert_eq!(json_fb["synth"]["axis"], "y");
+        assert_eq!(resp_fb.status(), StatusCode::CONFLICT);
 
         // 2. With AppState.loaded populated, /api/dust-pol/analyze uses that single snapshot atomically.
         let mut snap = GasSnapshot::generate_synthetic_cgm(256, 55);

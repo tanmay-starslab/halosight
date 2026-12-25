@@ -1321,6 +1321,10 @@ pub(crate) async fn analysis_radial_profiles_handler(
     let demo_scale = req.demo_scale.clone();
     let engine_mode = req.engine_mode.clone();
     let halo_meta = req.halo_meta.clone();
+    let names_demo = demo_scale.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if loaded_opt.is_none() && halo_meta.is_none() && !names_demo {
+        return crate::NoData::Snapshot.into_response();
+    }
     let derived_cache = Arc::clone(&state.derived_cache);
 
     let prefer_hosted_ref = engine_mode
@@ -1373,28 +1377,12 @@ pub(crate) async fn analysis_radial_profiles_handler(
                 } else if let Some(meta) = halo_meta {
                     compute_virial_reference_profile(&meta, &profile_req)
                 } else {
-                    let meta = HaloReferenceMeta {
-                        name: Some("Milky Way CGM Reference".to_string()),
-                        scale: Some("CGM".to_string()),
-                        m200c: profile_req.m200c_msun,
-                        r200c: profile_req.r200c_kpc,
-                        mstar: profile_req.mstar_msun,
-                        redshift: Some(0.0),
-                    };
-                    compute_virial_reference_profile(&meta, &profile_req)
+                    return Err(crate::NoData::Snapshot.to_string());
                 }
             } else if let Some(meta) = halo_meta {
                 compute_virial_reference_profile(&meta, &profile_req)
             } else {
-                let meta = HaloReferenceMeta {
-                    name: Some("Milky Way CGM Reference".to_string()),
-                    scale: Some("CGM".to_string()),
-                    m200c: profile_req.m200c_msun,
-                    r200c: profile_req.r200c_kpc,
-                    mstar: profile_req.mstar_msun,
-                    redshift: Some(0.0),
-                };
-                compute_virial_reference_profile(&meta, &profile_req)
+                return Err(crate::NoData::Snapshot.to_string());
             };
 
             let csv = result.to_csv();
@@ -1895,24 +1883,19 @@ pub(crate) async fn resolve_snapshot_for_request(
     box_size: Option<f64>,
 ) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
     if let Some(oid) = object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let loaded = state
+        return match state
             .get_or_build_object_snapshot_async(oid, scale.as_deref(), suite.as_deref(), box_size)
-            .await;
-        return Ok((loaded, "rust-object-local".to_string()));
+            .await
+        {
+            Ok(loaded) => Ok((loaded, "rust-object-local".to_string())),
+            Err(e) => Err(Box::new(e.into_response())),
+        };
     }
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
-    match loaded_opt {
-        Some(loaded) => Ok((loaded, "rust-loaded".to_string())),
-        None => Err(Box::new(
-            (
-                StatusCode::PRECONDITION_FAILED,
-                Json(serde_json::json!({
-                    "error": "No snapshot loaded. Call POST /api/snapshot/open first or pass object_id."
-                })),
-            )
-                .into_response(),
-        )),
+    match state.active_snapshot() {
+        Ok(loaded) => Ok((loaded, "rust-loaded".to_string())),
+        // 412, not the 409 of the other routes: clients read this status as "the file is closed"
+        Err(e) => Err(Box::new((StatusCode::PRECONDITION_FAILED, Json(e.body())).into_response())),
     }
 }
 
@@ -2180,7 +2163,7 @@ pub(crate) async fn ray_cast_handler(
             report.absorbers
         });
         let snapshot_source = loaded.source.clone();
-        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
+        let synthetic = crate::api_helpers::is_demo(&loaded.snapshot);
         Some(RayCastApiResponse {
             source,
             snapshot_source,
@@ -2524,7 +2507,7 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let snapshot_source = loaded.source.clone();
-        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
+        let synthetic = crate::api_helpers::is_demo(&loaded.snapshot);
         let mut spectra = spectra;
         if let Some(ref mut list) = spectra {
             trim_unrequested_flux_arrays(list, req.include_flux_true, req.include_flux_lsf);
@@ -2631,36 +2614,7 @@ fn parse_ion_id(raw: &str) -> Option<IonId> {
     None
 }
 
-pub(crate) async fn resolve_snapshot_or_default(
-    state: &AppState,
-    object_id: Option<String>,
-    scale: Option<String>,
-    suite: Option<String>,
-    box_size: Option<f64>,
-) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
-    if object_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some()
-    {
-        return resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await;
-    }
-    if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
-        return Ok((loaded, "rust-loaded".to_string()));
-    }
-    resolve_snapshot_for_request(
-        state,
-        Some("cgm-488530".to_string()),
-        scale.or_else(|| Some("CGM".to_string())),
-        suite,
-        box_size,
-    )
-    .await
-}
-
-/// ROI payload plus where its cells came from. `resolve_snapshot_or_default` never fails (it
-/// synthesizes a snapshot for catalog ids and empty servers), so clients gate on `synthetic`.
+/// ROI payload plus where its cells came from: `synthetic` is true for a demo.
 #[derive(Debug, Serialize)]
 pub(crate) struct WithSnapshotProvenance<T: Serialize> {
     #[serde(flatten)]
@@ -2676,7 +2630,7 @@ pub(crate) fn with_snapshot_provenance<T: Serialize>(
     WithSnapshotProvenance {
         inner,
         snapshot_source: loaded.source.clone(),
-        synthetic: loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic,
+        synthetic: crate::api_helpers::is_demo(&loaded.snapshot),
     }
 }
 
@@ -2719,7 +2673,7 @@ pub(crate) async fn roi_histogram_handler(
         }
     }
 
-    let (loaded, _source) = match resolve_snapshot_or_default(
+    let (loaded, _source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -2847,7 +2801,7 @@ pub(crate) async fn ray_bundle_handler(
         }
     }
 
-    let (loaded, _source) = match resolve_snapshot_or_default(
+    let (loaded, _source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -3220,11 +3174,8 @@ async fn execute_spectrum_request(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let oid = req
-        .object_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "cgm-488530".to_string());
+    // without an id the opened snapshot is meant
+    let named = req.object_id.clone().filter(|s| !s.trim().is_empty());
     let scale_label = req
         .scale
         .clone()
@@ -3239,7 +3190,7 @@ async fn execute_spectrum_request(
     // Optional remote HF spectrum fetch if explicitly requested. The precomputed JSON has no
     // attribution, so an attribution request always synthesizes locally.
     let mut remote_hf_fallback = false;
-    if req.remote_hf.unwrap_or(false) && req.attribution.is_none() {
+    if let (true, None, Some(oid)) = (req.remote_hf.unwrap_or(false), &req.attribution, &named) {
         let rel = format!("spectra/{oid}.json");
         if let Some(bytes) = try_fetch_remote_hf_bytes(
             &state,
@@ -3265,7 +3216,7 @@ async fn execute_spectrum_request(
 
     let (loaded, source) = match resolve_snapshot_for_request(
         &state,
-        Some(oid.clone()),
+        named.clone(),
         Some(scale_label.clone()),
         Some(suite_label.clone()),
         req.box_size,
@@ -3276,6 +3227,7 @@ async fn execute_spectrum_request(
         Err(resp) => return *resp,
     };
 
+    let oid = named.unwrap_or_else(|| loaded.source.clone());
     let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
     let ray = req.ray.unwrap_or_else(|| {
         build_ray_from_angles(
@@ -3361,7 +3313,7 @@ async fn execute_spectrum_request(
             report.absorbers
         });
         let snapshot_source = loaded.source.clone();
-        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
+        let synthetic = crate::api_helpers::is_demo(&loaded.snapshot);
         Some(SpectrumApiResponse {
             absorbers,
             object_id: oid,

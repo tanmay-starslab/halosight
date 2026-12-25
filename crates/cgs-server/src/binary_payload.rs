@@ -1692,7 +1692,7 @@ pub(crate) mod tests {
             "v_min_kms": -500.0, "v_max_kms": 500.0, "num_pixels": 401, "b_turb_kms": 5.0,
             "resolving_power": 20000.0, "snr": 30.0, "noise_seed": 42, "run_voigt_fit": false
         });
-        let object = serde_json::json!({ "object_id": "cgm-488530", "scale": "CGM" });
+        let object = serde_json::json!({ "object_id": "demo-cgm-488530", "scale": "CGM" });
         let with_object = |mut b: Value| {
             b.as_object_mut()
                 .unwrap()
@@ -1716,7 +1716,7 @@ pub(crate) mod tests {
             ),
             (
                 "GET",
-                "/api/spectrum?object_id=cgm-488530&scale=CGM&impact_b=30&num_pixels=256",
+                "/api/spectrum?object_id=demo-cgm-488530&scale=CGM&impact_b=30&num_pixels=256",
                 None,
             ),
             (
@@ -1826,7 +1826,7 @@ pub(crate) mod tests {
             crate::test_temp::unique_test_dir("cgs-binary-drawn-arrays"),
         ));
         let base_req = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM",
             "ray": {
                 "origin_kpc": [20.0, 5.0, -200.0],

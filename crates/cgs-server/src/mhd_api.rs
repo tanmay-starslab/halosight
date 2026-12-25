@@ -62,38 +62,34 @@ fn get_demo_mhd_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
 fn resolve_mhd_snapshot(
     state: &AppState,
     source_req: Option<&str>,
-) -> (Arc<LoadedSnapshot>, String, bool) {
+) -> Result<(Arc<LoadedSnapshot>, String, bool), Response> {
     let key = source_req
         .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
         .unwrap_or_default();
     match key.as_str() {
-        "demo_icm_cluster" | "icm" | "cluster" => (
+        "demo_icm_cluster" | "icm" | "cluster" => Ok((
             get_demo_mhd_snapshot("demo_icm_cluster"),
             "demo_icm_cluster".to_string(),
             false,
-        ),
-        "demo_burn_slab" | "burn_slab" | "slab" => (
+        )),
+        "demo_burn_slab" | "burn_slab" | "slab" => Ok((
             get_demo_mhd_snapshot("demo_turbulent_dynamo"),
             "demo_burn_slab".to_string(),
             true,
-        ),
-        "active" => {
-            if let Ok(guard) = state.loaded.read() {
-                if let Some(loaded) = guard.as_ref() {
-                    return (Arc::clone(loaded), "active".to_string(), false);
-                }
-            }
-            (
-                get_demo_mhd_snapshot("demo_turbulent_dynamo"),
-                "demo_turbulent_dynamo".to_string(),
-                false,
-            )
-        }
-        _ => (
+        )),
+        "demo_turbulent_dynamo" | "turbulent_dynamo" | "dynamo" => Ok((
             get_demo_mhd_snapshot("demo_turbulent_dynamo"),
             "demo_turbulent_dynamo".to_string(),
             false,
-        ),
+        )),
+        "active" | "" => match state.active_snapshot() {
+            Ok(l) => Ok((l, "active".to_string(), false)),
+            Err(e) => Err(e.into_response()),
+        },
+        _ => Err(crate::api_helpers::bad_request(format!(
+            "Unknown source '{}'. Use active or demo_turbulent_dynamo, demo_icm_cluster, demo_burn_slab",
+            crate::api_helpers::truncate_error_value(&key, 64)
+        ))),
     }
 }
 
@@ -227,7 +223,10 @@ pub async fn mhd_analyze_handler(
                 .into_response();
         }
     };
-    let (loaded, source, burn_slab_mode) = resolve_mhd_snapshot(&state, req.source.as_deref());
+    let (loaded, source, burn_slab_mode) = match resolve_mhd_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let axis = req
         .axis
         .as_deref()
@@ -277,7 +276,10 @@ pub async fn mhd_lic_slice_handler(
     State(state): State<AppState>,
     Json(req): Json<MhdLicSliceApiRequest>,
 ) -> Response {
-    let (loaded, source, _) = resolve_mhd_snapshot(&state, req.source.as_deref());
+    let (loaded, source, _) = match resolve_mhd_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let axis = req
         .axis
         .as_deref()
@@ -342,7 +344,10 @@ pub async fn mhd_streamlines_handler(
                 .into_response();
         }
     }
-    let (loaded, source, _) = resolve_mhd_snapshot(&state, req.source.as_deref());
+    let (loaded, source, _) = match resolve_mhd_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let grid_n = req.grid_n.unwrap_or(32).clamp(16, 64);
     let num_lines = req.num_streamlines.unwrap_or(28).clamp(6, 96);
     let seeds = req.custom_seeds;
@@ -373,7 +378,10 @@ pub async fn mhd_turbulence_handler(
     State(state): State<AppState>,
     Json(req): Json<MhdTurbulenceApiRequest>,
 ) -> Response {
-    let (loaded, source, _) = resolve_mhd_snapshot(&state, req.source.as_deref());
+    let (loaded, source, _) = match resolve_mhd_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let grid_n = req.grid_n.unwrap_or(32).clamp(16, 64);
     let half_ext = req.half_extent_kpc;
 
@@ -408,6 +416,9 @@ pub async fn mhd_rm_synthesis_handler(
         }
     };
     if let Some(ref channels) = req.channels {
+        if channels.len() < 4 {
+            return crate::api_helpers::bad_request("channels needs at least 4 rows");
+        }
         if channels.len() > MAX_MHD_RM_CHANNELS {
             return (
                 StatusCode::BAD_REQUEST,
@@ -421,7 +432,15 @@ pub async fn mhd_rm_synthesis_handler(
                 .into_response();
         }
     }
-    let (loaded, source, burn_slab_mode) = resolve_mhd_snapshot(&state, req.source.as_deref());
+    // a table of channels needs no snapshot
+    let (loaded, source, burn_slab_mode) = if req.channels.is_some() {
+        (None, "channels".to_string(), false)
+    } else {
+        match resolve_mhd_snapshot(&state, req.source.as_deref()) {
+            Ok((loaded, source, slab)) => (Some(loaded), source, slab),
+            Err(resp) => return resp,
+        }
+    };
     let axis = req
         .axis
         .as_deref()
@@ -436,9 +455,10 @@ pub async fn mhd_rm_synthesis_handler(
     let custom_channels = req.channels;
 
     let res = tokio::task::spawn_blocking(move || {
-        if let Some(ch) = custom_channels.filter(|v| v.len() >= 4) {
+        let Some(loaded) = loaded else {
+            let ch = custom_channels.unwrap_or_default();
             return run_rm_synthesis(&ch, rm_band, phi_max, n_phi, nx, ny, 0.0, 0.0, 0.0);
-        }
+        };
         let cube = deposit_mhd_grid(&loaded.snapshot, grid_n, half_ext);
         if burn_slab_mode {
             let freqs = rm_band.channel_freqs_mhz();

@@ -59,26 +59,25 @@ fn get_demo_radio_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
 fn resolve_radio_snapshot(
     state: &AppState,
     source_req: Option<&str>,
-) -> (Arc<LoadedSnapshot>, String, Option<f64>) {
+) -> Result<(Arc<LoadedSnapshot>, String, Option<f64>), Response> {
     let key = source_req
         .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
         .unwrap_or_default();
     match key.as_str() {
         "demo_cgm_disk" | "cgm" | "demo_cgm" | "disk" => {
-            (get_demo_radio_snapshot("demo_cgm_disk"), "demo_cgm_disk".to_string(), Some(28.0))
+            Ok((get_demo_radio_snapshot("demo_cgm_disk"), "demo_cgm_disk".to_string(), Some(28.0)))
         }
         "demo_icm_halo" | "icm" | "demo_icm" | "cluster" => {
-            (get_demo_radio_snapshot("demo_icm_halo"), "demo_icm_halo".to_string(), Some(720.0))
+            Ok((get_demo_radio_snapshot("demo_icm_halo"), "demo_icm_halo".to_string(), Some(720.0)))
         }
-        "active" | "" => {
-            if let Ok(guard) = state.loaded.read() {
-                if let Some(loaded) = guard.as_ref() {
-                    return (Arc::clone(loaded), "active".to_string(), None);
-                }
-            }
-            (get_demo_radio_snapshot("demo_cgm_disk"), "demo_cgm_disk".to_string(), Some(28.0))
-        }
-        _ => (get_demo_radio_snapshot("demo_cgm_disk"), "demo_cgm_disk".to_string(), Some(28.0)),
+        "active" | "" => match state.active_snapshot() {
+            Ok(l) => Ok((l, "active".to_string(), None)),
+            Err(e) => Err(e.into_response()),
+        },
+        _ => Err(crate::api_helpers::bad_request(format!(
+            "Unknown source '{}'. Use active or demo_cgm_disk, demo_icm_halo",
+            crate::api_helpers::truncate_error_value(&key, 64)
+        ))),
     }
 }
 
@@ -231,7 +230,10 @@ pub async fn radio_synchrotron_handler(
     State(state): State<AppState>,
     Json(req): Json<RadioSynchrotronApiRequest>,
 ) -> Response {
-    let (loaded, source, default_half_ext) = resolve_radio_snapshot(&state, req.source.as_deref());
+    let (loaded, source, default_half_ext) = match resolve_radio_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let sync_req = match build_sync_request(&req, default_half_ext) {
         Ok(r) => r,
         Err(msg) => {
@@ -309,7 +311,10 @@ pub async fn radio_fits_handler(
         _ => CreModel::Equipartition,
     };
 
-    let (loaded, _source, default_half_ext) = resolve_radio_snapshot(&state, req.source.as_deref());
+    let (loaded, _source, default_half_ext) = match resolve_radio_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let sync_req = SynchrotronRequest {
         band,
         cre_model,
@@ -323,6 +328,7 @@ pub async fn radio_fits_handler(
         ..Default::default()
     };
 
+    let demo = crate::api_helpers::demo_prefix(&loaded.snapshot);
     let res = tokio::task::spawn_blocking(move || {
         let out = compute_synchrotron_maps(&loaded.snapshot, &sync_req);
         export_radio_map_fits(&out, layer)
@@ -336,7 +342,7 @@ pub async fn radio_fits_handler(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/fits"),
             );
-            let filename = format!("cgs_radio_{}_{}.fits", band.id(), layer.id());
+            let filename = format!("{demo}cgs_radio_{}_{}.fits", band.id(), layer.id());
             if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
                 headers.insert(header::CONTENT_DISPOSITION, val);
             }
@@ -355,7 +361,10 @@ pub async fn radio_hi21cm_handler(
     State(state): State<AppState>,
     Json(req): Json<RadioHi21cmApiRequest>,
 ) -> Response {
-    let (loaded, source, _default_half_ext) = resolve_radio_snapshot(&state, req.source.as_deref());
+    let (loaded, source, _default_half_ext) = match resolve_radio_snapshot(&state, req.source.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let hi_req = Hi21cmRequest {
         distance_mpc: req.distance_mpc.unwrap_or(20.0),
         inclination_deg: req.inclination_deg.unwrap_or(60.0),

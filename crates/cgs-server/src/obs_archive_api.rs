@@ -8,9 +8,9 @@
 //!   `dr17.sdss.org`, `mast.stsci.edu`, `archive.eso.org`, `dataportal.eso.org`,
 //!   `koa.ipac.caltech.edu`) with `Policy::none()` redirects, 16 MiB bounded response cap,
 //!   SHA-256 disk cache, FITS/CSV/JSON 1D spectrum conversion into HaloSight's native 1D spectrum
-//!   JSON format, and offline curated spectral loader fallback.
+//!   JSON format. `prefer_offline` returns a demo spectrum instead, labelled as one.
 
-use crate::AppState;
+use crate::{api_helpers::{archive_unreachable, bad_request, DEMO_ARCHIVE_NOTICE}, AppState};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -1608,9 +1608,8 @@ fn build_native_spectrum(
     }
 }
 
-/// Offline curated spectral loader fallback: generates a physically faithful, instrument-convolved
-/// benchmark absorption spectrum (exact Weideman Faddeeva Voigt components + Gaussian LSF for `R`
-/// + deterministic photon noise at `snr_median`) when upstream archives are unreachable or offline.
+/// Demo spectrum of a catalogue target, returned only for `prefer_offline`: made up from (exact Weideman Faddeeva Voigt components + Gaussian LSF for `R`
+/// + deterministic photon noise at `snr_median`). It is not the observed spectrum.
 fn synthesize_curated_benchmark_spectrum(
     target: &ObsArchiveTarget,
     rest_wavelength_a: f64,
@@ -1881,9 +1880,11 @@ pub async fn obs_archive_fetch_handler(
     }
 
     let offline_env = std::env::var("CGS_OBS_ARCHIVE_OFFLINE_ONLY").ok().as_deref() == Some("1");
-    let fallback_notice: Option<String>;
+    if offline_env && !req.prefer_offline {
+        return archive_unreachable("This server is set to stay offline.");
+    }
 
-    if !req.prefer_offline && !offline_env {
+    if !req.prefer_offline {
         let client = match obs_archive_http_client() {
             Ok(c) => c,
             Err(msg) => {
@@ -2010,9 +2011,7 @@ pub async fn obs_archive_fetch_handler(
                         return (StatusCode::OK, Json(response)).into_response();
                     }
                     Err(parse_err) => {
-                        fallback_notice = Some(format!(
-                            "Upstream payload could not be parsed as 1D spectrum ({parse_err}); served offline curated spectrum."
-                        ));
+                        return archive_unreachable(&format!("The archive file is not a spectrum HaloSight can read ({parse_err})."));
                     }
                 }
             }
@@ -2032,25 +2031,17 @@ pub async fn obs_archive_fetch_handler(
                 )
                     .into_response();
             }
-            Err(err) => {
-                fallback_notice = Some(format!(
-                    "Upstream archive unreachable ({err}); served offline curated benchmark spectrum."
-                ));
-            }
+            Err(err) => return archive_unreachable(&format!("The archive could not be reached ({err}).")),
         }
-    } else if req.prefer_offline {
-        fallback_notice = Some("Offline curated mode selected.".into());
-    } else {
-        fallback_notice = Some("Server running in offline archive mode.".into());
     }
 
-    // Offline curated spectral loader fallback for curated targets
+    // `prefer_offline` is the request for the demo spectrum
     if let Some(target) = curated {
         let spectrum =
             synthesize_curated_benchmark_spectrum(&target, rest_wavelength_a, z_abs, vel_window_kms);
         let response = ObsArchiveFetchResponse {
-            target_id: target.id.clone(),
-            name: target.name.clone(),
+            target_id: format!("demo-{}", target.id),
+            name: format!("Demo: {}", target.name),
             survey: target.survey.clone(),
             archive: target.archive.clone(),
             instrument: target.instrument.clone(),
@@ -2061,28 +2052,21 @@ pub async fn obs_archive_fetch_handler(
             z_abs,
             featured_line: target.featured_line.clone(),
             rest_wavelength_a,
-            source_mode: "offline_curated".into(),
+            source_mode: "demo".into(),
             cache_hit: false,
             cache_key: cache_key.clone(),
-            format_detected: "curated".into(),
-            notice: fallback_notice,
-            citation: target.citation,
-            bibcode: target.bibcode,
+            format_detected: "demo".into(),
+            notice: Some(DEMO_ARCHIVE_NOTICE.into()),
+            citation: DEMO_ARCHIVE_NOTICE.into(),
+            bibcode: String::new(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             spectrum,
         };
-        // Never persist synthetic `offline_curated` fallbacks under the live disk cache key,
-        // preserving true provenance so synthetic data can never poison live fetches.
+        // Never written under the live disk cache key.
         return (StatusCode::OK, Json(response)).into_response();
     }
 
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(serde_json::json!({
-            "error": fallback_notice.unwrap_or_else(|| "Unable to fetch custom archive URL".into())
-        })),
-    )
-        .into_response()
+    bad_request("There is no demo spectrum for a custom URL. Untick the demo to fetch it")
 }
 
 #[cfg(test)]
@@ -2214,7 +2198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_endpoint_offline_curated_never_poisons_live_disk_cache() {
+    async fn demo_spectrum_says_so_and_never_poisons_live_disk_cache() {
         let (state, dir) = test_state();
         let app = test_router(state.clone());
         let payload = serde_json::json!({
@@ -2236,19 +2220,20 @@ mod tests {
         assert_eq!(resp1.status(), StatusCode::OK);
         let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
         let parsed1: ObsArchiveFetchResponse = serde_json::from_slice(&body1).unwrap();
-        assert_eq!(parsed1.source_mode, "offline_curated");
+        assert_eq!(parsed1.source_mode, "demo");
+        assert!(parsed1.name.starts_with("Demo: ") && parsed1.bibcode.is_empty(), "{}", parsed1.name);
         assert!(!parsed1.cache_hit);
         assert!(parsed1.spectrum.n_pixels >= 100);
         assert!(parsed1.spectrum.ew_milli_a > 50.0);
 
-        // Offline curated fallback must NEVER be persisted into the live disk cache.
+        // The demo spectrum must NEVER be persisted into the live disk cache.
         let cache_dir = obs_archive_cache_dir(&state);
         assert!(
             read_cached_obs(&cache_dir, &parsed1.cache_key).is_none(),
-            "Synthetic offline_curated fallback must not be written to live disk cache"
+            "the demo must not be written to the live disk cache"
         );
 
-        // Even if a stale poisoned offline_curated file existed on disk, read_cached_obs rejects it.
+        // Even if a stale poisoned demo file existed on disk, read_cached_obs rejects it.
         let _ = std::fs::create_dir_all(&cache_dir);
         let poisoned = CachedObsEnvelope {
             updated_at_ms: now_unix_ms(),
@@ -2261,7 +2246,7 @@ mod tests {
         .unwrap();
         assert!(
             read_cached_obs(&cache_dir, &parsed1.cache_key).is_none(),
-            "Poisoned offline_curated cache entry must never be served as live disk_cache"
+            "a demo cache entry must never be served as live disk_cache"
         );
 
         // A genuine live_archive entry IS cached and served on subsequent live requests.

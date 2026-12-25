@@ -1005,7 +1005,7 @@ pub fn analyze_phase_space(
                     sigma_v,
                     z,
                     "virgo_group".to_string(),
-                    "Virgo-like Group Halo (M200c = 10^14.1 Msun, 150 Satellites)".to_string(),
+                    "Model: Virgo-like group (M200c = 10^14.1 Msun, 150 generated satellites)".to_string(),
                     false,
                 )
             }
@@ -1040,7 +1040,7 @@ pub fn analyze_phase_space(
                         sigma_v,
                         z,
                         "tng_cluster".to_string(),
-                        "TNG-Cluster Halo (fallback: no phase-space columns in catalog)".to_string(),
+                        "Model: massive cluster (no phase-space columns in catalog)".to_string(),
                         false,
                     )
                 }
@@ -1061,7 +1061,7 @@ pub fn analyze_phase_space(
                     sigma_v,
                     z,
                     "tng_cluster".to_string(),
-                    "TNG-Cluster Halo (M200c = 10^15.0 Msun, 180 Satellites)".to_string(),
+                    "Model: massive cluster (M200c = 10^15.0 Msun, 180 generated satellites)".to_string(),
                     false,
                 )
             }

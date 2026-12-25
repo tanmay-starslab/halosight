@@ -26,6 +26,119 @@ pub fn internal_error(msg: impl Into<String>) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
 }
 
+/// Why a route has nothing real to answer with. Demo gas is returned only for a request that names the demo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoData {
+    /// The route reads the opened snapshot and none is open.
+    Snapshot,
+    /// The request names an object, and this server holds no gas cells under that id.
+    Object(String),
+    /// The route reads the opened IFU cube and none is open.
+    Ifu,
+    /// No merger tree is loaded.
+    History,
+    /// No joined catalogue has the columns the route reads.
+    Catalog,
+    /// The opened snapshot has no star particles, or too few for this route.
+    Stars,
+    /// The opened snapshot has no black hole particles.
+    BlackHoles,
+}
+
+impl NoData {
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Object(_) => StatusCode::NOT_FOUND,
+            Self::Stars | Self::BlackHoles => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::CONFLICT,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Snapshot => "no_snapshot",
+            Self::Object(_) => "no_object_cells",
+            Self::Ifu => "no_ifu_cube",
+            Self::History => "no_history",
+            Self::Catalog => "no_catalog",
+            Self::Stars => "no_stars",
+            Self::BlackHoles => "no_black_holes",
+        }
+    }
+
+    pub fn body(&self) -> serde_json::Value {
+        serde_json::json!({ "error": self.to_string(), "code": self.code() })
+    }
+}
+
+impl std::fmt::Display for NoData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Snapshot => f.write_str("No snapshot is open. Open a simulation file first, or choose a demo by name."),
+            Self::Object(id) => write!(
+                f,
+                "This server has no gas cells for '{}'. Open its file first, or choose a demo by name.",
+                truncate_error_value(id, 64)
+            ),
+            Self::Ifu => f.write_str("No IFU cube is open. Open a cube first, or choose the demo cube."),
+            Self::History => f.write_str("No merger tree is loaded. Load a tree file first, or choose a demo tree."),
+            Self::Catalog => f.write_str("No loaded catalogue has cluster radii and velocities. Load one first, or choose a model cluster."),
+            Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
+            Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
+        }
+    }
+}
+
+impl IntoResponse for NoData {
+    fn into_response(self) -> Response {
+        (self.status(), Json(self.body())).into_response()
+    }
+}
+
+/// An archive did not answer. Its rows and spectra are never replaced by made-up ones.
+pub fn archive_unreachable(why: &str) -> Response {
+    let error = format!("{why} Try again later, or choose the demo.");
+    let body = serde_json::json!({ "error": error, "code": "archive_unreachable" });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+/// Notice, and citation, of the demo rows and demo spectra of the archive tools.
+pub const DEMO_ARCHIVE_NOTICE: &str = "Demo: made-up example data, not from the archive";
+
+/// Start of the snapshot name of the demo files of the import dialog.
+pub const DEMO_NAME: &str = "Demo: ";
+
+pub fn is_demo(snap: &cgs_core::GasSnapshot) -> bool {
+    snap.meta.format == cgs_core::SimFormat::Synthetic || snap.meta.name.starts_with(DEMO_NAME)
+}
+
+/// Start of the names of files made from demo gas; empty for real cells.
+pub fn demo_prefix(snap: &cgs_core::GasSnapshot) -> &'static str {
+    if is_demo(snap) {
+        "demo-"
+    } else {
+        ""
+    }
+}
+
+/// First line of a CSV made from demo gas; empty for real cells.
+pub fn demo_csv_line(snap: &cgs_core::GasSnapshot) -> &'static str {
+    if is_demo(snap) {
+        "# Demo gas, not a simulation\n"
+    } else {
+        ""
+    }
+}
+
+/// The labs draw stand-in stars when a snapshot has fewer than `min`; only a demo may show those.
+pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData> {
+    if is_demo(snap) || snap.stars.as_ref().is_some_and(|s| s.len() >= min.max(1)) {
+        Ok(())
+    } else {
+        Err(NoData::Stars)
+    }
+}
+
 /// Return a sanitized basename label for a filesystem path so API error messages never leak
 /// full host directory trees (including Windows paths on Unix hosts) or control characters.
 pub fn sanitized_file_label(path: &Path) -> String {

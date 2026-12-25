@@ -49,7 +49,7 @@ pub async fn frb_halo_profile_handler(
     State(state): State<AppState>,
     Json(req): Json<HaloProfileRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = state.active_snapshot().ok();
     let res = tokio::task::spawn_blocking(move || -> Result<HaloProfileResult, String> {
         let snap_ref = loaded
             .as_ref()
@@ -279,7 +279,7 @@ mod tests {
             serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_no_nan_or_inf(&j2, "halo_profile");
         assert_eq!(j2["regime_curves"].as_array().unwrap().len(), 5);
-        assert_eq!(j2["snapshot_curve"]["bins"].as_array().unwrap().len(), 16);
+        assert!(j2["snapshot_curve"].is_null(), "no snapshot is open");
         assert!(!j2["observed_foreground_points"].as_array().unwrap().is_empty());
 
         // 3. GET /api/frb/catalog

@@ -89,7 +89,7 @@ const MAX_SYNTHETIC_PRESET_CELLS: usize = 1_000_000;
 /// Upper bound on survey impact parameter [kpc] so `b_min^2` / `b_max^2` cannot overflow to Inf/NaN.
 const MAX_SURVEY_IMPACT_KPC: f64 = 1.0e9;
 
-fn is_builtin_preset_name(name: &str) -> bool {
+pub(crate) fn is_builtin_preset_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "demo-cgm" | "cgm" | "demo-icm" | "icm" | "demo-ism" | "ism" | "demo-igm" | "igm"
@@ -2801,6 +2801,8 @@ pub(crate) async fn survey_absorber_catalog_handler(
         radial_bins,
     };
 
+    let demo = crate::api_helpers::demo_prefix(&loaded.snapshot);
+    let demo_line = crate::api_helpers::demo_csv_line(&loaded.snapshot);
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let result = cast_survey_absorber_catalog(&loaded.snapshot, &loaded.index, &cfg);
@@ -2825,12 +2827,13 @@ pub(crate) async fn survey_absorber_catalog_handler(
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
         Ok(Err((filename, csv))) => {
+            let csv = format!("{demo_line}{csv}");
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/csv; charset=utf-8"),
             );
-            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{demo}{filename}\"")) {
                 headers.insert(header::CONTENT_DISPOSITION, val);
             }
             (StatusCode::OK, headers, csv).into_response()

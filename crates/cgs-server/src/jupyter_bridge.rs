@@ -911,13 +911,13 @@ fields = cgs.tng_search_fields()
 n_fields = len(fields.get("fields", []))
 print(f"\nIllustrisTNG Multi-Category Search Fields available: {n_fields}")
 
-kin = cgs.disk_ism(fallback_preset="demo-cgm")
+kin = cgs.disk_ism()  # the file you opened; fallback_preset="demo-cgm" asks for demo gas
 summary = kin.get("kinematics") or kin
 print(f"Disk Kinematics: f_disk(eps>0.7) = {summary.get('circ_above_07_frac', 0.0):.3f} | "
       f"R_half = {summary.get('r_half_star_kpc', 0.0):.2f} kpc | "
       f"M_star = {summary.get('stellar_mass_msun', 0.0):.2e} Msun")
 
-hih2 = cgs.hih2(model="BR06", fallback_preset="demo-cgm")
+hih2 = cgs.hih2(model="BR06")
 hres = hih2.get("result") or hih2
 print(f"HI/H2 Partition (BR06): f_H2 = {hres.get('f_h2', 0.0):.3f} | "
       f"M_HI = {hres.get('m_hi_msun', 0.0):.2e} Msun | M_H2 = {hres.get('m_h2_msun', 0.0):.2e} Msun")

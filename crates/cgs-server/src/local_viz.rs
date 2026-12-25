@@ -588,7 +588,8 @@ async fn ensure_active_snapshot(
                 q.suite.as_deref(),
                 q.box_size,
             )
-            .await;
+            .await
+            .map_err(|e| Box::new(e.into_response()))?;
         return Ok((entry, ver));
     }
 
@@ -602,8 +603,7 @@ async fn ensure_active_snapshot(
     }
 
     // Never a demo in its place: the page asks for the file the user opened, and draws the answer under that name.
-    let body = serde_json::json!({ "error": "No snapshot is open", "code": "no_snapshot" });
-    Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+    Err(Box::new(crate::NoData::Snapshot.into_response()))
 }
 
 /// `GET /api/local-viz/manifest_v2.json`

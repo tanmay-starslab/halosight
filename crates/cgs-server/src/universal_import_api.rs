@@ -1055,6 +1055,10 @@ fn load_blocking(
         )?
     };
     apply_eeos_unless_grid_code(&mut snapshot);
+    // the demo files carry the format of the code they imitate: only the name can say what they are
+    if source.starts_with("universal-demo://") {
+        snapshot.meta.name = format!("{}{}", crate::api_helpers::DEMO_NAME, snapshot.meta.name);
+    }
 
     bail_if_cancelled(cancelled)?;
     let index = cgs_core::raycast::SpatialIndex::build(&snapshot);
@@ -1112,7 +1116,7 @@ pub struct ColumnarInspectJsonRequest {
 
 /// `POST /api/import/columnar/export`
 ///
-/// Exports the active loaded snapshot (or a lightweight synthetic fallback if none is loaded)
+/// Exports the active loaded snapshot (or a small demo sample when the body says `"demo": true`)
 /// as a compact, 8-byte-aligned `CGSARROW` Arrow-IPC-framed binary columnar stream with
 /// `X-CGS-Columnar-Rows` and `X-CGS-Columnar-Cols` response headers.
 pub async fn columnar_export_handler(
@@ -1145,13 +1149,7 @@ pub async fn columnar_export_handler(
         }
     };
     if loaded_opt.is_none() && !req.demo {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "No snapshot is currently loaded. Load a simulation snapshot before exporting Arrow IPC (or pass {\"demo\": true} to export a demo-cgm sample)."
-            })),
-        )
-            .into_response();
+        return crate::NoData::Snapshot.into_response();
     }
     let res = tokio::task::spawn_blocking(move || {
         let fallback_snap;
@@ -1195,6 +1193,10 @@ pub async fn columnar_export_handler(
             "cgs_catalog".to_string()
         } else {
             safe_trimmed.to_string()
+        };
+        let safe_name = match crate::api_helpers::demo_prefix(snap) {
+            p if safe_name.starts_with(p) => safe_name,
+            p => format!("{p}{safe_name}"),
         };
         let encoded = encode_columnar_stream(&table).map_err(|e| e.to_string())?;
         Ok::<_, String>((encoded, row_count, col_count, batch_count, safe_name))

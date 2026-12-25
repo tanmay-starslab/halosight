@@ -176,7 +176,7 @@ async fn fits_cube_and_spectrum_exports_roundtrip_as_valid_fits_and_ascii() {
         .uri("/api/export/fits-cube")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "field": "nH", "grid_n": 8, "half_extent_kpc": 120.0 }).to_string(),
+            json!({ "field": "nH", "grid_n": 8, "half_extent_kpc": 120.0, "object_id": "demo-cgm" }).to_string(),
         ))
         .unwrap();
     let (cube_status, cube_ct, cube_bytes) = send_raw(&app, cube_req).await;
