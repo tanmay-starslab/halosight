@@ -840,7 +840,8 @@ mod tests {
             for deposition in [Deposition::Fast, Deposition::Exact(SphKernel::CubicSpline)] {
                 let mut req = request(face(), 3.0, 96);
                 req.deposition = deposition;
-                let flat = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
+                // no kernel, so the time limit of Exact does not apply
+                let flat = crate::sph_deposit::with_exact_budget_s(1e-6, || render_field_map_opts(&s, &req, &at([0.0; 3]))).unwrap();
                 assert!(flat.max - flat.min < 1e-6 && flat.deposition == DEPOSIT_ALIGNED && flat.deposition_reason.is_none());
                 assert!((flat.max - (want * KPC_CM).log10()).abs() < 2e-6);
                 let round = render_field_map_opts(&s, &req, &MapOpts { support: SupportRule::Cell, ..at([0.0; 3]) }).unwrap();
@@ -1068,6 +1069,84 @@ mod tests {
         }
     }
 
+    /// Tilted extremes: the cells that cover part of the pixel and no others. Cells that only graze
+    /// it may or may not count.
+    #[test]
+    fn tilted_extremes_take_only_the_cells_in_the_pixel() {
+        let cells = octree(4, 2.0, [-4.0; 3], 0.4, 19);
+        let mut s = snapshot(&cells, [-4.0; 3], 2.0, |_| 1.0);
+        s.temp_k = (0..cells.len()).map(|i| 1e4 * (1 + i * 7 % 91) as f32).collect();
+        let (cam, half, n) = (tilts()[2], 7.5, 60);
+        let (chord, pix) = (Chord::new(&cam), 2.0 * half / n as f64);
+        for method in [MapMethod::MaxIp, MapMethod::MinIp] {
+            let req = MapRequest { field: MapField::Cell(VolumeField::T), method, ..request(cam, half, n) };
+            let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
+            let pick = if method == MapMethod::MaxIp { f64::max } else { f64::min };
+            for (p, v) in map.values.iter().enumerate() {
+                let (x, y) = ((p % n) as f64 * pix - half, (p / n) as f64 * pix - half);
+                // over the cells well inside the pixel, and over all that touch it
+                let (mut sure, mut all) = (f64::NAN, f64::NAN);
+                for (i, (c, d)) in cells.iter().enumerate() {
+                    let m = c.map(|v| v + 0.5 * d);
+                    let (u, w) = (dot(m, cam.right), dot(m, cam.up));
+                    let part = |e: f64| chord.volume([(x - u - e) / d, (x + pix - u + e) / d, (y - w - e) / d, (y + pix - w + e) / d], None);
+                    let t = (s.temp_k[i] as f64).log10();
+                    if part(0.0) > 1e-9 {
+                        sure = pick(sure, t);
+                    }
+                    if part(1e-3) > 0.0 {
+                        all = pick(all, t);
+                    }
+                }
+                let v = *v as f64;
+                assert!(if v.is_finite() { (v - pick(v, sure)).abs() < 1e-6 && (v - pick(v, all)).abs() <= (sure - all).abs() + 1e-6 } else { sure.is_nan() }, "{method:?} pixel {p}: {v}, {sure} {all}");
+            }
+        }
+    }
+
+    /// Maps that share an edge are the parts of the one that covers them all.
+    #[test]
+    fn tiles_make_the_whole_map() {
+        let cells = octree(6, 2.0, [-6.0; 3], 0.35, 41);
+        let s = snapshot(&cells, [-6.0; 3], 2.0, |i| 1e-3 * (1 + i % 50) as f32);
+        for cam in [face(), tilts()[2]] {
+            for (field, method) in [("nH", MapMethod::Column), ("temperature", MapMethod::Weighted), ("temperature", MapMethod::MaxIp)] {
+                let draw = |half: f64, n: usize, shift: V3| {
+                    let req = MapRequest { field: MapField::from_name(field).unwrap(), method, depth_kpc: Some(7.0), ..request(cam, half, n) };
+                    render_field_map_opts(&s, &req, &MapOpts { shift_kpc: shift, ..at([0.0; 3]) }).unwrap().values
+                };
+                let whole = draw(5.0, 128, [0.0; 3]);
+                for (tx, ty) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let tile = draw(2.5, 64, [5.0 * tx as f64 - 2.5, 5.0 * ty as f64 - 2.5, 0.0]);
+                    let worst = (0..64 * 64).map(|p| (tile[p] - whole[(p / 64 + 64 * ty) * 128 + p % 64 + 64 * tx]).abs()).fold(0.0, f32::max);
+                    assert!(worst < 4e-6, "{field} {method:?} tile {tx} {ty}: {worst}");
+                }
+            }
+        }
+    }
+
+    /// Cells smaller than a pixel of the sky, wherever they fall on it, keep their total.
+    #[test]
+    fn small_cells_keep_their_total_on_the_sky() {
+        let mut r = Lcg(43);
+        let grid = SkyGrid::new(64, 32);
+        for side in [0.05, 0.3, 0.9] {
+            for _ in 0..40 {
+                let (lon, z, dist) = (6.283 * r.next(), 1.9 * (r.next() - 0.5), 5.0 + 5.0 * r.next());
+                let q = (1.0_f64 - z * z).sqrt();
+                let c: V3 = [q * lon.cos(), q * lon.sin(), z].map(|v| dist * v - 0.5 * side);
+                let s = snapshot(&[(c, side)], [0.0; 3], 1.0, |_| 1.0);
+                let map = column(&s, Frame { gx: 64, gy: 32, ..frame(face(), [0.0; 3], 1.0, 64) }, true);
+                let sum: f64 = map.iter().enumerate().map(|(p, v)| v * grid.pixel_solid_angle(p / 64)).sum();
+                let c = [s.x_kpc[0], s.y_kpc[0], s.z_kpc[0]].map(f64::from);
+                let r2 = dot(c, c);
+                let want = side.powi(3) / r2 * (1.0 + side * side / (12.0 * r2));
+                // the sides are stored in f32
+                assert!((sum / want - 1.0).abs() < 1e-6, "side {side}: {}", sum / want - 1.0);
+            }
+        }
+    }
+
     /// An observer inside a uniform box sees the density times the depth in every direction.
     #[test]
     fn sky_maps_of_a_uniform_box_are_flat() {
@@ -1132,7 +1211,8 @@ mod tests {
             assert!((w / two - 1.0).abs() < 1e-6);
         }
         let cfg = ProjectionConfig { camera: face(), half_extent_kpc: 6.0, size: 64, maps: vec![ProjectionMapKind::HiColumn], ionization_model: Default::default() };
-        let x = project_multi_messenger_maps_with(&s, &cfg, Deposition::Exact(SphKernel::CubicSpline));
+        let exact = Deposition::Exact(SphKernel::CubicSpline);
+        let x = crate::sph_deposit::with_exact_budget_s(1e-6, || try_project_multi_messenger_maps_with(&s, &cfg, exact)).unwrap();
         assert_eq!(x.deposition, DEPOSIT_ALIGNED);
         let hi = render_field_map_opts(&s, &MapRequest { field: MapField::from_name("HI").unwrap(), ..req }, &at(center)).unwrap();
         let apart = x.maps[0].values.iter().zip(&hi.values).filter(|v| v.1.is_finite()).map(|(a, b)| (a.log10() - b).abs()).fold(0.0, f32::max);
@@ -1159,6 +1239,24 @@ mod tests {
         assert!(g.has_map_boxes() && !g.is_grid() && !g.has_tree());
         let got = column(&s, frame(face(), [0.0; 3], 0.5 * l, 50), false);
         assert!(got.iter().zip(&want).all(|(a, b)| (a / b - 1.0).abs() < 1e-12));
+        // zooms that cut the outer cells, up to half a side from their stored centres, lose nothing
+        let mut place = Lcg(47);
+        let mut truth = s.clone();
+        truth.meta.gas_kernel.as_mut().unwrap().radius = KernelRadius::CellSide;
+        truth.meta.gas_kernel.as_mut().unwrap().lattice = Some(CellLattice::At { origin_kpc: [-0.5 * l; 3], unit_kpc: l });
+        for x in [&mut truth.x_kpc, &mut truth.y_kpc, &mut truth.z_kpc] {
+            x.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);
+        }
+        for cam in tilts() {
+            for depth_kpc in [None, Some(0.1 * l)] {
+                for _ in 0..6 {
+                    let c = [0, 1, 2].map(|_| (place.next() - 0.5) * l);
+                    let req = MapRequest { depth_kpc, ..request(cam, 0.11 * l, 24) };
+                    let [a, b] = [&s, &truth].map(|s| render_field_map_opts(s, &req, &at(c)).unwrap());
+                    assert!(a.values.iter().zip(&b.values).all(|(a, b)| (a - b).abs() < 1e-5 || a.is_nan() && b.is_nan()), "{:?} {c:?} {depth_kpc:?}", cam.los);
+                }
+            }
+        }
         // a file written with the true centres is off that lattice, and keeps them
         s.x_kpc.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);
         s.y_kpc.iter_mut().for_each(|v| *v = (*v as f64 * 15.0 / 16.0) as f32);

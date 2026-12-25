@@ -56,6 +56,16 @@ impl<'a> GasSupport<'a> {
         })
     }
 
+    /// Centre [kpc] of element `i`, where the map draws it.
+    #[inline]
+    pub(crate) fn centre_kpc(&self, i: usize) -> [f64; 3] {
+        let s = self.snap;
+        match &self.boxes {
+            Some(b) => b.box_centre(s, i),
+            None => [s.x_kpc[i] as f64, s.y_kpc[i] as f64, s.z_kpc[i] as f64],
+        }
+    }
+
     /// Volume [kpc^3] and support radius [kpc] of element `i` (half the diagonal of a box).
     #[inline]
     pub(crate) fn volume_and_h_kpc(&self, i: usize) -> (f64, f64) {
@@ -164,7 +174,7 @@ pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option
     let mut h: Vec<f64> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
-            let pos = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+            let pos = support.centre_kpc(i);
             if !pos.iter().all(|c| c.is_finite()) {
                 return None;
             }

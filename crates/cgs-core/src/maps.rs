@@ -1153,14 +1153,7 @@ fn render_field_map_opts_impl(
                 } else {
                     k
                 };
-            let d0 = snap.delta_kpc(
-                [
-                    snap.x_kpc[i] as f64,
-                    snap.y_kpc[i] as f64,
-                    snap.z_kpc[i] as f64,
-                ],
-                center,
-            );
+            let d0 = snap.delta_kpc(gas_support.centre_kpc(i), center);
             let [dx, dy, dz] = shifted(d0);
             let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
             let h_kpc = h_kpc * hsml_fac;
@@ -2047,14 +2040,7 @@ pub fn render_stellar_composite(
                     if !(nh.is_finite() && nh > 0.0 && z_met.is_finite() && z_met > 0.0) {
                         return (col, buf);
                     }
-                    let [dx, dy, dz] = snap.delta_kpc(
-                        [
-                            snap.x_kpc[i] as f64,
-                            snap.y_kpc[i] as f64,
-                            snap.z_kpc[i] as f64,
-                        ],
-                        center,
-                    );
+                    let [dx, dy, dz] = snap.delta_kpc(gas_support.centre_kpc(i), center);
                     let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                     if d_los.abs() - h_kpc > half_depth {

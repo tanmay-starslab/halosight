@@ -50,7 +50,7 @@ impl SmoothingKernel {
             Self::WendlandC2 => p(1.0, 4) * (1.0 + 4.0 * q),
             Self::WendlandC4 => p(1.0, 6) * (1.0 + 6.0 * q + 35.0 / 3.0 * q * q),
             Self::WendlandC6 => p(1.0, 8) * (1.0 + 8.0 * q + 25.0 * q * q + 32.0 * q * q * q),
-            // Never integrated: rays cross the cell's box, and ``crate::grid_deposit` draws the same box on maps.
+            // Never integrated: rays cross the cell's box, and `crate::grid_deposit` draws the same box on maps.
             Self::Cube => 1.0,
         }
     }
@@ -221,6 +221,16 @@ impl GasKernel {
     pub fn has_map_boxes(&self) -> bool {
         self.is_grid()
             || (self.kernel == SmoothingKernel::Cube && self.sampling_factor == 1.0 && self.lattice == Some(CellLattice::CentresToFaces))
+    }
+
+    /// How far a 2D map may draw an element from its stored centre, over `hsml_kpc`; 0 without a rule
+    /// of its own. A stretched centre is up to half a side per axis from the cell's.
+    pub(crate) fn map_reach_per_hsml(&self) -> f64 {
+        match self.lattice {
+            Some(CellLattice::CentresToFaces) if self.has_map_boxes() => 2.0 * HALF_DIAGONAL,
+            _ if self.has_tree() => self.radius_per_hsml(),
+            _ => 0.0,
+        }
     }
 
     /// True when sightlines use a tree over the elements ([`KernelIndex`]).
@@ -475,6 +485,15 @@ impl CellBoxes {
         let (c, ulp) = centre(snap, i);
         self.on_lattice(side, c, ulp)
             .or_else(|| Some((side, c.map(|v| v - 0.5 * side), c.map(|v| v + 0.5 * side))))
+    }
+
+    /// Centre [kpc] of the box of cell `i`: the stored one unless that is stretched.
+    #[inline]
+    pub(crate) fn box_centre(&self, snap: &GasSnapshot, i: usize) -> [f64; 3] {
+        match self.map_box(snap, i).filter(|_| self.stretched) {
+            Some((_, lo, hi)) => std::array::from_fn(|a| 0.5 * (lo[a] + hi[a])),
+            None => centre(snap, i).0,
+        }
     }
 }
 
