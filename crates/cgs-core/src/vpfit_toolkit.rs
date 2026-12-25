@@ -11,7 +11,7 @@
 //! - Ready-to-cite BibTeX entries (`Carswell2014`, `Krogager2018`)
 
 use crate::snapshot::SplitMix64;
-use crate::voigt::{faddeeva_voigt_h, SQRT_PI_E2_OVER_MEC};
+use crate::voigt::{faddeeva_voigt_h, frequency_offset, line_in_frequency, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -738,14 +738,16 @@ pub fn synthesize_ion_flux(
         let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.5));
         let a = gamma_lam_over_4pi * inv_b_cms;
         let tau_0 = tau_prefactor * n_col * inv_b_cms;
-        prepared.push((comp.v_kms, inv_b_kms, a, tau_0));
+        let (x0, inv_b) = line_in_frequency(comp.v_kms, b_kms);
+        prepared.push((x0, inv_b, a, tau_0));
     }
 
     let mut raw = Vec::with_capacity(vel_kms.len());
     for &v in vel_kms {
+        let x = frequency_offset(v);
         let mut tau = 0.0_f64;
-        for &(v_c, inv_b_kms, a, tau_0) in &prepared {
-            let u = (v - v_c) * inv_b_kms;
+        for &(x0, inv_b, a, tau_0) in &prepared {
+            let u = (x - x0) * inv_b;
             tau += tau_0 * faddeeva_voigt_h(a, u);
         }
         raw.push((-tau).exp());
@@ -2434,7 +2436,7 @@ mod tests {
                 let b_cms = b_kms * CM_PER_KM;
                 let n_col = 10.0_f64.powf(c.log10_n_cm2.clamp(8.0, 22.5));
                 let a = (spec.primary_transition.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
-                let u = (v - c.v_kms) / b_kms;
+                let u = (v - c.v_kms) / (b_kms * (1.0 + v / 299_792.458));
                 let tau_0 = SQRT_PI_E2_OVER_MEC * (n_col * spec.primary_transition.f_osc * lambda_cm) / b_cms;
                 tau += tau_0 * faddeeva_voigt_h(a, u);
             }
@@ -2483,7 +2485,7 @@ mod tests {
                     let b_cms = b_kms * CM_PER_KM;
                     let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.5));
                     let a = (gamma * lambda_cm) / (4.0 * PI * b_cms);
-                    let u = (v - comp.v_kms) / b_kms;
+                    let u = (v - comp.v_kms) / (b_kms * (1.0 + v / 299_792.458));
                     let tau_0 = SQRT_PI_E2_OVER_MEC * (n_col * f_osc * lambda_cm) / b_cms;
                     tau += tau_0 * faddeeva_voigt_h(a, u);
                 }

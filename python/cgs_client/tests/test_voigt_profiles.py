@@ -380,3 +380,13 @@ class TestInputValidation:
             VoigtComponent(1e14, 20.0, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S, float("inf"))
         with pytest.raises(ValueError):
             synthesize_voigt_profile([0.0], "not-a-component")  # type: ignore[arg-type]
+
+
+def test_damping_wing_follows_frequency_as_in_trident() -> None:
+    """Flux of a line with log N(H I) = 21.5, b = 20 km/s from Trident 1.4.2; the form H(a, v/b) is off by 0.008."""
+    v = [-6000.0, -4000.0, -3000.0, 3000.0, 4000.0, 6000.0]
+    trident = [0.8036025, 0.6073229, 0.4095899, 0.3949264, 0.5909429, 0.7890882]
+    got = voigt_flux_profile(v, 10**21.5, 20.0, 1215.6701, 0.4164, 6.265e8)
+    assert max(abs(a - b) for a, b in zip(got, trident)) < 1e-5
+    one = voigt_optical_depth(4000.0, 10**21.5, 20.0, 1215.6701, 0.4164, 6.265e8)
+    assert abs(math.exp(-one) - trident[4]) < 1e-5

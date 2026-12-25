@@ -14,14 +14,14 @@
 //!
 //! Model derivatives (u = (v_i - v)/b, a = A/b, tau = tau0 H(a, u), tau0 ~ N/b, w = H + iL):
 //! `dH/du = -2 (u H - a L)`, `dH/da = 2 (u L + a H) - 2/sqrt(pi)`,
-//! `dtau/dv = -tau0 H_u / b`, `dtau/dlog10N = ln10 tau`, `dtau/db = -(tau0/b)(H + a H_a + u H_u)`.
+//! `dtau/dv = -tau0 H_u / (b (1 + v/c))`, `dtau/dlog10N = ln10 tau`, `dtau/db = -(tau0/b)(H + a H_a + u H_u)`.
 //! The flux is `LSF * exp(-tau)`, so `dM = LSF * (-exp(-tau) dtau)`.
 
 use super::*;
 use crate::ionization::IonId;
 use crate::raycast::RayCellSample;
 use crate::voigt::{
-    convolve_lsf, faddeeva_w_parts, synthesize_ion_spectrum, CellTauEvaluator, IonSpectrum,
+    convolve_lsf, faddeeva_w_parts, frequency_offset, line_in_frequency, synthesize_ion_spectrum, CellTauEvaluator, IonSpectrum,
     SynthesisConfig,
 };
 
@@ -112,14 +112,15 @@ fn model_and_jacobian(trs: &[ResolvedTransition], comps: &[CompState]) -> ModelE
             let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
             let a = tr.gamma_s * lambda_cm * 0.25 / PI * inv_b_cms;
             let tau0 = coeff_tau * n_col * inv_b_cms;
+            let (x0, inv_b) = line_in_frequency(c.v, b);
             for i in 0..n_m {
-                let u = (tr.vel_model[i] - c.v) / b;
+                let u = (tr.offset_model[i] - x0) * inv_b;
                 let (h, l) = faddeeva_w_parts(a, u);
                 let hu = -2.0 * (u * h - a * l);
                 let ha = 2.0 * (u * l + a * h) - FRAC_2_SQRT_PI;
                 let t = tau0 * h;
                 tau[i] += t;
-                dtau[(3 * k) * n_m + i] = -tau0 * hu / b;
+                dtau[(3 * k) * n_m + i] = -tau0 * hu / (b * (1.0 + tr.vel_model[i] / C_KMS));
                 dtau[(3 * k + 1) * n_m + i] = LN10 * t;
                 dtau[(3 * k + 2) * n_m + i] = -(tau0 / b) * (h + a * ha + u * hu);
             }
@@ -789,7 +790,8 @@ impl InfluenceSession {
                 let inv = 1.0 / (b * 1e5);
                 let a = tr.gamma_s * lambda_cm * 0.25 / PI * inv;
                 let tau0 = coeff * 10.0_f64.powf(c.log_n) * inv;
-                tr.vel_kms.iter().map(|&v| tau0 * faddeeva_w_parts(a, (v - c.v) / b).0).collect()
+                let (x0, inv_b) = line_in_frequency(c.v, b);
+                tr.vel_kms.iter().map(|&v| tau0 * faddeeva_w_parts(a, (frequency_offset(v) - x0) * inv_b).0).collect()
             })
             .collect();
         let tau_sum: Vec<f64> =
