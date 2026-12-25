@@ -13740,6 +13740,33 @@ mod tests {
             .any(|a| a["id"] == artifact_id));
     }
 
+    /// The planner knows no column of its own: the crossmatch reads the open snapshot, as a ray cast there does.
+    #[tokio::test]
+    async fn the_crossmatch_step_uses_the_columns_of_the_open_snapshot() {
+        for goal in ["crossmatch against COS-Halos", "look at this galaxy"] {
+            for step in plan_offline_scientific_workflow(goal, 6) {
+                assert!(step.arguments.get("sim_y").is_none(), "{goal}: {}", step.arguments);
+                assert!(step.arguments.get("preset").is_none(), "{goal}: {}", step.arguments);
+            }
+        }
+        let dir = temp_skills_dir("agent-columns");
+        let state = AppState::new(&dir, &dir);
+        let args = json!({ "survey_id": "cos_halos", "ion": "OVI", "use_x_alt": true });
+        let (status, val, _) = execute_scientific_tool(&state, "obs_crossmatch", &args, "t").await;
+        assert_eq!((status, &val["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{val}");
+
+        let state = state.with_demo();
+        let (x, y) = snapshot_columns(&state, Some("O VI")).await.unwrap();
+        assert!(x.len() >= 3, "{x:?}");
+        let ovi = cgs_core::ionization::IonId::OVI as usize;
+        for (b, log_n) in x.iter().zip(&y) {
+            let (status, ray, _) = execute_scientific_tool(&state, "raycast", &json!({ "impact_kpc": b }), "t").await;
+            assert_eq!(status, StatusCode::OK, "{ray}");
+            let n = ray["column_densities_cm2"][ovi].as_f64().unwrap();
+            assert!((n.log10() - log_n).abs() < 1e-9, "b {b}: {} and {log_n}", n.log10());
+        }
+    }
+
     #[tokio::test]
     async fn agent_plan_and_run_pauses_for_confirmation_on_ask_and_write_tools() {
         let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-confirm")));
