@@ -1476,8 +1476,8 @@ fn synthesize_from_lines(
             // Deterministic chunked parallel reduction: adopt the first chunk's optical-depth
             // buffer directly and accumulate remaining chunks in fixed order (avoids allocating
             // and summing into an extra `vec![0.0; n_fine]`).
-            let n_threads = rayon::current_num_threads().max(1);
-            let chunk_size = lines.len().div_ceil(n_threads).max(16);
+            // The chunk size ignores the thread count: the partial sums, and so the bits, are the same on any pool.
+            let chunk_size = lines.len().div_ceil(crate::perf_accel::FOLD_PARTS).max(16);
             let partials: Vec<Vec<f64>> = lines
                 .par_chunks(chunk_size)
                 .map(|chunk| {

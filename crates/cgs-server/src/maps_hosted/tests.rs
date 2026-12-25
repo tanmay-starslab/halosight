@@ -343,7 +343,7 @@ fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f
 fn direct_map_of(snap: &GasSnapshot, field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
     let cam = tilt_camera(crate::xray_maps_api::resolve_camera(snap, Some(view), None, None, None), incl, 0.0);
     let m = MapMethod::from_name(method, Some(0.2 * half)).unwrap();
-    let (_, max_acc) = plan_map_memory_px((n * n) as u64, m, false, rayon::current_num_threads(), cgs_core::maps::map_mem_budget_bytes()).unwrap();
+    let (_, max_acc) = plan_map_memory_px((n * n) as u64, m, false, cgs_core::maps::map_mem_budget_bytes()).unwrap();
     let r = MapRequest {
         field: MapField::from_name(field).unwrap(),
         weight: MapWeight::Mass,
