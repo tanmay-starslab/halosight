@@ -99,6 +99,9 @@ pub struct GalaxyPhotometry {
     pub is_quiescent_uvj: bool,
     pub uvj_class: String,
     pub source_label: String,
+    /// [`crate::snapshot::STAR_AGES_NOTE`] when $U-V$ or $V-J$ uses that age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_ages_note: Option<String>,
 }
 
 /// Background population galaxy point for the Gini–$M_{20}$, $UVJ$, and CMD planes.
@@ -1147,6 +1150,7 @@ pub fn generate_preset_gri_cutout(
                 is_quiescent_uvj: is_williams09_quiescent(1.94, 1.18),
                 uvj_class: "Quiescent (Williams+09)".to_string(),
                 source_label: "Dust-Attenuated SSP Preset (Early-Type Elliptical)".to_string(),
+                star_ages_note: None,
             };
             (
                 g_img,
@@ -1210,6 +1214,7 @@ pub fn generate_preset_gri_cutout(
                 is_quiescent_uvj: is_williams09_quiescent(1.38, 1.24),
                 uvj_class: "Dusty Starburst Merger".to_string(),
                 source_label: "Dust-Attenuated SSP Preset (Major Merger)".to_string(),
+                star_ages_note: None,
             };
             (
                 g_img,
@@ -1279,6 +1284,7 @@ pub fn generate_preset_gri_cutout(
                 is_quiescent_uvj: is_williams09_quiescent(uv, vj),
                 uvj_class: "Star-Forming Disk".to_string(),
                 source_label: "Dust-Attenuated SSP Preset (Exponential Spiral Disk)".to_string(),
+                star_ages_note: None,
             };
             (
                 g_img,
@@ -1604,6 +1610,7 @@ fn project_snapshot_gri_cutout(
             "Star-Forming".to_string()
         },
         source_label: format!("PartType4 + Dust Screen ({})", snap.meta.name),
+        star_ages_note: snap.star_ages_note(),
     };
 
     (
@@ -1875,6 +1882,7 @@ pub fn analyze_optical_morphology(
     if effective_preset == "active" {
         if let (Some(store), Some(sid)) = (catalog, subhalo_id) {
             if let Some(row_idx) = store.row_ids.iter().position(|&id| id == sid) {
+                let (mut own_uv, mut own_vj) = (false, false);
                 for col in &store.columns {
                     let kl = col.meta.key.to_ascii_lowercase();
                     let stripped = kl.rsplit('.').next().unwrap_or(&kl);
@@ -1884,11 +1892,14 @@ pub fn analyze_optical_morphology(
                     }
                     match stripped {
                         "g_minus_r" => photometry.g_minus_r = v,
-                        "u_minus_v" => photometry.u_minus_v = v,
-                        "v_minus_j" => photometry.v_minus_j = v,
+                        "u_minus_v" => (photometry.u_minus_v, own_uv) = (v, true),
+                        "v_minus_j" => (photometry.v_minus_j, own_vj) = (v, true),
                         "m_r" | "mag_r" => photometry.m_r_abs = v,
                         _ => {}
                     }
+                }
+                if own_uv && own_vj {
+                    photometry.star_ages_note = None; // both colours are the catalogue's
                 }
                 photometry.is_quiescent_uvj =
                     is_williams09_quiescent(photometry.u_minus_v, photometry.v_minus_j);
@@ -1924,6 +1935,32 @@ pub fn analyze_optical_morphology(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The catalogue's own colours use no assumed age; one of the two is not enough.
+    #[test]
+    fn catalogue_colours_drop_the_assumed_star_age_note() {
+        use crate::catalog::{CatalogColumn, CatalogFamily, CatalogTable, JoinMode};
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
+        let n = snap.stars.as_ref().unwrap().len();
+        snap.meta.sanitized_counts.insert("stars.age_gyr".into(), n);
+        for (cols, noted) in [(vec!["u_minus_v"], true), (vec!["u_minus_v", "v_minus_j"], false)] {
+            let family = CatalogFamily::GenericTabular;
+            let table = CatalogTable {
+                id: "t".into(),
+                name: "t".into(),
+                path: "t.csv".into(),
+                family,
+                snapshot_num: None,
+                id_column: "id".into(),
+                row_ids: vec![7],
+                row_count: 1,
+                columns: cols.iter().map(|&c| CatalogColumn::from_f64(c, family, vec![1.0], None, None)).collect(),
+            };
+            let store = JoinedCatalogStore::join_tables(vec![table], JoinMode::Left).unwrap();
+            let r = analyze_optical_morphology(Some(&snap), Some(&store), None, OpticalView::FaceOn, Some(7)).unwrap();
+            assert_eq!(r.photometry.star_ages_note.is_some(), noted, "{cols:?}");
+        }
+    }
 
     #[test]
     fn morphology_exponential_disk_n1_properties() {

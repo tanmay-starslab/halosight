@@ -159,11 +159,16 @@ pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData
     }
 }
 
+/// True when the snapshot has stars and its file records no ages for them.
+pub fn no_star_ages(snap: &cgs_core::GasSnapshot) -> bool {
+    snap.star_ages_assumed() || snap.stars.as_ref().is_some_and(|s| !s.is_empty() && s.age_gyr.is_empty())
+}
+
 /// Stars with the masses, ages and metallicities that the labs otherwise replace by a scaling relation.
 pub fn need_star_populations(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
     match &snap.stars {
         _ if is_demo(snap) => Ok(()),
-        Some(s) if s.has_phase_space_kinematics() && (s.age_gyr.is_empty() || snap.star_ages_assumed()) => Err(NoData::StarAges),
+        Some(s) if s.has_phase_space_kinematics() && no_star_ages(snap) => Err(NoData::StarAges),
         Some(s) if s.has_kinematics() => Ok(()),
         _ => Err(NoData::Stars),
     }

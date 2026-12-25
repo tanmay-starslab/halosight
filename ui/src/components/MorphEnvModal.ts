@@ -98,6 +98,7 @@ export function buildMorphEnvCsv(
     ['v_minus_j', csvFiniteFixed(ph?.v_minus_j, 3), 'mag'],
     ['williams09_quiescent', Boolean(ph?.is_quiescent_uvj), 'bool'],
   ];
+  if (ph?.star_ages_note) rows.push(['star_ages', ph.star_ages_note, 'label']);
   if (e) {
     const eigs = Array.isArray(e.halo_eigenvalues) ? e.halo_eigenvalues : [];
     const d = e.disperse;
@@ -1081,7 +1082,8 @@ export class MorphEnvModal {
 
     if (m) {
       if (this.subtitleEl) {
-        this.subtitleEl.textContent = `${String(m.source_label ?? '\u2014')}, ${String(m.population_source ?? '\u2014')}`;
+        const ages = m.photometry?.star_ages_note ? `, ${m.photometry.star_ages_note}` : '';
+        this.subtitleEl.textContent = `${String(m.source_label ?? '\u2014')}${ages}, ${String(m.population_source ?? '\u2014')}`;
       }
       if (this.morphSourceEl) {
         this.morphSourceEl.textContent = `${String(m.image_source ?? '\u2014')} (${safeFixed(m.fov_kpc, 0)} kpc)`;
@@ -1989,6 +1991,12 @@ export class MorphEnvModal {
       ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
       drawMathText(ctx, 'SDSS Color (g − r) [mag]', 0, 0, { align: 'center', baseline: 'middle' });
       ctx.restore();
+    }
+    if (m.photometry?.star_ages_note) {
+      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillStyle = pal.text;
+      ctx.textAlign = 'left';
+      ctx.fillText(m.photometry.star_ages_note, b.l + 8, b.t + b.ph - 8, b.pw - 16);
     }
   }
 

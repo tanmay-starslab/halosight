@@ -515,6 +515,7 @@ async fn stars_of_an_hdf5_file_without_ages_have_no_spectrum_and_no_metal_budget
                     assert!(j["error"].as_str().unwrap().contains("ages of its stars"), "{j}");
                 }
             }
+            star_ages_are_named(&state, !ages, &format!("{kind}, ages {ages}")).await;
             // what needs no ages still works
             for (uri, body) in [
                 ("/api/nebular/bpt", json!({ "size": 32 })),
@@ -528,4 +529,85 @@ async fn stars_of_an_hdf5_file_without_ages_have_no_spectrum_and_no_metal_budget
         }
     }
     std::fs::remove_file(&file).ok();
+}
+
+const STAR_AGES_NOTE: &str = "Star ages not recorded, 5 billion years assumed";
+
+/// The star age map is refused, and the models made from the assumed age name it, in the open snapshot of `state`.
+async fn star_ages_are_named(state: &AppState, assumed: bool, what: &str) {
+    let map = json!({ "particle": "star", "field": "age", "method": "weighted", "n_pix": 32 });
+    let export = |format: &str| {
+        let mut body = map.clone();
+        body["format"] = format.into();
+        body
+    };
+    for (uri, body, ok) in [
+        ("/api/maps/render", map.clone(), StatusCode::OK),
+        ("/api/maps/fits", map.clone(), StatusCode::OK),
+        ("/api/maps/export", export("png"), StatusCode::OK),
+        ("/api/maps/export", export("fits"), StatusCode::OK),
+        ("/api/maps/export", export("npy"), StatusCode::OK),
+        ("/api/maps/jobs", map.clone(), StatusCode::ACCEPTED),
+    ] {
+        let (status, _, bytes) = call(state, Method::POST, uri, &body).await;
+        if assumed {
+            let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_star_ages")), "{what} {uri} {body}");
+        } else {
+            assert_eq!(status, ok, "{what} {uri} {body}");
+        }
+    }
+
+    let sps = json!({ "preset": "active_snapshot", "image_size": 32 });
+    let (status, _, bytes) = call(state, Method::POST, "/api/sps/mock-image", &sps).await;
+    assert_eq!(status, StatusCode::OK, "{what}: {}", String::from_utf8_lossy(&bytes));
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    let note = if assumed { json!(STAR_AGES_NOTE) } else { Value::Null };
+    assert_eq!(j["star_ages_note"], note, "{what}");
+    assert_eq!(j.get("star_ages_note").is_some(), assumed, "{what}: the reply of a file with ages has no new key");
+    for part in std::iter::once(&j).chain(j["radial_bins"].as_array().unwrap()) {
+        for key in ["mass_weighted_age_gyr", "light_weighted_age_gyr"] {
+            assert_eq!(part.get(key).and_then(Value::as_f64).is_some(), !assumed, "{what} {key}");
+            assert_eq!(part.get(key).is_some(), !assumed, "{what} {key}");
+        }
+    }
+    for format in ["csv", "latex"] {
+        let (_, _, bytes) = call(state, Method::POST, "/api/sps/export", &json!({ "format": format, "params": sps })).await;
+        let text = j_str(&bytes, "content");
+        assert_eq!(text.contains(STAR_AGES_NOTE), assumed, "{what} {format}");
+        if format == "csv" {
+            assert_eq!(text.starts_with(&format!("# {STAR_AGES_NOTE}\nr_kpc,")), assumed, "{what}");
+            let row = text.lines().last().unwrap().split(',').collect::<Vec<_>>();
+            assert_eq!((row.len(), row[2].is_empty(), row[3].is_empty()), (12, assumed, assumed), "{what} {row:?}");
+        } else {
+            assert_eq!(text.matches("\\nodata").count() > 1, assumed, "{what}: age cells of the table");
+            assert!(!text.contains("NaN"), "{what}");
+        }
+    }
+
+    let (status, _, bytes) = call(state, Method::POST, "/api/analysis/morphology", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{what}");
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(j["photometry"].get("star_ages_note"), assumed.then_some(&note), "{what}");
+}
+
+/// The same without a file, so that it runs where h5py is missing.
+#[tokio::test]
+async fn an_assumed_star_age_is_refused_as_a_map_and_named_in_models() {
+    let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
+    snap.meta.format = SimFormat::ArepoTng;
+    let n = snap.stars.as_ref().unwrap().len();
+    for assumed in [false, true] {
+        if assumed {
+            snap.stars.as_mut().unwrap().age_gyr = vec![5.0; n];
+            snap.meta.sanitized_counts.insert("stars.age_gyr".into(), n);
+        }
+        let state = state(&format!("star-ages-{assumed}"));
+        open(&state, snap.clone(), "cutout.hdf5");
+        star_ages_are_named(&state, assumed, "in memory").await;
+    }
+    // a model asked for by name does not use the stars of the file
+    let model = cgs_core::mock_sps::MockSpsRequest { image_size: 32, ..Default::default() };
+    let r = cgs_core::mock_sps::synthesize_mock_sps(&model, Some(&snap));
+    assert!(!r.used_active_snapshot && r.star_ages_note.is_none() && r.mass_weighted_age_gyr.is_finite());
 }

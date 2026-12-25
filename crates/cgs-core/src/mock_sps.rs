@@ -1598,11 +1598,18 @@ pub struct SpsSpectrumPoint {
     pub transmission: f64,
 }
 
+/// NaN marks an age that the file does not record.
+fn not_recorded(age_gyr: &f64) -> bool {
+    age_gyr.is_nan()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpsRadialBin {
     pub r_kpc: f64,
     pub r_over_re: f64,
+    #[serde(skip_serializing_if = "not_recorded")]
     pub mass_weighted_age_gyr: f64,
+    #[serde(skip_serializing_if = "not_recorded")]
     pub light_weighted_age_gyr: f64,
     pub fe_h: f64,
     pub dn4000: f64,
@@ -1639,6 +1646,9 @@ pub struct MockSpsResult {
     pub preset_id: String,
     pub preset_label: String,
     pub used_active_snapshot: bool,
+    /// [`crate::snapshot::STAR_AGES_NOTE`] when the file records no star ages; the weighted ages are then NaN and left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_ages_note: Option<String>,
     pub telescope: TelescopeSpec,
     pub redshift: f64,
     pub luminosity_distance_mpc: f64,
@@ -1656,7 +1666,9 @@ pub struct MockSpsResult {
     pub total_mstar_msun: f64,
     pub log10_mstar_msun: f64,
     pub sfr_100myr_msun_yr: f64,
+    #[serde(skip_serializing_if = "not_recorded")]
     pub mass_weighted_age_gyr: f64,
+    #[serde(skip_serializing_if = "not_recorded")]
     pub light_weighted_age_gyr: f64,
     pub mean_fe_h: f64,
     pub t50_gyr: f64,
@@ -1830,7 +1842,16 @@ pub fn synthesize_mock_sps(
         (generate_preset_stars(req.preset, half_extent_kpc), false)
     };
 
-    synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, t0)
+    let mut res = synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, t0);
+    res.star_ages_note = active_snapshot.filter(|_| used_active_snapshot).and_then(GasSnapshot::star_ages_note);
+    if res.star_ages_note.is_some() {
+        // the assumed value itself is no result
+        (res.mass_weighted_age_gyr, res.light_weighted_age_gyr) = (f64::NAN, f64::NAN);
+        for b in &mut res.radial_bins {
+            (b.mass_weighted_age_gyr, b.light_weighted_age_gyr) = (f64::NAN, f64::NAN);
+        }
+    }
+    res
 }
 
 #[cfg(test)]
@@ -2626,6 +2647,7 @@ fn synthesize_mock_sps_with_stars_timed(
         preset_id: req.preset.id().to_string(),
         preset_label: preset_spec.label,
         used_active_snapshot,
+        star_ages_note: None,
         telescope: tel_spec,
         redshift: z,
         luminosity_distance_mpc: dl_mpc,
@@ -2833,17 +2855,23 @@ pub fn sps_bibtex_refs() -> Vec<SpsBibtexRef> {
 // Publication Exporters (RFC-4180 CSV, ApJ deluxetable* LaTeX, ADS BibTeX)
 // ---------------------------------------------------------------------------
 
+/// An age for a table, or `missing` when the file records none.
+fn age_cell(gyr: f64, digits: usize, missing: &str) -> String {
+    if gyr.is_nan() { missing.to_string() } else { format!("{gyr:.digits$}") }
+}
+
 pub fn format_sps_csv(res: &MockSpsResult) -> String {
-    let mut out = String::from(
+    let mut out = res.star_ages_note.as_ref().map_or(String::new(), |note| format!("# {note}\n"));
+    out.push_str(
         "r_kpc,r_over_re,mass_weighted_age_gyr,light_weighted_age_gyr,fe_h_dex,dn4000,hdelta_a_angstrom,mg_b_angstrom,mg_fe_prime_angstrom,av_mag,mu_mid_mag_arcsec2,star_count\n",
     );
     for b in &res.radial_bins {
         out.push_str(&format!(
-            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{}\n",
+            "{:.4},{:.4},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{}\n",
             b.r_kpc,
             b.r_over_re,
-            b.mass_weighted_age_gyr,
-            b.light_weighted_age_gyr,
+            age_cell(b.mass_weighted_age_gyr, 4, ""),
+            age_cell(b.light_weighted_age_gyr, 4, ""),
             b.fe_h,
             b.dn4000,
             b.hdelta_a,
@@ -2866,9 +2894,9 @@ pub fn format_sps_apj_latex(res: &MockSpsResult) -> String {
     tex.push_str("}\n\\startdata\n");
     for b in &res.radial_bins {
         tex.push_str(&format!(
-            "  {:.2} & {:.2} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
+            "  {:.2} & {} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
             b.r_over_re,
-            b.light_weighted_age_gyr,
+            age_cell(b.light_weighted_age_gyr, 2, "\\nodata"),
             b.fe_h,
             b.dn4000,
             b.hdelta_a,
@@ -2879,9 +2907,9 @@ pub fn format_sps_apj_latex(res: &MockSpsResult) -> String {
     }
     tex.push_str("\\hline\n");
     tex.push_str(&format!(
-        "  Integrated ({}) & {:.2} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
+        "  Integrated ({}) & {} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
         res.telescope.name,
-        res.light_weighted_age_gyr,
+        age_cell(res.light_weighted_age_gyr, 2, "\\nodata"),
         res.mean_fe_h,
         res.indices_attenuated.dn4000,
         res.indices_attenuated.hdelta_a,
@@ -2891,7 +2919,7 @@ pub fn format_sps_apj_latex(res: &MockSpsResult) -> String {
     ));
     tex.push_str("\\enddata\n");
     tex.push_str(&format!(
-        "\\tablecomments{{Model: {}, $z={:.3}$, $\\log(M_\\star/M_\\odot)={:.2}$, $R_e={:.2}$\\,kpc, bands {}/{}/{} = {:.2}/{:.2}/{:.2}\\,AB mag.}}\n",
+        "\\tablecomments{{Model: {}, $z={:.3}$, $\\log(M_\\star/M_\\odot)={:.2}$, $R_e={:.2}$\\,kpc, bands {}/{}/{} = {:.2}/{:.2}/{:.2}\\,AB mag.{}}}\n",
         res.preset_label.replace('&', "\\&"),
         res.redshift,
         res.log10_mstar_msun,
@@ -2902,6 +2930,7 @@ pub fn format_sps_apj_latex(res: &MockSpsResult) -> String {
         res.photometry.ab_mag_observed[0],
         res.photometry.ab_mag_observed[1],
         res.photometry.ab_mag_observed[2],
+        res.star_ages_note.as_ref().map_or(String::new(), |note| format!(" {note}.")),
     ));
     tex.push_str("\\end{deluxetable*}\n");
     tex
