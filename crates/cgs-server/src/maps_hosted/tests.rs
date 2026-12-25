@@ -1781,6 +1781,7 @@ async fn bricked_map_equals_the_bundle_map_and_reads_only_the_view() {
         ("nH", "maxip", "xz", 150.0, [0.0; 3], 0.0),
         ("T", "histo", "face", 80.0, [0.0, 0.0, 5.0], 0.0),
         ("nH", "column", "face", 300.0, [0.0; 3], 0.0),
+        ("Bmag", "weighted", "face", 40.0, [0.0; 3], 0.0),
     ] {
         // depth window of twice the half width, except the last two maps, which take the whole depth
         let depth = if half < 100.0 { json!(2.0 * half) } else { Value::Null };
