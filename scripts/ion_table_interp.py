@@ -17,7 +17,8 @@ GAMMA_HI = Path(__file__).resolve().parents[1] / "crates" / "cgs-core" / "data" 
 
 def log_gamma_hi(uvb: str, z) -> np.ndarray:
     """log10 Gamma_HI [1/s] of the background `uvb` ("fg11" or "fg20") for z <= 3."""
-    t = np.genfromtxt(GAMMA_HI, names=True, comments="#", delimiter="\t")
+    names, *rows = [r.split("\t") for r in GAMMA_HI.read_text().splitlines() if not r.startswith("#")]
+    t = dict(zip(names, np.array(rows, dtype=float).T))
     return np.interp(z, t["z"], t[uvb])
 
 

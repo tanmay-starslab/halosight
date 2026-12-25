@@ -11,14 +11,15 @@
 //! Covers neutral, low, intermediate, high, and X-ray ions across ISM, CGM, ICM, and IGM:
 //! `HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII`.
 //!
-//! ## Redshift-interpolation accuracy
+//! ## Interpolation
 //!
-//! Both embedded LUTs tabulate 5 redshift nodes `REDSHIFT_GRID = [0.0, 0.5, 1.0, 2.0, 3.0]` and
-//! interpolate linearly in `z` between adjacent nodes. Because `log10 Gamma_HI(z)` of the FG20
-//! UVB (`fg20_spec_nu.dat`) is concave between nodes, linear interpolation in `z` underestimates
-//! `log10 Gamma_HI^FG20(z)` by up to `0.080 dex` at `z = 1.46` (`0.056 dex` at `z = 0.22`,
-//! `0.039 dex` at `z = 0.74`, `0.012 dex` at `z = 2.44`), with corresponding photoionization
-//! shifts for optically thin PIE-dominated ions at mid-interval redshifts.
+//! `log10 f` is cubic in `log10 nH` and `log10 T` and linear in `log10 Z` (`cubic_weights`).
+//! Between the five redshift nodes it is cubic in `ln(1 + z)` at constant ionisation parameter
+//! (`redshift_nodes`): `log10 Gamma_HI` rises by 0.8 dex from z = 0 to 0.5, and photoionised
+//! fractions follow `Gamma_HI / nH`. Against direct CLOUDY models at the cells that carry the
+//! columns of 16 ions, 95% of the values lie within 0.02 dex on a redshift node and 0.03 to 0.05 dex between
+//! (linear interpolation: 0.04 and 0.08 to 0.24 dex, biased low by 0.04 dex at z = 0.25);
+//! see `docs/IONS_AND_LINES.md` section 4 and `tests/ion_table_direct_cloudy.rs`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -200,10 +201,6 @@ fn default_model_provenance() -> String {
 
 pub const Z_RED_LEN: usize = 5;
 /// Tabulated redshift nodes of the embedded 4D ionization grids.
-///
-/// Linear interpolation between these nodes underestimates `log10 Gamma_HI^FG20(z)` by up to
-/// `0.080 dex` at `z = 1.46` (and up to `0.056 dex` in `[0, 0.5]`, `0.039 dex` in `[0.5, 1]`,
-/// and `0.012 dex` in `[2, 3]`) due to the concavity of the UVB evolution curve.
 pub const REDSHIFT_GRID: [f64; Z_RED_LEN] = [0.0, 0.5, 1.0, 2.0, 3.0];
 
 pub const NH_LEN: usize = 56;
@@ -2078,7 +2075,7 @@ pub struct CloudyIonFractionsResponse {
 }
 
 /// Evaluate all 16 ionization fractions of the default model at `(log10 nH, log10 T, z)` (at
-/// solar metallicity `log10 Z/Z_sun = 0.0`) via exact quadrilinear interpolation.
+/// solar metallicity `log10 Z/Z_sun = 0.0`) from the interpolated table.
 ///
 /// Wrapper around [`evaluate_all_ion_fractions_with_model`] with [`IonizationModel::default`].
 pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
@@ -2086,7 +2083,7 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
 }
 
 /// Evaluate all 16 CLOUDY ionization fractions at `(log10 nH, log10 T, log10 Z/Z_sun, z)` under
-/// the specified [`IonizationModel`] via exact 4D quadrilinear interpolation.
+/// the specified [`IonizationModel`] from the interpolated table.
 ///
 /// Out-of-bounds coordinates are gracefully clamped to valid table limits
 /// (`log_nh in [-7, +4]`, `log_t in [3, 9]`, `log_z in [-3, +1]`, `z in [0, 3]`).
@@ -2425,9 +2422,10 @@ impl ExternalCloudyGridTable {
             let w = cubic_weights(((x(v) - x(axis[i])) / h).clamp(0.0, 1.0), lo, hi);
             (0..4).filter(|&k| w[k] != 0.0).map(|k| (i + k - 1, w[k])).collect::<Vec<_>>()
         };
-        let model = match self.provenance.uvb_model.as_str() {
-            "FG11" => Some(IonizationModel::Cloudy17Fg11),
-            "FG20" => Some(IonizationModel::Cloudy23Fg20),
+        // The grid script labels its own file "FG20 (fg20_spec_nu.dat)".
+        let model = match self.provenance.uvb_model.get(..4) {
+            Some("FG11") => Some(IonizationModel::Cloudy17Fg11),
+            Some("FG20") => Some(IonizationModel::Cloudy23Fg20),
             _ => None,
         };
         let z_nodes = cubic(&self.redshifts, redshift, f64::ln_1p);
@@ -2758,7 +2756,7 @@ impl ExternalCloudyGridTable {
 /// file on disk.
 ///
 /// Loaded external tables carry explicit provenance `table_source: "external_cloudy_c23_fg20"`
-/// and support exact zero-approximation 4D quadrilinear interpolation across arbitrary monotonic
+/// and are interpolated with the rule of the embedded tables across arbitrary monotonic
 /// `(redshift, log10 nH, log10 Z/Zsun, log10 T)` grids.
 pub fn load_external_cloudy_grid_table(
     path: &std::path::Path,
@@ -4802,36 +4800,18 @@ mod tests {
             );
         }
 
-        // 3. Off-node 4D interpolation between z=0.5 and z=1.0 lies strictly between endpoints.
-        let hi_z05 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            0.5,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let hi_z075 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            0.75,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let hi_z10 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            1.0,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let expected_mid = 0.5 * (hi_z05 + hi_z10);
-        assert!(
-            (hi_z075 - expected_mid).abs() < 1e-12,
-            "off-node z=0.75 interpolation must be linear midpoint: got={hi_z075:.6}, exp={expected_mid:.6}"
-        );
+        // 3. The same equilibrium between the nodes: there f_HI follows 1 / Gamma_HI(z), so the
+        //    table at constant ionisation parameter must give the background's own ratio.
+        let hi = |z: f64| {
+            log10_ion_fraction_with_model(IonId::HI, -4.7, -0.9, 4.15, z, IonizationModel::Cloudy17Fg11)
+        };
+        for (z, node) in [(0.1, 0.0), (0.25, 0.0), (0.25, 0.5), (0.75, 0.5), (0.75, 1.0), (1.5, 2.0), (2.5, 3.0)] {
+            let gamma = |z: f64| log_gamma_hi(IonizationModel::Cloudy17Fg11, z);
+            let want = gamma(node) - gamma(z);
+            let got = hi(z) - hi(node);
+            // 0.047 dex: one storage step.
+            assert!((got - want).abs() < 0.047, "z = {z} against {node}: {got:.3}, background {want:.3}");
+        }
     }
 
     #[test]
@@ -4987,6 +4967,60 @@ mod tests {
                 entry.f_ion,
                 direct
             );
+        }
+    }
+
+    #[test]
+    fn cubic_weights_are_the_two_parabolas() {
+        // Halfway on an even axis: (-1, 9, 9, -1) / 16.
+        assert_eq!(cubic_weights(0.5, 1.0, 1.0), [-0.0625, 0.5625, 0.5625, -0.0625]);
+        // On a node: that node's value, so tabulated values come back as stored.
+        for (lo, hi) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.7, 1.4), (0.0, 0.0)] {
+            assert_eq!(cubic_weights(0.0, lo, hi), [0.0, 1.0, 0.0, 0.0]);
+            assert_eq!(cubic_weights(1.0, lo, hi), [0.0, 0.0, 1.0, 0.0]);
+        }
+        // Any parabola is exact, on uneven axes and with one neighbour missing.
+        let p = |x: f64| 2.0 - 0.7 * x + 0.3 * x * x;
+        for (lo, hi) in [(0.7, 1.4), (0.0, 1.4), (0.7, 0.0)] {
+            for t in [0.1, 0.5, 0.8] {
+                let w = cubic_weights(t, lo, hi);
+                let got = w[0] * p(-lo) + w[1] * p(0.0) + w[2] * p(1.0) + w[3] * p(1.0 + hi);
+                assert!((got - p(t)).abs() < 1e-14, "{lo} {hi} {t}");
+            }
+        }
+        // The window never leaves the axis.
+        for i in 0..T_LEN - 1 {
+            let (first, w) = cubic_window(i, 0.3, T_LEN);
+            assert!(first + 4 <= T_LEN && (w.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+            let x: f64 = (0..4).map(|k| w[k] * (first + k) as f64).sum();
+            assert!((x - (i as f64 + 0.3)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_tabulated_redshift_is_read_unchanged() {
+        for model in ALL_IONIZATION_MODELS {
+            for (iz, &z) in REDSHIFT_GRID.iter().enumerate() {
+                let slice = RedshiftSlice::new(model.lut(), &[IonId::CIV.index()], z, model);
+                let at = IonId::CIV.index() * LUT_ION_STRIDE + iz * LUT_Z_RED_STRIDE;
+                let stored = &model.lut()[at..at + LUT_Z_RED_STRIDE];
+                assert!(slice.data.iter().zip(stored).all(|(v, &q)| v.to_bits() == decode_u8_logf(q).to_bits()));
+            }
+            // 1e-9 away the redshift part is at work and changes next to nothing.
+            let (a, b) = (redshift_nodes(0.0, model), redshift_nodes(1e-9, model));
+            assert_eq!(a, [(0, 1.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0)]);
+            assert!((b[1].1 - 1.0).abs() < 1e-8 && b[1].2.abs() < 1e-8 && b[2].1 != 0.0);
+        }
+    }
+
+    #[test]
+    fn the_shared_slice_is_the_one_asked_for() {
+        // More redshifts than the cache keeps, both models, twice.
+        for z in [0.0, 0.1, 0.2, 0.3, 0.4, 0.1, 0.0] {
+            for model in ALL_IONIZATION_MODELS {
+                let (shared, own) = (FixedRedshiftCloudyLut::all_ions(z, model), FixedRedshiftCloudyLut::new(z, model, &ALL_IONS));
+                assert_eq!(shared.slice.data, own.slice.data, "{model:?} {z}");
+            }
         }
     }
 
@@ -5433,17 +5467,19 @@ mod tests {
     }
 
     #[test]
-    fn test_wave87a_external_cloudy_grid_loader_and_quadrilinear_accuracy() {
-        // Build an exact analytical multilinear 4D grid on non-uniform monotonic axes.
+    fn test_wave87a_external_cloudy_grid_loader_and_interpolation_accuracy() {
+        // A field the rule reproduces exactly on non-uniform axes: a straight line in ln(1 + z), in
+        // nH / Gamma_HI, in Z and in T.
         let redshifts = vec![0.0, 0.4, 1.5, 3.0];
-        let log_nh = vec![-6.0, -3.5, -1.0, 2.0];
+        let log_nh = vec![-9.0, -6.0, -3.5, -1.0, 2.0, 4.0];
         let log_z = vec![-2.5, -0.5, 0.5];
         let log_t = vec![3.5, 5.0, 6.2, 8.0];
 
         let exact_fn = |ion_idx: usize, z: f64, lnh: f64, lz: f64, lt: f64| -> f64 {
             // Strictly inside [LOGF_MIN, LOGF_MAX] = [-12.0, 0.0] across the entire domain.
             let base = -5.5 - 0.12 * (ion_idx as f64);
-            (base - 0.25 * z + 0.15 * lnh + 0.20 * lz - 0.18 * (lt - 5.0)).clamp(LOGF_MIN, LOGF_MAX)
+            let log_u = log_gamma_hi(IonizationModel::Cloudy23Fg20, z) + 13.0 - lnh;
+            (base - 0.25 * z.ln_1p() - 0.15 * log_u + 0.20 * lz - 0.18 * (lt - 5.0)).clamp(LOGF_MIN, LOGF_MAX)
         };
 
         let mut payload = Vec::with_capacity(
@@ -5492,11 +5528,11 @@ mod tests {
         assert_eq!(loaded.provenance().cloudy_version, "c23.01");
         assert_eq!(loaded.provenance().uvb_model, "FG20");
 
-        // Verify exact quadrilinear interpolation at arbitrary off-grid interior points.
+        // Off-grid points whose density stays on the axis after the shift of every redshift node.
         let query_points = [
-            (0.2, -4.75, -1.5, 4.25),
+            (0.2, -3.1, -1.5, 4.25),
             (0.95, -2.1, 0.0, 5.6),
-            (2.25, 0.5, -0.25, 7.1),
+            (2.25, -1.4, -0.25, 7.1),
         ];
         for &(z, lnh, lz, lt) in &query_points {
             for ion in ALL_IONS {
@@ -5504,7 +5540,7 @@ mod tests {
                 let expected = exact_fn(ion.index(), z, lnh, lz, lt);
                 assert!(
                     (got - expected).abs() < 1e-12,
-                    "Quadrilinear mismatch for {ion:?} at ({z}, {lnh}, {lz}, {lt}): got {got} vs {expected}"
+                    "Interpolation mismatch for {ion:?} at ({z}, {lnh}, {lz}, {lt}): got {got} vs {expected}"
                 );
             }
         }
@@ -5555,7 +5591,8 @@ mod tests {
         assert_eq!(loaded_raw.provenance().cloudy_version, "c17.03");
         assert_eq!(loaded_raw.provenance().uvb_model, "FG11");
         assert!(loaded_raw.provenance().is_external);
-        let f_ref = ion_fraction_cloudy(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
+        let f_ref =
+            ion_fraction_cloudy_with_model(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5, IonizationModel::Cloudy17Fg11);
         let f_raw = loaded_raw.eval_fraction(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
         assert!(
             (f_raw - f_ref).abs() < 1e-12,
@@ -5865,7 +5902,7 @@ with h5py.File(out_path, "w") as hf:
     fn wave105a_ionization_golden_parity() {
         // Verify exact-redshift fast path (z = 0.0, 1.0, 2.0) and interpolated redshift (z = 0.37, 2.35)
         // across both Cloudy17Fg11 and Cloudy23Fg20, comparing FixedRedshiftCloudyLut batched & single
-        // lookups against direct 4D quadrilinear ion_number_density_with_model to <= 1e-12.
+        // lookups against the direct 4D ion_number_density_with_model to <= 1e-12.
         let sample_states = [
             (1e-4_f64, 1.5e4_f64, 0.3_f64),
             (3e-3, 1.8e5, 0.8),

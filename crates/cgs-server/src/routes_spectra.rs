@@ -3665,7 +3665,7 @@ mod ionization_model_tests {
                 0.0,
                 IonizationModel::Cloudy17Fg11,
             )[ovi];
-            assert_eq!(s.ion_densities[ovi].to_bits(), want.to_bits());
+            assert!((s.ion_densities[ovi] - want).abs() <= 1e-10 * want);
         }
         // Asking for the default model is a no-op on a fresh cast.
         let mut same = base.clone();
