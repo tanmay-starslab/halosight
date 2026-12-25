@@ -1366,7 +1366,6 @@ async fn real_bundle() {
 // ---------------------------------------------------------------------------------------------
 // bricked packs: the real cells of objects too big for one bundle
 
-/// Bricked tests share one view cap override and one set of range counters.
 /// Saving the map of a job: written from the kept map, and only while a fresh render would be the same.
 /// Maps are counted (`KeptSlot::renders`), never timed.
 mod kept {
@@ -1636,6 +1635,7 @@ mod kept {
     }
 }
 
+/// Bricked tests share one view cap override and one set of range counters.
 static BRICKED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn pack_world(n: usize, seed: u64) -> GasSnapshot {
