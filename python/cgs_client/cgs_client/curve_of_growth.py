@@ -186,7 +186,7 @@ def voigt_h(a: float, u: float) -> float:
     2. Exact 4-term real 8-point Gauss-Hermite wing quadrature for
        :math:`u^2 + a^2 \\ge 100` (:math:`< 4.1 \\times 10^{-13}` max relative error).
     3. Weideman (1994) 40-term rational expansion via real-coefficient
-       Clenshaw/Goertzel recurrence in the core (:math:`< 10^{-12}` accuracy).
+       Clenshaw/Goertzel recurrence in the core (:math:`< 3 \\times 10^{-15}` absolute error).
 
     Args:
         a: Non-negative dimensionless Voigt damping parameter :math:`a \\ge 0`.
