@@ -2995,7 +2995,6 @@ pub fn fit_voigt_components_with_lsf_at_z(
             })
             .ok()
         };
-        let one = |max_iterations| fit(vec![crate::blind_finder::deepest_start(&line)], max_iterations);
         // chi^2 a component must be worth
         let price = 3.0 * (valid_px.iter().filter(|&&v| v).count() as f64).ln();
         let bic = |r: &crate::voigt_fit::VoigtLmResult| r.chi2 + r.components.len() as f64 * price;
@@ -3003,7 +3002,8 @@ pub fn fit_voigt_components_with_lsf_at_z(
             (0..n).filter(|&i| valid_px[i]).map(|i| ((line.flux[i] - 1.0) / line.flux_err[i]).powi(2)).sum();
         let must_gain = crate::blind_finder::DEFAULT_DELTA_BIC_THRESHOLD;
         // A few iterations tell the clear cases, noise and blends; only the others need the whole fit.
-        let probe = one(12);
+        let start = crate::blind_finder::deepest_start(&line);
+        let probe = fit(vec![start.clone()], 12);
         let noise = probe.as_ref().is_some_and(|p| none - p.chi2 < 0.5 * (price + must_gain));
         let peaks = (components.len() > 1 && !noise).then(|| {
             let guess = |c: &VoigtComponent| crate::voigt_fit::VoigtComponentGuess {
@@ -3015,8 +3015,14 @@ pub fn fit_voigt_components_with_lsf_at_z(
             fit(components.iter().map(guess).collect(), 80)
         });
         let peaks = peaks.flatten();
-        let blend = probe.zip(peaks.as_ref()).is_some_and(|(p, k)| bic(&p) > bic(k) + 50.0);
-        let single = if noise || blend { None } else { one(80) };
+        let blend = probe.as_ref().zip(peaks.as_ref()).is_some_and(|(p, k)| bic(p) > bic(k) + 50.0);
+        // From the start again: continued from the probe, it stops elsewhere where N and b are degenerate. The probe is
+        // the whole fit if no pass on a finer grid could have reached its limit.
+        let single = match probe {
+            _ if noise || blend => None,
+            Some(p) if p.iterations < 12 => Some(p),
+            _ => fit(vec![start], 80),
+        };
         if noise || single.as_ref().is_some_and(|r| bic(r) > none - must_gain) {
             return VoigtFitResult {
                 model_flux: vec![1.0; n],

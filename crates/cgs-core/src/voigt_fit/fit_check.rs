@@ -20,7 +20,7 @@ const SATURATED_FLUX: f64 = 0.1;
 /// starts to matter).
 const UNTESTED_FLUX: f64 = 0.37;
 /// A weaker line counts as detected when its equivalent width is this many sigma.
-const WEAK_DETECTED_SIGMA: f64 = 5.0;
+pub(crate) const WEAK_DETECTED_SIGMA: f64 = 5.0;
 /// Share of its thin-line equivalent width a weaker line must keep for it to fix the column.
 const LINEAR_SHARE: f64 = 0.7;
 /// Reduced chi^2 above which a fit does not describe the spectrum.
@@ -127,7 +127,7 @@ fn with_atomic_data(mut t: TransitionSpectrumInput) -> Option<TransitionSpectrum
     (t.lambda_rest_a.is_some() && t.f_osc.is_some()).then_some(t)
 }
 
-pub(super) fn usable(t: &TransitionSpectrumInput) -> Vec<usize> {
+pub(crate) fn usable(t: &TransitionSpectrumInput) -> Vec<usize> {
     (0..t.vel_kms.len().min(t.flux.len()).min(t.flux_err.len()))
         .filter(|&i| {
             let e = t.flux_err[i];

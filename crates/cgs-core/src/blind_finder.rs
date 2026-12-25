@@ -30,6 +30,7 @@
 use crate::kinematics::C_KMS;
 use crate::snapshot::SplitMix64;
 use crate::voigt::{apply_photon_noise, convolve_lsf, SQRT_PI_E2_OVER_MEC};
+use crate::voigt_fit::fit_check::{usable, WEAK_DETECTED_SIGMA};
 use crate::voigt_fit::{
     damped_start, evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
     TransitionFitOutput, TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest,
@@ -2101,6 +2102,8 @@ fn make_guess(v: f64, log_n: f64, b: f64) -> VoigtComponentGuess {
 }
 
 /// Start of a one-component fit: the deepest point of the spectrum (smoothed over 3 pixels) and its apparent depth.
+/// Where that point is not significant by itself and lies outside the most significant absorption of any width, as a
+/// noise spike beside a shallow line does, that absorption.
 pub(crate) fn deepest_start(t: &TransitionSpectrumInput) -> VoigtComponentGuess {
     // Seed column densities from the transition's own atomic data (every caller fills it).
     let lambda_cm = t.lambda_rest_a.unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a) * 1e-8;
@@ -2116,13 +2119,45 @@ pub(crate) fn deepest_start(t: &TransitionSpectrumInput) -> VoigtComponentGuess 
             min_idx = i;
         }
     }
+    let (mut v0, mut b0) = (p_vel[min_idx], 20.0);
+    let err = |i: usize| t.flux_err.get(i).copied().unwrap_or(f64::INFINITY);
+    let at = min_idx.max(1);
+    let err_sm = (0.25 * err(at - 1)).hypot(0.5 * err(at)).hypot(0.25 * err(at + 1));
+    // `!` so that an error that is not finite counts as noise
+    if !(1.0 - min_sm > WEAK_DETECTED_SIGMA * err_sm) {
+        if let Some((v, width, depth)) = most_significant_window(t).filter(|w| (w.0 - v0).abs() > 0.5 * w.1) {
+            (v0, b0, min_sm) = (v, 0.5 * width, 1.0 - depth);
+        }
+    }
     let tau_pk = (-(min_sm.clamp(0.01, 0.96)).ln()).max(0.15);
-    let b0 = 20.0;
     let log_n0 = ((tau_pk * b0 * 1e5) / coeff_tau.max(1e-24))
         .max(1e11)
         .log10()
         .clamp(11.5, 19.5);
-    make_guess(p_vel[min_idx], log_n0, b0)
+    make_guess(v0, log_n0, b0)
+}
+
+/// Centre [km/s], width [km/s] and mean depth of the window with the most significant absorption, over widths of 2, 4,
+/// 8... pixels up to half the spectrum.
+fn most_significant_window(t: &TransitionSpectrumInput) -> Option<(f64, f64, f64)> {
+    let px = usable(t);
+    // running sums of the weights and of the weighted depths
+    let mut sums = vec![(0.0, 0.0)];
+    for &i in &px {
+        let (w, d) = sums[sums.len() - 1];
+        let wi = t.flux_err[i].powi(-2);
+        sums.push((w + wi, d + wi * (1.0 - t.flux[i])));
+    }
+    let widths = std::iter::successors(Some(2), |k| Some(2 * k)).take_while(|k| 2 * k <= px.len());
+    widths
+        .flat_map(|k| (0..=px.len() - k).step_by((k / 4).max(1)).map(move |i| (i, i + k)))
+        .map(|(i, j)| (i, j, sums[j].0 - sums[i].0, sums[j].1 - sums[i].1))
+        .filter(|&(_, _, w, d)| w > 0.0 && d > 0.0)
+        .max_by(|a, b| (a.3 / a.2.sqrt()).total_cmp(&(b.3 / b.2.sqrt())))
+        .map(|(i, j, w, d)| {
+            let (first, last) = (t.vel_kms[px[i]], t.vel_kms[px[j - 1]]);
+            (0.5 * (first + last), (last - first).abs(), d / w)
+        })
 }
 
 /// Find the deepest residual absorption trough across all fitted transitions (smoothed over 3 pixels).

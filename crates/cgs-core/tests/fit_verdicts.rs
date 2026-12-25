@@ -46,6 +46,10 @@ impl Mock {
     /// Verdicts of the pane's fit and of the ray request's; `None` where a fit finds no line.
     fn verdicts(&self) -> [Option<ColumnCheck>; 2] {
         let (line, weaker) = self.spectra();
+        self.verdicts_of(line, weaker)
+    }
+
+    fn verdicts_of(&self, line: TransitionSpectrumInput, weaker: Vec<TransitionSpectrumInput>) -> [Option<ColumnCheck>; 2] {
         let fit = fit_voigt_components_with_lsf_at_z(
             self.ion, &line.vel_kms, &line.flux, &line.flux_err, Some(self.r), None, 0.0, 6,
         );
@@ -176,6 +180,34 @@ fn noise_has_no_line() {
     let mocks = [2000.0, 20_000.0].into_iter().flat_map(|r| (1..21).map(move |seed| Mock { ion: IonId::CIV, lines: vec![], r, snr: 10.0, seed }));
     for (m, v) in all(mocks.collect()) {
         assert_eq!(v, [None, None], "R {} seed {}", m.r, m.seed);
+    }
+}
+
+/// Where the deepest pixel is not significant by itself, the fits start from the most significant absorption of any
+/// width. Started from the deepest pixel, the pane found this line in 28 of 40 spectra and the ray request in 30.
+#[test]
+fn a_noise_spike_does_not_hide_a_shallow_line() {
+    let mocks = (1..41).map(|seed| Mock::one(IonId::OVI, 14.0, 40.0, 100_000.0, 5.0, seed)).collect();
+    let mut found = [0; 2];
+    for (_, v) in all(mocks) {
+        v.iter().zip(&mut found).for_each(|(c, n)| *n += usize::from(c.is_some()));
+    }
+    assert!(found.iter().all(|&n| n >= 39), "{found:?} of 40 lines found");
+}
+
+/// The same for a deep trough in pixels that hold no information.
+#[test]
+fn a_deep_trough_in_bad_pixels_does_not_hide_a_line() {
+    let mock = Mock::one(IonId::CIV, 13.5, 15.0, 20_000.0, 30.0, 1);
+    let (mut line, weaker) = mock.spectra();
+    for i in 0..line.vel_kms.len() {
+        if (line.vel_kms[i] + 300.0).abs() < 25.0 {
+            (line.flux[i], line.flux_err[i]) = (0.2, 0.6);
+        }
+    }
+    for c in mock.verdicts_of(line, weaker) {
+        let c = c.expect("the line at 1 km/s is significant");
+        assert!((c.log10_n_fit - 13.5).abs() < 0.15, "{c:?}");
     }
 }
 
