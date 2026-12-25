@@ -1,6 +1,7 @@
 import '../styles/jwst-alma-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -463,8 +464,8 @@ export class JwstAlmaModal {
 
           <div class="ja-header-controls">
             <select class="ja-select" data-slot="ja-source" data-cursor="pointer" aria-label="Target galaxy source">
-              <option value="demo_nebular_disk" selected>Spiral + AGN</option>
-              <option value="demo_starburst">Dusty ULIRG</option>
+              <option value="demo_nebular_disk" selected>Demo Spiral + AGN</option>
+              <option value="demo_starburst">Demo ULIRG</option>
               <option value="active">Active Snap</option>
             </select>
 
@@ -1038,6 +1039,7 @@ export class JwstAlmaModal {
       }
       this.data = json;
       this.setColdLoadingSkeletons(false);
+      setLabRefusal(this.el, '.ja-kpi-strip, .ja-grid', null);
       this.cachedMapKey = '';
       this.linkedSpaxel = null;
       const nDet = Number.isFinite(json.bpt.fractions.n_detected) ? json.bpt.fractions.n_detected : 0;
@@ -1052,6 +1054,8 @@ export class JwstAlmaModal {
       if (seq !== this.reqSeq || this.destroyed || !this.openState) return;
       this.setColdLoadingSkeletons(false);
       const msg = e instanceof Error ? e.message : String(e);
+      this.data = null;
+      setLabRefusal(this.el, '.ja-kpi-strip, .ja-grid', msg);
       this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) {

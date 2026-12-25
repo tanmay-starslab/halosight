@@ -195,6 +195,7 @@ fn hostile_nan_inf_negative_snapshot() -> (GasSnapshot, SpatialIndex) {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc,
         y_kpc,
@@ -257,7 +258,7 @@ async fn volume_routes_reject_zero_huge_overflow_and_malformed_dimensions() {
     for (uri, body) in [
         ("/api/volume", json!({"field": "nH", "resolution": 0})),
         ("/api/volume/voxelize", json!({"field": "nH", "resolution": 0})),
-        ("/api/volume/compare", json!({"field_a": "nH", "resolution": 0})),
+        ("/api/volume/compare", json!({"field_a": "nH", "resolution": 0, "object_id_a": "demo-cgm"})),
         ("/api/volume/multilevel", json!({"field": "nH", "resolution": 0})),
         ("/api/local-viz/clipmap", json!({"field": "nH", "dim": 0, "half_size_kpc": 20.0})),
         ("/api/local-viz/superres", json!({"field": "nH", "width": 0, "height": 32, "demo_voronoi": true})),
@@ -275,8 +276,8 @@ async fn volume_routes_reject_zero_huge_overflow_and_malformed_dimensions() {
         ("/api/volume", json!({"field": "nH", "resolution": 100_000})),
         ("/api/volume", json!({"field": "nH", "resolution": u64::MAX})),
         ("/api/volume/voxelize", json!({"field": "nH", "resolution": 512})),
-        ("/api/volume/compare", json!({"field_a": "nH", "resolution": 129})),
-        ("/api/volume/compare", json!({"field_a": "nH", "resolution": u64::MAX})),
+        ("/api/volume/compare", json!({"field_a": "nH", "resolution": 129, "object_id_a": "demo-cgm"})),
+        ("/api/volume/compare", json!({"field_a": "nH", "resolution": u64::MAX, "object_id_a": "demo-cgm"})),
         ("/api/volume/multilevel", json!({"field": "nH", "resolution": 257})),
         ("/api/volume/multilevel", json!({"field": "stars_gri", "resolution": u64::MAX})),
         ("/api/local-viz/clipmap", json!({"field": "nH", "dim": 257, "half_size_kpc": 20.0})),
@@ -298,7 +299,7 @@ async fn volume_routes_reject_zero_huge_overflow_and_malformed_dimensions() {
         ("/api/volume?field=nH&resolution=18446744073709551615", StatusCode::PAYLOAD_TOO_LARGE),
         ("/api/volume/multilevel?field=nH&resolution=0", StatusCode::BAD_REQUEST),
         ("/api/volume/multilevel?field=nH&resolution=257", StatusCode::PAYLOAD_TOO_LARGE),
-        ("/api/volume?object_id=cgm-488530&field=nH&resolution=8&encoding=u8", StatusCode::OK),
+        ("/api/volume?object_id=demo-cgm-488530&field=nH&resolution=8&encoding=u8", StatusCode::OK),
     ] {
         let resp = app
             .clone()

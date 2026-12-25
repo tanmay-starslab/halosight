@@ -133,11 +133,11 @@ impl XrismClusterPreset {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Perseus => "Perseus (XRISM / Hitomi)",
-            Self::A2029 => "Abell 2029 (XRISM PV)",
-            Self::Coma => "Coma (A1656 / XRISM)",
-            Self::Centaurus => "Centaurus (A3526 / XRISM)",
-            Self::Virgo => "Virgo / M87",
+            Self::Perseus => "Model: Perseus (XRISM / Hitomi)",
+            Self::A2029 => "Model: Abell 2029 (XRISM PV)",
+            Self::Coma => "Model: Coma (A1656 / XRISM)",
+            Self::Centaurus => "Model: Centaurus (A3526 / XRISM)",
+            Self::Virgo => "Model: Virgo / M87",
             Self::ActiveSnapshot => "TNG-Cluster Active Snapshot",
         }
     }

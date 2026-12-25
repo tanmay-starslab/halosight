@@ -839,7 +839,7 @@ def test_radial_profiles_list_objects_and_set_camera_schema_parity() -> None:
     with mock.patch.object(c, "_request_json", side_effect=fake_request):
         c.radial_profiles(
             n_bins=16,
-            scale="icm",
+            demo_scale="icm",
             r_min_kpc=5.0,
             r_max_kpc=1200.0,
             r200c_kpc=1500.0,
@@ -1449,6 +1449,8 @@ def test_r12_validation_and_codec_hardening(monkeypatch: pytest.MonkeyPatch) -> 
         c.load_trident_lightray("/tmp/ray.h5", v_min_kms=float("nan"))
     with pytest.raises(ValueError):
         c.load_trident_lightray("/tmp/ray.h5", noise_seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="requires 'path' or 'demo'"):
+        c.load_ifu()
     with pytest.raises(ValueError):
         c.load_ifu(sigma_clip=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
@@ -1742,3 +1744,10 @@ def test_wave157_sdk_tour_example_dry_run() -> None:
         "/api/survey/absorber-catalog",
         "/api/toolkits/colossus/run",
     ]
+
+
+def test_error_code_of_a_server_without_data() -> None:
+    """The stable reason is on the exception; replies without one leave it None."""
+    err = CgsError(409, "No snapshot is open.", {"error": "No snapshot is open.", "code": "no_snapshot"})
+    assert err.code == "no_snapshot"
+    assert CgsError(500, "boom").code is None

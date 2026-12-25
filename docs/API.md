@@ -6,6 +6,28 @@ Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--ho
 
 Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`) or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not a loopback IP, `localhost`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard). On a non-loopback bind (`--host 0.0.0.0`), `is_cors_origin_allowed_for_bind` also rejects loopback `Origin`s (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`) on `POST`s and WebSockets with `403` unless `CGS_CORS_ALLOW_LOCALHOST=1` is set or the origin is explicitly listed in `CGS_CORS_ORIGINS`.
 
+### When the server has no data
+
+A route that has nothing real to answer with says so. It never answers with made-up gas, stars, spectra or rows in their place. The body is `{ "error": "<what is missing and what to do next>", "code": "<stable code>" }`:
+
+| `code` | Status | Meaning |
+| :--- | :---: | :--- |
+| `no_snapshot` | `409` (`412` on `/api/ray/cast`, `/api/raycast*`, `/api/spectrum`, `/api/export/fits-*`, `/api/roi/*`, `/api/volume*` and `/api/local-viz/superres`) | The route reads the opened snapshot and none is open. Open a file, or name a demo. |
+| `no_object_cells` | `404` | `object_id` names an object whose gas cells this server does not hold. Hosted galaxies: `/api/hosted/raycast`, `/api/maps/*` with `source: "hosted_cells"`. `/api/analysis/radial-profiles` answers it for a hosted object named in `halo_meta`. |
+| `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
+| `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
+| `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
+| `no_bfield` | `422` | The opened snapshot has no magnetic field: maps and volumes of `Bmag` or `PlasmaBeta`, `/api/mhd/*`, `/api/radio/synchrotron`, `/api/radio/fits`, `/api/dust-pol/*` on the snapshot, and `/api/cr/*` on the snapshot without `b0_ug`. |
+| `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/*`, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
+| `not_gas` | `422` | The opened file is a FITS cube. It holds brightness, so it can be drawn in 3D but not computed with. |
+| `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
+
+`/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
+
+A snapshot file is held to the same rule. An `.npz` without `nh_cm3`, `temp_k`, `hsml_kpc` or `mass_msun`, or an HDF5 snapshot whose gas has no density, mass, or temperature and internal energy, is refused with the name of the missing field. Velocities (0 km/s), gas metallicity (0.3 solar), star ages (5 Gyr) and star metallicity (solar) may be assumed; each assumption is listed in `streaming_stats.unit_warnings` of the reply. Stars without a mass are left out.
+
+Demo data is returned only to a request that names it: `object_id: "demo-cgm"` (`demo-icm`, `demo-ism`, `demo-igm`, or `demo-<any id>` for gas generated from that id), `demo_scale`, `demo_preset`, `demo_bundle`, `demo_id`, a `source` or `preset` that starts with `demo`, `fallback_preset`, `use_demo_if_unloaded: true`, and `prefer_offline: true` on the archive routes. Such a reply says it is a demo (`synthetic: true`, `snapshot_source`, `source_mode: "demo"` or the name), file names start with `demo-` or contain `demo`, and CSV files start with `# Demo gas, not a simulation`.
+
 ---
 
 ## 1. Health, Telemetry & Cache Management
@@ -49,7 +71,12 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`. `provenance.column_estimator` repeats the id.
 `auto` integrates the smoothing kernel of each particle when the data records one, crosses each cell's own box when it records cubic grid cells, and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
-Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
+Survey CSV exports end with an `estimator` and a `cold_phase` column, spectrum FITS files carry `ESTIMATR` and `SFGAS`.
+
+### Star-forming gas
+
+Every reply that computes ions from cells names the rule its star-forming gas follows in `cold_phase` (header `x-cgs-cold-phase` on cubes, `SFGAS`, `SFGAS2`, ... cards in FITS files, which split the text after 64 characters). It starts with the model (`sh03_eeos`, `eagle_polytrope`, `simba_pressurized_ism`) and says how the cells were recognised, or with `none:` for gas that is not on an effective equation of state, or with `not applied:` and the reason when the data do not say which cells are on it. The rule and the choice per suite are in [IONS_AND_LINES.md](IONS_AND_LINES.md), section 3.
+
 Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
 
 ### Lines beyond the 16 ions

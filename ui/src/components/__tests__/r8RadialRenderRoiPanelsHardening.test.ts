@@ -226,13 +226,16 @@ describe('R8 Track 7 Wave 7 — RadialProfilesPanel hardening', () => {
     });
   });
 
-  it('never shows the analytic halo the server sends for an object without gas cells, and asks once', async () => {
+  for (const [name, answer] of [
+    ['the model halo of an older server', () => jsonResp(makeRadialResponse({ source_kind: 'Virial NFW+Beta Reference', num_cells: 0 }))],
+    ['no_object_cells', () => new Response(JSON.stringify({ error: 'This server has no gas cells', code: 'no_object_cells' }), { status: 404 })],
+  ] as const) it(`shows no profile for an object without gas cells, and asks once: ${name}`, async () => {
     await withDom(async ({ document }) => {
       const origFetch = globalThis.fetch;
       let calls = 0;
       globalThis.fetch = (async () => {
         calls += 1;
-        return jsonResp(makeRadialResponse({ source_kind: 'Virial NFW+Beta Reference', num_cells: 0 }));
+        return answer();
       }) as typeof fetch;
       const panel = new RadialProfilesPanel();
       document.body.appendChild(panel.el);

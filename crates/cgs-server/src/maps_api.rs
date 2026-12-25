@@ -163,11 +163,15 @@ pub(crate) fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservatio
 }
 
 /// `particle_types` of `GET /api/maps/limits`: what the current snapshot can be mapped as.
-fn particle_types_json(snap: &cgs_core::snapshot::GasSnapshot) -> serde_json::Value {
-    let gas = particle_count(snap, ParticleType::Gas);
-    let stars = particle_count(snap, ParticleType::Star);
-    let star_fields: Vec<&str> = star_fields(snap).iter().map(|q| q.name()).collect();
-    let why = |ok: bool, msg: &str| if ok { serde_json::Value::Null } else { msg.into() };
+fn particle_types_json(snap: Option<&cgs_core::snapshot::GasSnapshot>) -> serde_json::Value {
+    let gas = snap.map_or(0, |s| particle_count(s, ParticleType::Gas));
+    let stars = snap.map_or(0, |s| particle_count(s, ParticleType::Star));
+    let star_fields: Vec<&str> = snap.map_or_else(Vec::new, |s| star_fields(s).iter().map(|q| q.name()).collect());
+    let why = |ok: bool, msg: &str| match (ok, snap) {
+        (true, _) => serde_json::Value::Null,
+        (_, None) => "no gas snapshot is open".into(),
+        _ => msg.into(),
+    };
     serde_json::json!([
         { "id": "gas", "label": "Gas", "available": gas > 0, "count": gas,
           "reason": why(gas > 0, "this snapshot has no gas cells") },
@@ -305,9 +309,9 @@ fn smoothing_preset(method: MapMethod, hsml_fac: f64, kernel: bool) -> &'static 
 /// `GET /api/maps/limits`: everything `POST /api/maps/render` and `/api/maps/export` accept, so a
 /// client can show exactly the controls this server supports.
 pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-    // the snapshot a render would use now (loaded one, else the demo halo)
-    let snap = pick_snapshot(&state, None, None);
-    let particle_types = particle_types_json(&snap.snapshot);
+    // the snapshot a render would use now
+    let snap = state.active_snapshot().ok();
+    let particle_types = particle_types_json(snap.as_ref().map(|s| &s.snapshot));
     Json(serde_json::json!({
         "particle_types": particle_types,
         "min_pix": 16,
@@ -315,7 +319,10 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
         "mem_budget_mb": map_mem_budget_bytes() >> 20,
         "in_flight_mb": MAP_BYTES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) >> 20,
         "methods": ["column", "weighted", "slice", "maxip", "minip", "maxip_temet", "minip_temet", "histo", "histo_maxip", "histo_minip", "voronoi_slice"],
-        "cell_sets": cell_sets_json(snap.snapshot.len(), state.halo_cells_of(&snap).as_ref()),
+        "cell_sets": cell_sets_json(
+            snap.as_ref().map_or(0, |s| s.snapshot.len()),
+            snap.as_ref().and_then(|s| state.halo_cells_of(s)).as_ref(),
+        ),
         "depositions": ["fast", "exact_cubic", "exact_wendland"],
         "projections": Projection::NAMES,
         "weights": { "named": ["mass", "volume", "none"], "any_volume_field": true },
@@ -420,20 +427,12 @@ fn bad_request(msg: String) -> Box<Response> {
     )
 }
 
+/// The opened snapshot, or the demo halo a request names with `demo_scale`.
 pub(crate) fn pick_snapshot(
     state: &AppState,
     demo_scale: Option<&str>,
-    scale: Option<&str>,
-) -> Arc<LoadedSnapshot> {
-    let active = state.loaded.read().ok().and_then(|g| g.clone());
-    match (demo_scale, active) {
-        (None, Some(active)) => active,
-        (Some(demo), _) => resolve_target_snapshot(state, Some(demo)).0,
-        (None, None) => {
-            let icm = scale.is_some_and(|s| s.eq_ignore_ascii_case("icm"));
-            resolve_target_snapshot(state, Some(if icm { "icm" } else { "cgm" })).0
-        }
-    }
+) -> Result<Arc<LoadedSnapshot>, crate::NoData> {
+    Ok(resolve_target_snapshot(state, demo_scale)?.0)
 }
 
 /// A finished map plus the resolved settings it was made with (echoed into exports).
@@ -634,7 +633,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
     // a bricked pack stands in for a bundle that is too large (or that has no single file)
     let mut bricked: Option<crate::maps_hosted::bricked::PackRef> = None;
     let mut loaded = match &sel {
-        None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
+        None => pick_snapshot(state, req.demo_scale.as_deref()).map_err(|e| Box::new(e.into_response()))?,
         Some(sel) => {
             use crate::maps_hosted as mh;
             let peek = mh::peek_cached(state, sel).await;
@@ -687,8 +686,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
                 }
                 None => match &bricked {
                     Some(pr) => pr.placeholder().map_err(hosted_err)?,
-                    // planned, bundle not on this server yet: the demo halo only stands in for validation
-                    None => pick_snapshot(state, None, None),
+                    // planned, bundle not on this server yet: a demo halo stands in while the settings are checked,
+                    // and no value of it is answered
+                    None => crate::xray_maps_api::get_demo_snapshot("cgm"),
                 },
             }
         }
@@ -698,6 +698,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
+    if let (false, MapField::Cell(f)) = (unloaded, field) {
+        crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
+    }
     let mut cell_range = None;
     let mut cell_set_label =
         if sel.is_some() && particle == ParticleType::Gas { "All hosted cells" } else { "All loaded cells" }.to_string();
@@ -1022,7 +1025,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
                 "half_extent_kpc": map.half_extent_kpc, "half_extent_y_kpc": map.half_extent_y_kpc,
                 "depth_kpc": map.depth_kpc, "hsml_fac": hsml_fac, "smooth_fwhm_kpc": smooth_fwhm_kpc,
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
-                "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
+                "center_shift_kpc": shift, "model": map.model, "cold_phase": map.cold_phase, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
                 "smoothing_preset": if map.deposition.starts_with("grid_cells") { "none" } else { smoothing_preset(method, hsml_fac, kernel_support) },
                 "cell_set": cell_set,
@@ -1113,6 +1116,7 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
             (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
         })
         .collect();
+    cards.extend(cgs_core::io::fits_writer::long_text_cards("SFGAS", settings["cold_phase"].as_str().unwrap_or("")));
     if let Some(code) = settings["simcode"].as_str().filter(|c| !c.is_empty()) {
         cards.push(("SIMCODE".into(), code.into()));
     }
@@ -1377,7 +1381,10 @@ pub async fn maps_panel_grid_handler(
         return *bad_request("width_rvir must be in [0.01, 20]".to_string());
     }
 
-    let loaded = pick_snapshot(&state, req.demo_scale.as_deref(), req.scale.as_deref());
+    let loaded = match pick_snapshot(&state, req.demo_scale.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
         .half_extent_kpc
@@ -1477,6 +1484,13 @@ pub async fn maps_panel_grid_handler(
     } else {
         loaded
     };
+    for p in &parsed_panels {
+        if let PanelKind::Field { field: MapField::Cell(f), .. } = p {
+            if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, *f) {
+                return e.into_response();
+            }
+        }
+    }
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
@@ -1554,25 +1568,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn defaults_to_the_cgm_demo_unless_the_object_is_a_cluster() {
-        let name = |body: serde_json::Value| async move {
+    async fn the_scale_of_an_object_is_no_request_for_the_demo_of_that_scale() {
+        let ask = |body: serde_json::Value| async move {
             let (status, bytes) = post("/api/maps/render", body).await;
-            assert_eq!(status, StatusCode::OK);
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            json["snapshot_name"].as_str().unwrap().to_string()
+            (status, json)
         };
-        let cgm = name(serde_json::json!({ "n_pix": 16, "demo_scale": "cgm" })).await;
-        let icm = name(serde_json::json!({ "n_pix": 16, "demo_scale": "icm" })).await;
-        assert_ne!(cgm, icm);
-        assert_eq!(name(serde_json::json!({ "n_pix": 16 })).await, cgm);
-        assert_eq!(
-            name(serde_json::json!({ "n_pix": 16, "scale": "CGM" })).await,
-            cgm
-        );
-        assert_eq!(
-            name(serde_json::json!({ "n_pix": 16, "scale": "ICM" })).await,
-            icm
-        );
+        let (_, cgm) = ask(serde_json::json!({ "n_pix": 16, "demo_scale": "cgm" })).await;
+        let (_, icm) = ask(serde_json::json!({ "n_pix": 16, "demo_scale": "icm" })).await;
+        for (demo, name) in [(cgm, "demo-cgm"), (icm, "demo-icm")] {
+            assert!(demo["snapshot_name"].as_str().unwrap().starts_with(name), "{demo}");
+        }
+        for body in [serde_json::json!({ "n_pix": 16 }), serde_json::json!({ "n_pix": 16, "scale": "ICM" })] {
+            let (status, json) = ask(body).await;
+            assert_eq!((status, &json["code"]), (StatusCode::CONFLICT, &serde_json::json!("no_snapshot")));
+        }
     }
 
     #[tokio::test]

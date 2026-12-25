@@ -1,5 +1,6 @@
 import '../styles/xrism-sz-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -255,7 +256,7 @@ const PRESET_DEFAULTS: Record<
     vbulk: 0,
     zfe: 0.65,
     tauw: 2.2,
-    label: 'Perseus (XRISM / Hitomi)',
+    label: 'Model: Perseus (XRISM / Hitomi)',
   },
   a2029: {
     kt: 7.6,
@@ -263,7 +264,7 @@ const PRESET_DEFAULTS: Record<
     vbulk: 25,
     zfe: 0.48,
     tauw: 1.6,
-    label: 'Abell 2029 (XRISM PV)',
+    label: 'Model: Abell 2029 (XRISM PV)',
   },
   coma: {
     kt: 8.2,
@@ -271,7 +272,7 @@ const PRESET_DEFAULTS: Record<
     vbulk: -450,
     zfe: 0.36,
     tauw: 0.45,
-    label: 'Coma (A1656 / XRISM)',
+    label: 'Model: Coma (A1656 / XRISM)',
   },
   centaurus: {
     kt: 3.2,
@@ -279,7 +280,7 @@ const PRESET_DEFAULTS: Record<
     vbulk: 135,
     zfe: 1.05,
     tauw: 2.6,
-    label: 'Centaurus (A3526 / XRISM)',
+    label: 'Model: Centaurus (A3526 / XRISM)',
   },
   virgo: {
     kt: 2.35,
@@ -287,7 +288,7 @@ const PRESET_DEFAULTS: Record<
     vbulk: -35,
     zfe: 0.72,
     tauw: 1.9,
-    label: 'Virgo / M87',
+    label: 'Model: Virgo / M87',
   },
   active_snapshot: {
     kt: 5.6,
@@ -630,11 +631,11 @@ export class XrismSzModal {
             <label class="xrism-preset-wrap">
               <span class="xrism-ctrl-label">Cluster</span>
               <select class="xrism-select" data-slot="preset-select" data-cursor="pointer" aria-label="Cluster preset">
-                <option value="perseus">Perseus (XRISM / Hitomi)</option>
-                <option value="a2029">Abell 2029 (XRISM PV)</option>
-                <option value="coma">Coma (A1656 / XRISM)</option>
-                <option value="centaurus">Centaurus (A3526 / XRISM)</option>
-                <option value="virgo">Virgo / M87</option>
+                <option value="perseus">Model: Perseus (XRISM / Hitomi)</option>
+                <option value="a2029">Model: Abell 2029 (XRISM PV)</option>
+                <option value="coma">Model: Coma (A1656 / XRISM)</option>
+                <option value="centaurus">Model: Centaurus (A3526 / XRISM)</option>
+                <option value="virgo">Model: Virgo / M87</option>
                 <option value="active_snapshot">TNG-Cluster Active Snapshot</option>
               </select>
             </label>
@@ -1212,6 +1213,7 @@ export class XrismSzModal {
 
       this.specData = spec;
       this.szData = sz;
+      setLabRefusal(this.el, '.xrism-main', null);
       this.benchmarks = bench;
       this.setColdLoadingSkeletons(false);
       if (this.preset === 'active_snapshot') {
@@ -1255,6 +1257,9 @@ export class XrismSzModal {
       this.setBusy(false);
       this.setColdLoadingSkeletons(false);
       const msg = safeErrorText(err);
+      this.specData = null;
+      this.szData = null;
+      setLabRefusal(this.el, '.xrism-main', msg);
       if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;

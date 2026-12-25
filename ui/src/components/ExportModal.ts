@@ -2465,6 +2465,8 @@ export class ExportModal {
     const axis = this.fitsAxisSelectEl.value || 'z';
     const redshift = Number.isFinite(ctx.redshift) ? ctx.redshift : 0;
     const endpoint = kind === '2d' ? `${API_BASE}/api/export/fits-2d` : `${API_BASE}/api/export/fits-cube`;
+    // an opened file is the server's own snapshot, not an object it can look up
+    const object_id = ctx.objectId?.startsWith('native-') ? undefined : ctx.objectId;
     const body =
       kind === '2d'
         ? {
@@ -2472,7 +2474,7 @@ export class ExportModal {
             axis,
             nx: 128,
             ny: 128,
-            object_id: ctx.objectId,
+            object_id,
             scale: ctx.scale,
             suite: ctx.suite,
             redshift,
@@ -2480,7 +2482,7 @@ export class ExportModal {
         : {
             field,
             grid_n: 48,
-            object_id: ctx.objectId,
+            object_id,
             scale: ctx.scale,
             suite: ctx.suite,
             redshift,

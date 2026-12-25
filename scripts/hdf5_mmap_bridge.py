@@ -2471,6 +2471,10 @@ def _first_present(grp, candidates: tuple[str, ...]) -> Optional[str]:
     return None
 
 
+def _missing_gas(what: str) -> str:
+    return f"The gas in this file has no {what}, and HaloSight does not make it up. Open a file that has it"
+
+
 def _parse_bbox(raw: Optional[str]) -> Optional[tuple[float, float, float, float, float, float]]:
     if not raw:
         return None
@@ -3450,6 +3454,9 @@ def _load_stars_multifile(
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
             mass_key = _first_present(pt4, ("Masses", "Mass"))
+            if mass_key is None:
+                warn("Star Masses not found; the stars are not loaded")
+                continue
             vel_key = _first_present(pt4, ("Velocities", "Velocity"))
             met_key = _first_present(
                 pt4,
@@ -3526,13 +3533,7 @@ def _load_stars_multifile(
                 )
                 phot_sel = read_star_field(phot_key)
                 mass_raw = read_star_field(mass_key)
-                if mass_raw is None:
-                    warn("Star Masses not found; placeholder 8.5e4 Msun per star particle")
-                mass_sel = (
-                    mass_raw * local_mass_scale
-                    if mass_raw is not None
-                    else np.full(ns, 8.5e4, dtype=np.float64)
-                )
+                mass_sel = mass_raw * local_mass_scale
 
                 vel_raw = read_star_field(vel_key)
                 vel_sel = (
@@ -3548,7 +3549,7 @@ def _load_stars_multifile(
                     ol_val = 0.6911 if omega_lambda is None else float(omega_lambda)
                     age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, om_val, ol_val)
                 else:
-                    warn("Star formation times not found; placeholder age 5 Gyr for every star")
+                    warn("Star formation times not found; age 5 Gyr assumed for every star")
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
                 met_raw = read_star_field(met_key)
                 if met_raw is not None:
@@ -3556,7 +3557,7 @@ def _load_stars_multifile(
                         met_raw = met_raw[:, 0]
                     met_sel = np.clip(met_raw / Z_SOLAR, 1e-6, 1e2)
                 else:
-                    warn("Star Metallicity not found; placeholder Z = 1 Zsun for every star")
+                    warn("Star Metallicity not found; Z = 1 Zsun assumed for every star")
                     met_sel = np.full(ns, 1.0, dtype=np.float64)
 
                 hsml_sel = np.clip(hsml_sel, 0.02, 25.0)
@@ -3703,6 +3704,7 @@ def _load_black_holes_multifile(
     active_shard_indices: Optional[list[int]] = None,
     a: float = 1.0,
     h: float = 1.0,
+    warn=lambda m: None,
 ) -> Optional[dict]:
     """Stream & stitch PartType5 supermassive black holes across 1..N shards."""
     import numpy as np
@@ -3720,6 +3722,10 @@ def _load_black_holes_multifile(
             pt5 = sf["PartType5"]
             n_bh = int(pt5["Coordinates"].shape[0])
             if n_bh == 0:
+                continue
+            m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
+            if m_key is None:
+                warn("Black hole masses not found; the black holes are left out")
                 continue
             local_coord_scale = _local_scale(pt5["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
             c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * local_coord_scale
@@ -3746,17 +3752,8 @@ def _load_black_holes_multifile(
                 if vel_key is not None
                 else np.zeros((nb, 3), dtype=np.float64)
             )
-            m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
-            local_mass_scale = (
-                _local_scale(pt5[m_key], a, h, MSUN_G, mass_scale_msun)
-                if m_key is not None
-                else mass_scale_msun
-            )
-            m_sel = (
-                np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * local_mass_scale
-                if m_key is not None
-                else np.full(nb, 1e6, dtype=np.float64)
-            )
+            local_mass_scale = _local_scale(pt5[m_key], a, h, MSUN_G, mass_scale_msun)
+            m_sel = np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * local_mass_scale
             mdot_key = _first_present(pt5, ("BH_Mdot", "AccretionRates"))
             local_mdot_scale = (
                 _local_scale(pt5[mdot_key], a, h, MSUN_G / YR_TO_S, mdot_scale_msun_yr)
@@ -3979,8 +3976,8 @@ def load_parttype0_multifile(
             a, h = 1.0, 1.0
             unit_time_gyr = (unit_len_cm / max(unit_vel_cms, 1e-30)) / (YR_TO_S * 1.0e9)
             star_code_age = (units_info["time"], unit_time_gyr)
-        m_tab = header0.get("MassTable", [1e-5])
-        m0_default = _attr_float(m_tab[0] if len(m_tab) > 0 else 1e-5, 1e-5)
+        m_tab = header0.get("MassTable", [0.0])
+        m0_default = _attr_float(m_tab[0] if len(m_tab) > 0 else 0.0, 0.0)
         m0_from_table = m0_default > 0.0
         if not m0_from_table:
             m0_default = 1e-5
@@ -4463,8 +4460,7 @@ def load_parttype0_multifile(
                 if rho_raw is not None:
                     rho_cgs = rho_raw * local_rho_to_cgs
                 else:
-                    _warn_once("Gas Density not found; placeholder rho = 1e-27 g/cm^3 for every cell")
-                    rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
+                    raise ValueError(_missing_gas("density"))
                 xh_sel = None
                 gfm_metals_sel = None
                 gfm_xh_he_sel = None
@@ -4497,7 +4493,7 @@ def load_parttype0_multifile(
                     m_sel = m_raw * local_mass_scale_msun
                 else:
                     if not m0_from_table:
-                        _warn_once("Gas Masses not found and MassTable[0] is 0; placeholder mass = 1e-5 code units")
+                        raise ValueError(_missing_gas("mass"))
                     m_sel = np.full(ns, m0_default * local_mass_scale_msun, dtype=np.float64)
 
                 xe_raw = read_field(xe_key)
@@ -4522,8 +4518,7 @@ def load_parttype0_multifile(
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
                     else:
-                        _warn_once("Gas Temperature and InternalEnergy not found; placeholder T = 1e5 K for every cell")
-                        t_sel = np.full(ns, 1e5, dtype=np.float64)
+                        raise ValueError(_missing_gas("temperature or internal energy"))
                 t_sel = np.clip(t_sel, 10.0, 1e10)
 
                 z_raw = fire_metals_sel if fire_metals_sel is not None else read_field(z_key)
@@ -4572,7 +4567,7 @@ def load_parttype0_multifile(
                         )
                     z_sel = z_mass / Z_SOLAR
                 else:
-                    _warn_once("Gas Metallicity not found; placeholder Z = 0.3 Zsun for every cell")
+                    _warn_once("Gas Metallicity not found; Z = 0.3 Zsun assumed for every cell")
                     z_sel = np.full(ns, 0.3, dtype=np.float64)
                 z_sel = np.clip(z_sel, 1e-6, 1e2)
 
@@ -4967,6 +4962,7 @@ def load_parttype0_multifile(
         active_shard_indices=None,
         a=a,
         h=h,
+        warn=_warn_once,
     )
 
     # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
@@ -5696,7 +5692,7 @@ def amr_cells_from_yt(
         "velocity_x": ("km/s", 0.0),
         "velocity_y": ("km/s", 0.0),
         "velocity_z": ("km/s", 0.0),
-        "temperature": ("K", 1e5),
+        "temperature": ("K", None),
         # Same solar scale and 0.3 Zsun default as the HDF5 path.
         "metallicity": ("dimensionless", 0.3 * Z_SOLAR),
         "cell_volume": ("kpc**3", None),
@@ -5713,9 +5709,28 @@ def amr_cells_from_yt(
         names["mass"] = (ptype, "particle_mass")
         names["cell_volume"] = (ptype, "smoothing_length")
     fields = set(getattr(ds, "derived_field_list", ()) or ())
+    mu_note = []
+    if ptype is None and ("gas", "temperature") not in fields and {("gas", "pressure"), ("gas", "density")} <= fields:
+        # yt gives a Cholla file without `mu` its pressure but no temperature
+        from yt.units import kboltz, mh
+
+        # fully ionized H and He, as for internal energies without ElectronAbundance in the HDF5 path
+        xh = XH_DEFAULT if x_h is None else float(x_h)
+        mu = 4.0 / (1.0 + 3.0 * xh + 4.0 * xh * 1.16)
+        ds.add_field(
+            ("gas", "temperature"),
+            function=lambda field, data: mu * mh * data["gas", "pressure"] / data["gas", "density"] / kboltz,
+            sampling_type="cell",
+            units="K",
+        )
+        fields.add(("gas", "temperature"))
+        mu_note = [f"Temperature from pressure and density with an assumed mean molecular weight {mu:.3f}"]
     missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
     if missing:
-        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
+        hint = ""
+        if code_type == 5 and names["temperature"] in missing:
+            hint = ". For an isothermal Athena++ run, keep its athinput file with iso_sound_speed next to it"
+        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field{hint}")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
     # Preserve native neutral-hydrogen field when the dataset carries one (otherwise x_hi stays 0
@@ -5900,6 +5915,7 @@ def amr_cells_from_yt(
             f"no {k} field in the yt dataset, using {d:g} {specs[k][0].replace('dimensionless', '(mass fraction)')}"
             for k, d in defaulted
         ]
+        + mu_note
         + ([f"{n_tclip} of {n} cells outside 10 K to 1e10 K, clipped to that range"] if n_tclip else [])
         + stride_warnings
         + no_halo,

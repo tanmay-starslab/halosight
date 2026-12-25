@@ -100,11 +100,11 @@ fn test_cli_raycast_negative_origin_and_direction_modes() {
 fn test_cli_raycast_and_demo_cells_validation_errors() {
     // --demo-cells 0 rejected in raycast, radial-stats, and serve
     for args in [
-        vec!["raycast", "--demo-cells", "0"],
-        vec!["raycast", "--demo-cells", "50000001"],
-        vec!["radial-stats", "--demo-cells", "0"],
-        vec!["serve", "--demo-cells", "0"],
-        vec!["raycast", "--demo-cells", "256", "--direction", "0,0,0"],
+        vec!["raycast", "--snapshot", "demo-cgm", "--demo-cells", "0"],
+        vec!["raycast", "--snapshot", "demo-cgm", "--demo-cells", "50000001"],
+        vec!["radial-stats", "--snapshot", "demo-cgm", "--demo-cells", "0"],
+        vec!["serve", "--snapshot", "demo-cgm", "--demo-cells", "0"],
+        vec!["raycast", "--snapshot", "demo-cgm", "--demo-cells", "256", "--direction", "0,0,0"],
     ] {
         let out = Command::new(cgs_bin())
             .args(&args)
@@ -585,7 +585,7 @@ fn test_cli_health_local_remote_auth_and_errors() {
 fn raycast_lines_synthesises_named_lines_and_refuses_what_the_model_lacks() {
     let run = |args: &[&str]| {
         Command::new(cgs_bin())
-            .args(["raycast", "--demo-cells", "4096"])
+            .args(["raycast", "--snapshot", "demo-cgm", "--demo-cells", "4096"])
             .args(args)
             .output()
             .expect("run cgs raycast --lines")
@@ -657,7 +657,7 @@ fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
     let rc_compat = Command::new(cgs_bin())
         .args([
             "raycast",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--hi-model",
             "cloudy",
@@ -682,7 +682,7 @@ fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
     let rc_tab = Command::new(cgs_bin())
         .args([
             "raycast",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--salsa-compat",
         ])
@@ -700,7 +700,7 @@ fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
     let sv_compat = Command::new(cgs_bin())
         .args([
             "survey",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--n-rays",
             "4",
@@ -727,7 +727,7 @@ fn test_cli_raycast_and_survey_salsa_compat_and_hi_model_flags() {
     let sv_default = Command::new(cgs_bin())
         .args([
             "survey",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--n-rays",
             "4",
@@ -761,7 +761,7 @@ fn test_cli_map_volume_aliases_inspect_backends_and_toolkit_e2e() {
     let map_out = Command::new(cgs_bin())
         .args([
             "map",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--field",
             "nH",
@@ -794,7 +794,7 @@ fn test_cli_map_volume_aliases_inspect_backends_and_toolkit_e2e() {
     let vol_out = Command::new(cgs_bin())
         .args([
             "volume",
-            "--demo-cells",
+            "--snapshot", "demo-cgm", "--demo-cells",
             "512",
             "--field",
             "OVI",

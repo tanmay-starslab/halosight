@@ -45,6 +45,7 @@ export interface SpectrumExportParams {
   /** Turbulent broadening the spectrum was made with [km/s]; absent when not known. */
   b_turb_kms?: number;
   estimator?: string;
+  cold_phase?: string;
   vel_kms: ArrayLike<number>;
   flux: ArrayLike<number>;
   error?: ArrayLike<number>;
@@ -75,6 +76,7 @@ export async function exportSpectrumFile(
       snr: params.snr,
       b_turb_kms: params.b_turb_kms,
       ...(params.estimator ? { estimator: params.estimator } : {}),
+      ...(params.cold_phase ? { cold_phase: params.cold_phase } : {}),
       vel_kms: Array.from(params.vel_kms),
       flux: Array.from(params.flux),
       error: params.error ? Array.from(params.error) : [],
@@ -1691,12 +1693,13 @@ export async function fetchRadialProfiles(
     body: JSON.stringify(req),
     signal,
   });
+  if (res.status === 404 || res.status === 409) throw new NoGasCellsError();
   if (!res.ok) throw new Error(await readApiErrorMessage(res));
   const json = (await res.json()) as RadialProfilesResponse | null;
   if (!json || typeof json !== 'object' || !Array.isArray(json.bins) || !json.scorecard) {
     throw new Error('Malformed radial profile response');
   }
-  // Without gas cells the server answers with an analytic halo, which is not this object's gas.
+  // Servers up to 0.9.4 answer an object without gas cells with a model halo.
   if (/reference/i.test(json.source_kind ?? '')) throw new NoGasCellsError();
   return json;
 }

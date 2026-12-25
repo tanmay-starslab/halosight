@@ -73,7 +73,7 @@ pub struct StreamingLoadStats {
     pub cropped_by_radius: bool,
     pub strided_by_budget: bool,
     pub elapsed_ms: f64,
-    /// Bridge `unit_warnings`: every unit fallback and every placeholder value used for a missing
+    /// Bridge `unit_warnings`: every unit fallback and every assumed value used for a missing
     /// field, so the load status can show that the data are not all from the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unit_warnings: Vec<String>,
@@ -1139,7 +1139,7 @@ pub fn build_sidecar_index(
             Ok((target, dir))
         }
         FileFormat::CgsSnap => {
-            let snap = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let snap = GasSnapshot::load_cgs1_file_as_stored(&shard_set.shards[0])?;
             let dir = build_brick_directory_from_snapshot(&snap, &shard_set, chunk_size)
                 .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
             let target = write_sidecar_index_for_shard_set(&shard_set, &dir)
@@ -2320,6 +2320,7 @@ fn empty_snapshot_for_skipped_subvolume(
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc: Vec::new(),
         y_kpc: Vec::new(),
@@ -3164,7 +3165,7 @@ pub fn load_multifile_subvolume_with_bbox(
                     return Ok((snap, stats));
                 }
             }
-            let raw = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let raw = GasSnapshot::load_cgs1_file_as_stored(&shard_set.shards[0])?;
             let (snap, mut stats) = filter_snapshot_subvolume_with_bbox(&raw, &clean, bbox)?;
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
@@ -4256,6 +4257,7 @@ mod tests {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         };
 
         let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);
@@ -4659,6 +4661,8 @@ mod tests {
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();

@@ -556,31 +556,12 @@ pub async fn history_load_handler(
     }
 }
 
-/// `GET /api/history/active` — returns currently loaded [`AssemblyHistory`], auto-initializing
-/// `mw_starforming` if none is loaded yet so the UI is never blank.
+/// `GET /api/history/active`: the loaded [`AssemblyHistory`].
 pub async fn history_active_handler(State(state): State<AppState>) -> Response {
-    if let Ok(guard) = state.active_history.read() {
-        if let Some(existing) = guard.as_ref() {
-            return (StatusCode::OK, Json(existing.clone())).into_response();
-        }
+    match state.active_history.read().ok().and_then(|g| g.clone()) {
+        Some(history) => (StatusCode::OK, Json(history)).into_response(),
+        None => crate::NoData::History.into_response(),
     }
-
-    let default_hist = match build_demo_assembly_history("mw_starforming") {
-        Ok(h) => h,
-        Err(msg) => {
-            return internal_error(msg);
-        }
-    };
-
-    if let Ok(mut guard) = state.active_history.write() {
-        if guard.is_none() {
-            *guard = Some(default_hist.clone());
-        } else if let Some(existing) = guard.as_ref() {
-            return (StatusCode::OK, Json(existing.clone())).into_response();
-        }
-    }
-
-    (StatusCode::OK, Json(default_hist)).into_response()
 }
 
 #[cfg(test)]
@@ -646,7 +627,7 @@ mod tests {
         let state = AppState::new(&tmp, &tmp);
         let app = build_router(state);
 
-        // 1. GET /api/history/active auto-initializes mw_starforming
+        // 1. Nothing is loaded: no tree is made up
         let active_resp = app
             .clone()
             .oneshot(
@@ -658,14 +639,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(active_resp.status(), StatusCode::OK);
+        assert_eq!(active_resp.status(), StatusCode::CONFLICT);
         let active_json: serde_json::Value = serde_json::from_slice(
             &active_resp.into_body().collect().await.unwrap().to_bytes(),
         )
         .unwrap();
-        assert_eq!(active_json["meta"]["subhalo_id"].as_i64().unwrap(), 488530);
-        assert!(!active_json["mpb"].as_array().unwrap().is_empty());
-        assert!(!active_json["dag_nodes"].as_array().unwrap().is_empty());
+        assert_eq!(active_json["code"], "no_history");
 
         // 2. POST /api/history/load with quenched_elliptical
         let load_resp = app
@@ -686,6 +665,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_json["meta"]["subhalo_id"].as_i64().unwrap(), 342447);
+        assert!(load_json["meta"]["sim_name"].as_str().unwrap().starts_with("Demo "));
+        assert!(!load_json["mpb"].as_array().unwrap().is_empty());
+        assert!(!load_json["dag_nodes"].as_array().unwrap().is_empty());
         assert!(load_json["meta"]["kinetic_switch_z"].as_f64().is_some());
         assert!(load_json["meta"]["quenching_z"].as_f64().is_some());
 
@@ -1044,7 +1026,7 @@ with h5py.File({tree:?}, "w") as f:
             std::os::unix::fs::symlink(outside.join("nonexistent.hdf5"), &mpb_path).unwrap();
             let broken_err =
                 validate_cached_tng_mpb_path(&cache_root, "TNG50-1", 99, 488530).unwrap_err();
-            assert!(broken_err.contains("not found or inaccessible"), "{broken_err}");
+            assert!(broken_err.contains("was not found"), "{broken_err}");
             std::fs::remove_file(&mpb_path).unwrap();
 
             // Inside-root symlink to disallowed extension -> rejected
@@ -1307,7 +1289,7 @@ with h5py.File({tree:?}, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(p_active.status(), StatusCode::OK);
+        assert_eq!(p_active.status(), StatusCode::CONFLICT);
         let p_load = poisoned_app
             .oneshot(
                 Request::builder()

@@ -3,7 +3,7 @@
 
 use crate::{
     routes_hosted::try_fetch_remote_hf_bytes,
-    routes_spectra::{resolve_snapshot_for_request, resolve_snapshot_or_default},
+    routes_spectra::resolve_snapshot_for_request,
     AppState, CachedVoronoiIndex, LoadedSnapshot,
 };
 use axum::{
@@ -171,8 +171,17 @@ pub struct VolumeQueryRequest {
 }
 
 /// `x-cgs-ionization-model` (CLOUDY grid id used for ion fields) and `x-cgs-hi-source`
-/// (`snapshot_x_HI` or `cloudy_table`) on every voxel response.
-fn insert_ionization_headers(headers: &mut HeaderMap, model: IonizationModel, hi_source: &'static str) {
+/// (`snapshot_x_HI` or `cloudy_table`) on every voxel response, with the star-forming gas rule
+/// in `x-cgs-cold-phase` when cells were voxelized here.
+fn insert_ionization_headers(
+    headers: &mut HeaderMap,
+    model: IonizationModel,
+    hi_source: &'static str,
+    cold_phase: Option<&str>,
+) {
+    if let Some(v) = cold_phase.and_then(|c| HeaderValue::from_str(c).ok()) {
+        headers.insert("x-cgs-cold-phase", v);
+    }
     headers.insert("x-cgs-ionization-model", HeaderValue::from_static(model.id()));
     headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
 }
@@ -557,7 +566,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                     headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
                     headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
                     headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table");
+                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table", None);
                     let _ = HeaderValue::from_str(&requested_res.to_string())
                         .map(|v| headers.insert("x-cgs-resolution", v));
                     let _ = HeaderValue::from_str(&min_val.to_string())
@@ -595,8 +604,9 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
 
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_drawable(
         &state,
+        Some(field),
         req.object_id,
         req.scale,
         req.suite,
@@ -628,6 +638,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let cold_phase = loaded.snapshot.cold_phase();
     let counters = state.counters.clone();
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -718,7 +729,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, effective_model, hi_source);
+        insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
         if let Some(ref warn) = cube.uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
@@ -754,7 +765,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
-    insert_ionization_headers(&mut headers, effective_model, hi_source);
+    insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
     if let Some(ref warn) = cube.uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -787,6 +798,27 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     (StatusCode::OK, headers, body).into_response()
 }
 
+/// [`resolve_snapshot_for_request`], and also an opened FITS cube: it can be drawn, though it is no gas to compute with.
+/// `field` is refused when the snapshot does not hold it.
+async fn resolve_drawable(
+    state: &AppState,
+    field: Option<VolumeField>,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    let opened = state.loaded.read().ok().and_then(|g| g.clone());
+    let found = match opened {
+        Some(loaded) if object_id.as_deref().is_none_or(|s| s.trim().is_empty()) => (loaded, "rust-loaded".to_string()),
+        _ => resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await?,
+    };
+    if let Some(field) = field {
+        crate::api_helpers::need_field(&found.0.snapshot, field).map_err(|e| Box::new(e.into_response()))?;
+    }
+    Ok(found)
+}
+
 pub(crate) async fn volume_voxelize_handler(
     State(state): State<AppState>,
     Json(req): Json<VolumeApiRequest>,
@@ -805,10 +837,6 @@ pub(crate) async fn volume_get_handler(
     State(state): State<AppState>,
     Query(q): Query<VolumeQueryRequest>,
 ) -> Response {
-    let oid = q
-        .object_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| Some("cgm-488530".to_string()));
     let req = VolumeApiRequest {
         center_kpc: [q.cx, q.cy, q.cz],
         half_width_kpc: q.half_width_kpc,
@@ -816,7 +844,7 @@ pub(crate) async fn volume_get_handler(
         field: q.field,
         redshift: q.redshift,
         encoding: q.encoding,
-        object_id: oid,
+        object_id: q.object_id,
         scale: q.scale,
         suite: q.suite,
         box_size: q.box_size,
@@ -1017,8 +1045,9 @@ pub(crate) async fn volume_compare_handler(
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::ZScale);
 
-    let (loaded_a, _) = match resolve_snapshot_or_default(
+    let (loaded_a, _) = match resolve_drawable(
         &state,
+        Some(field_a),
         req.object_id_a,
         req.scale_a,
         req.suite_a,
@@ -1037,8 +1066,9 @@ pub(crate) async fn volume_compare_handler(
         .filter(|s| !s.is_empty())
         .is_some()
     {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
+            Some(field_b),
             req.object_id_b,
             req.scale_b,
             req.suite_b,
@@ -1050,6 +1080,9 @@ pub(crate) async fn volume_compare_handler(
             Err(resp) => return *resp,
         }
     } else {
+        if let Err(e) = crate::api_helpers::need_field(&loaded_a.snapshot, field_b) {
+            return e.into_response();
+        }
         Arc::clone(&loaded_a)
     };
 
@@ -1378,8 +1411,9 @@ async fn execute_multilevel_volume_request(
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
 
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_drawable(
         &state,
+        Some(field),
         req.object_id,
         req.scale,
         req.suite,
@@ -1420,6 +1454,7 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let cold_phase = loaded.snapshot.cold_phase();
     let raw_effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
     let effective_z = if raw_effective_z.is_finite() && raw_effective_z >= 0.0 {
         raw_effective_z
@@ -1510,7 +1545,7 @@ async fn execute_multilevel_volume_request(
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+        insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
         if let Some(ref warn) = ml_uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
@@ -1554,7 +1589,7 @@ async fn execute_multilevel_volume_request(
     let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
-    insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+    insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
     if let Some(ref warn) = ml_uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -1617,17 +1652,6 @@ pub(crate) async fn volume_multilevel_get_handler(
     State(state): State<AppState>,
     Query(q): Query<MultilevelVolumeQueryRequest>,
 ) -> Response {
-    let has_loaded = state.loaded.read().ok().and_then(|g| g.as_ref().map(|_| ())).is_some();
-    let oid = q
-        .object_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if has_loaded {
-                None
-            } else {
-                Some("cgm-488530".to_string())
-            }
-        });
     let req = MultilevelVolumeApiRequest {
         center_kpc: [q.cx, q.cy, q.cz],
         half_width_kpc: q.half_width_kpc,
@@ -1635,7 +1659,7 @@ pub(crate) async fn volume_multilevel_get_handler(
         field: q.field,
         redshift: q.redshift,
         encoding: q.encoding,
-        object_id: oid,
+        object_id: q.object_id,
         scale: q.scale,
         suite: q.suite,
         box_size: q.box_size,
@@ -2030,8 +2054,9 @@ pub(crate) async fn local_viz_superres_handler(
             }
         }
     } else if has_object_id {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
+            None,
             trimmed_object_id.clone(),
             req.scale,
             req.suite,
@@ -2045,14 +2070,13 @@ pub(crate) async fn local_viz_superres_handler(
     } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
         existing
     } else {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No snapshot loaded. Call POST /api/snapshot/open first, pass object_id, or set demo_voronoi: true."
-            })),
-        )
-            .into_response();
+        return (StatusCode::PRECONDITION_FAILED, Json(crate::NoData::Snapshot.body())).into_response();
     };
+    if let Some(field) = VolumeField::from_name(&req.field) {
+        if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, field) {
+            return e.into_response();
+        }
+    }
 
     let width = req.width;
     let height = req.height;
@@ -2453,8 +2477,9 @@ pub(crate) async fn local_viz_clipmap_handler(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
     {
-        match resolve_snapshot_for_request(
+        match resolve_drawable(
             &state,
+            None,
             req.object_id,
             req.scale,
             req.suite,
@@ -2468,19 +2493,12 @@ pub(crate) async fn local_viz_clipmap_handler(
     } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
         existing
     } else {
-        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
-            Ok(snap) => snap,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": format!("Fallback clipmap snapshot worker failed: {e}")
-                    })),
-                )
-                    .into_response();
-            }
-        }
+        return crate::NoData::Snapshot.into_response();
     };
+
+    if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, field) {
+        return e.into_response();
+    }
 
     let center_kpc = req.center_kpc;
     let half_size_kpc = req.half_size_kpc;
@@ -2673,6 +2691,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -2885,7 +2904,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/api/volume?object_id=cgm-488530&field=nH&resolution=8&encoding=u8")
+                    .uri("/api/volume?object_id=demo-cgm-488530&field=nH&resolution=8&encoding=u8")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2912,7 +2931,7 @@ mod tests {
         // 1. stars_gri with stretch="zscale" must report x-cgs-stretch: manifest
         for encoding in ["u8", "json"] {
             let req_body = serde_json::json!({
-                "object_id": "cgm-488530",
+                "object_id": "demo-cgm-488530",
                 "field": "stars_gri",
                 "resolution": 16,
                 "stretch": "zscale",
@@ -2945,11 +2964,11 @@ mod tests {
         for (uri, body) in [
             (
                 "/api/volume",
-                serde_json::json!({"object_id":"cgm-488530","field":"nH","resolution":16,"encoding":"u8"}),
+                serde_json::json!({"object_id":"demo-cgm-488530","field":"nH","resolution":16,"encoding":"u8"}),
             ),
             (
                 "/api/volume/multilevel",
-                serde_json::json!({"object_id":"cgm-488530","field":"stars_gri","resolution":16,"encoding":"u8"}),
+                serde_json::json!({"object_id":"demo-cgm-488530","field":"stars_gri","resolution":16,"encoding":"u8"}),
             ),
             (
                 "/api/local-viz/clipmap",
@@ -2986,7 +3005,7 @@ mod tests {
                     .uri("/api/volume")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::json!({"object_id":"cgm-488530","field":"nH","resolution":16,"encoding":"u8"})
+                        serde_json::json!({"object_id":"demo-cgm-488530","field":"nH","resolution":16,"encoding":"u8"})
                             .to_string(),
                     ))
                     .unwrap(),
@@ -3004,8 +3023,8 @@ mod tests {
         // Pre-populate cached remote HF volume cube (16^3 LE f32) for cgm-488530/nH
         let cache_path = state
             .cache
-            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/cgm-488530_nH.bin")
-            .expect("safe_path for volumes/cgm-488530_nH.bin");
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/demo-cgm-488530_nH.bin")
+            .expect("safe_path for volumes/demo-cgm-488530_nH.bin");
         std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
         let n = 16usize;
         let count = n * n * n;
@@ -3028,7 +3047,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "object_id": "cgm-488530",
+                            "object_id": "demo-cgm-488530",
                             "scale": "CGM",
                             "field": "nH",
                             "resolution": 16,
@@ -3062,11 +3081,11 @@ mod tests {
 
         // 1b. An ion cube: the hosted cube is c17-fg11. With no model named it is still served,
         // labeled c17-fg11; naming the default model (c23-fg20) voxelizes cells instead.
-        let ion_path = cache_path.with_file_name("cgm-488530_OVI.bin");
+        let ion_path = cache_path.with_file_name("demo-cgm-488530_OVI.bin");
         std::fs::write(&ion_path, &raw_bytes).unwrap();
         let ion_request = |extra: serde_json::Value| {
             let mut body = serde_json::json!({
-                "object_id": "cgm-488530", "scale": "CGM", "field": "OVI",
+                "object_id": "demo-cgm-488530", "scale": "CGM", "field": "OVI",
                 "resolution": 16, "encoding": "f32", "remote_hf": true
             });
             for (k, v) in extra.as_object().unwrap() {
@@ -3105,7 +3124,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "object_id": "cgm-488530",
+                            "object_id": "demo-cgm-488530",
                             "scale": "CGM",
                             "field": "nH",
                             "resolution": 16,
@@ -3132,12 +3151,12 @@ mod tests {
 
         // 3. Non-default geometry, resolution, redshift, stretch, or u8 encoding bypasses hf-remote shortcut
         for payload in [
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"encoding":"u8","remote_hf":true}),
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"center_kpc":[10.0,0.0,0.0],"remote_hf":true}),
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"half_width_kpc":50.0,"remote_hf":true}),
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"redshift":0.5,"remote_hf":true}),
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":32,"remote_hf":true}),
-            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"stretch":"zscale","remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":16,"encoding":"u8","remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":16,"center_kpc":[10.0,0.0,0.0],"remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":16,"half_width_kpc":50.0,"remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":16,"redshift":0.5,"remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":32,"remote_hf":true}),
+            serde_json::json!({"object_id":"demo-cgm-488530","scale":"CGM","field":"nH","resolution":16,"stretch":"zscale","remote_hf":true}),
         ] {
             let resp = app
                 .clone()
@@ -3262,11 +3281,11 @@ mod tests {
     #[tokio::test]
     async fn superres_clipmap_and_remote_hf_reject_edge_cases_with_explicit_statuses() {
         let dir = crate::test_temp::TestTempDir::new("cgs-r8-vol-edge");
-        let state = AppState::new("ui/dist", dir.path());
+        let state = AppState::new("ui/dist", dir.path()).with_demo();
         // Seed a cached remote HF cube to ensure unsafe object_id never hits it.
         let cache_path = state
             .cache
-            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/cgm-488530_nH.bin")
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/demo-cgm-488530_nH.bin")
             .unwrap();
         std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
         std::fs::write(&cache_path, vec![0u8; 16 * 16 * 16 * 4]).unwrap();
@@ -3367,7 +3386,7 @@ mod tests {
                 .headers()
                 .get("x-cgs-source")
                 .and_then(|v| v.to_str().ok()),
-            Some("demo-voronoi-cgm")
+            Some("demo-cgm")
         );
 
         // Positive control: safe object_id hits the seeded cache and reports hf-remote
@@ -3380,7 +3399,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "object_id": "cgm-488530",
+                            "object_id": "demo-cgm-488530",
                             "scale": "CGM",
                             "field": "nH",
                             "resolution": 16,

@@ -735,6 +735,8 @@ impl Spec {
     pub fn physics_hash(&self, engine_version: &str) -> String {
         let canon = serde_json::json!({
             "engine": engine_version,
+            // hosted cells cast before the cold-phase rule reached them must not be resumed into new ones
+            "hosted_gas_state": "cold-phase-at-load",
             "observation": self.observation,
             "model": self.model,
             "fit": self.fit,

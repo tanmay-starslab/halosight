@@ -298,7 +298,7 @@ impl IfuCube {
             cdelt: [-0.2 / 3600.0, 0.2 / 3600.0, dlam_a],
             crpix: [cx + 1.0, cy + 1.0, 1.0],
             unit: "1e-17 erg/s/cm2/A".to_string(),
-            object: "MUSE / iMaNGA Spiral Disk (H-alpha + [N II])".to_string(),
+            object: "Demo: spiral disk (H-alpha + [N II])".to_string(),
             telescope: "VLT-MUSE (Synthetic)".to_string(),
             rest_freq_hz: None,
             rest_wav_m: Some(HA_REST_VAC_A * 1e-10),
@@ -320,7 +320,7 @@ impl IfuCube {
 
         Self {
             cube,
-            name: "MUSE / iMaNGA Spiral Disk (H-alpha)".to_string(),
+            name: "Demo: spiral disk (H-alpha)".to_string(),
             source: "demo:muse_halpha".to_string(),
             spectral_axis,
             rms_noise,

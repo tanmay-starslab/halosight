@@ -97,6 +97,15 @@ fn validate_chem_evo_request(req: &ChemEvoRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// The metal budget starts from the stellar mass, so a snapshot without stars has none.
+fn active_with_stars(state: &AppState, wanted: bool) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    let active = state.active_if(wanted)?;
+    if let Some(l) = &active {
+        crate::api_helpers::need_stars(&l.snapshot, 1)?;
+    }
+    Ok(active)
+}
+
 /// `POST /api/chem/evolve` — Multi-zone RK4 chemical evolution integration.
 pub async fn chem_evolve_handler(
     State(state): State<AppState>,
@@ -113,10 +122,9 @@ pub async fn chem_evolve_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match active_with_stars(&state, use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -156,10 +164,9 @@ pub async fn chem_metal_budget_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match active_with_stars(&state, use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || -> MetalBudgetResult {
@@ -230,10 +237,9 @@ pub async fn chem_export_handler(
         .source
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("active"));
-    let active_snap = if use_active {
-        state.loaded.read().ok().and_then(|g| g.clone())
-    } else {
-        None
+    let active_snap = match active_with_stars(&state, use_active) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
     let params = req.params;
 

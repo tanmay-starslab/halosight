@@ -67,6 +67,7 @@ fn validate_finite_slice(vals: &[f64], label: &str, require_positive: bool) -> R
 
 fn validate_blind_find_request(req: &BlindFindRequest) -> Result<(), String> {
     validate_opt_str_len(req.preset.as_deref(), MAX_BLIND_PRESET_BYTES, "preset")?;
+    check_preset(req.preset.as_deref())?;
     validate_opt_str_len(
         req.object_name.as_deref(),
         MAX_BLIND_OBJECT_NAME_BYTES,
@@ -152,6 +153,7 @@ fn validate_auto_deblend_request(req: &AutoDeblendRequest) -> Result<(), String>
         return Err("Provide at least one transition line_id or transition spectrum".to_string());
     }
     validate_opt_str_len(req.preset.as_deref(), MAX_BLIND_PRESET_BYTES, "preset")?;
+    check_preset(req.preset.as_deref())?;
     validate_opt_str_len(
         req.object_name.as_deref(),
         MAX_BLIND_OBJECT_NAME_BYTES,
@@ -286,6 +288,18 @@ fn validate_auto_deblend_request(req: &AutoDeblendRequest) -> Result<(), String>
     Ok(())
 }
 
+/// A name that is no demo spectrum is an error, not the default one.
+fn check_preset(preset: Option<&str>) -> Result<(), String> {
+    let known = |p: &str| p.is_empty() || builtin_finder_presets().iter().any(|k| k.id.eq_ignore_ascii_case(p));
+    match preset.map(str::trim) {
+        Some(p) if !known(p) => {
+            let names: Vec<String> = builtin_finder_presets().into_iter().map(|k| k.id).collect();
+            Err(format!("Unknown spectrum. Use one of {}", names.join(", ")))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_finder_export_request(req: &FinderExportApiRequest) -> Result<String, String> {
     if req.format.len() > MAX_EXPORT_FORMAT_BYTES {
         return Err(format!("format exceeds {MAX_EXPORT_FORMAT_BYTES} byte limit"));
@@ -301,6 +315,7 @@ fn validate_finder_export_request(req: &FinderExportApiRequest) -> Result<String
         }
     }
     validate_opt_str_len(req.preset.as_deref(), MAX_BLIND_PRESET_BYTES, "preset")?;
+    check_preset(req.preset.as_deref())?;
     if let Some(ref p) = req.payload {
         if p.object_name.len() > MAX_BLIND_OBJECT_NAME_BYTES {
             return Err(format!(
@@ -394,19 +409,9 @@ pub async fn blind_find_handler(
         && req.text.as_deref().is_none_or(|t| t.trim().is_empty());
 
     let loaded_opt = if wants_active {
-        if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
-            Some(existing)
-        } else {
-            Some(
-                state
-                    .get_or_build_object_snapshot_async(
-                        "native-tng50-472",
-                        Some("CGM"),
-                        Some("TNG50-1"),
-                        Some(320.0),
-                    )
-                    .await,
-            )
+        match state.active_snapshot() {
+            Ok(l) => Some(l),
+            Err(e) => return e.into_response(),
         }
     } else {
         None
@@ -608,12 +613,15 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_router() -> axum::Router {
-        let state = AppState::new(
+    fn test_state() -> AppState {
+        AppState::new(
             "nonexistent-ui-dir",
             crate::test_temp::unique_test_dir("cgs-w54a-blind-finder-test"),
-        );
-        build_router(state)
+        )
+    }
+
+    fn test_router() -> axum::Router {
+        build_router(test_state())
     }
 
     fn assert_json_all_finite(val: &serde_json::Value) {
@@ -639,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_blind_finder_all_four_routes_roundtrip() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
 
         // 1. GET /api/spectra/finder-presets
         let resp_presets = app

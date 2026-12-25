@@ -26,6 +26,7 @@ pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
 pub use api_helpers::cosmo_igm_upstream;
+pub(crate) use api_helpers::NoData;
 pub use api_helpers::toolkit_guard;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
@@ -312,6 +313,9 @@ fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
     }
     push_f64(&mut buf, snap.meta.rvir_kpc);
     push_f64(&mut buf, snap.meta.redshift);
+    // The star-forming gas rule changes temperatures and H I that the 16 cells sampled below can miss.
+    buf.extend_from_slice(snap.cold_phase().as_bytes());
+    buf.push(0);
     for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
         for c in vec3 {
             push_f64(&mut buf, c);
@@ -1662,16 +1666,38 @@ impl AppState {
         }
     }
 
-    /// Resolve or deterministically synthesize and cache a 3D snapshot + KD-tree for any
-    /// catalog object `(object_id, scale, suite, box_size)`.
+    /// This state with the CGM demo opened.
+    #[cfg(test)]
+    pub(crate) fn with_demo(self) -> Self {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(8_000)).expect("built-in preset");
+        self.load_snapshot_blocking(snap, "demo-cgm".into());
+        self
+    }
+
+    /// The opened snapshot to compute with, or why there is none.
+    pub(crate) fn active_snapshot(&self) -> Result<Arc<LoadedSnapshot>, NoData> {
+        let loaded = self.loaded.read().ok().and_then(|g| g.clone()).ok_or(NoData::Snapshot)?;
+        match loaded.snapshot.meta.format {
+            cgs_core::SimFormat::FitsCube => Err(NoData::NotGas),
+            _ => Ok(loaded),
+        }
+    }
+
+    /// The opened snapshot when the request asks for it, `None` when it asks for something else.
+    pub(crate) fn active_if(&self, wanted: bool) -> Result<Option<Arc<LoadedSnapshot>>, NoData> {
+        wanted.then(|| self.active_snapshot()).transpose()
+    }
+
+    /// Demo gas for an id that asks for it by name (`demo-cgm`, `demo-<any id>`), cached with its KD-tree.
+    /// The generator would give any other id made-up gas under a real name, so those are refused.
     pub fn get_or_build_object_snapshot(
         &self,
         object_id: &str,
         scale: Option<&str>,
         suite: Option<&str>,
         box_size: Option<f64>,
-    ) -> Arc<LoadedSnapshot> {
-        let id_clean = object_id.trim();
+    ) -> Result<Arc<LoadedSnapshot>, NoData> {
+        let id_clean = demo_id(object_id)?;
         let scale_clean = scale.map(str::trim).unwrap_or("");
         let suite_clean = suite.map(str::trim).unwrap_or("");
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
@@ -1683,22 +1709,16 @@ impl AppState {
         }
         if let Some(hit) = hit {
             self.inc_object_cache_hit();
-            return hit;
+            return Ok(hit);
         }
 
         self.inc_object_cache_miss();
-        let snapshot = GasSnapshot::generate_for_object(
-            id_clean,
-            scale,
-            suite,
-            box_size,
-            OBJECT_SYNTH_CELLS,
-        );
+        let snapshot = demo_object_gas(id_clean, scale, suite, box_size);
         let index = SpatialIndex::build(&snapshot);
         let entry = Arc::new(LoadedSnapshot {
             snapshot,
             index,
-            source: format!("rust-object:{id_clean}"),
+            source: id_clean.to_string(),
             version: 0,
         });
         let byte_size = estimate_loaded_snapshot_bytes(&entry);
@@ -1710,7 +1730,7 @@ impl AppState {
             }
         }
 
-        entry
+        Ok(entry)
     }
 
     /// Async single-flight version of [`Self::get_or_build_object_snapshot`]:
@@ -1723,8 +1743,8 @@ impl AppState {
         scale: Option<&str>,
         suite: Option<&str>,
         box_size: Option<f64>,
-    ) -> Arc<LoadedSnapshot> {
-        let id_clean = object_id.trim().to_string();
+    ) -> Result<Arc<LoadedSnapshot>, NoData> {
+        let id_clean = demo_id(object_id)?.to_string();
         let scale_clean = scale.map(str::trim).unwrap_or("");
         let suite_clean = suite.map(str::trim).unwrap_or("");
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
@@ -1757,7 +1777,7 @@ impl AppState {
             }
             if let Some(hit) = hit {
                 self.inc_object_cache_hit();
-                return hit;
+                return Ok(hit);
             }
 
             let slot = {
@@ -1797,7 +1817,7 @@ impl AppState {
             }
             if let Some(hit) = hit {
                 self.inc_object_cache_hit();
-                return hit;
+                return Ok(hit);
             }
 
             self.inc_object_cache_miss();
@@ -1805,35 +1825,23 @@ impl AppState {
             let scale_w = scale.map(str::to_string);
             let suite_w = suite.map(str::to_string);
             let entry = tokio::task::spawn_blocking(move || {
-                let snapshot = GasSnapshot::generate_for_object(
-                    &id_w,
-                    scale_w.as_deref(),
-                    suite_w.as_deref(),
-                    box_size,
-                    OBJECT_SYNTH_CELLS,
-                );
+                let snapshot = demo_object_gas(&id_w, scale_w.as_deref(), suite_w.as_deref(), box_size);
                 let index = SpatialIndex::build(&snapshot);
                 Arc::new(LoadedSnapshot {
                     snapshot,
                     index,
-                    source: format!("rust-object:{id_w}"),
+                    source: id_w,
                     version: 0,
                 })
             })
             .await
             .unwrap_or_else(|_| {
-                let snapshot = GasSnapshot::generate_for_object(
-                    &id_clean,
-                    scale,
-                    suite,
-                    box_size,
-                    OBJECT_SYNTH_CELLS,
-                );
+                let snapshot = demo_object_gas(&id_clean, scale, suite, box_size);
                 let index = SpatialIndex::build(&snapshot);
                 Arc::new(LoadedSnapshot {
                     snapshot,
                     index,
-                    source: format!("rust-object:{id_clean}"),
+                    source: id_clean.to_string(),
                     version: 0,
                 })
             });
@@ -1846,9 +1854,27 @@ impl AppState {
                 }
             }
 
-            return entry;
+            return Ok(entry);
         }
     }
+}
+
+/// `id` when it names a demo (starts with `demo-`).
+fn demo_id(id: &str) -> Result<&str, NoData> {
+    let id = id.trim();
+    match id.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("demo-") && id.len() > 5 => Ok(id),
+        _ => Err(NoData::Object(id.to_string())),
+    }
+}
+
+/// The preset of that name, else the gas generated from what follows `demo-`.
+fn demo_object_gas(id: &str, scale: Option<&str>, suite: Option<&str>, box_size: Option<f64>) -> GasSnapshot {
+    GasSnapshot::load_preset(id, Some(OBJECT_SYNTH_CELLS)).unwrap_or_else(|| {
+        let mut snap = GasSnapshot::generate_for_object(&id[5..], scale, suite, box_size, OBJECT_SYNTH_CELLS);
+        snap.meta.name = format!("Demo {}", snap.meta.name);
+        snap
+    })
 }
 
 /// Parse a boolean environment flag (`1`, `true`, `yes`, `on`).
@@ -3404,6 +3430,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-height"),
         axum::http::HeaderName::from_static("x-cgs-hi"),
         axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-cold-phase"),
         axum::http::HeaderName::from_static("x-cgs-eps-ref"),
         axum::http::HeaderName::from_static("x-cgs-ionization-model"),
         axum::http::HeaderName::from_static("x-cgs-level-ranges"),

@@ -64,7 +64,7 @@ At least one is required.
 | `id` | object | Hosted object id, for example `cgm-488530`. |
 | `name` | suite | Label written to the `suite` column. |
 | `ids` | suite | List of object ids. |
-| `source` | both | `hosted` (default): real simulation cells. `procedural`: a demo object, a stand-in that is not simulation data. See the validity gate. |
+| `source` | both | `hosted` (default): real simulation cells. `procedural`: a demo object, a stand-in that is not simulation data; the server is asked for `demo-<id>`. See the validity gate. |
 | `base_url`, `bundle_url` | object | Optional overrides, confined by the server to its allowed Hugging Face prefix. |
 
 ### `[sightlines]`
@@ -132,7 +132,7 @@ Azimuth is uniform in [0, 360).
 
 There is no per-survey shielding option. Self-shielding of the UV background is part of the embedded CLOUDY
 tables (the Rahmati et al. 2013 attenuation prescription named in the engine), and the same tables serve every
-ray. `methods.tex` says so and names the `hi_source` the server reported.
+ray. `methods.tex` says so and names the `hi_source` and the star-forming gas rule (`cold_phase`) the server reported.
 
 Attribution covers one ion per survey. Another ion needs another survey.
 

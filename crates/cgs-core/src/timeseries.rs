@@ -212,8 +212,8 @@ impl TimeSeriesPreset {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::EvolvingCgmOutflow => "Evolving CGM Outflow (z = 2.0 -> 0.0)",
-            Self::ClusterMergerShock => "Cluster Merger Shock (z = 1.5 -> 0.0)",
+            Self::EvolvingCgmOutflow => "Demo: evolving CGM outflow (z = 2.0 -> 0.0)",
+            Self::ClusterMergerShock => "Demo: cluster merger shock (z = 1.5 -> 0.0)",
         }
     }
 
@@ -1101,6 +1101,7 @@ fn build_cgm_outflow_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: Some(crate::snapshot::SfGasRecord::as_given("synthetic epochs are used as made")),
         },
         x_kpc,
         y_kpc,
@@ -1392,6 +1393,7 @@ fn build_cluster_merger_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: Some(crate::snapshot::SfGasRecord::as_given("synthetic epochs are used as made")),
         },
         x_kpc,
         y_kpc,
@@ -2134,7 +2136,7 @@ impl TimeSeriesSession {
                 .demo_preset
                 .as_deref()
                 .and_then(TimeSeriesPreset::from_name)
-                .unwrap_or(TimeSeriesPreset::EvolvingCgmOutflow);
+                .ok_or("Name the snapshot files, or choose a demo: evolving_cgm_outflow or cluster_merger_shock")?;
             Self::open_synthetic(preset, field, view, grid_size, max_cached, recenter_mpb)
         };
 

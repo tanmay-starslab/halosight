@@ -22,7 +22,7 @@ fn radial_stats_never_reports_zero_column_rays_as_log_n_zero() {
     let bins = "0,50,100,150,200,250,300,350,400";
     let base = [
         "radial-stats",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "20000",
         "--bins",
         bins,
@@ -57,7 +57,7 @@ fn radial_stats_never_reports_zero_column_rays_as_log_n_zero() {
 fn radial_stats_accepts_negative_threshold() {
     let out = cgs(&[
         "radial-stats",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "2000",
         "--threshold",
         "-5",
@@ -70,7 +70,7 @@ fn radial_stats_accepts_negative_threshold() {
 fn table_rows(stdout: &str) -> Vec<(String, Vec<String>)> {
     stdout
         .lines()
-        .skip(3)
+        .skip(4)
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let toks: Vec<&str> = l.split_whitespace().collect();
@@ -85,8 +85,8 @@ fn table_rows(stdout: &str) -> Vec<(String, Vec<String>)> {
 
 #[test]
 fn raycast_table_and_csv_report_the_same_kinematics() {
-    let table = cgs(&["raycast", "--demo-cells", "2000"]);
-    let csv = cgs(&["raycast", "--demo-cells", "2000", "--csv"]);
+    let table = cgs(&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "2000"]);
+    let csv = cgs(&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "2000", "--csv"]);
     assert_eq!(code(&table), 0, "{}", text(&table.stderr));
     assert_eq!(code(&csv), 0, "{}", text(&csv.stderr));
     let rows = table_rows(&text(&table.stdout));
@@ -115,7 +115,7 @@ fn raycast_table_and_csv_report_the_same_kinematics() {
 fn raycast_empty_sightline_warns_and_prints_no_placeholder_column() {
     let args = [
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "2000",
         "--origin",
         "5000,5000,5000",
@@ -151,7 +151,7 @@ fn raycast_rejects_snr_and_resolving_power_outside_the_synthesis_range() {
         ["-r", "200000"],
         ["-r", "100"],
     ] {
-        let out = cgs(&[&["raycast", "--demo-cells", "500"][..], &bad[..]].concat());
+        let out = cgs(&[&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "500"][..], &bad[..]].concat());
         assert_eq!(code(&out), 2, "{bad:?}: {}", text(&out.stderr));
     }
     for ok in [
@@ -160,7 +160,7 @@ fn raycast_rejects_snr_and_resolving_power_outside_the_synthesis_range() {
         ["-r", "300"],
         ["-r", "150000"],
     ] {
-        let out = cgs(&[&["raycast", "--demo-cells", "500"][..], &ok[..]].concat());
+        let out = cgs(&[&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "500"][..], &ok[..]].concat());
         assert_eq!(code(&out), 0, "{ok:?}: {}", text(&out.stderr));
     }
 }
@@ -234,9 +234,9 @@ fn every_untested_subcommand_runs_with_defaults_and_emits_json() {
         "voigtfit",
     ];
     let mut runs: Vec<Vec<&str>> = toolkits.iter().map(|t| vec![*t, "--json"]).collect();
-    runs.push(vec!["maps", "--demo-cells", "2000", "--json"]);
+    runs.push(vec!["maps", "--snapshot", "demo-cgm", "--demo-cells", "2000", "--json"]);
     runs.push(vec!["camels", "--json"]);
-    runs.push(vec!["voxelize", "--json"]);
+    runs.push(vec!["voxelize", "--snapshot", "demo-cgm", "--json"]);
     runs.push(vec!["toolkit", "grizli", "--json"]);
     for args in runs {
         let out = cgs(&args);
@@ -278,7 +278,7 @@ fn maps_text_mode_prints_min_max_and_writes_out_fits() {
 
     let out = cgs(&[
         "maps",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "500",
         "--model",
         "c23-fg20",
@@ -312,7 +312,7 @@ fn maps_text_mode_prints_min_max_and_writes_out_fits() {
 fn raycast_empty_sightline_json_nulls_zero_column_and_hubble_flow_flag_works() {
     let empty = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "500",
         "--origin",
         "5000,5000,5000",
@@ -332,7 +332,7 @@ fn raycast_empty_sightline_json_nulls_zero_column_and_hubble_flow_flag_works() {
 
     let no_hf = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "2000",
         "--origin",
         "25,0,0",
@@ -344,7 +344,7 @@ fn raycast_empty_sightline_json_nulls_zero_column_and_hubble_flow_flag_works() {
     ]);
     let with_hf = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "2000",
         "--origin",
         "25,0,0",
@@ -450,7 +450,7 @@ fn cli_two_point_raycast_fits_exports_and_envs_labs_contract() {
     let spec_fits = base.join("ovi_spec.fits");
     let ray_out = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--p0",
         "-25,0,-100",
@@ -474,7 +474,7 @@ fn cli_two_point_raycast_fits_exports_and_envs_labs_contract() {
     let map_fits = base.join("map2d.fits");
     let map_out = cgs(&[
         "maps",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--n-pix",
         "16",
@@ -500,7 +500,7 @@ fn cli_two_point_raycast_fits_exports_and_envs_labs_contract() {
     let cube_fits = base.join("cube.fits");
     let vox_out = cgs(&[
         "voxelize",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--resolution",
         "16",
@@ -622,7 +622,7 @@ fn powderday_cli_subflags_status_and_invalid_preset() {
 
 #[test]
 fn raycast_json_reports_hi_model_and_source() {
-    let out_default = cgs(&["raycast", "--demo-cells", "2000", "--json"]);
+    let out_default = cgs(&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "2000", "--json"]);
     assert_eq!(code(&out_default), 0, "{}", text(&out_default.stderr));
     let j_default: serde_json::Value =
         serde_json::from_slice(&out_default.stdout).expect("raycast json");
@@ -632,7 +632,7 @@ fn raycast_json_reports_hi_model_and_source() {
 
     let out_cloudy = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "2000",
         "--hi-model",
         "cloudy",
@@ -661,7 +661,7 @@ fn survey_cast_and_absorber_catalog_json_csv_and_export_contract() {
     let survey_csv = base.join("survey.csv");
     let out = cgs(&[
         "survey",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--n-rays",
         "6",
@@ -690,7 +690,7 @@ fn survey_cast_and_absorber_catalog_json_csv_and_export_contract() {
     // 2. SPICE absorber catalog (--absorbers --ions HI,OVI --json + --csv)
     let abs_out = cgs(&[
         "survey",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--n-rays",
         "6",
@@ -710,7 +710,7 @@ fn survey_cast_and_absorber_catalog_json_csv_and_export_contract() {
 
     let abs_csv = cgs(&[
         "survey",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--n-rays",
         "4",
@@ -725,7 +725,7 @@ fn survey_cast_and_absorber_catalog_json_csv_and_export_contract() {
     // 3. Invalid bounds exit with usage code 2 and JSON envelope
     let bad = cgs(&[
         "survey",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "256",
         "--b-min",
         "100",
@@ -785,7 +785,7 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     let cube_fits = base.join("ovi_cube.fits");
     let vox = cgs(&[
         "voxelize",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--field",
         "OVI",
@@ -812,7 +812,7 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     // Also test Mach field
     let vox_mach = cgs(&[
         "voxelize",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "256",
         "--field",
         "Mach",
@@ -827,7 +827,7 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     // 2. Raycast with --model c23-fg20 and --absorbers
     let rc = cgs(&[
         "raycast",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--model",
         "c23-fg20",
@@ -842,7 +842,7 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     // Radial-stats with --model c23-fg20
     let rs = cgs(&[
         "radial-stats",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "512",
         "--rays-per-bin",
         "2",
@@ -858,7 +858,7 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     let map_json_out = base.join("map.json");
     let mp = cgs(&[
         "maps",
-        "--demo-cells",
+        "--snapshot", "demo-cgm", "--demo-cells",
         "256",
         "--n-pix",
         "16",
@@ -908,4 +908,26 @@ fn voxelize_full_fields_raycast_model_absorbers_maps_exported_backends_mode_and_
     assert_eq!(bue["exit_code"], 2);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// No command makes gas up for a snapshot that was not named, and a missing file is named in plain words.
+#[test]
+fn a_snapshot_must_be_named() {
+    for command in ["raycast", "radial-stats", "maps", "voxelize", "survey"] {
+        let out = cgs(&[command, "--json"]);
+        assert_eq!(code(&out), 2, "{command}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("--snapshot FILE"), "{command}: {}", text(&out.stderr));
+        assert!(out.stdout.is_empty(), "{command}");
+    }
+    let out = cgs(&["maps", "--scale", "icm", "--json"]);
+    assert_eq!(code(&out), 2, "a scale is no request for the demo of that scale");
+
+    let out = cgs(&["raycast", "--snapshot", "no_such_folder/gone.npz"]);
+    let err = text(&out.stderr);
+    assert_ne!(code(&out), 0);
+    assert!(err.contains("gone.npz' was not found") && !err.contains("os error"), "{err}");
+
+    let out = cgs(&["raycast", "--snapshot", "demo-cgm", "--demo-cells", "500", "--json"]);
+    assert_eq!(code(&out), 0);
+    assert!(text(&out.stderr).contains("is demo gas, not a simulation"), "{}", text(&out.stderr));
 }

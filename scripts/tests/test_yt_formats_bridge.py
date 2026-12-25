@@ -286,6 +286,8 @@ class YtFormatsTest(unittest.TestCase):
         np.testing.assert_allclose(arr["vx_kms"], vx_yt, rtol=1e-4)
         m_yt = ds.all_data()["gas", "mass"].to("Msun").d.sum()
         np.testing.assert_allclose(arr["mass_msun"].astype(np.float64).sum(), m_yt, rtol=1e-4)
+        # the energies of the file give about 2e5 K for mu 0.6, also when yt itself derives no temperature
+        self.assertTrue(np.all((arr["temp_k"] > 1.8e5) & (arr["temp_k"] < 4e5)), arr["temp_k"][:3])
 
     def test_multifile_gadget_binary_shard_and_dir(self):
         gdir = os.path.join(self.tmp.name, "gadget_multi")

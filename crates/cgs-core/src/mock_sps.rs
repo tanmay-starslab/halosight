@@ -298,7 +298,7 @@ impl SpsGalaxyPreset {
         match self {
             Self::Fire2Spiral => SpsPresetSpec {
                 id: "fire2_spiral".to_string(),
-                label: "FIRE-2 Star-Forming Spiral (z = 0.05)".to_string(),
+                label: "Model: FIRE-2 Star-Forming Spiral (z = 0.05)".to_string(),
                 default_redshift: 0.05,
                 default_telescope: "rubin_lsst".to_string(),
                 default_tau_v_ism: 0.45,
@@ -309,7 +309,7 @@ impl SpsGalaxyPreset {
             },
             Self::Tng50Elliptical => SpsPresetSpec {
                 id: "tng50_elliptical".to_string(),
-                label: "TNG50 Quenched Elliptical (z = 0.10)".to_string(),
+                label: "Model: TNG50 Quenched Elliptical (z = 0.10)".to_string(),
                 default_redshift: 0.10,
                 default_telescope: "hst_wfc3".to_string(),
                 default_tau_v_ism: 0.12,
@@ -320,7 +320,7 @@ impl SpsGalaxyPreset {
             },
             Self::JwstHighzClumpy => SpsPresetSpec {
                 id: "jwst_highz_clumpy".to_string(),
-                label: "JWST High-z Clumpy Disk (z = 2.50)".to_string(),
+                label: "Model: JWST High-z Clumpy Disk (z = 2.50)".to_string(),
                 default_redshift: 2.50,
                 default_telescope: "jwst_nircam".to_string(),
                 default_tau_v_ism: 0.65,
@@ -331,7 +331,7 @@ impl SpsGalaxyPreset {
             },
             Self::PostStarburstEa => SpsPresetSpec {
                 id: "post_starburst_ea".to_string(),
-                label: "Post-Starburst E+A Galaxy (z = 0.30)".to_string(),
+                label: "Model: Post-Starburst E+A Galaxy (z = 0.30)".to_string(),
                 default_redshift: 0.30,
                 default_telescope: "roman_wfi".to_string(),
                 default_tau_v_ism: 0.28,

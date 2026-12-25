@@ -153,6 +153,11 @@ export function estimatorLabel(id: string | undefined): string {
   return id?.startsWith('nearest_cell') ? 'Nearest cell' : '';
 }
 
+/** Short warning when the star-forming gas rule could not be applied to these cells, else ''. */
+export function coldPhaseWarning(rule: string | undefined): string {
+  return rule?.startsWith('not applied') ? 'Star-forming gas not corrected' : '';
+}
+
 export function cosGratingReason(lsf: UvLsfId, zObs: number, uvLinesRestA: readonly number[]): string | null {
   const range = cosRange(COS_GRATING_RANGE_A, lsf);
   if (!range) return `Unknown COS grating: ${String(lsf ?? '')}`;

@@ -176,10 +176,10 @@ describe('Scientific number formatting & KPI NaN/nullish hardening', () => {
         assert.doesNotMatch(p.xcorrPopoverMetaEl.textContent ?? '', NO_RAW);
 
         pane.loadObservedArchiveSpectrum({
-          target_id: 't', name: 'QSO', instrument: 'COS', resolution_r: null, z_abs: null, source_mode: 'curated',
+          target_id: 't', name: 'QSO', instrument: 'COS', resolution_r: null, z_abs: null, source_mode: 'demo',
           spectrum: { velocity_kms: [0, 1], flux: [1, 1], ion_id: 'x', label: 'x', band: 'UV', wavelength_a: 1215.67, ew_milli_a: 1 },
         } as never);
-        assert.equal(p.lastProvenance, 'QSO   COS R=\u2014   z=\u2014   Curated Archive');
+        assert.equal(p.lastProvenance, 'QSO   COS R=\u2014   z=\u2014   Made-up demo spectrum');
         // Let the pane's deferred draw and cast timers fire while the DOM still exists.
         await new Promise((r) => setTimeout(r, 150));
       } finally {

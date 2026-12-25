@@ -89,7 +89,7 @@ const MAX_SYNTHETIC_PRESET_CELLS: usize = 1_000_000;
 /// Upper bound on survey impact parameter [kpc] so `b_min^2` / `b_max^2` cannot overflow to Inf/NaN.
 const MAX_SURVEY_IMPACT_KPC: f64 = 1.0e9;
 
-fn is_builtin_preset_name(name: &str) -> bool {
+pub(crate) fn is_builtin_preset_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "demo-cgm" | "cgm" | "demo-icm" | "icm" | "demo-ism" | "ism" | "demo-igm" | "igm"
@@ -1267,6 +1267,7 @@ fn fits_cube_to_gas_snapshot(
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc,
         y_kpc,
@@ -2475,6 +2476,8 @@ pub struct CastSurveyResponse {
     pub lut_out_of_range: cgs_core::LutOutOfRange,
     /// Estimator every sightline of the survey was computed with.
     pub estimator: EstimatorRecord,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
 }
 
 fn static_all_ion_names() -> &'static [&'static str] {
@@ -2528,15 +2531,9 @@ pub(crate) async fn simulation_cast_survey_handler(
         Err(resp) => return *resp,
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
-    let Some(loaded) = loaded_opt else {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
-            })),
-        )
-            .into_response();
+    let loaded = match crate::routes_spectra::resolve_snapshot_for_request(&state, None, None, None, None).await {
+        Ok((l, _)) => l,
+        Err(resp) => return *resp,
     };
 
     let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
@@ -2612,6 +2609,7 @@ pub(crate) async fn simulation_cast_survey_handler(
             galaxy,
             lut_out_of_range: survey.lut_out_of_range,
             estimator: survey.estimator,
+            cold_phase: survey.cold_phase,
         }
     })
     .await;
@@ -2767,15 +2765,9 @@ pub(crate) async fn survey_absorber_catalog_handler(
         ));
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
-    let Some(loaded) = loaded_opt else {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
-            })),
-        )
-            .into_response();
+    let loaded = match crate::routes_spectra::resolve_snapshot_for_request(&state, None, None, None, None).await {
+        Ok((l, _)) => l,
+        Err(resp) => return *resp,
     };
 
     let gas_kernel = loaded.snapshot.meta.gas_kernel.as_ref();
@@ -2797,6 +2789,8 @@ pub(crate) async fn survey_absorber_catalog_handler(
         radial_bins,
     };
 
+    let demo = crate::api_helpers::demo_prefix(&loaded.snapshot);
+    let demo_line = crate::api_helpers::demo_csv_line(&loaded.snapshot);
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let result = cast_survey_absorber_catalog(&loaded.snapshot, &loaded.index, &cfg);
@@ -2808,11 +2802,11 @@ pub(crate) async fn survey_absorber_catalog_handler(
             SurveyExportFormat::Json => Ok(result),
             SurveyExportFormat::CatalogCsv => Err((
                 "salsa_absorber_catalog.csv",
-                format_absorber_catalog_csv(&result.catalog, &result.estimator.id),
+                format_absorber_catalog_csv(&result.catalog, &result.estimator.id, &result.cold_phase),
             )),
             SurveyExportFormat::CddfCsv => Err((
                 "salsa_absorber_cddf.csv",
-                cgs_core::format_cddf_csv(&result.ion_summaries, &result.estimator.id),
+                cgs_core::format_cddf_csv(&result.ion_summaries, &result.estimator.id, &result.cold_phase),
             )),
         }
     })
@@ -2821,12 +2815,13 @@ pub(crate) async fn survey_absorber_catalog_handler(
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
         Ok(Err((filename, csv))) => {
+            let csv = format!("{demo_line}{csv}");
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/csv; charset=utf-8"),
             );
-            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{demo}{filename}\"")) {
                 headers.insert(header::CONTENT_DISPOSITION, val);
             }
             (StatusCode::OK, headers, csv).into_response()
@@ -2877,7 +2872,7 @@ pub(crate) async fn simulation_recenter_handler(
     let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) else {
         return (
             StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({ "error": "No snapshot loaded." })),
+            Json(crate::NoData::Snapshot.body()),
         )
             .into_response();
     };
@@ -3897,6 +3892,8 @@ with h5py.File(sf_path, "w") as f:
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();

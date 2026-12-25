@@ -24,7 +24,8 @@ fn bricked_equals_full_on_real_objects() {
         let dir = std::env::temp_dir().join(format!("cgsb_real_{}_{}", std::process::id(), full.len()));
         let t = Instant::now();
         let bc: usize = std::env::var("CGS_BRICK_CELLS").ok().and_then(|v| v.parse().ok()).unwrap_or(cgs_core::bricked::DEFAULT_BRICK_CELLS);
-        write_pack(&full, &dir, bc).unwrap();
+        // the pack keeps the cells as stored; reading it applies the cold-phase rule
+        write_pack(&GasSnapshot::load_cgs1_file_as_stored(std::path::Path::new(path)).unwrap(), &dir, bc).unwrap();
         eprintln!("{path}: {} cells packed in {:.1}s", full.len(), t.elapsed().as_secs_f64());
         let pack = BrickedPack::parse(
             &std::fs::read(dir.join(META_FILE)).unwrap(),

@@ -36,6 +36,19 @@ pub struct SpectrumExportMeta {
     /// Sightline estimator id (`ESTIMATR` card); empty when the caller does not say.
     #[serde(default)]
     pub estimator: String,
+    /// Star-forming gas rule of the cells (`SFGAS` cards); empty when the caller does not say.
+    #[serde(default)]
+    pub cold_phase: String,
+}
+
+/// A text too long for one card as `KEY`, `KEY2`, `KEY3`, ... of at most 64 characters each.
+pub fn long_text_cards(key: &str, text: &str) -> Vec<(String, String)> {
+    let clean: Vec<char> = sanitize_fits_ascii(text, 1024).chars().collect();
+    clean
+        .chunks(64)
+        .enumerate()
+        .map(|(i, c)| (if i == 0 { key.to_string() } else { format!("{key}{}", i + 1) }, c.iter().collect()))
+        .collect()
 }
 
 /// Astrophysical WCS & provenance metadata for an exported 2D projected sky map FITS file.
@@ -111,6 +124,7 @@ impl Default for SpectrumExportMeta {
             snr: 25.0,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         }
     }
 }
@@ -464,6 +478,9 @@ pub fn write_spectrum_fits_1d(
         let end = cards.len() - 1;
         cards.insert(end, card_string("ESTIMATR", &estimator, "Sightline estimator"));
     }
+    for (key, text) in long_text_cards("SFGAS", &meta.cold_phase) {
+        cards.insert(cards.len() - 1, card_string(&key, &text, ""));
+    }
 
     let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
@@ -781,6 +798,10 @@ pub fn format_spectrum_ascii(
     if !estimator.is_empty() {
         let _ = writeln!(out, "# Sightline estimator: {estimator}");
     }
+    let cold_phase = sanitize_fits_ascii(&meta.cold_phase, 1024);
+    if !cold_phase.is_empty() {
+        let _ = writeln!(out, "# Star-forming gas: {cold_phase}");
+    }
     let _ = writeln!(out, "# NPIX: {n}");
     let _ = writeln!(
         out,
@@ -808,7 +829,8 @@ mod tests {
         let (v, f) = ([-10.0, 0.0, 10.0], [1.0, 0.5, 1.0]);
         let files = |b_turb_kms: Option<f64>| {
             let estimator = b_turb_kms.map_or(String::new(), |_| "kernel_integral".into());
-            let meta = SpectrumExportMeta { b_turb_kms, estimator, ..SpectrumExportMeta::default() };
+            let cold_phase = b_turb_kms.map_or(String::new(), |_| format!("{}end", "x".repeat(64)));
+            let meta = SpectrumExportMeta { b_turb_kms, estimator, cold_phase, ..SpectrumExportMeta::default() };
             let fits = write_spectrum_fits_1d(&v, &f, &[], &[], &meta).unwrap();
             assert_eq!(fits.len() % FITS_BLOCK_BYTES, 0);
             (String::from_utf8_lossy(&fits[..FITS_BLOCK_BYTES]).into_owned(), format_spectrum_ascii(&v, &f, &[], &[], &meta))
@@ -818,9 +840,12 @@ mod tests {
         assert!(ascii.contains("# BTURB_KMS: 0.000"), "{ascii}");
         assert!(fits.contains("ESTIMATR= 'kernel_integral'"), "{fits}");
         assert!(ascii.contains("# Sightline estimator: kernel_integral"), "{ascii}");
+        assert!(fits.contains(&format!("SFGAS   = '{}'", "x".repeat(64))) && fits.contains("SFGAS2  = 'end"), "{fits}");
+        assert!(ascii.contains("xend\n"), "{ascii}");
         assert!(files(Some(5.0)).1.contains("# BTURB_KMS: 5.000"));
         let (fits, ascii) = files(None);
         assert!(!fits.contains("BTURB") && !ascii.contains("BTURB"));
+        assert!(!fits.contains("SFGAS") && !ascii.contains("Star-forming"));
     }
 
     #[test]
@@ -843,6 +868,7 @@ mod tests {
             snr: 25.0,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
 
         let bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
@@ -910,6 +936,7 @@ mod tests {
             snr: 33.3,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
 
         let text = format_spectrum_ascii(&vel, &flux, &err, &tau, &meta);
@@ -1049,6 +1076,7 @@ mod tests {
             snr: f64::NAN,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
         let text = format_spectrum_ascii(
             &[f64::NAN, f64::INFINITY],
@@ -1116,6 +1144,7 @@ mod tests {
             snr: 10.0,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-10.0, 0.0, 10.0],
@@ -1336,6 +1365,7 @@ mod tests {
             snr: -5.0,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-1e308, 0.0, 1e308],

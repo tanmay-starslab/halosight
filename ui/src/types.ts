@@ -254,6 +254,8 @@ export interface IonSpectrum {
   atom?: { lam0_A: number; f: number; gamma_s: number };
   /** Sightline estimator the server reports (`kernel_integral`, `grid_cell_intersection`, `nearest_cell`, ...). */
   estimator?: string;
+  /** Rule the server followed for star-forming gas on an effective equation of state (`cold_phase` of the reply). */
+  coldPhase?: string;
   /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
   line?: import('./lib/lineCatalog').LineProvenance;
   /** Turbulent broadening the spectrum was made with [km/s], as its source records it. */

@@ -24,7 +24,8 @@ fn main() -> Result<(), String> {
     println!("read {} cells in {:.1?}", file.len(), t.elapsed());
     if !dir.join(META_FILE).exists() {
         let t = Instant::now();
-        let m = write_pack(&file, dir, DEFAULT_BRICK_CELLS)?;
+        let stored = cgs_core::GasSnapshot::load_cgs1_file_as_stored(Path::new(&a[1])).map_err(|e| e.to_string())?;
+        let m = write_pack(&stored, dir, DEFAULT_BRICK_CELLS)?;
         println!("wrote pack: {} bricks of {} cells in {:.1?}", m.brick_max_size_kpc.len(), m.brick_cells, t.elapsed());
     }
     let pack = BrickedPack::parse(&std::fs::read(dir.join(META_FILE)).map_err(|e| e.to_string())?, &std::fs::read(dir.join(INDEX_FILE)).map_err(|e| e.to_string())?)?;

@@ -340,7 +340,7 @@ fn validate_catalog_child(child: &Path, allowed_roots: &[PathBuf]) -> Result<Pat
         ));
     }
     let canonical = std::fs::canonicalize(child)
-        .map_err(|e| format!("Catalog path '{label}' not found or inaccessible: {e}"))?;
+        .map_err(|e| crate::security::path_error(&label, &e))?;
     if !crate::security::is_within_allowed_roots(&canonical, allowed_roots) {
         return Err(format!("Catalog path '{label}' is outside allowed data roots"));
     }

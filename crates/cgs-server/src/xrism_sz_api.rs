@@ -164,16 +164,8 @@ pub struct XrismExportApiResponse {
 fn active_snapshot_if_needed(
     state: &AppState,
     preset: XrismClusterPreset,
-) -> Option<Arc<crate::LoadedSnapshot>> {
-    if preset == XrismClusterPreset::ActiveSnapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
-    }
+) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    state.active_if(preset == XrismClusterPreset::ActiveSnapshot)
 }
 
 /// `POST /api/xrism/spectrum`
@@ -191,7 +183,10 @@ pub async fn xrism_spectrum_handler(
                 .into_response();
         }
     };
-    let loaded_opt = active_snapshot_if_needed(&state, core_req.preset);
+    let loaded_opt = match active_snapshot_if_needed(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = loaded_opt.as_ref().map(|l| &l.snapshot);
@@ -224,7 +219,10 @@ pub async fn xrism_sz_hydrostatic_handler(
                 .into_response();
         }
     };
-    let loaded_opt = active_snapshot_if_needed(&state, core_req.preset);
+    let loaded_opt = match active_snapshot_if_needed(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = loaded_opt.as_ref().map(|l| &l.snapshot);
@@ -315,15 +313,13 @@ pub async fn xrism_export_handler(
         }
     };
 
-    let loaded_spec = if include_spec {
-        active_snapshot_if_needed(&state, spec_req.preset)
-    } else {
-        None
+    let loaded_spec = match state.active_if(include_spec && spec_req.preset == XrismClusterPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
-    let loaded_sz = if include_sz {
-        active_snapshot_if_needed(&state, sz_req.preset)
-    } else {
-        None
+    let loaded_sz = match state.active_if(include_sz && sz_req.preset == XrismClusterPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {

@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -150,7 +151,7 @@ interface HaloImpactBin {
   dm_pc_cm3: number;
   dm_p16: number;
   dm_p84: number;
-  rm_abs_rad_m2: number;
+  rm_abs_rad_m2: number | null;
   sm_kpc_m20_3: number;
   tau_sc_ms: number;
 }
@@ -186,7 +187,8 @@ interface HaloProfileResult {
   freq_ghz: number;
   snapshot_source: string;
   snapshot_has_bfield: boolean;
-  snapshot_curve: HaloProfileCurve;
+  /** null when no snapshot is open. */
+  snapshot_curve: HaloProfileCurve | null;
   regime_curves: HaloProfileCurve[];
   observed_foreground_points: ForegroundHaloExcessPoint[];
   elapsed_ms: number;
@@ -1526,7 +1528,7 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as Partial<MacquartAnalysisResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       if (!isPlainObject(raw)) throw new Error('Invalid Macquart response payload');
@@ -1585,18 +1587,17 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as Partial<HaloProfileResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
-      if (!isPlainObject(raw) || !isPlainObject(raw.snapshot_curve)) {
+      if (!isPlainObject(raw) || !Array.isArray(raw.regime_curves)) {
         throw new Error('Invalid halo profile response payload');
       }
       const data = {
         ...raw,
-        snapshot_curve: {
-          ...raw.snapshot_curve,
-          bins: filterObjectArray<HaloImpactBin>(raw.snapshot_curve.bins),
-        },
+        snapshot_curve: isPlainObject(raw.snapshot_curve)
+          ? { ...raw.snapshot_curve, bins: filterObjectArray<HaloImpactBin>(raw.snapshot_curve.bins) }
+          : null,
         regime_curves: filterObjectArray<HaloProfileCurve>(raw.regime_curves).map((c) => ({
           ...c,
           bins: filterObjectArray<HaloImpactBin>(c.bins),
@@ -1610,7 +1611,9 @@ export class FrbTomographyModal {
       this.renderHaloKpisAndTable();
       this.redrawActiveTab();
       this.setStatus(
-        `Halo DM/RM/scattering profiles ray-traced in ${safeFixed(data.elapsed_ms, 1, '0.0')} ms (${data.snapshot_source ?? 'snapshot'})`,
+        data.snapshot_curve
+          ? `Halo DM/RM/scattering profiles ray-traced in ${safeFixed(data.elapsed_ms, 1, '0.0')} ms (${data.snapshot_source ?? 'snapshot'})`
+          : 'No snapshot is open: model curves only',
         `R₂₀₀c = ${safeFixed(data.r200c_kpc, 0, '--')} kpc`,
       );
     } catch (err) {
@@ -1644,7 +1647,7 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const data = (await resp.json()) as Partial<FrbExportResponse> | null;
       if (this.destroyed || controller.signal.aborted) return;
       if (!isPlainObject(data)) throw new Error('Invalid export response payload');
@@ -1782,7 +1785,7 @@ export class FrbTomographyModal {
     }
 
     const srcPill = this.el.querySelector('[data-slot="halo-source-pill"]');
-    if (srcPill) srcPill.textContent = d.snapshot_has_bfield ? 'MHD B-Field Active' : 'Equipartition B';
+    if (srcPill) srcPill.textContent = !d.snapshot_curve ? 'Models only' : d.snapshot_has_bfield ? 'MHD B-Field Active' : 'No magnetic field';
 
     const tbody = this.el.querySelector('[data-slot="halo-table-body"]');
     if (tbody) {
@@ -2914,23 +2917,20 @@ export class FrbTomographyModal {
     const rawBaseNu = this.haloData?.freq_ghz;
     const baseNu = typeof rawBaseNu === 'number' && Number.isFinite(rawBaseNu) && rawBaseNu > 0 ? rawBaseNu : 1.0;
     const refs = [
-      { label: '0.2 R200', target: 0.2, fallbackTau: 0.45, color: light ? '#b91c1c' : '#f87171' },
-      { label: '0.5 R200', target: 0.5, fallbackTau: 0.08, color: light ? '#0369a1' : '#38bdf8' },
-      { label: '1.0 R200', target: 1.0, fallbackTau: 0.012, color: light ? '#047857' : '#34d399' },
+      { label: '0.2 R200', target: 0.2, color: light ? '#b91c1c' : '#f87171' },
+      { label: '0.5 R200', target: 0.5, color: light ? '#0369a1' : '#38bdf8' },
+      { label: '1.0 R200', target: 1.0, color: light ? '#047857' : '#34d399' },
     ];
     for (const r of refs) {
-      let tau1 = r.fallbackTau;
       const snapBins = filterObjectArray<HaloImpactBin>(snap?.bins).filter(
         (b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.tau_sc_ms),
       );
-      if (snapBins.length > 0) {
-        const nearest = snapBins.reduce((best, b) =>
-          Math.abs(b.rho_over_r200 - r.target) < Math.abs(best.rho_over_r200 - r.target) ? b : best,
-        );
-        if (nearest.tau_sc_ms > 1e-6) {
-          tau1 = nearest.tau_sc_ms * Math.pow(baseNu, 4.4);
-        }
-      }
+      if (snapBins.length === 0) continue;
+      const nearest = snapBins.reduce((best, b) =>
+        Math.abs(b.rho_over_r200 - r.target) < Math.abs(best.rho_over_r200 - r.target) ? b : best,
+      );
+      if (!(nearest.tau_sc_ms > 1e-6)) continue;
+      const tau1 = nearest.tau_sc_ms * Math.pow(baseNu, 4.4);
       ctx.strokeStyle = r.color;
       ctx.lineWidth = 1.9;
       ctx.beginPath();

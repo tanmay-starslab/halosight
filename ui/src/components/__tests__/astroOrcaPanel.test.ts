@@ -1327,7 +1327,7 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     const simModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-execution-mode-badge') === 'simulated')[0];
     assert.ok(simModeBadge && simModeBadge.textContent === '[SIMULATED]');
     const artModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-artifact-mode-badge') === 'simulated')[0];
-    assert.ok(artModeBadge && artModeBadge.textContent.includes('Simulated'));
+    assert.ok(artModeBadge && artModeBadge.textContent.includes('Dry run, no result'));
 
     // Cancel DAG stays enabled while runActiveDag() is pending and cancelActiveDag() dispatches POST .../cancel (Finding 2)
     const runPromise = panel.runActiveDag();

@@ -1114,16 +1114,19 @@ struct DemoMergerSpec {
 /// - `"cluster_bcg"` — TNG-Cluster BCG (rich hierarchical multi-merger DAG, $f_{\rm ex\text{-}situ} > 0.65$)
 pub fn build_demo_assembly_history(preset: &str) -> Result<AssemblyHistory, String> {
     let key = preset.trim().to_ascii_lowercase();
-    match key.as_str() {
-        "mw_starforming" | "mw" | "488530" => Ok(build_demo_mw_starforming()),
-        "quenched_elliptical" | "elliptical" | "quenched" | "342447" => {
-            Ok(build_demo_quenched_elliptical())
+    let mut history = match key.as_str() {
+        "mw_starforming" | "mw" | "488530" => build_demo_mw_starforming(),
+        "quenched_elliptical" | "elliptical" | "quenched" | "342447" => build_demo_quenched_elliptical(),
+        "cluster_bcg" | "bcg" | "cluster" => build_demo_cluster_bcg(),
+        other => {
+            return Err(format!(
+                "Unknown demo preset '{other}'. Supported presets: 'mw_starforming', 'quenched_elliptical', 'cluster_bcg'"
+            ))
         }
-        "cluster_bcg" | "bcg" | "cluster" => Ok(build_demo_cluster_bcg()),
-        other => Err(format!(
-            "Unknown demo preset '{other}'. Supported presets: 'mw_starforming', 'quenched_elliptical', 'cluster_bcg'"
-        )),
-    }
+    };
+    // the made-up trees carry real subhalo ids: say so wherever the name goes
+    history.meta.sim_name = format!("Demo {}", history.meta.sim_name);
+    Ok(history)
 }
 
 /// Snapshot sampling grid spanning $z \approx 6.0$ (snap 13) to $z = 0.0$ (snap 99).

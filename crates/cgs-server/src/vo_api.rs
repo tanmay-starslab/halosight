@@ -11,7 +11,7 @@
 //! - `POST /api/vo/session/validate`
 //! - `POST /api/vo/citations` (alias `/api/session/bibtex`)
 
-use crate::{AppState, LoadedSnapshot};
+use crate::{api_helpers::is_demo, AppState, LoadedSnapshot};
 use axum::{
     extract::{Path as AxumPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -196,25 +196,13 @@ async fn resolve_active_or_object_snapshot_async(
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
-) -> Arc<LoadedSnapshot> {
+) -> Result<Arc<LoadedSnapshot>, crate::NoData> {
     if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
         return state
             .get_or_build_object_snapshot_async(oid, scale, suite, None)
             .await;
     }
-    if let Ok(guard) = state.loaded.read() {
-        if let Some(loaded) = guard.as_ref() {
-            return Arc::clone(loaded);
-        }
-    }
-    state
-        .get_or_build_object_snapshot_async(
-            "native-tng50-472",
-            Some("CGM"),
-            Some("TNG50-1"),
-            Some(320.0),
-        )
-        .await
+    state.active_snapshot()
 }
 
 // ============================================================================
@@ -315,25 +303,31 @@ fn votable_needs_snapshot(req: &VotableExportRequest) -> bool {
     }
 }
 
+/// `name`, saying that it is a demo when it is one.
+fn demo_label(demo: bool, name: &str) -> String {
+    if demo && !name.to_ascii_lowercase().starts_with("demo") {
+        format!("Demo {name}")
+    } else {
+        name.to_string()
+    }
+}
+
 fn build_votable_for_request(
     state: &AppState,
     req: &VotableExportRequest,
     pre_resolved: Option<Arc<LoadedSnapshot>>,
 ) -> Result<(VotableDocument, String), String> {
     let kind = req.kind.trim().to_ascii_lowercase();
-    let obj_name = req
-        .object_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| req.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("TNG50-1 #472");
-    let suite = req
-        .suite
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("TNG50-1");
+    let given = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let snap = pre_resolved.as_deref().map(|l| &l.snapshot);
+    let obj_name = given(&req.object_name)
+        .or_else(|| given(&req.object_id))
+        .or_else(|| snap.map(|s| s.meta.name.clone()))
+        .unwrap_or_else(|| "Unnamed object".into());
+    let demo = snap.is_some_and(is_demo);
+    let obj_name = &demo_label(demo, &obj_name);
+    let suite = if demo { "Demo".into() } else { given(&req.suite).unwrap_or_else(|| "suite not given".into()) };
+    let suite = suite.as_str();
 
     match kind.as_str() {
         "absorber_summary" | "summary" | "absorbers" => {
@@ -462,10 +456,11 @@ fn build_votable_for_request(
     }
 }
 
-/// Id of the estimator of a sightline cast for this export.
+/// Id of the estimator of a sightline cast for this export, then the star-forming gas rule of its cells.
 fn estimator_used(loaded: Option<&LoadedSnapshot>) -> Option<String> {
-    let gas = loaded?.snapshot.meta.gas_kernel.as_ref();
-    Some(EstimatorRecord::select(RayEstimator::Auto, gas, false).ok()?.id)
+    let snap = &loaded?.snapshot;
+    let id = EstimatorRecord::select(RayEstimator::Auto, snap.meta.gas_kernel.as_ref(), false).ok()?.id;
+    Some(format!("{id}. Star-forming gas: {}", snap.cold_phase()))
 }
 
 /// Say what made the spectra behind a table: for a sightline cast here what was used, for rows sent
@@ -604,15 +599,17 @@ pub async fn vo_votable_handler(
         }
     }
     let pre_resolved = if votable_needs_snapshot(&req) {
-        Some(
-            resolve_active_or_object_snapshot_async(
-                &state,
-                req.object_id.as_deref(),
-                req.scale.as_deref(),
-                req.suite.as_deref(),
-            )
-            .await,
+        match resolve_active_or_object_snapshot_async(
+            &state,
+            req.object_id.as_deref(),
+            req.scale.as_deref(),
+            req.suite.as_deref(),
         )
+        .await
+        {
+            Ok(l) => Some(l),
+            Err(e) => return e.into_response(),
+        }
     } else {
         None
     };
@@ -1118,7 +1115,7 @@ pub async fn execute_samp_broadcast(
         .object_name
         .clone()
         .or_else(|| req.object_id.clone())
-        .unwrap_or_else(|| "TNG50-1 #472".to_string());
+        .unwrap_or_else(|| "Unnamed object".to_string());
     let display_name = req
         .name
         .clone()
@@ -1187,7 +1184,8 @@ pub async fn execute_samp_broadcast(
 
     // Stage artifact on local loopback HTTP only after confirming an active SAMP hub registration
     type StagedArtifact = (Option<String>, Option<String>, Option<String>);
-    let stage_result: Result<StagedArtifact, (StatusCode, String)> =
+    let refuse = |e: crate::NoData| (e.status(), e.to_string());
+    let stage_result: Result<StagedArtifact, (StatusCode, String)> = async {
         match mtype.as_str() {
             "table.load.votable" => {
                 let built: Result<(String, String), (StatusCode, String)> =
@@ -1234,7 +1232,8 @@ pub async fn execute_samp_broadcast(
                                     vot_req.scale.as_deref(),
                                     vot_req.suite.as_deref(),
                                 )
-                                .await,
+                                .await
+                                .map_err(refuse)?,
                             )
                         } else {
                             None
@@ -1284,7 +1283,8 @@ pub async fn execute_samp_broadcast(
                     req.scale.as_deref(),
                     req.suite.as_deref(),
                 )
-                .await;
+                .await
+                .map_err(refuse)?;
                 let map_kind_raw = req.map_kind.clone().unwrap_or_else(|| "xray_sb".into());
                 let built = tokio::task::spawn_blocking(move || {
                     let (kind, canonical_kind) = match map_kind_raw.to_ascii_lowercase().as_str() {
@@ -1343,10 +1343,11 @@ pub async fn execute_samp_broadcast(
                     req.scale.as_deref(),
                     req.suite.as_deref(),
                 )
-                .await;
+                .await
+                .map_err(refuse)?;
                 let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
                 let redshift = req.redshift.unwrap_or(0.0);
-                let obj_label = obj_name.clone();
+                let obj_label = demo_label(is_demo(&loaded.snapshot), &obj_name);
                 let built = tokio::task::spawn_blocking(move || {
                     let ray_res = loaded
                         .index
@@ -1368,6 +1369,7 @@ pub async fn execute_samp_broadcast(
                             snr: 25.0,
                             b_turb_kms: sp.b_turb_kms,
                             estimator: ray_res.estimator.id.clone(),
+                            cold_phase: loaded.snapshot.cold_phase(),
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,
@@ -1411,7 +1413,9 @@ pub async fn execute_samp_broadcast(
                 })
             }
             _ => Ok((None, None, None)),
-        };
+        }
+    }
+    .await;
 
     let (staged_url, filename, table_id) = match stage_result {
         Ok(v) => v,
@@ -1649,7 +1653,7 @@ mod tests {
     /// name what the client says made them, and nothing when it does not say.
     #[tokio::test]
     async fn votable_records_turbulence_and_estimator() {
-        let app = build_router(test_state());
+        let app = build_router(test_state().with_demo());
         let row = serde_json::json!({
             "sightline_id": "s", "ion": "OVI", "rest_wavelength_a": 1031.93, "component_index": 1, "v_center_kms": 0.0,
             "log_n_cm2": 14.0, "b_doppler_kms": 20.0, "ew_ma": 100.0, "log_n_total_cm2": 14.0, "reduced_chi2": 1.0, "impact_b_kpc": 50.0
@@ -1686,7 +1690,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_votable_components_and_radial_profiles_return_valid_xml() {
-        let app = build_router(test_state());
+        let app = build_router(test_state().with_demo());
 
         let req = Request::builder()
             .method("POST")
@@ -1940,7 +1944,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = test_state();
+        let state = test_state().with_demo();
 
         // 1. Probe status against mock hub
         let status =
@@ -2382,7 +2386,7 @@ mod tests {
 
     #[tokio::test]
     async fn samp_staged_assets_prevent_xss_header_injection_and_offline_staging() {
-        let state = test_state();
+        let state = test_state().with_demo();
         let missing_lockfile = std::env::temp_dir().join(format!(
             "cgs-missing-samp-{}.samp",
             STAGED_SEQ.fetch_add(1, Ordering::Relaxed)

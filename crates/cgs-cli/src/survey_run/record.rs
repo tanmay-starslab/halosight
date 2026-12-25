@@ -82,7 +82,8 @@ pub fn request_for(spec: &Spec, plan: &RayPlan) -> (&'static str, Value) {
         Source::Procedural => {
             let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            body.insert("object_id".into(), json!(plan.object.id));
+            // the server makes gas only for an id that asks for the demo
+            body.insert("object_id".into(), json!(format!("demo-{}", plan.object.id)));
             body.insert(
                 "ray".into(),
                 json!({
@@ -281,6 +282,7 @@ pub fn build_record(
         "cache_status": s("cache_status"),
         "model": s("model"),
         "hi_source": s("hi_source"),
+        "cold_phase": s("cold_phase"),
         "estimator": resp["estimator"]["id"].as_str().unwrap_or(""),
         "estimator_kernel": resp["estimator"]["gas_kernel"].clone(),
         "abundance_source": s("abundance_source"),
@@ -320,7 +322,7 @@ snr = 20
         json!({
             "available": true, "source": "hosted_option_b", "synthetic": synthetic, "data_provenance": dp,
             "bundle_url": "https://huggingface.co/x/gas.cgs1", "cache_status": "disk_hit",
-            "model": "c17-fg11", "hi_source": "snapshot_x_HI", "abundance_source": "a",
+            "model": "c17-fg11", "hi_source": "snapshot_x_HI", "cold_phase": "none: test", "abundance_source": "a",
             "estimator": {"id": "kernel_integral", "reason": "r", "gas_kernel": {"kernel": "cubic_spline"}},
             "num_cells_intersected": 12, "total_nh_cm2": 1.0e19,
             "spectra": [{

@@ -21,7 +21,6 @@ use cgs_core::igm_eor::{
     IgmEorBenchmarksBundle, LyaForestRequest, LyaForestResult, SpinTempRegime,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct LyaP1dApiRequest {
@@ -137,14 +136,9 @@ pub async fn igm_lya_p1d_handler(
     Json(req): Json<LyaP1dApiRequest>,
 ) -> Response {
     let core_req = req.into_core();
-    let loaded_opt = if core_req.source.trim().eq_ignore_ascii_case("active") {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let loaded_opt = match state.active_if(core_req.source.trim().eq_ignore_ascii_case("active")) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -229,14 +223,9 @@ pub async fn igm_export_handler(
         }
     };
 
-    let loaded_opt = if include_lya && lya_req.source.trim().eq_ignore_ascii_case("active") {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let loaded_opt = match state.active_if(include_lya && lya_req.source.trim().eq_ignore_ascii_case("active")) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -309,14 +298,9 @@ pub async fn igm_eor_analyze_handler(
         }
     };
 
-    let loaded_opt = if lya_req.source.trim().eq_ignore_ascii_case("active") {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let loaded_opt = match state.active_if(lya_req.source.trim().eq_ignore_ascii_case("active")) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {

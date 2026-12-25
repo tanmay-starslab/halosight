@@ -1033,7 +1033,7 @@ fn build_cluster_macs_nfw_field(
         c200c,
         r200c_kpc: r200c,
         halo_z: z_l,
-        source_label: "TNG-Cluster Strong Lens (MACS-like NFW + BCG + 2 Subhalos)".to_string(),
+        source_label: "Model: strong-lensing cluster (MACS-like NFW + BCG + 2 Subhalos)".to_string(),
         preset_id: "cluster_macs_nfw".to_string(),
         default_beta_arcsec: [3.2, -1.8],
         default_source_re_arcsec: 2.2,
@@ -1092,7 +1092,7 @@ fn build_galaxy_sie_field(
         c200c,
         r200c_kpc: r200c,
         halo_z: z_l,
-        source_label: "SIE Galaxy Lens (SLACS-like sigma_v = 290 km/s, q = 0.78)".to_string(),
+        source_label: "Model: SIE galaxy lens (SLACS-like sigma_v = 290 km/s, q = 0.78)".to_string(),
         preset_id: "galaxy_sie_lens".to_string(),
         default_beta_arcsec: [0.16, 0.08],
         default_source_re_arcsec: 0.20,
@@ -1861,13 +1861,11 @@ pub fn compute_lensing_maps(
             if let Some((snap, src_name)) = snapshot {
                 build_active_snapshot_field(snap, src_name, grid_n, cosmo.z_l, req.half_extent_kpc)
             } else {
-                let mut f = build_cluster_macs_nfw_field(grid_n, cosmo.z_l, req.half_extent_kpc);
-                f.source_label =
-                    "TNG-Cluster Strong Lens (fallback: no local snapshot loaded)".to_string();
-                f
+                return Err("No snapshot is open".to_string());
             }
         }
-        _ => build_cluster_macs_nfw_field(grid_n, cosmo.z_l, req.half_extent_kpc),
+        "cluster_macs_nfw" | "cluster" | "" => build_cluster_macs_nfw_field(grid_n, cosmo.z_l, req.half_extent_kpc),
+        _ => return Err("Unknown lens. Use active, cluster_macs_nfw or galaxy_sie_lens".to_string()),
     };
 
     let mut result = solve_lensing_from_sigma_field(field, cosmo, grid_n, req)?;
@@ -2498,6 +2496,7 @@ mod tests {
                     file_to_local_basis: None,
                     sanitized_counts: Default::default(),
                     gas_kernel: None,
+                    sf_gas: None,
                 },
                 x_kpc: gas_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
                 y_kpc: gas_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),

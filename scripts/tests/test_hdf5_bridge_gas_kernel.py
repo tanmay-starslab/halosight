@@ -36,7 +36,8 @@ def _snapshot(path: Path, *, fields: dict | None = None, header: dict | None = N
         )
         g = f.create_group("PartType0")
         for k, v in gas.items():
-            g[k] = v
+            if v is not None:
+                g[k] = v
         for name, attrs in (groups or {}).items():
             f.create_group(name).attrs.update(attrs)
     return str(path)
@@ -140,3 +141,32 @@ def test_yt_formats():
     assert "neighbour 32 computed by yt" in bridge._yt_gas_kernel_record(Ds("tipsy"))["source"]
     assert bridge._yt_gas_kernel_record(Ds("gadget_binary"))["radius"] == "stored"
     assert bridge._yt_gas_kernel_record(Ds("arepo_hdf5")) is None
+
+
+@pytest.mark.parametrize(("field", "words"), [("Density", "density"), ("Masses", "mass"), ("InternalEnergy", "temperature")])
+def test_gas_without_a_physical_field_is_refused_not_filled_in(tmp_path, field, words):
+    path = _snapshot(tmp_path / "s.hdf5", fields={field: None})
+    with pytest.raises(ValueError, match=f"has no {words}"):
+        _load(path)
+
+
+def test_stars_without_a_mass_are_left_out(tmp_path):
+    path = _snapshot(tmp_path / "s.hdf5")
+    with h5py.File(path, "a") as f:
+        f["PartType4/Coordinates"] = np.full((8, 3), 500.0)
+        f["PartType4/GFM_StellarFormationTime"] = np.full(8, 0.5)
+    _, _, stars, stats = _load(path)
+    assert stars is None or stars["x_kpc"].size == 0
+    assert any("stars are not loaded" in w for w in stats["unit_warnings"])
+
+
+def test_black_holes_without_a_mass_are_left_out(tmp_path):
+    path = _snapshot(tmp_path / "s.hdf5")
+    with h5py.File(path, "a") as f:
+        f["PartType5/Coordinates"] = np.full((2, 3), 500.0)
+    warned = []
+    args = dict(coord_scale=1.0, mass_scale_msun=1.0, vel_scale=1.0, mdot_scale_msun_yr=1.0, egy_scale_erg=1.0,
+                center=np.zeros(3), v_sys=np.zeros(3), rot_mat=np.eye(3), warn=warned.append)
+    got = bridge._load_black_holes_multifile([str(path)], **args)
+    assert got is None or got["mass_msun"].size == 0
+    assert any("Black hole masses not found" in w for w in warned)

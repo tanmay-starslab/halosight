@@ -8,7 +8,7 @@
 //!   $D_n(4000)\text{--}\mathrm{H}\delta_A$ tracks, MaNGA/CALIFA/SAMI gradients, and ADS BibTeX.
 //! - `POST /api/sps/export`: Export RFC-4180 CSV, ApJ `deluxetable*` LaTeX, or ADS BibTeX.
 
-use crate::AppState;
+use crate::{api_helpers::is_demo, AppState, NoData};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -17,11 +17,10 @@ use axum::{
 };
 use cgs_core::mock_sps::{
     compute_ssp_indices, format_sps_apj_latex, format_sps_bibtex, format_sps_csv,
-    get_sps_benchmarks, synthesize_mock_sps, MockSpsRequest, SpsGalaxyPreset, SpsIndicesRequest,
+    get_sps_benchmarks, synthesize_mock_sps, MockSpsRequest, MockSpsResult, SpsGalaxyPreset, SpsIndicesRequest,
     TelescopeId, CF00_DEFAULT_POWER_N,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct MockSpsImageApiRequest {
@@ -166,24 +165,19 @@ pub async fn sps_mock_image_handler(
         }
     };
 
-    let active_snap = if core_req.preset == SpsGalaxyPreset::ActiveSnapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let active_snap = match state.active_if(core_req.preset == SpsGalaxyPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
-        let snap_ref = active_snap.as_deref().map(|l| &l.snapshot);
-        synthesize_mock_sps(&core_req, snap_ref)
+        run_sps(&core_req, active_snap.as_deref())
     })
     .await;
 
     match res {
-        Ok(result) => Json(result).into_response(),
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Mock SPS synthesis task failed: {e}") })),
@@ -219,6 +213,15 @@ pub async fn sps_benchmarks_handler() -> Response {
     }
 }
 
+/// The pipeline draws a preset galaxy when the snapshot has no star it can use; that is refused here.
+fn run_sps(req: &MockSpsRequest, active: Option<&crate::LoadedSnapshot>) -> Result<MockSpsResult, NoData> {
+    let result = synthesize_mock_sps(req, active.map(|l| &l.snapshot));
+    match active {
+        Some(l) if !result.used_active_snapshot && !is_demo(&l.snapshot) => Err(NoData::Stars),
+        _ => Ok(result),
+    }
+}
+
 /// `POST /api/sps/export`
 pub async fn sps_export_handler(
     State(state): State<AppState>,
@@ -242,26 +245,21 @@ pub async fn sps_export_handler(
         }
     };
 
-    let active_snap = if core_req.preset == SpsGalaxyPreset::ActiveSnapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let active_snap = match state.active_if(core_req.preset == SpsGalaxyPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
-    let res = tokio::task::spawn_blocking(move || {
-        let snap_ref = active_snap.as_deref().map(|l| &l.snapshot);
+    let res = tokio::task::spawn_blocking(move || -> Result<SpsExportApiResponse, NoData> {
+        let active = active_snap.as_deref();
         let (format, ext, content) = match fmt_key.as_str() {
             "latex" | "apj_latex" | "tex" => {
-                let analysis = synthesize_mock_sps(&core_req, snap_ref);
+                let analysis = run_sps(&core_req, active)?;
                 ("latex", "tex", format_sps_apj_latex(&analysis))
             }
             "bibtex" | "bib" => ("bibtex", "bib", format_sps_bibtex()),
             _ => {
-                let analysis = synthesize_mock_sps(&core_req, snap_ref);
+                let analysis = run_sps(&core_req, active)?;
                 ("csv", "csv", format_sps_csv(&analysis))
             }
         };
@@ -270,16 +268,17 @@ pub async fn sps_export_handler(
             core_req.preset.id(),
             core_req.telescope.id()
         );
-        SpsExportApiResponse {
+        Ok(SpsExportApiResponse {
             format: format.to_string(),
             filename,
             content,
-        }
+        })
     })
     .await;
 
     match res {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("SPS export task failed: {e}") })),

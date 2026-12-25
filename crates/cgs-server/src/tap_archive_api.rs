@@ -6,7 +6,7 @@
 //! - `POST /api/archive/crossmatch-pairs`: Compute Planck18 Galaxy-QSO impact parameter rho, rho/R200 & dv
 //! - `POST /api/archive/ingest`: Register queried observational table / pairs into CGS surveys + VOTable/CSV/BibTeX export
 
-use crate::AppState;
+use crate::{api_helpers::{archive_unreachable, bad_request, DEMO_ARCHIVE_NOTICE}, AppState};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -347,7 +347,7 @@ fn build_live_tap_result_from_body(
 async fn execute_tap_query_with_cache(
     state: &AppState,
     params: TapExecParams<'_>,
-) -> Result<TapTableResult, String> {
+) -> Result<TapTableResult, Response> {
     let TapExecParams {
         provider,
         adql,
@@ -361,8 +361,8 @@ async fn execute_tap_query_with_cache(
     } = params;
     let t0 = Instant::now();
     // Double-enforce strict C5 endpoint allowlist + read-only ADQL sanitization
-    let validated_url = validate_tap_endpoint_url(&provider.tap_sync_url)?;
-    let sanitized_adql = sanitize_adql_query(&adql)?;
+    let validated_url = validate_tap_endpoint_url(&provider.tap_sync_url).map_err(bad_request)?;
+    let sanitized_adql = sanitize_adql_query(&adql).map_err(bad_request)?;
     let capped_rows = max_rows.clamp(1, MAX_TAP_ROWS);
 
     let cache_key = compute_tap_cache_key(&provider.id, &validated_url, capped_rows, &sanitized_adql);
@@ -395,9 +395,11 @@ async fn execute_tap_query_with_cache(
         .map(|p| p.bibtex.clone())
         .unwrap_or_else(|| provider.bibtex.clone());
 
-    // Live HTTPS IVOA TAP sync execution (unless prefer_offline or offline environment)
-    let fallback_reason: Option<String>;
-    if !prefer_offline && std::env::var("CGS_TAP_OFFLINE_ONLY").ok().as_deref() != Some("1") {
+    // `prefer_offline` is the request for the demo rows; everything else is the archive or an error
+    if !prefer_offline {
+        if std::env::var("CGS_TAP_OFFLINE_ONLY").ok().as_deref() == Some("1") {
+            return Err(archive_unreachable("This server is set to stay offline."));
+        }
         let form_params = [
             ("REQUEST", "doQuery"),
             ("LANG", "ADQL"),
@@ -441,45 +443,35 @@ async fn execute_tap_query_with_cache(
                                 return Ok(res);
                             }
                             Err(parse_err) => {
-                                fallback_reason = Some(format!(
-                                    "Live TAP response parse fallback ({parse_err}); serving deterministic curated mirror."
-                                ));
+                                return Err(archive_unreachable(&format!(
+                                    "The {} answer could not be read ({parse_err}).",
+                                    provider.short_name
+                                )));
                             }
                         }
                     }
                     Err(TapBodyReadError::TooLarge) => {
-                        fallback_reason = Some(
-                            "Live TAP payload exceeded 8 MiB bound; serving curated offline mirror."
-                                .to_string(),
-                        );
+                        return Err(crate::api_helpers::json_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "The archive answer is larger than 8 MiB. Ask for fewer rows or a smaller radius",
+                        ));
                     }
                     Err(TapBodyReadError::Transport(_)) => {
-                        fallback_reason = Some(format!(
-                            "Live {} TAP stream interrupted; serving deterministic curated observational mirror.",
-                            provider.short_name
-                        ));
+                        return Err(archive_unreachable(&format!("The {} answer broke off.", provider.short_name)));
                     }
                 }
             }
             Ok(resp) => {
-                fallback_reason = Some(format!(
-                    "Live {} TAP service returned HTTP {}; serving deterministic curated observational mirror.",
+                return Err(archive_unreachable(&format!(
+                    "{} answered with HTTP {}.",
                     provider.short_name,
                     resp.status()
-                ));
+                )));
             }
             Err(_) => {
-                fallback_reason = Some(format!(
-                    "Live {} TAP unreachable (offline / air-gapped HPC node); serving deterministic curated observational mirror.",
-                    provider.short_name
-                ));
+                return Err(archive_unreachable(&format!("{} could not be reached.", provider.short_name)));
             }
         }
-    } else {
-        fallback_reason = Some(format!(
-            "Offline mirror mode enabled — serving curated deterministic {} dataset.",
-            provider.short_name
-        ));
     }
 
     let (columns, mut rows) = offline_mirror_rows(
@@ -496,21 +488,22 @@ async fn execute_tap_query_with_cache(
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         preset_id: preset.map(|p| p.id.clone()),
-        title,
+        title: format!("Demo: {title}"),
         adql: sanitized_adql,
-        source_mode: "offline_mirror".to_string(),
+        source_mode: "demo".to_string(),
         cache_hit: false,
         cache_key: cache_key.clone(),
         columns,
         rows,
         row_count,
-        citation,
-        bibcode,
-        bibtex,
-        notice: fallback_reason,
+        // no paper stands behind made-up rows
+        citation: DEMO_ARCHIVE_NOTICE.to_string(),
+        bibcode: String::new(),
+        bibtex: String::new(),
+        notice: Some(DEMO_ARCHIVE_NOTICE.to_string()),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
-    // Never write synthetic `offline_mirror` fallback results to the live TAP disk cache.
+    // Never written to the live TAP disk cache.
     Ok(res)
 }
 
@@ -609,11 +602,7 @@ pub async fn archive_cone_search_handler(
     .await
     {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -671,11 +660,7 @@ pub async fn archive_adql_handler(
     .await
     {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -786,9 +771,7 @@ pub async fn archive_crossmatch_pairs_handler(
             if let Some(ref rows) = req.rows {
                 split_table_into_galaxies_and_qsos(rows)
             } else {
-                let preset_id = req.preset_id.as_deref().unwrap_or("cos_halos_pairs");
-                let (_, mirror_rows) = offline_mirror_rows("vizier", Some(preset_id), None, None);
-                split_table_into_galaxies_and_qsos(&mirror_rows)
+                return bad_request("Send the rows to match, or galaxies and qsos. Run a cone search first");
             }
         }
     };
@@ -1357,7 +1340,8 @@ mod tests {
         assert_eq!(r2.status(), StatusCode::OK);
         let j2: serde_json::Value =
             serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(j2["source_mode"], "offline_mirror");
+        assert_eq!(j2["source_mode"], "demo");
+        assert!(j2["title"].as_str().unwrap().starts_with("Demo: ") && j2["bibtex"] == "", "{j2}");
         assert_eq!(j2["cache_hit"], false);
         assert!(j2["row_count"].as_u64().unwrap() >= 8);
 
@@ -1379,7 +1363,7 @@ mod tests {
             serde_json::from_slice(&r2_repeat.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(j2r["cache_hit"], false);
-        assert_eq!(j2r["source_mode"], "offline_mirror");
+        assert_eq!(j2r["source_mode"], "demo");
 
         // 3. POST /api/archive/adql — valid SELECT succeeds, mutating DROP blocked with 400
         let adql_bad = serde_json::json!({
@@ -1558,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn tap_disk_cache_rejects_offline_mirror_and_keys_by_capped_rows() {
+    fn tap_disk_cache_rejects_demo_rows_and_keys_by_capped_rows() {
         let tmp = std::env::temp_dir().join(format!(
             "cgs-w72g-tap-cache-test-{}",
             std::time::SystemTime::now()
@@ -1577,7 +1561,7 @@ mod tests {
             "cache_key must include capped_rows to prevent small max_rows from poisoning larger queries"
         );
 
-        // 1. write_cached_tap_result ignores offline_mirror
+        // 1. write_cached_tap_result ignores demo rows
         let mut offline_res = super::build_live_tap_result_from_body(
             "Field,RAJ2000,DEJ2000\nJ0910,137.6,10.2\n",
             10,
@@ -1592,14 +1576,14 @@ mod tests {
             1.0,
         )
         .unwrap();
-        offline_res.source_mode = "offline_mirror".to_string();
+        offline_res.source_mode = "demo".to_string();
         super::write_cached_tap_result(&tmp, &key_10, &offline_res);
         assert!(
             super::read_cached_tap_result(&tmp, &key_10).is_none(),
-            "offline_mirror results must never be written to or read from TAP disk cache"
+            "demo rows must never be written to or read from TAP disk cache"
         );
 
-        // 2. Even if an offline_mirror envelope already exists on disk, read_cached_tap_result rejects it
+        // 2. Even if a demo envelope already exists on disk, read_cached_tap_result rejects it
         let poisoned_env = super::CachedTapEnvelope {
             updated_at_ms: 12345,
             result: offline_res,

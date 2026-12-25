@@ -4658,11 +4658,12 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 // 5. Built-In Synthetic HST/COS O VI & Keck/HIRES Mg II Doublet Benchmarks
 // ============================================================================
 
-/// Generate a realistic built-in benchmark doublet spectrum (`"demo_cos_ovi"` or `"demo_hires_mgii"`).
-pub fn build_demo_spectrum(preset: &str) -> ParsedObservedSpectrum {
+/// Built-in demo doublet spectrum: `"demo_cos_ovi"` or `"demo_hires_mgii"`.
+pub fn build_demo_spectrum(preset: &str) -> Result<ParsedObservedSpectrum, String> {
     match preset.trim().to_ascii_lowercase().as_str() {
-        "demo_hires_mgii" | "mgii" | "hires_mgii" => build_demo_hires_mgii(),
-        _ => build_demo_cos_ovi(),
+        "demo_hires_mgii" | "mgii" | "hires_mgii" => Ok(build_demo_hires_mgii()),
+        "demo_cos_ovi" | "ovi" | "cos_ovi" => Ok(build_demo_cos_ovi()),
+        _ => Err("Unknown demo spectrum. Use demo_cos_ovi or demo_hires_mgii".to_string()),
     }
 }
 
@@ -5377,6 +5378,7 @@ mod tests {
             snr: 30.0,
             b_turb_kms: None,
             estimator: String::new(),
+            cold_phase: String::new(),
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =

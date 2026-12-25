@@ -468,6 +468,11 @@ impl JoinedCatalogStore {
         self.tables.is_empty()
     }
 
+    /// Whether the made-up demo tables are joined in: their rows carry real subhalo ids.
+    pub fn has_demo(&self) -> bool {
+        self.tables.iter().any(|t| t.name.starts_with(DEMO_TABLE_PREFIX))
+    }
+
     pub fn clear(&mut self) {
         self.tables.clear();
         self.row_ids.clear();
@@ -2484,6 +2489,17 @@ use crate::math_util::SplitMix64;
 /// containing 5 physically correlated TNG tables (`fof_subhalo_tab_099`, `stellar_circs`,
 /// `hih2_galaxy`, `stellar_assembly`, `disperse`) anchored on our Atlas TNG50-1 SubfindIDs!
 pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
+    let mut tables = demo_tng50_tables();
+    for t in &mut tables {
+        t.name = format!("{DEMO_TABLE_PREFIX}{}", t.name);
+    }
+    tables
+}
+
+/// Start of the names of the made-up tables of [`build_demo_tng50_bundle`].
+const DEMO_TABLE_PREFIX: &str = "demo-";
+
+fn demo_tng50_tables() -> Vec<CatalogTable> {
     const N: usize = 500;
     let mut rng = SplitMix64::new(0x544E_4735_3039_3901);
 

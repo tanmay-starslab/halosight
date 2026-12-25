@@ -199,7 +199,7 @@ enum Commands {
     Raycast {
         #[command(subcommand)]
         subcommand: Option<RaycastSubcommand>,
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -299,7 +299,7 @@ enum Commands {
     /// Compute binned radial ensemble column-density and covering-fraction statistics across a halo.
     RadialStats {
         /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-        #[arg(short, long, default_value = "demo-cgm")]
+        #[arg(short, long, default_value = "", hide_default_value = true)]
         snapshot: String,
         /// Cell count when loading a synthetic demo preset (1..=50_000_000).
         #[arg(
@@ -1107,7 +1107,7 @@ struct ToolkitArgs {
 #[derive(clap::Args)]
 struct MapsArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    /// Defaults to demo-cgm, or demo-<scale> when --scale is given without --snapshot.
+    /// Required: there is no default.
     #[arg(short, long)]
     snapshot: Option<String>,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
@@ -1217,7 +1217,7 @@ struct CamelsArgs {
 #[derive(clap::Args)]
 struct VoxelizeArgs {
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1259,7 +1259,7 @@ struct SurveyArgs {
     #[command(subcommand)]
     sub: Option<survey_run::SurveySub>,
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
-    #[arg(short, long, default_value = "demo-cgm")]
+    #[arg(short, long, default_value = "", hide_default_value = true)]
     snapshot: String,
     /// Cell count when loading a synthetic demo preset (1..=50_000_000).
     #[arg(
@@ -1904,19 +1904,6 @@ fn fmt_opt_sci(val: Option<f64>) -> String {
     }
 }
 
-fn resolve_maps_snapshot(args: &MapsArgs) -> String {
-    if let Some(s) = args.snapshot.as_deref() {
-        return s.to_string();
-    }
-    if let Some(scale) = args.scale.as_deref() {
-        let lower = scale.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "cgm" | "icm" | "ism" | "igm") {
-            return format!("demo-{lower}");
-        }
-    }
-    "demo-cgm".to_string()
-}
-
 fn format_maps_summary(body: &serde_json::Value, args: &MapsArgs, snapshot_target: &str) -> String {
     let snap_name = body
         .get("snapshot_name")
@@ -2089,6 +2076,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 Some(cgs_core::snapshot::HI_SOURCE_CLOUDY) => cgs_core::snapshot::HI_SOURCE_CLOUDY,
                 _ => "",
             },
+            cold_phase: body.get("cold_phase").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             uvb_warning: body
                 .get("uvb_warning")
                 .and_then(|v| v.as_str())
@@ -2343,12 +2331,22 @@ impl Drop for PrivateTempDir {
     }
 }
 
-fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, Box<dyn std::error::Error>> {
-    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
-        Ok(s)
-    } else {
-        Ok(GasSnapshot::load_from_path(target)?)
+fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, CliError> {
+    if target.trim().is_empty() {
+        return Err(CliError::Usage(
+            "No snapshot given. Pass --snapshot FILE, or --snapshot demo-cgm for made-up demo gas".into(),
+        ));
     }
+    if let Some(s) = GasSnapshot::load_preset(target, Some(demo_cells)) {
+        eprintln!("note: '{target}' is demo gas, not a simulation");
+        return Ok(s);
+    }
+    GasSnapshot::load_from_path(target).map_err(|e| match e {
+        cgs_core::snapshot::SnapshotError::Io(io) => {
+            CliError::Runtime(cgs_server::security::path_error(target, &io))
+        }
+        other => CliError::Runtime(other.to_string()),
+    })
 }
 
 /// Parse `--bins` as either comma-separated impact-parameter edges in kpc (e.g. `"0,50,100,150,200"`)
@@ -2766,10 +2764,12 @@ fn format_raycast_csv(
     spectra: &[cgs_core::IonSpectrum],
     kinematics: &[SpectrumKinematics],
     estimator: &str,
+    cold_phase: &str,
 ) -> String {
+    let cold_phase = csv_escape_field(cold_phase);
     let mut lines = Vec::with_capacity(spectra.len() + 1);
     lines.push(
-            "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,fit_log10_n,fit_status,fit_log10_n_limit,fit_minus_gas_dex,b_turb_kms,estimator"
+            "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components,fit_log10_n,fit_status,fit_log10_n_limit,fit_minus_gas_dex,b_turb_kms,estimator,cold_phase"
             .to_string(),
     );
     for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
@@ -2786,7 +2786,7 @@ fn format_raycast_csv(
             None => ",,,".to_string(),
         };
         lines.push(format!(
-            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{fit},{},{estimator}",
+            "{},{:.4},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{fit},{},{estimator},{cold_phase}",
             sp.label,
             sp.lambda_a,
             fmt_log_n(sp, "", 4),
@@ -4216,6 +4216,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             );
             let hi_source = snap.hi_source_for(hi_model_enum);
             let abundance_source = snap.abundance_source();
+            let cold_phase = snap.cold_phase();
             if rc.samples.is_empty() {
                 eprintln!("warning: the sightline crosses no gas cells; every column is zero");
             }
@@ -4272,6 +4273,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         resolving_power,
                         snr,
                         &rc.estimator.id,
+                        &cold_phase,
                         &spectra,
                     )
                     .await?,
@@ -4289,9 +4291,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .collect();
                 println!("% Turbulent broadening added to the thermal line widths: {} km/s", cfg.sanitized().b_turb_kms);
                 println!("% Sightline estimator: {}", rc.estimator.id);
+                println!("% Star-forming gas: {cold_phase}");
                 println!("{}", format_kinematics_latex(&snap.meta.name, b_kpc, &rows));
             } else if csv {
-                print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics, &rc.estimator.id));
+                print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics, &rc.estimator.id, &cold_phase));
             } else if json {
                 let mut payload = format_raycast_json(
                     &rc,
@@ -4315,6 +4318,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 payload["model_label"] = serde_json::json!(ion_model.label());
                 payload["hi_model"] = serde_json::json!(hi_model_enum.canonical_name());
                 payload["hi_source"] = serde_json::json!(hi_source);
+                payload["cold_phase"] = serde_json::json!(cold_phase);
                 payload["estimator"] = serde_json::to_value(&rc.estimator)?;
                 payload["abundance_source"] = serde_json::json!(abundance_source);
                 payload["salsa_compat"] = serde_json::json!(salsa_compat);
@@ -4352,6 +4356,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     rc.samples.len(),
                 );
                 println!("Estimator: {} ({})", rc.estimator.id, rc.estimator.reason);
+                println!("Star-forming gas: {cold_phase}");
                 println!(
                     "{:<12} {:>10} {:>10} {:>10} {:>10} {:>8}",
                     "Ion", "log10(N)", "EW [mA]", "v_cen", "dv90", "FitComp"
@@ -6498,7 +6503,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else {
                 None
             };
-            let snapshot_target = resolve_maps_snapshot(&args);
+            let snapshot_target = args.snapshot.clone().unwrap_or_default();
             let snap = load_snap(&snapshot_target, args.demo_cells)?;
             let state = local_app_state();
             let _ = state.load_snapshot_blocking(snap, snapshot_target.clone());
@@ -7116,7 +7121,9 @@ fn format_survey_entries_csv(body: &serde_json::Value) -> String {
         "covered_path_kpc".to_string(),
         "total_nh_cm2".to_string(),
         "estimator".to_string(),
+        "cold_phase".to_string(),
     ];
+    let cold_phase = csv_escape_field(body["cold_phase"].as_str().unwrap_or(""));
     let estimator = body["estimator"]["id"].as_str().unwrap_or("");
     for ion in &ions {
         header.push(format!("logN_{ion}"));
@@ -7155,6 +7162,7 @@ fn format_survey_entries_csv(body: &serde_json::Value) -> String {
                         .unwrap_or(0.0)
                 ),
                 estimator.to_string(),
+                cold_phase.clone(),
             ];
             let log_n = e.get("logN").and_then(|v| v.as_object());
             for ion in &ions {
@@ -8524,6 +8532,9 @@ fn format_hosted_raycast_summary(body: &serde_json::Value) -> String {
         out,
         "Model:   {model} ({model_label}) | HI: {hi_source} | Cells: {num_cells} | log10(N_H): {log_nh_str}"
     );
+    if let Some(c) = body["cold_phase"].as_str() {
+        let _ = writeln!(out, "Star-forming gas: {c}");
+    }
     if let Some(e) = body["estimator"]["id"].as_str() {
         let _ = writeln!(out, "Estimator: {e} ({})", body["estimator"]["reason"].as_str().unwrap_or(""));
     }
@@ -8811,6 +8822,7 @@ fn hosted_raycast_sweep_to_json(entries: &[HostedRaycastSweepEntry]) -> serde_js
             obj.insert("object_id".to_string(), serde_json::json!(entry.object_id));
             obj.insert("b_turb_kms".to_string(), serde_json::json!(response_b_turb_kms(&entry.response)));
             obj.insert("estimator".to_string(), entry.response["estimator"]["id"].clone());
+            obj.insert("cold_phase".to_string(), entry.response["cold_phase"].clone());
             obj.insert("status".to_string(), serde_json::json!(entry.status));
             obj.insert(
                 "http_status".to_string(),
@@ -9063,6 +9075,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
         "total_ms".to_string(),
         "b_turb_kms".to_string(),
         "estimator".to_string(),
+        "cold_phase".to_string(),
     ]);
     for label in &ion_labels {
         let stem = csv_ion_column_stem(label);
@@ -9130,6 +9143,7 @@ fn format_hosted_raycast_sweep_csv(entries: &[HostedRaycastSweepEntry]) -> Strin
         );
         cols.push(response_b_turb_kms(&entry.response).map(|b| b.to_string()).unwrap_or_default());
         cols.push(csv_escape_field(entry.response["estimator"]["id"].as_str().unwrap_or_default()));
+        cols.push(csv_escape_field(entry.response["cold_phase"].as_str().unwrap_or_default()));
         for label in &ion_labels {
             if let Some(ion) = entry.ions.iter().find(|i| &i.label == label) {
                 cols.push(
@@ -9478,6 +9492,7 @@ async fn run_hosted_raycast_command(ray_args: HostedRaycastArgs) -> Result<(), C
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_raycast_spectrum_output(
     path: &Path,
     export_ion: &str,
@@ -9485,6 +9500,7 @@ async fn write_raycast_spectrum_output(
     resolving_power: f64,
     snr: f64,
     estimator: &str,
+    cold_phase: &str,
     spectra: &[cgs_core::IonSpectrum],
 ) -> Result<(usize, &'static str), CliError> {
     let needle: String = export_ion
@@ -9537,6 +9553,7 @@ async fn write_raycast_spectrum_output(
         "snr": snr,
         "b_turb_kms": sp.b_turb_kms,
         "estimator": estimator,
+        "cold_phase": cold_phase,
         "vel_kms": sp.velocity_kms,
         "flux": sp.flux_lsf,
         "tau": sp.tau,
@@ -12152,7 +12169,7 @@ mod tests {
         let Commands::Maps(args) = cli.command else {
             panic!("expected Maps");
         };
-        assert_eq!(resolve_maps_snapshot(&args), "demo-icm");
+        assert!(args.snapshot.is_none(), "a scale does not ask for the demo of that scale");
         let body = build_maps_request_body(&args).expect("build maps request body");
         assert_eq!(body["model"], "c23-fg20");
         assert_eq!(body["half_extent_kpc"], 150.0);
@@ -12161,11 +12178,6 @@ mod tests {
         assert_eq!(body["right"], serde_json::json!([1.0, 0.0, 0.0]));
         assert_eq!(body["up"], serde_json::json!([0.0, 1.0, 0.0]));
         assert_eq!(body["los"], serde_json::json!([0.0, 0.0, 1.0]));
-
-        // Explicit --snapshot overrides --scale demo selection
-        let mut with_snap = args;
-        with_snap.snapshot = Some("custom.hdf5".to_string());
-        assert_eq!(resolve_maps_snapshot(&with_snap), "custom.hdf5");
 
         // Partial basis vectors, zero basis vectors, and invalid scalars must fail with Usage
         for bad in [
@@ -12345,13 +12357,13 @@ mod tests {
         let cfg = SynthesisConfig { b_turb_kms: 5.0, num_pixels: 65, ..SynthesisConfig::default() };
         let spectra = synthesize_all_16_ions(&[], &cfg);
         let kinematics = vec![SpectrumKinematics::default(); spectra.len()];
-        let csv = format_raycast_csv(&spectra, &kinematics, "kernel_integral");
+        let csv = format_raycast_csv(&spectra, &kinematics, "kernel_integral", "none: test");
         let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
         assert_eq!(rows.len(), spectra.len() + 1);
         for row in &rows[1..] {
             assert_eq!(row.len(), rows[0].len(), "{row:?}");
             let get = |name: &str| row[rows[0].iter().position(|c| *c == name).unwrap()];
-            assert_eq!((get("b_turb_kms"), get("estimator")), ("5", "kernel_integral"));
+            assert_eq!((get("b_turb_kms"), get("estimator"), get("cold_phase")), ("5", "kernel_integral", "none: test"));
         }
     }
 
@@ -13338,6 +13350,7 @@ mod tests {
                 "total_nh_cm2": 1.0e20,
                 "total_ms": 4.25,
                 "estimator": { "id": "kernel_integral" },
+                "cold_phase": "none: test",
                 "spectra": [
                     {
                         "label": "HI 1216",
@@ -13406,9 +13419,9 @@ mod tests {
         assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,cold_phase,HI_1216_log10_n_cm2,HI_1216_ew_ma,O_VI_1032_log10_n_cm2,O_VI_1032_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,kernel_integral,18.4000,412.000,14.3200,185.600,"));
+        assert!(lines[1].starts_with("15.000,,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,48,4.250,5,kernel_integral,none: test,18.4000,412.000,14.3200,185.600,"));
         assert!(lines[2].starts_with("30.000,,cgm-488530,unavailable,hosted_option_b_unavailable,,,,,,,,,,"));
         assert!(lines[2].ends_with("\"bundle missing, prefer_local=true\""));
 
@@ -13894,10 +13907,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,cold_phase,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
-        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"));
-        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"));
+        assert!(lines[1].starts_with("15.000,0.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,,13.8000,240.000,"));
+        assert!(lines[2].starts_with("15.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,,14.2500,495.500,"));
     }
 
     #[tokio::test]
@@ -14479,13 +14492,13 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
+            "b_kpc,azimuth_deg,inclination_deg,object_id,status,provenance,log10_total_nh_cm2,num_cells,total_ms,b_turb_kms,estimator,cold_phase,Mg_II_2796_log10_n_cm2,Mg_II_2796_ew_ma,error"
         );
         assert!(lines[1].starts_with(
-            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,13.8000,240.000,"
+            "15.000,0.000,30.000,cgm-488530,ok,hosted_option_b/disk_hit,20.0000,40,3.100,,,,13.8000,240.000,"
         ));
         assert!(lines[2].starts_with(
-            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,14.2500,495.500,"
+            "15.000,0.000,90.000,cgm-488530,ok,hosted_option_b/disk_hit,20.5000,52,3.800,,,,14.2500,495.500,"
         ));
 
         // Summary JSON export: valid file + clear error for missing parent directory

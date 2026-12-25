@@ -968,6 +968,11 @@ fn rpc_err(
     .to_string()
 }
 
+/// The same words and code the HTTP routes answer with; the code is in `data`.
+fn rpc_no_data(id: serde_json::Value, e: &crate::NoData) -> String {
+    rpc_err(id, RPC_ERR_INVALID_PARAMS, e.to_string(), Some(serde_json::json!({ "code": e.code() })))
+}
+
 #[derive(Debug, Deserialize)]
 struct SetProjectionBoundsParams {
     #[serde(default)]
@@ -1886,9 +1891,6 @@ struct StreamProjectionParams {
     /// Optional demo snapshot override (`"cgm"` or `"icm"`).
     #[serde(default)]
     demo_scale: Option<String>,
-    /// Optional scale hint (`"CGM"`, `"ICM"`, etc.) when no snapshot is loaded.
-    #[serde(default)]
-    scale: Option<String>,
 }
 
 struct PendingLiveProjection {
@@ -1921,7 +1923,6 @@ struct PendingLiveProjection {
     include_rgba: bool,
     include_values: bool,
     demo_scale: Option<String>,
-    scale: Option<String>,
 }
 
 fn rpc_superseded_seq(id: serde_json::Value, requested_seq: u64, current_seq: u64) -> String {
@@ -2201,7 +2202,6 @@ fn validate_live_projection_job(
         include_rgba: params.include_rgba,
         include_values: params.include_values,
         demo_scale: params.demo_scale,
-        scale: params.scale.or(Some(snap_state.scale)),
     })
 }
 
@@ -2442,7 +2442,7 @@ async fn execute_get_frame_job(
     let include_data = job.include_data;
     let control_for_worker = Arc::clone(&control);
 
-    let frame_res = tokio::task::spawn_blocking(move || -> Option<serde_json::Value> {
+    let frame_res = tokio::task::spawn_blocking(move || -> Option<Result<serde_json::Value, crate::NoData>> {
         let _permit = permit;
         if control_for_worker.is_superseded(my_gen) {
             return None;
@@ -2467,7 +2467,8 @@ async fn execute_get_frame_job(
             }
             rpc_superseded_seq(id, my_seq, control.current_seq_for_error())
         }
-        Ok(Some(payload)) => {
+        Ok(Some(Err(e))) => rpc_no_data(id, &e),
+        Ok(Some(Ok(payload))) => {
             if control.is_superseded(my_gen) {
                 if is_notification {
                     return None;
@@ -2578,17 +2579,9 @@ async fn execute_live_projection_job(
         };
     }
 
-    let active = state.loaded.read().ok().and_then(|g| g.clone());
-    let loaded = match (job.demo_scale.as_deref(), active) {
-        (None, Some(active)) => active,
-        (Some(demo), _) => resolve_target_snapshot(&state, Some(demo)).0,
-        (None, None) => {
-            let icm = job
-                .scale
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("icm"));
-            resolve_target_snapshot(&state, Some(if icm { "icm" } else { "cgm" })).0
-        }
+    let loaded = match resolve_target_snapshot(&state, job.demo_scale.as_deref()) {
+        Ok((l, _)) => l,
+        Err(e) => return (!is_notification).then(|| rpc_no_data(id, &e)),
     };
 
     let control_for_worker = Arc::clone(&control);
@@ -2742,22 +2735,16 @@ fn render_frame_summary(
     want_value: bool,
     want_weight: bool,
     include_data: bool,
-) -> serde_json::Value {
-    let loaded = app_state
-        .loaded
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_else(|| {
-            app_state.get_or_build_object_snapshot(
-                &live.object_id,
-                Some(&live.scale),
-                None,
-                None,
-            )
-        });
+) -> Result<serde_json::Value, crate::NoData> {
+    // the demo galaxy is the one catalogue object the server can draw without a file
+    let opened = app_state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match opened {
+        Some(l) => l,
+        None => app_state.get_or_build_object_snapshot(&live.object_id, Some(&live.scale), None, None)?,
+    };
 
     let snap = &loaded.snapshot;
+    crate::api_helpers::need_field(snap, field)?;
     let box_kpc = snap.meta.view_extent_kpc().max(1.0);
     let half_kpc = 0.5 * box_kpc;
 
@@ -2942,7 +2929,7 @@ fn render_frame_summary(
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn components_list(want_value: bool, want_weight: bool) -> Vec<&'static str> {
@@ -3802,7 +3789,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_demo();
 
         // Hold all global live render permits
         let mut permits = Vec::new();

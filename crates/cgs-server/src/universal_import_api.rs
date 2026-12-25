@@ -968,28 +968,31 @@ fn load_blocking(
          mapping_opt: Option<SchemaMapping>,
          units_opt: Option<&UnitConversionSpec>,
          dataset_name_opt: Option<&str>|
-         -> Result<(GasSnapshot, ImportDiagnostics, String, bool), UniversalImportError> {
+         -> Result<(GasSnapshot, ImportDiagnostics, String), UniversalImportError> {
             let mapping = mapping_opt.unwrap_or_else(|| {
                 let col_names: Vec<String> = raw.columns.keys().cloned().collect();
                 suggest_schema_mapping(&col_names)
             });
             check_required_mapping_for_load(&raw, &mapping)?;
             let units = resolve_units_for_mapping(&raw, &mapping, units_opt);
-            let (snap, mut diag) =
+            let (mut snap, mut diag) =
                 convert_to_gas_snapshot(&raw, &mapping, &units, dataset_name_opt)?;
             diag.warnings
                 .extend(ignored_units_override_warning(&raw, units_opt));
             // Tabular catalogs (ECSV, CSV/TSV/IPAC) supply explicit physical/catalog
             // temperatures and must not be overwritten by AREPO sub-grid eEOS clamping.
-            let apply_eeos = !matches!(
+            if matches!(
                 raw.detection.format,
                 DatasetFormat::AstropyEcsv | DatasetFormat::TabularCsvTsv | DatasetFormat::Unknown
-            );
-            Ok((snap, diag, source, apply_eeos))
+            ) {
+                let why = "the temperatures of an imported table are used as given";
+                snap.meta.sf_gas = Some(cgs_core::SfGasRecord::as_given(why));
+            }
+            Ok((snap, diag, source))
         };
 
     let dataset_name = sanitize_dataset_name(req.dataset_name.as_deref());
-    let (mut snapshot, diagnostics, source, apply_eeos) = if is_direct_path_only {
+    let (mut snapshot, diagnostics, source) = if is_direct_path_only {
         if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let allowed_roots = crate::security::allowed_data_roots(None, true);
             let canonical = validate_import_path_with_roots(p, &allowed_roots)?;
@@ -1018,7 +1021,7 @@ fn load_blocking(
                         );
                     }
                 }
-                (snap, diag, sanitized_file_label(&canonical), true)
+                (snap, diag, sanitized_file_label(&canonical))
             } else {
                 let (raw, source) = parse_validated_path(&canonical, req.max_cells, &allowed_roots)?;
                 finalize_raw_load(
@@ -1051,8 +1054,10 @@ fn load_blocking(
             dataset_name.as_deref(),
         )?
     };
-    if apply_eeos {
-        apply_eeos_unless_grid_code(&mut snapshot);
+    apply_eeos_unless_grid_code(&mut snapshot);
+    // the demo files carry the format of the code they imitate: only the name can say what they are
+    if source.starts_with("universal-demo://") {
+        snapshot.meta.name = format!("{}{}", crate::api_helpers::DEMO_NAME, snapshot.meta.name);
     }
 
     bail_if_cancelled(cancelled)?;
@@ -1111,7 +1116,7 @@ pub struct ColumnarInspectJsonRequest {
 
 /// `POST /api/import/columnar/export`
 ///
-/// Exports the active loaded snapshot (or a lightweight synthetic fallback if none is loaded)
+/// Exports the active loaded snapshot (or a small demo sample when the body says `"demo": true`)
 /// as a compact, 8-byte-aligned `CGSARROW` Arrow-IPC-framed binary columnar stream with
 /// `X-CGS-Columnar-Rows` and `X-CGS-Columnar-Cols` response headers.
 pub async fn columnar_export_handler(
@@ -1133,25 +1138,11 @@ pub async fn columnar_export_handler(
         }
     };
 
-    let loaded_opt = match state.loaded.read() {
-        Ok(g) => g.clone(),
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": "Snapshot state lock poisoned" })),
-            )
-                .into_response();
-        }
+    let loaded_opt = match state.active_snapshot() {
+        Ok(l) => Some(l),
+        Err(crate::NoData::Snapshot) if req.demo => None,
+        Err(e) => return e.into_response(),
     };
-    if loaded_opt.is_none() && !req.demo {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "No snapshot is currently loaded. Load a simulation snapshot before exporting Arrow IPC (or pass {\"demo\": true} to export a demo-cgm sample)."
-            })),
-        )
-            .into_response();
-    }
     let res = tokio::task::spawn_blocking(move || {
         let fallback_snap;
         let snap: &GasSnapshot = if let Some(loaded) = &loaded_opt {
@@ -1194,6 +1185,10 @@ pub async fn columnar_export_handler(
             "cgs_catalog".to_string()
         } else {
             safe_trimmed.to_string()
+        };
+        let safe_name = match crate::api_helpers::demo_prefix(snap) {
+            p if safe_name.starts_with(p) => safe_name,
+            p => format!("{p}{safe_name}"),
         };
         let encoded = encode_columnar_stream(&table).map_err(|e| e.to_string())?;
         Ok::<_, String>((encoded, row_count, col_count, batch_count, safe_name))
@@ -2316,6 +2311,7 @@ x,y,z,n_H,T_K,sfr_msun_yr
                 "CSV with SFR > 0 and n_H > 0.085 must not be eEOS-clamped, got {}",
                 snap.temp_k[0]
             );
+            assert_eq!(snap.cold_phase(), "none: the temperatures of an imported table are used as given");
         }
 
         // 4. /api/import/load on uploaded .ipac table
@@ -2522,6 +2518,8 @@ x,y,z,n_H,T_K,sfr_msun_yr
                 ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
                 ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
                 ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+                ("hsml_kpc.npy", make_npy_f32(&snap.hsml_kpc)),
+                ("mass_msun.npy", make_npy_f32(&snap.mass_msun)),
             ] {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&data).unwrap();
