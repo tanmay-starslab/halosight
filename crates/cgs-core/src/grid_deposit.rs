@@ -53,8 +53,9 @@ pub(crate) struct Frame {
     pub pix_y: f64,
     pub gx: usize,
     pub gy: usize,
-    /// The caller's grid is followed by one entry per block of [`BLOCK`] by [`BLOCK`] pixels
-    /// ([`Frame::blocks`]). A block wholly inside a cell of an aligned view is then given once there.
+    /// The caller's grid is followed by entries for blocks of [`BLOCK`] by [`BLOCK`] pixels
+    /// ([`GridDeposit::block_entries`]). A block over which the depth of a cell is one linear function
+    /// is then given there and not pixel by pixel.
     pub with_blocks: bool,
 }
 
@@ -66,16 +67,17 @@ const BLOCK: usize = 8;
 
 impl Frame {
     /// Blocks per row and in all; those cut by the right or upper side of the map are never used.
-    pub(crate) fn blocks(&self) -> (usize, usize) {
+    fn blocks(&self) -> (usize, usize) {
         let row = self.gx / BLOCK;
         (row, if self.with_blocks { row * (self.gy / BLOCK) } else { 0 })
     }
 
-    /// The block entry pixel `p` belongs to.
-    pub(crate) fn block_of(&self, p: usize) -> Option<usize> {
+    /// The block entry pixel `(x, y)` belongs to, and the pixel's place from the middle of the block.
+    pub(crate) fn block_of(&self, x: usize, y: usize) -> Option<(usize, [f64; 2])> {
         let (row, n) = self.blocks();
-        let (x, y) = (p % self.gx / BLOCK, p / self.gx / BLOCK);
-        (n > 0 && x < row && y < self.gy / BLOCK).then_some(self.gx * self.gy + y * row + x)
+        let from_mid = |v: usize| (v % BLOCK) as f64 + 0.5 - 0.5 * BLOCK as f64;
+        (n > 0 && x / BLOCK < row && y / BLOCK < self.gy / BLOCK)
+            .then(|| (self.gx * self.gy + y / BLOCK * row + x / BLOCK, [from_mid(x), from_mid(y)]))
     }
 }
 
@@ -109,6 +111,10 @@ pub(crate) struct Scratch {
     /// The edges of a whole cell in pixels, kept while the cells have the same width.
     scaled: Vec<Edge>,
     scaled_width: f64,
+    /// Edges that cross a row of blocks: their lowest and highest x there, and their depth.
+    band: Vec<(f64, f64, V3)>,
+    /// Pixels of the row that were given as blocks.
+    open: Vec<std::ops::Range<usize>>,
 }
 
 /// The grid axis `v` runs along, with its sign.
@@ -138,6 +144,62 @@ impl GridDeposit {
             View::Aligned(_) => DEPOSIT_ALIGNED,
             View::Tilted(_) => DEPOSIT_TILTED,
             View::Sky(_) => DEPOSIT_SKY,
+        }
+    }
+
+    /// Entries the caller's grid needs after its pixels: the share in the middle of each block and, in
+    /// tilted views, then its change per pixel along x of each block, then along y.
+    pub(crate) fn block_entries(&self) -> usize {
+        self.f.blocks().1 * if self.has_slopes() { 3 } else { 1 }
+    }
+
+    pub(crate) fn has_slopes(&self) -> bool {
+        matches!(self.view, View::Tilted(_))
+    }
+
+    /// Share of a pixel `d` from the middle of the block with entry `q`, from the caller's grid.
+    pub(crate) fn from_block(&self, grid: &[f64], q: usize, d: [f64; 2]) -> f64 {
+        let n = self.f.blocks().1;
+        grid[q] + if self.has_slopes() { grid[q + n] * d[0] + grid[q + 2 * n] * d[1] } else { 0.0 }
+    }
+
+    /// Give the blocks of block row `by` over which the depth of a tilted cell is one linear function,
+    /// and note their pixels in `s.open`. Edges are relative to the cell centre `(cx, cy)` in pixels.
+    fn open_blocks(&self, by: usize, (cx, cy): (f64, f64), (noise, scale): (f64, f64), windowed: bool, s: &mut Scratch, row: &mut impl FnMut(usize, &[f64])) {
+        let (per_row, count) = self.f.blocks();
+        let y0 = (by * BLOCK) as f64 - cy;
+        let y1 = y0 + BLOCK as f64;
+        s.band.clear();
+        for e in if windowed { &s.edges } else { &s.scaled } {
+            if e.y0 >= y1 || e.y1 <= y0 {
+                continue;
+            }
+            // a corner of the cell: an edge along the row, which is not in the list, may start here
+            if e.y0 > y0 || e.y1 < y1 {
+                return;
+            }
+            let (a, b) = (e.x0 + (y0 - e.y0) * e.dxdy, e.x0 + (y1 - e.y0) * e.dxdy);
+            s.band.push((a.min(b), a.max(b), e.f));
+        }
+        s.band.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut right, mut f) = (f64::INFINITY, [0.0; 3]);
+        for &(lo, hi, g) in &s.band {
+            let first = ((right + cx) / BLOCK as f64).ceil().max(0.0) as usize;
+            let end = (((lo + cx) / BLOCK as f64).floor().max(0.0) as usize).min(per_row);
+            let at = |b: usize| f[0] + f[1] * ((b * BLOCK) as f64 + 0.5 * BLOCK as f64 - cx) + f[2] * (y0 + 0.5 * BLOCK as f64);
+            if first < end && at(first).max(at(end - 1)) > noise {
+                let to = self.f.gx * self.f.gy + by * per_row + first;
+                s.row.clear();
+                s.row.extend((first..end).map(|b| at(b) * scale));
+                row(to, &s.row);
+                for (k, slope) in [f[1], f[2]].into_iter().enumerate() {
+                    s.row.fill(slope * scale);
+                    row(to + (k + 1) * count, &s.row);
+                }
+                s.open.push(first * BLOCK..end * BLOCK);
+            }
+            right = if right == f64::INFINITY { hi } else { right.max(hi) };
+            (0..3).for_each(|k| f[k] += g[k]);
         }
     }
 
@@ -277,10 +339,16 @@ impl GridDeposit {
         let noise = 1e-14 / (width * width) * (1.0 / width).max(1.0);
         let clean = |v: f64| if v > noise { v * scale } else { 0.0 };
         let mut hit = false;
-        let mut emit = |iy: usize, shares: &[f64]| {
-            if shares.iter().any(|v| *v > 0.0) {
-                row(iy * f.gx + xs.start, shares);
-                hit = true;
+        let mut emit = |iy: usize, shares: &[f64], open: &[std::ops::Range<usize>], row: &mut dyn FnMut(usize, &[f64])| {
+            let mut from = xs.start;
+            for r in open.iter().cloned().chain([xs.end..xs.end]) {
+                let part = &shares[from - xs.start..r.start - xs.start];
+                if part.iter().any(|v| *v > 0.0) {
+                    row(iy * f.gx + from, part);
+                    hit = true;
+                }
+                hit |= !r.is_empty();
+                from = r.end;
             }
         };
         if !chord.steep || width < NARROW_PIX {
@@ -293,7 +361,7 @@ impl GridDeposit {
                     let x = (ix as f64 - cx) * step;
                     clean(chord.volume([x, x + step, y, y + step], window))
                 }));
-                emit(iy, &s.row);
+                emit(iy, &s.row, &[], row);
             }
             return hit;
         }
@@ -306,24 +374,28 @@ impl GridDeposit {
             dydx: e.dydx,
             f: [e.f[0] / (width * width), e.f[1] / (width * width * width), e.f[2] / (width * width * width)],
         };
-        let edges = if window.is_some() {
+        if window.is_some() {
             chord.edges(window, &mut s.edges);
             s.edges.iter_mut().for_each(|e| *e = to_pixels(e));
-            &s.edges
-        } else {
-            if s.scaled_width != width {
-                s.scaled.clear();
-                s.scaled.extend(chord.edges.iter().map(to_pixels));
-                s.scaled_width = width;
-            }
-            &s.scaled
-        };
+        } else if s.scaled_width != width {
+            s.scaled.clear();
+            s.scaled.extend(chord.edges.iter().map(to_pixels));
+            s.scaled_width = width;
+        }
         let n = xs.len();
         // pixel edges relative to the cell centre
         let left = xs.start as f64 - cx;
         s.parts.clear();
         s.parts.resize(n + 1, [0.0; 3]);
-        for iy in ys {
+        s.open.clear();
+        for iy in ys.clone() {
+            if f.with_blocks && n > LONG_ROW && (iy % BLOCK == 0 || iy == ys.start) {
+                s.open.clear();
+                if iy % BLOCK == 0 && iy + BLOCK <= ys.end {
+                    self.open_blocks(iy / BLOCK, (cx, cy), (noise, scale), window.is_some(), s, row);
+                }
+            }
+            let edges = if window.is_some() { &s.edges } else { &s.scaled };
             let (r0, r1) = (iy as f64 - cy, (iy + 1) as f64 - cy);
             for e in edges {
                 let (ya, yb) = (e.y0.max(r0), e.y1.min(r1));
@@ -395,7 +467,7 @@ impl GridDeposit {
             }
             s.touched.clear();
             s.parts[n] = [0.0; 3];
-            emit(iy, &s.row);
+            emit(iy, &s.row, &s.open, row);
         }
         hit
     }
@@ -784,16 +856,17 @@ mod tests {
 
     fn frame(camera: ProjectionCamera, center: V3, half: f64, n: usize) -> Frame {
         let pix = 2.0 * half / n as f64;
-        Frame { camera, center, period: None, half_x: half, half_y: half, half_depth: f64::INFINITY, pix, pix_y: pix, gx: n, gy: n, with_blocks: false }
+        Frame { camera, center, period: None, half_x: half, half_y: half, half_depth: f64::INFINITY, pix, pix_y: pix, gx: n, gy: n, with_blocks: true }
     }
 
     /// `sum n V share / pixel area` in f64: density times path [cm^-3 kpc].
-    fn column(s: &GasSnapshot, f: Frame, sky: bool) -> Vec<f64> {
+    fn column(s: &GasSnapshot, mut f: Frame, sky: bool) -> Vec<f64> {
+        f.with_blocks &= !sky;
         let boxes = CellBoxes::of(s).unwrap();
         let (n, area) = (f.gx * f.gy, f.pix * f.pix);
         let c = f.center;
         let grid = GridDeposit::new(boxes.clone(), f, sky);
-        let mut out = vec![0.0; n];
+        let mut out = vec![0.0; n + grid.block_entries()];
         let mut buf = Scratch::default();
         for i in 0..s.len() {
             let r = [s.x_kpc[i] as f64 - c[0], s.y_kpc[i] as f64 - c[1], s.z_kpc[i] as f64 - c[2]];
@@ -801,6 +874,12 @@ mod tests {
             let w = s.nh_cm3[i] as f64 * boxes.side(s, i).unwrap().powi(3) / if sky { dist * dist } else { area };
             grid.deposit(s, i, dist, &mut buf, |p, shares| out[p..p + shares.len()].iter_mut().zip(shares).for_each(|(o, f)| *o += w * f));
         }
+        for p in 0..n {
+            if let Some((q, d)) = grid.f.block_of(p % grid.f.gx, p / grid.f.gx) {
+                out[p] += grid.from_block(&out, q, d);
+            }
+        }
+        out.truncate(n);
         out
     }
 
@@ -1069,37 +1148,49 @@ mod tests {
         }
     }
 
-    /// Tilted extremes: the cells that cover part of the pixel and no others. Cells that only graze
-    /// it may or may not count.
+    /// Tilted means and extremes against a direct sum over the clipped cells, on pixels like the
+    /// smallest cells and on pixels so small that the wide cells are drawn by blocks. A cell that only
+    /// grazes a pixel may or may not count in an extreme.
     #[test]
-    fn tilted_extremes_take_only_the_cells_in_the_pixel() {
+    fn tilted_means_and_extremes_match_a_direct_sum() {
         let cells = octree(4, 2.0, [-4.0; 3], 0.4, 19);
-        let mut s = snapshot(&cells, [-4.0; 3], 2.0, |_| 1.0);
+        let mut s = snapshot(&cells, [-4.0; 3], 2.0, |i| 1e-3 * (1 + i % 37) as f32);
         s.temp_k = (0..cells.len()).map(|i| 1e4 * (1 + i * 7 % 91) as f32).collect();
-        let (cam, half, n) = (tilts()[2], 7.5, 60);
-        let (chord, pix) = (Chord::new(&cam), 2.0 * half / n as f64);
-        for method in [MapMethod::MaxIp, MapMethod::MinIp] {
+        let cam = tilts()[2];
+        let chord = Chord::new(&cam);
+        for (method, half, n) in [MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Weighted].into_iter().flat_map(|m| [(m, 7.5, 60), (m, 1.6, 150)]) {
+            let pix = 2.0 * half / n as f64;
             let req = MapRequest { field: MapField::Cell(VolumeField::T), method, ..request(cam, half, n) };
             let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
-            let pick = if method == MapMethod::MaxIp { f64::max } else { f64::min };
+            let pick = if method == MapMethod::MinIp { f64::min } else { f64::max };
             for (p, v) in map.values.iter().enumerate() {
                 let (x, y) = ((p % n) as f64 * pix - half, (p / n) as f64 * pix - half);
                 // over the cells well inside the pixel, and over all that touch it
-                let (mut sure, mut all) = (f64::NAN, f64::NAN);
+                let (mut sure, mut all, mut num, mut den) = (f64::NAN, f64::NAN, 0.0, 0.0);
                 for (i, (c, d)) in cells.iter().enumerate() {
                     let m = c.map(|v| v + 0.5 * d);
                     let (u, w) = (dot(m, cam.right), dot(m, cam.up));
+                    if (x + 0.5 * pix - u).abs().max((y + 0.5 * pix - w).abs()) > d + pix {
+                        continue;
+                    }
                     let part = |e: f64| chord.volume([(x - u - e) / d, (x + pix - u + e) / d, (y - w - e) / d, (y + pix - w + e) / d], None);
-                    let t = (s.temp_k[i] as f64).log10();
-                    if part(0.0) > 1e-9 {
+                    let (share, t) = (part(0.0), (s.temp_k[i] as f64).log10());
+                    (num, den) = (num + share * s.mass_msun[i] as f64 * s.temp_k[i] as f64, den + share * s.mass_msun[i] as f64);
+                    if share > 1e-9 {
                         sure = pick(sure, t);
                     }
-                    if part(1e-3) > 0.0 {
+                    if part(1e-3 * pix) > 0.0 {
                         all = pick(all, t);
                     }
                 }
                 let v = *v as f64;
-                assert!(if v.is_finite() { (v - pick(v, sure)).abs() < 1e-6 && (v - pick(v, all)).abs() <= (sure - all).abs() + 1e-6 } else { sure.is_nan() }, "{method:?} pixel {p}: {v}, {sure} {all}");
+                if method == MapMethod::Weighted {
+                    assert!(den < 1e-9 || (v - (num / den).log10()).abs() < 1e-6, "{n} pixel {p}: {v} {}", (num / den).log10());
+                } else if v.is_finite() {
+                    assert!((v - pick(v, sure)).abs() < 1e-6 && (v - pick(v, all)).abs() <= (sure - all).abs().max(0.0) + 1e-6, "{method:?} {n} pixel {p}: {v}, {sure} {all}");
+                } else {
+                    assert!(sure.is_nan(), "{method:?} {n} pixel {p} is empty, {sure}");
+                }
             }
         }
     }

@@ -940,10 +940,13 @@ fn render_field_map_opts_impl(
             gy,
             with_blocks: true,
         };
-        GridDeposit::new(boxes, frame, sky)
+        let mut grid = GridDeposit::new(boxes, frame, sky);
+        // a dispersion is not linear in the depth of a cell
+        grid.f.with_blocks = !sky && !(sigma && grid.has_slopes());
+        grid
     });
     // grid cells also use an accumulator per block of pixels, kept after the pixels
-    let n_acc = n_pix + grid.as_ref().map_or(0, |g| g.f.blocks().1);
+    let n_acc = n_pix + grid.as_ref().map_or(0, |g| g.block_entries());
     let make = || Grids {
         a: vec![init_a; n_acc],
         b: if is_column { Vec::new() } else { vec![0.0; n_acc] },
@@ -1574,20 +1577,20 @@ fn render_field_map_opts_impl(
 
     let mut g = g;
     if let Some(grid) = grid.as_ref().filter(|_| n_acc > n_pix) {
-        for p in 0..n_pix {
-            let Some(q) = grid.f.block_of(p) else { continue };
+        for (p, (y, x)) in (0..gy).flat_map(|y| (0..gx).map(move |x| (y, x))).enumerate() {
+            let Some((q, d)) = grid.f.block_of(x, y) else { continue };
             if sigma {
                 let (w, m, m2) = (g.b[q], g.a[q], g.c[q]);
                 weighted_welford_merge(&mut g.b[p], &mut g.a[p], &mut g.c[p], w, m, m2);
                 continue;
             }
             g.a[p] = match acc {
-                Acc::Sum => g.a[p] + g.a[q],
+                Acc::Sum => g.a[p] + grid.from_block(&g.a, q, d),
                 Acc::Max => g.a[p].max(g.a[q]),
                 Acc::Min => g.a[p].min(g.a[q]),
             };
             if !is_column {
-                g.b[p] += g.b[q];
+                g.b[p] += if acc == Acc::Sum { grid.from_block(&g.b, q, d) } else { g.b[q] };
             }
         }
         [&mut g.a, &mut g.b, &mut g.c].into_iter().for_each(|v| v.truncate(n_pix));
