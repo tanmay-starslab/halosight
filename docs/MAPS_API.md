@@ -132,9 +132,10 @@ Differences are in dex per pixel over the whole box at 256 pixels, against a sum
 renderer. yt gives the same to 1.9e-6 dex for RAMSES, Enzo and FLASH at every size tried, but for 5 pixels of one
 RAMSES view, where yt's own image is up to 0.009 dex off the sum of the cell masses. Times are for 16 threads on shared
 nodes. In 133 timed cases the median is 0.52 of the time before; 9 tilted cases are slower, by up to 1.24. A second set of
-runs, on a busy node, found the slowest cases to be tilted zooms at 4096 pixels (1.4 to 1.5 times the time before: 4.7 s
-for RAMSES, 7.0 s for FLASH) and thin tilted slabs at 512 pixels (up to 1.5 times, 0.1 s). A view tilted by less than
-0.0006 degrees clips every cell to every pixel and can take 5 times as long (2.4 s for FLASH at 512 pixels).
+runs, on busy nodes, found slower ones. Tilted zooms at 4096 pixels take 2.5 to 2.7 times the time before for Enzo `Enzo_64`
+(2.6 s, before 0.9 s), 1.5 times for FLASH (7.0 s) and 1.4 times for RAMSES (4.7 s); at 2048 pixels Enzo takes 1.6 times (0.7 s).
+Thin tilted slabs at 512 pixels take up to 1.5 times (0.1 s). A view tilted by less than 0.0006 degrees clips every cell to
+every pixel and can take 5 times as long (2.4 s for FLASH at 512 pixels).
 
 Sky maps, 1500 pixels of a 512 by 256 map against the mean of 25 sightlines from the observer in each: median and worst
 difference 0.0000 and 0.0003 dex for an observer in the densest RAMSES cell (round kernels: 3.4 and 4.3), 0.0001 and
