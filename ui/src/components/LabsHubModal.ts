@@ -1442,8 +1442,8 @@ export class LabsHubModal {
 
   /** One opening renders up to three times; an unchanged list keeps its rows and the focus in them. */
   private writeGrid(el: HTMLElement, html: string): void {
-    // every render numbers its icon gradients anew (`-i12-bg`): that alone is no change
-    const key = html.replace(/-i\d+(?=[-")])/g, '');
+    // every render numbers the gradient ids of its icons anew (`-i12`): that alone is no change
+    const key = html.replace(/((?:id="|url\(#)[\w-]+-i)\d+/g, '$1');
     if (this.gridHtml.get(el) === key) return;
     this.gridHtml.set(el, key);
     el.innerHTML = html;

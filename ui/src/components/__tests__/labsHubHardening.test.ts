@@ -196,15 +196,15 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
       resetLabsListCacheForTests();
       resetLabFavoritesCacheForTests();
       clearLabFavorites();
-      const labs = (available: boolean) => ({
-        labs: [{ id: 'mesa', name: 'MESA', summary: '', engine: { available, version: available ? '1' : null, python: 'python3' } }],
+      const labs = (version: string | null) => ({
+        labs: [{ id: 'mesa', name: 'MESA', summary: '', engine: { available: version !== null, version, python: 'python3' } }],
       });
       const backends = (available: boolean) =>
         ({ packages: [{ id: 'trident', name: 'Trident', available, version: available ? '1' : null }] }) as unknown as Parameters<
           typeof setCachedBackendsStatus
         >[0];
       setCachedBackendsStatus(backends(false));
-      setCachedLabsList(labs(false));
+      setCachedLabsList(labs(null));
 
       const hub = new LabsHubModal(createStubActions());
       document.body.appendChild(hub.el);
@@ -225,7 +225,7 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
         return n;
       };
       // icon gradients get new numbers on every render
-      const html = (el: HTMLElement) => el.outerHTML.replace(/-i\d+(?=[-")&])/g, '');
+      const html = (el: HTMLElement) => el.outerHTML.replace(/((?:id="|url\(#)[\w-]+-i)\d+/g, '$1');
       const look = () => [html(grid), html(toolkits), Array.from(body.children).indexOf(grid)];
       const sameAsRebuild = async (after: string) => {
         const shown = look();
@@ -246,7 +246,7 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
 
         const star = grid.querySelector<HTMLButtonElement>('[data-action="toggle-star"]')!;
         star.focus();
-        setCachedLabsList(labs(false));
+        setCachedLabsList(labs(null));
         setCachedBackendsStatus(backends(false));
         assert.equal(await settle(), 0, 'an unchanged status writes no rows');
         assert.equal(document.activeElement, star, 'and leaves the focus where it was');
@@ -255,7 +255,7 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
         const before = look();
         menu.click();
         assert.notDeepEqual(look(), before, 'the open menu marks its button');
-        setCachedLabsList(labs(false));
+        setCachedLabsList(labs(null));
         assert.deepEqual(look(), before, 'a refresh closes it without a trace');
         assert.equal(document.activeElement, menu);
 
@@ -266,13 +266,16 @@ describe('LabsHubModal empty search/filter reset, keyboard nav, Escape focus ret
         };
         const press = (selector: string) => hub.el.querySelector<HTMLButtonElement>(selector)!.click();
         const actions: Array<[string, () => void]> = [
-          ['a new lab status', () => setCachedLabsList(labs(true))],
+          ['a new lab status', () => setCachedLabsList(labs('1-i4'))],
+          ['a version that differs only in a number like the icons have', () => setCachedLabsList(labs('1-i5'))],
           ['a new backend status', () => setCachedBackendsStatus(backends(true))],
           ['starring', () => press('[data-slot="grid"] [data-action="toggle-star"]')],
           ['a search', () => type('voigt')],
           ['a search with a best match among the labs', () => type(LABS_HUB_CATALOG[0].title)],
           ['a search without a match', () => type('zzzz-no-match')],
           ['clearing the search', () => type('')],
+          ['a search without a match, cleared again', () => (type('zzzz-no-match'), type(''))],
+          ['toolkits only, and back to the same list', () => (press('[data-action="toggle-toolkits-filter"]'), press('[data-action="toggle-toolkits-filter"]'))],
           ['a category', () => press('[data-category="cgm-spectroscopy"]')],
           ['toolkits only', () => press('[data-action="toggle-toolkits-filter"]')],
           ['starred only', () => press('[data-action="toggle-starred-filter"]')],
