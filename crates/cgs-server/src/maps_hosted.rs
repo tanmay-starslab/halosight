@@ -818,8 +818,7 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     let parsed = tokio::task::spawn_blocking(move || {
         let confined = ensure_confined_cache_file(&load_root, &load_path)
             .map_err(|e| (false, format!("unsafe cache path: {e}")))?;
-        let mut snap = GasSnapshot::load_cgs1_file(&confined).map_err(|e| (true, e.to_string()))?;
-        snap.meta.gas_kernel = snap.meta.gas_kernel.or_else(|| crate::hosted_raycast::hosted_gas_kernel(&label));
+        let snap = crate::hosted_raycast::load_hosted_cgs1(&confined, &label).map_err(|e| (true, e.to_string()))?;
         if snap.is_empty() {
             return Err((true, "the bundle holds no gas cells".to_string()));
         }

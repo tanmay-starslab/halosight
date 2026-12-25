@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Reproducible JOSS & ApJS Publication Validation & Benchmark Runner (Issue #222).
+"""Reproducible Validation & Benchmark Runner (Issue #222).
 
 Pure Python standard-library script (zero third-party dependencies) that:
 1. Validates CITATION.cff against CFF 1.2.0 metadata requirements.
-2. Validates paper/paper.md JOSS YAML frontmatter, checks zero middle-dot hygiene,
-   and verifies 100% of @citation keys resolve in paper/paper.bib.
-3. Optionally runs `cargo test -p cgs-core --test paper_benchmarks -- --nocapture`,
+2. Optionally runs `cargo test -p cgs-core --test paper_benchmarks -- --nocapture`,
    parses structured `PAPER_BENCHMARK_JSON:{...}` records, and writes reproducible
    reports to `paper/benchmark_summary.json` and `paper/benchmark_summary.md`.
 
 Usage:
   python3 scripts/reproduce_paper_benchmarks.py                # run Rust suite + validate + write reports
-  python3 scripts/reproduce_paper_benchmarks.py --verify-only  # validate CFF, paper.md, paper.bib & existing summary; warns when it is older than the code
+  python3 scripts/reproduce_paper_benchmarks.py --verify-only  # validate CFF & existing summary; warns when it is older than the code
 """
 
 from __future__ import annotations
@@ -33,8 +31,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CITATION_PATH = REPO_ROOT / "CITATION.cff"
-PAPER_MD_PATH = REPO_ROOT / "paper" / "paper.md"
-PAPER_BIB_PATH = REPO_ROOT / "paper" / "paper.bib"
 SUMMARY_JSON_PATH = REPO_ROOT / "paper" / "benchmark_summary.json"
 SUMMARY_MD_PATH = REPO_ROOT / "paper" / "benchmark_summary.md"
 
@@ -50,16 +46,6 @@ REQUIRED_CFF_KEYS = {
     "keywords",
     "abstract",
 }
-
-REQUIRED_JOSS_FRONTMATTER_KEYS = {
-    "title",
-    "tags",
-    "authors",
-    "affiliations",
-    "date",
-    "bibliography",
-}
-
 
 def _reject_non_finite_json(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant: {token!r}")
@@ -131,7 +117,7 @@ def find_cargo() -> str:
 
 
 def validate_yaml_lines(text: str, label: str) -> dict[str, Any]:
-    """Minimal stdlib structural validator for simple YAML documents (CFF / JOSS frontmatter)."""
+    """Minimal stdlib structural validator for simple YAML documents (CITATION.cff)."""
     if "\x00" in text:
         raise ValueError(f"{label}: Contains NUL byte.")
     top_keys: dict[str, str] = {}
@@ -199,107 +185,6 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
     }
 
 
-def parse_bibtex_entries(path: Path) -> dict[str, dict[str, Any]]:
-    """Parse BibTeX entries, verifying balanced braces and unique keys."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Missing {path}")
-    text = path.read_text(encoding="utf-8")
-    if "\x00" in text:
-        raise ValueError(f"{path}: Contains NUL byte.")
-    if "\u00b7" in text or "\u2022" in text:
-        raise ValueError(f"{path}: Contains prohibited middle-dot/bullet characters.")
-
-    # Verify global brace balance (ignoring backslash-escaped braces)
-    depth = 0
-    escaped = False
-    for idx, ch in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth < 0:
-                raise ValueError(f"{path}: Unmatched closing brace near byte {idx}.")
-    if depth != 0:
-        raise ValueError(f"{path}: Unbalanced braces (net depth {depth}).")
-
-    entries: dict[str, dict[str, Any]] = {}
-    pattern = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s]+)\s*,")
-    for match in pattern.finditer(text):
-        entry_type = match.group(1).lower()
-        key = match.group(2).strip()
-        if entry_type in {"comment", "preamble", "string"}:
-            continue
-        if key in entries:
-            raise ValueError(f"{path}: Duplicate BibTeX key {key!r}.")
-        entries[key] = {"type": entry_type}
-
-    if not entries:
-        raise ValueError(f"{path}: No BibTeX entries found.")
-    return entries
-
-
-def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
-    """Validate JOSS paper.md frontmatter and check 100% citation resolution against paper.bib."""
-    if not md_path.is_file():
-        raise FileNotFoundError(f"Missing {md_path}")
-    text = md_path.read_text(encoding="utf-8").replace("\r\n", "\n")
-    if "\x00" in text:
-        raise ValueError(f"{md_path}: Contains NUL byte.")
-    if "\u00b7" in text or "\u2022" in text:
-        raise ValueError(f"{md_path}: Contains prohibited middle-dot/bullet characters.")
-
-    fm_match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
-    if not fm_match:
-        raise ValueError(f"{md_path}: Missing valid JOSS YAML frontmatter delimited by `---`.")
-    fm_text, body = fm_match.group(1), fm_match.group(2)
-    fm_keys = validate_yaml_lines(fm_text, f"{_display_path(md_path)}[frontmatter]")
-
-    missing_fm = REQUIRED_JOSS_FRONTMATTER_KEYS - set(fm_keys.keys())
-    if missing_fm:
-        raise ValueError(f"{md_path}: Missing required JOSS frontmatter keys: {sorted(missing_fm)}")
-    if fm_keys.get("bibliography") != "paper.bib":
-        raise ValueError(f"{md_path}: bibliography must be 'paper.bib', got {fm_keys.get('bibliography')!r}")
-
-    # Verify required JOSS sections exist
-    for required_heading in ("# Summary", "# Statement of Need", "# References"):
-        if required_heading not in body:
-            raise ValueError(f"{md_path}: Missing required section heading `{required_heading}`.")
-
-    bib_entries = parse_bibtex_entries(bib_path)
-
-    # Strip inline code and fenced code blocks before extracting Pandoc @cite keys
-    clean_body = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
-    clean_body = re.sub(r"`[^`]+`", "", clean_body)
-    # Match Pandoc citation keys like @Key2020 or [@Key2020; @Other2021], ignoring emails (word@domain)
-    cited_keys = sorted(set(re.findall(r"(?<![A-Za-z0-9_.-])@([A-Za-z][A-Za-z0-9_:-]*)", clean_body)))
-    if not cited_keys:
-        raise ValueError(f"{md_path}: No Pandoc @citation keys found in manuscript body.")
-
-    unresolved = [k for k in cited_keys if k not in bib_entries]
-    if unresolved:
-        raise ValueError(f"{md_path}: Unresolved citation keys missing from paper.bib: {unresolved}")
-
-    unused = sorted(set(bib_entries.keys()) - set(cited_keys))
-    word_count = len(re.findall(r"\b\w+\b", clean_body))
-
-    return {
-        "paper_path": _display_path(md_path),
-        "bib_path": _display_path(bib_path),
-        "cited_count": len(cited_keys),
-        "bib_entries_count": len(bib_entries),
-        "unresolved_citations": unresolved,
-        "unused_bib_entries": unused,
-        "word_count_approx": word_count,
-        "valid": True,
-    }
-
-
 def run_rust_benchmarks(timeout_sec: int = 600) -> list[dict[str, Any]]:
     """Run `cargo test -p cgs-core --test paper_benchmarks -- --nocapture` and parse results."""
     if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1:
@@ -352,12 +237,12 @@ def run_rust_benchmarks(timeout_sec: int = 600) -> list[dict[str, Any]]:
 RECORD_KEYS = {"id", "name", "module", "measured_value", "tolerance", "status", "metric_label", "details"}
 SUMMARY_KEYS = {
     "schema", "generated_utc", "software_version", "git_sha", "command", "all_passed",
-    "passed_count", "benchmark_count", "citation_cff", "paper_validation", "benchmarks",
+    "passed_count", "benchmark_count", "citation_cff", "benchmarks",
 }
 
 
 def validate_summary_schema(summary: dict[str, Any]) -> None:
-    """Check the recorded summary has every key the paper and tests read, with a stamped SHA."""
+    """Check the recorded summary has every key the tests read, with a stamped SHA."""
     if not isinstance(summary, dict):
         raise ValueError("benchmark summary must be a JSON object")
     _check_finite_json(summary, "benchmark summary")
@@ -450,12 +335,10 @@ def git_sha() -> str:
 def write_summary_reports(
     benchmarks: list[dict[str, Any]],
     cff_info: dict[str, Any],
-    paper_info: dict[str, Any],
 ) -> None:
     """Write machine-readable JSON and publication-ready Markdown summary tables."""
     _check_finite_json(benchmarks, "benchmarks")
     _check_finite_json(cff_info, "citation_cff")
-    _check_finite_json(paper_info, "paper_validation")
     generated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sha = git_sha()
 
@@ -473,7 +356,6 @@ def write_summary_reports(
         "passed_count": passed_count,
         "benchmark_count": total_count,
         "citation_cff": cff_info,
-        "paper_validation": paper_info,
         "benchmarks": benchmarks,
     }
     json_text = json.dumps(summary_payload, indent=2, allow_nan=False) + "\n"
@@ -486,7 +368,6 @@ def write_summary_reports(
         f"- **Generated (UTC):** `{generated_utc}`",
         "- **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`",
         f"- **Benchmarks Passed:** `{passed_count} / {total_count}` ({pass_pct:.0f}%)",
-        f"- **JOSS Citations Resolved:** `{paper_info['cited_count']} / {paper_info['cited_count']}` (0 unresolved)",
         "",
         "| Verification Benchmark | `cgs-core` Module | Measured Metric | Acceptance Bound | Status |",
         "| :--- | :--- | :--- | :--- | :---: |",
@@ -501,25 +382,16 @@ def write_summary_reports(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="HaloSight JOSS & ApJS validation & benchmark runner.")
+    parser = argparse.ArgumentParser(description="HaloSight validation & benchmark runner.")
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="Validate CITATION.cff, paper/paper.md, paper/paper.bib, and existing benchmark summaries without running cargo test.",
+        help="Validate CITATION.cff and existing benchmark summaries without running cargo test.",
     )
     args = parser.parse_args(argv)
 
     cff_info = validate_citation_cff(CITATION_PATH)
     print(f"[OK] CITATION.cff valid (CFF {cff_info['cff_version']}, v{cff_info['version']}, {cff_info['license']})")
-
-    paper_info = validate_joss_paper(PAPER_MD_PATH, PAPER_BIB_PATH)
-    print(
-        f"[OK] paper/paper.md & paper/paper.bib valid "
-        f"({paper_info['cited_count']} cited keys resolved, {paper_info['bib_entries_count']} BibTeX entries, "
-        f"~{paper_info['word_count_approx']} words)"
-    )
-    if paper_info["unused_bib_entries"]:
-        print(f"[WARN] Unused BibTeX entries in paper/paper.bib: {paper_info['unused_bib_entries']}")
 
     if args.verify_only:
         if SUMMARY_JSON_PATH.is_file():
@@ -550,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
 
     require_committed_inputs()
     benchmarks = run_rust_benchmarks()
-    write_summary_reports(benchmarks, cff_info, paper_info)
+    write_summary_reports(benchmarks, cff_info)
     passed_count = sum(1 for b in benchmarks if b.get("status") == "PASS")
     print(
         f"[OK] Ran {len(benchmarks)} Rust physics benchmarks ({passed_count}/{len(benchmarks)} PASS) -> "

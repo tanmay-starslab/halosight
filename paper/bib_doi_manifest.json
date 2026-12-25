@@ -1,8 +1,4 @@
 {
-  "10.1007/s41114-019-0024-0": {
-    "title": "Kilonovae",
-    "first_author": "Metzger"
-  },
   "10.1016/b978-012387582-2/50038-1": {
     "title": "ParaView: An End-User Tool for Large-Data Visualization",
     "first_author": "AHRENS"
@@ -47,17 +43,9 @@
     "title": "THOR: A GPU-accelerated and MPI-parallel radiative transfer code",
     "first_author": "Byrohl"
   },
-  "10.1051/0004-6361:20052990": {
-    "title": "Faraday rotation measure synthesis",
-    "first_author": "Brentjens"
-  },
   "10.1063/1.1835238": {
     "title": "Nested Sampling",
     "first_author": "Skilling"
-  },
-  "10.1071/as11052": {
-    "title": "Type-Ia Supernova Rates and the Progenitor Problem: A Review",
-    "first_author": "Maoz"
   },
   "10.1086/168375": {
     "title": "The transfer of resonance-line radiation in static astrophysical media",
@@ -79,17 +67,9 @@
     "title": "A BUDGET AND ACCOUNTING OF METALS AT <i>z</i> ∼ 0: RESULTS FROM THE COS-HALOS SURVEY",
     "first_author": "Peeples"
   },
-  "10.1088/0004-637x/802/2/99": {
-    "title": "MOMENTUM INJECTION BY SUPERNOVAE IN THE INTERSTELLAR MEDIUM",
-    "first_author": "Kim"
-  },
   "10.1088/0067-0049/192/1/9": {
     "title": "yt: A MULTI-CODE ANALYSIS TOOLKIT FOR ASTROPHYSICAL SIMULATION DATA",
     "first_author": "Turk"
-  },
-  "10.1088/0067-0049/210/1/14": {
-    "title": "THE AGORA HIGH-RESOLUTION GALAXY SIMULATIONS COMPARISON PROJECT",
-    "first_author": "Kim"
   },
   "10.1093/mnras/staa302": {
     "title": "A cosmic UV/X-ray background model update",
@@ -106,10 +86,6 @@
   "10.1093/mnras/stae1141": {
     "title": "SMART: spectral energy distributions Markov chain analysis with radiative transfer models",
     "first_author": "Varnava"
-  },
-  "10.1093/mnras/stu1536": {
-    "title": "Introducing the Illustris Project: simulating the coevolution of dark and visible matter in the Universe",
-    "first_author": "Vogelsberger"
   },
   "10.1093/mnras/stu2058": {
     "title": "The EAGLE project: simulating the evolution and assembly of galaxies and their environments",
@@ -139,25 +115,13 @@
     "title": "simba: Cosmological simulations with black hole growth and feedback",
     "first_author": "Davé"
   },
-  "10.1103/physrevlett.117.201101": {
-    "title": "Radial Acceleration Relation in Rotationally Supported Galaxies",
-    "first_author": "McGaugh"
-  },
   "10.1109/visual.2001.964490": {
     "title": "EWA volume splatting",
     "first_author": "Zwicker"
   },
-  "10.1111/j.1365-2966.2007.12692.x": {
-    "title": "Feedback heating by cosmic rays in clusters of galaxies",
-    "first_author": "Guo"
-  },
   "10.1137/0731077": {
     "title": "Computation of the Complex Error Function",
     "first_author": "Weideman"
-  },
-  "10.1145/166117.166151": {
-    "title": "Imaging vector fields using line integral convolution",
-    "first_author": "Cabral"
   },
   "10.1145/3592433": {
     "title": "3D Gaussian Splatting for Real-Time Radiance Field Rendering",
@@ -174,10 +138,6 @@
   "10.1186/s40668-019-0028-x": {
     "title": "The IllustrisTNG simulations: public data release",
     "first_author": "Nelson"
-  },
-  "10.21105/joss.01414": {
-    "title": "anesthetic: nested sampling visualisation",
-    "first_author": "Handley"
   },
   "10.21105/joss.02581": {
     "title": "SALSA: A Python Package for Constructing Synthetic Quasar Absorption Line Catalogs from Astrophysical Hydrodynamic Simulations",
@@ -227,21 +187,9 @@
     "title": "Firefly: A Browser-based Interactive 3D Data Visualization Tool for Millions of Data Points",
     "first_author": "Gurvich"
   },
-  "10.3847/2041-8213/aaf741": {
-    "title": "The Disk Substructures at High Angular Resolution Project (DSHARP). I. Motivation, Sample, Calibration, and Overview",
-    "first_author": "Andrews"
-  },
   "10.48550/arxiv.1705.10877": {
     "title": "The 2017 Release of Cloudy",
     "first_author": "Ferland"
-  },
-  "10.48550/arxiv.1803.01187": {
-    "title": "VoigtFit: A Python package for Voigt profile fitting",
-    "first_author": "Krogager"
-  },
-  "10.48550/arxiv.2509.22478": {
-    "title": "halox: Dark matter halo properties and large-scale structure calculations using JAX",
-    "first_author": "Kéruzoré"
   },
   "10.48550/arxiv.2610.28758": {
     "title": "PIANISTpy: A JAX-based Python package for velocity-anisotropic astrophysical equilibrium models",
@@ -258,14 +206,6 @@
   "10.5281/zenodo.11553485": {
     "title": "GalacticDynamics/galax: v0.0.2",
     "first_author": "Nathaniel Starkman"
-  },
-  "10.5281/zenodo.3377984": {
-    "title": "CARTA: The Cube Analysis and Rendering Tool for Astronomy",
-    "first_author": "Angus Comrie"
-  },
-  "10.5281/zenodo.6079263": {
-    "title": "rongmon/rbcodes: rbcodes v1.0.0",
-    "first_author": "Bordoloi"
   },
   "10.5281/zenodo.7299500": {
     "title": "msaexp: NIRSpec analyis tools",

@@ -563,6 +563,9 @@ impl BrickedPack {
                 h_frac: take("h"),
             });
         }
+        // Packs keep the cells as stored. The rule looks at one cell at a time, so a subset of the
+        // bricks gets the state the whole object has.
+        s.apply_eeos_cold_phase();
         Ok(s)
     }
 
@@ -779,6 +782,7 @@ pub(crate) mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc: vec![],
             y_kpc: vec![],

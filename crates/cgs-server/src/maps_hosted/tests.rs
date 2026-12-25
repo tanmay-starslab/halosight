@@ -279,7 +279,7 @@ fn req(body: Value) -> MapRenderRequest {
 
 async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     match render_inner(state, req(body), RenderMode::Run).await {
-        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(Outcome::Done(r, _)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();
@@ -293,7 +293,7 @@ async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered,
 async fn run_job(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     let mode = RenderMode::Job(Arc::new(std::sync::atomic::AtomicBool::new(false)), None);
     match render_inner(state, req(body), mode).await {
-        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(Outcome::Done(r, _)) => Ok(Arc::into_inner(r).unwrap()),
         Ok(_) => unreachable!(),
         Err(resp) => {
             let status = resp.status();
@@ -333,8 +333,15 @@ fn direct_map(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n:
 
 #[allow(clippy::too_many_arguments)]
 fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
-    let snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
-    let cam = tilt_camera(crate::xray_maps_api::resolve_camera(&snap, Some(view), None, None, None), incl, 0.0);
+    let mut snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
+    // what opening the same bytes as a local file does
+    snap.apply_eeos_cold_phase();
+    direct_map_of(&snap, field, method, view, half, n, shift, incl, depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_map_of(snap: &GasSnapshot, field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
+    let cam = tilt_camera(crate::xray_maps_api::resolve_camera(snap, Some(view), None, None, None), incl, 0.0);
     let m = MapMethod::from_name(method, Some(0.2 * half)).unwrap();
     let (_, max_acc) = plan_map_memory_px((n * n) as u64, m, false, rayon::current_num_threads(), cgs_core::maps::map_mem_budget_bytes()).unwrap();
     let r = MapRequest {
@@ -357,7 +364,89 @@ fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f
         center_kpc: Some([0.0; 3]),
         ..Default::default()
     };
-    render_field_map_opts(&snap, &r, &o).unwrap().values
+    render_field_map_opts(snap, &r, &o).unwrap().values
+}
+
+/// Hosted rays, hosted maps and bricked packs hold the gas state the same file has when it is opened
+/// locally, or the one the object's suite states, and every reply names the rule.
+#[tokio::test]
+async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    // no SFR, as in the hosted files; a dense eEOS ball around the origin inside warm gas
+    let mut snap = GasSnapshot::generate_synthetic_cgm(6000, 77);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.rvir_kpc = 200.0;
+    snap.sfr_msun_yr.clear();
+    for i in 0..snap.len() {
+        let r2 = (snap.x_kpc[i].powi(2) + snap.y_kpc[i].powi(2) + snap.z_kpc[i].powi(2)) as f64;
+        snap.nh_cm3[i] = if r2 < 60.0 * 60.0 { 0.3 } else { 1.0e-4 };
+        snap.temp_k[i] = 3.0e4;
+        snap.x_hi[i] = 0.2;
+    }
+    let bytes = snap.to_cgs1_bytes().unwrap();
+    let mut local = GasSnapshot::from_cgs1_bytes(&bytes, "local".into()).unwrap();
+    assert!(local.apply_eeos_cold_phase() > 100);
+    // gas that is not on an effective equation of state keeps its temperature and its recorded H I
+    let mut stored = GasSnapshot::from_cgs1_bytes(&bytes, "stored".into()).unwrap();
+    stored.meta.sf_gas = crate::hosted_raycast::hosted_gas_record("x/agora_arepo_mw/gas.cgs1").sf_gas;
+    assert_eq!(stored.apply_eeos_cold_phase(), 0);
+    let ray = cgs_core::raycast::RaySpec {
+        origin_kpc: [2.0, 3.0, -300.0],
+        direction: [0.0, 0.0, 1.0],
+        length_kpc: 600.0,
+        step_kpc: None,
+        num_samples: None,
+        redshift: None,
+        hubble_flow: false,
+    };
+    let columns = |s: &GasSnapshot| cgs_core::SpatialIndex::build(s).cast_ray(s, &ray).column_densities_cm2;
+    let (rule, no_rule) = (columns(&local), columns(&stored));
+    let hi = |c: &[f64]| c[cgs_core::IonId::HI.index()];
+    assert!((hi(&rule) / hi(&no_rule)).log10().abs() > 0.1, "the rule must matter here");
+
+    // object, whether it is served as a pack, the columns it must give, how its rule reads
+    let cases = [
+        ("940001", false, &rule, "sh03_eeos: cells with n_H >= 0.10 cm^-3"),
+        ("940002", true, &rule, "sh03_eeos: cells with n_H >= 0.10 cm^-3"),
+        ("agora_arepo_mw", false, &no_rule, "none: AGORA"),
+        ("camels_gz28_0", false, &no_rule, "not applied: each GZ28 zoom"),
+        ("camels_gz28_1", true, &no_rule, "not applied: each GZ28 zoom"),
+    ];
+    for (raw, pack, ..) in &cases {
+        if *pack {
+            mock.put_pack(raw, &snap, 256);
+        } else {
+            mock.put(raw, bytes.clone());
+        }
+    }
+    let map_body = |raw: &str, field: &str| {
+        json!({ "source": "hosted_cells", "object_id": format!("cgm-{raw}"), "field": field, "method": "column", "view": "face",
+                "half_extent_kpc": 80.0, "n_pix": 48 })
+    };
+    for (raw, _, want, rule_text) in &cases {
+        // each route on its own server process, so neither finds the other's parsed cells
+        let ray_app = crate::build_router(mock.state("cold-phase-ray"));
+        let base = format!("{}{SHARD}/resolve/main/{raw}/", mock.prefix);
+        let (st, reply) = call_json(&ray_app, "POST", "/api/hosted/raycast", json!({
+            "object_id": format!("cgm-{raw}"), "base_url": base, "p0": [2.0, 3.0, -300.0], "p1": [2.0, 3.0, 300.0] })).await;
+        assert_eq!(st, StatusCode::OK, "{raw}: {reply}");
+        assert!(reply["cold_phase"].as_str().unwrap().starts_with(rule_text), "{raw}: {}", reply["cold_phase"]);
+        for (k, w) in want.iter().enumerate() {
+            let got = reply["column_densities_cm2"][k].as_f64().unwrap();
+            assert!((got / w - 1.0).abs() < 1e-6 || got == *w, "{raw} ion {k}: {got} {w}");
+        }
+        let state = mock.state("cold-phase-map");
+        for field in ["HI", "MgII", "OVI"] {
+            let got = run_job(&state, map_body(raw, field)).await.unwrap_or_else(|e| panic!("{raw} {field}: {e:?}"));
+            assert!(got.map.cold_phase.starts_with(rule_text), "{raw}: {}", got.map.cold_phase);
+            assert_eq!(got.settings["cold_phase"], json!(got.map.cold_phase));
+            let cells = if std::ptr::eq(*want, &rule) { &local } else { &stored };
+            let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
+            assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
+        }
+    }
 }
 
 // (a) a hosted-cell map is the map of the same cells loaded as a full snapshot
@@ -1366,6 +1455,275 @@ async fn real_bundle() {
 // ---------------------------------------------------------------------------------------------
 // bricked packs: the real cells of objects too big for one bundle
 
+/// Saving the map of a job: written from the kept map, and only while a fresh render would be the same.
+/// Maps are counted (`KeptSlot::renders`), never timed.
+mod kept {
+    use super::*;
+
+    struct Server {
+        state: AppState,
+        app: Router,
+    }
+
+    impl Server {
+        fn new(state: AppState) -> Self {
+            Server { app: crate::build_router(state.clone()), state }
+        }
+        /// Make a map the way the interface does: job, wait, fetch, delete the job. Returns its id.
+        async fn job(&self, body: &Value) -> String {
+            let (s, j) = call_json(&self.app, "POST", "/api/maps/jobs", body.clone()).await;
+            assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+            let id = j["id"].as_str().unwrap().to_string();
+            wait_state(&self.app, &id, "done").await;
+            let (s, _) = call_json(&self.app, "DELETE", &format!("/api/maps/jobs/{id}"), Value::Null).await;
+            assert_eq!(s, StatusCode::OK);
+            id
+        }
+        /// Save a map; also says how many maps were rendered for it.
+        async fn save(&self, body: &Value, format: &str, job: Option<&str>) -> (Vec<u8>, u64) {
+            let (bytes, _, n) = self.save_with_header(body, format, job).await;
+            (bytes, n)
+        }
+        /// `save`, with the settings of the response header.
+        async fn save_with_header(&self, body: &Value, format: &str, job: Option<&str>) -> (Vec<u8>, Value, u64) {
+            let before = self.state.kept_map.renders.load(SeqCst);
+            let mut b = with(body, json!({ "format": format }));
+            if let Some(id) = job {
+                b["job"] = id.into();
+            }
+            let (s, h, bytes) = call(&self.app, "POST", "/api/maps/export", b).await;
+            assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+            let header = serde_json::from_str(h["x-cgs-map-settings"].to_str().unwrap()).unwrap();
+            (bytes, untimed(header), self.state.kept_map.renders.load(SeqCst) - before)
+        }
+        /// All three formats: the kept map gives the files a fresh render gives.
+        async fn assert_same_files(&self, body: &Value, job: &str) {
+            for format in ["fits", "npy", "png"] {
+                let (kept, header, n) = self.save_with_header(body, format, Some(job)).await;
+                assert_eq!(n, 0, "{format}: saving rendered the map again");
+                let (fresh, fresh_header, n) = self.save_with_header(body, format, None).await;
+                assert_eq!(n, 1, "{format}: without the job id the map is rendered");
+                assert_eq!(header, fresh_header, "{format}: the settings in the header differ");
+                if format == "png" {
+                    let ((a, ta), (b, tb)) = (png_parts(&kept), png_parts(&fresh));
+                    assert!(a == b, "the pixels differ");
+                    assert_eq!(ta, tb, "the settings in the PNG differ");
+                } else {
+                    assert!(kept == fresh, "{format}: the files differ");
+                }
+            }
+        }
+    }
+
+    fn with(body: &Value, extra: Value) -> Value {
+        let mut b = body.clone();
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    }
+
+    /// Settings without how long that one render took.
+    fn untimed(mut settings: Value) -> Value {
+        if let Some(p) = settings.get_mut("provenance").and_then(Value::as_object_mut) {
+            p.remove("elapsed_ms");
+            p.remove("cache");
+        }
+        settings
+    }
+
+    /// Every chunk of a PNG but its text, and the settings text (`untimed`).
+    fn png_parts(png: &[u8]) -> (Vec<u8>, Value) {
+        let (mut rest, mut settings, mut at) = (Vec::new(), Value::Null, 8);
+        while at < png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let (kind, data) = (&png[at + 4..at + 8], &png[at + 8..at + 8 + len]);
+            match data.strip_prefix(b"cgs-settings\0") {
+                Some(text) if kind == b"tEXt" => settings = serde_json::from_slice(text).unwrap(),
+                _ => rest.extend_from_slice(&png[at..at + 12 + len]),
+            }
+            at += 12 + len;
+        }
+        assert!(settings.is_object(), "the PNG carries its settings");
+        (rest, untimed(settings))
+    }
+
+    fn hosted(id: &str) -> Value {
+        json!({ "source": "hosted_cells", "object_id": id, "field": "nH", "n_pix": 96, "half_extent_kpc": 60.3, "azimuth_deg": 33.3 })
+    }
+
+    fn local(n: usize, seed: u64) -> Arc<LoadedSnapshot> {
+        let snapshot = GasSnapshot::generate_synthetic_cgm(n, seed);
+        let index = SpatialIndex::build(&snapshot);
+        Arc::new(LoadedSnapshot { snapshot, index, source: format!("local-{seed}"), version: 0 })
+    }
+
+    #[tokio::test]
+    async fn hosted_files_are_the_same_and_two_objects_never_mix() {
+        let mock = Mock::start().await;
+        mock.put("910101", bundle_bytes(4000, 910101));
+        mock.put("910102", bundle_bytes(4000, 910102));
+        let s = Server::new(mock.state("maps-kept-hosted"));
+        let (a, b) = (hosted("910101"), hosted("910102"));
+        let ja = s.job(&a).await;
+        s.assert_same_files(&a, &ja).await;
+
+        // the other object's map is never given under this job, nor after it was replaced
+        let (fits_a, _) = s.save(&a, "fits", None).await;
+        let (fits_b, n) = s.save(&b, "fits", Some(&ja)).await;
+        assert_eq!(n, 1, "a kept map of another object was used");
+        assert!(fits_a != fits_b);
+        let jb = s.job(&b).await;
+        s.assert_same_files(&b, &jb).await;
+        let (again, n) = s.save(&a, "fits", Some(&ja)).await;
+        assert_eq!(n, 1, "only the last map is kept");
+        assert!(again == fits_a);
+
+        // evicted from memory: the map goes with its cells, and a save reads them again
+        evict(&s.state, &mock, "910102");
+        assert!(s.state.kept_map.get(&jb).is_none(), "the map outlived its cells");
+        let (after, n) = s.save(&b, "fits", Some(&jb)).await;
+        assert_eq!(n, 1);
+        assert!(after == fits_b);
+    }
+
+    #[tokio::test]
+    async fn any_changed_setting_renders_again() {
+        let s = Server::new(AppState::new("/nonexistent-ui", crate::test_temp::unique_test_dir("maps-kept-settings")));
+        s.state.set_loaded_snapshot_arc(local(3000, 1));
+        let body = json!({ "field": "nH", "n_pix": 64, "half_extent_kpc": 90.5, "azimuth_deg": 0.0 });
+        let id = s.job(&body).await;
+        s.assert_same_files(&body, &id).await;
+        for change in [
+            json!({ "field": "rho" }), json!({ "method": "weighted" }), json!({ "weight": "volume" }), json!({ "view": "edge" }),
+            json!({ "n_pix": 65 }), json!({ "n_pix_x": 64, "n_pix_y": 32 }), json!({ "half_extent_kpc": 90.50000000000001 }),
+            json!({ "depth_kpc": 20.0 }), json!({ "inclination_deg": 1.0 }), json!({ "center_shift_kpc": [1.0, 0.0] }),
+            json!({ "hsml_fac": 1.25 }), json!({ "smoothing_preset": "temet" }), json!({ "smooth_fwhm_kpc": 5.0 }),
+            json!({ "deposition": "exact_cubic" }), json!({ "model": "c17-fg11" }), json!({ "demo_scale": "cgm" }),
+            json!({ "projection": "mollweide" }), json!({ "source": "cube" }),
+            // equal as numbers, but the header card would read -0.0
+            json!({ "azimuth_deg": -0.0 }),
+        ] {
+            let b = with(&body, change.clone());
+            let (kept, n) = s.save(&b, "fits", Some(&id)).await;
+            assert_eq!(n, 1, "the kept map was used for {change}");
+            assert!(kept == s.save(&b, "fits", None).await.0, "{change}");
+        }
+        // the choices of the file itself are not settings of the map
+        for file in [json!({ "vmin": 14.0, "vmax": 20.0, "colormap": "viridis" }), json!({ "raster_width": 128, "raster_height": 128, "resample": "bilinear" })] {
+            let b = with(&body, file);
+            let (kept, n) = s.save(&b, "png", Some(&id)).await;
+            assert_eq!(n, 0);
+            assert!(kept == s.save(&b, "png", None).await.0);
+        }
+        // and a request the server refuses is still refused
+        let (st, _) = call_json(&s.app, "POST", "/api/maps/export", with(&body, json!({ "job": id, "n_pix": 99_999 }))).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_map_is_only_saved_for_the_session_that_made_it_and_the_snapshot_it_shows() {
+        let s = Server::new(AppState::new("/nonexistent-ui", crate::test_temp::unique_test_dir("maps-kept-sessions")));
+        let first = local(3000, 2);
+        s.state.set_loaded_snapshot_arc(first.clone());
+        let body = json!({ "field": "nH", "n_pix": 64, "half_extent_kpc": 90.0 });
+        let mine = s.job(&body).await;
+        let (fits, n) = s.save(&body, "fits", Some(&mine)).await;
+        assert_eq!(n, 0);
+        // another session asks for the very same map: it does not know the id, or guesses one
+        for other in [None, Some(""), Some("0000000000000000")] {
+            assert_eq!(s.save(&body, "fits", other).await.1, 1, "{other:?} was given the map of another session");
+        }
+        // another server in the same process
+        let elsewhere = Server::new(AppState::new("/nonexistent-ui", crate::test_temp::unique_test_dir("maps-kept-other")));
+        elsewhere.state.set_loaded_snapshot_arc(first.clone());
+        assert_eq!(elsewhere.save(&body, "fits", Some(&mine)).await.1, 1);
+        // the other session makes its own: each id only ever stands for its own map
+        let theirs = s.job(&body).await;
+        assert_eq!(s.save(&body, "fits", Some(&theirs)).await.1, 0);
+        assert_eq!(s.save(&body, "fits", Some(&mine)).await.1, 1);
+
+        // how the open file was thinned is written in the header, and can be noted after the map was made
+        let stats = cgs_core::io::StreamingLoadStats { stride_factor: Some(4.0), ..Default::default() };
+        s.state.note_load_sampling(&first.source, first.snapshot.len(), Some(&stats));
+        let (noted, n) = s.save(&body, "fits", Some(&theirs)).await;
+        assert_eq!(n, 1);
+        assert!(noted != fits);
+        s.state.note_load_sampling(&first.source, first.snapshot.len(), None);
+        assert_eq!(s.save(&body, "fits", Some(&theirs)).await.1, 0);
+
+        // another snapshot put in place without telling the slot: the pointer alone must tell
+        let second = local(3000, 3);
+        *s.state.loaded.write().unwrap() = Some(second.clone());
+        let (other, n) = s.save(&body, "fits", Some(&theirs)).await;
+        assert_eq!(n, 1, "the map of a closed snapshot was saved");
+        assert!(other != fits);
+        // opening one the usual way frees the memory at once
+        s.state.set_loaded_snapshot_arc(first.clone());
+        assert!(s.state.kept_map.get(&theirs).is_none());
+        // a recentred snapshot is another one, and keeping a map does not get in its way
+        let id = s.job(&body).await;
+        let ver = s.state.loaded.read().unwrap().as_ref().unwrap().version;
+        let frame = cgs_core::frame::GalaxyFrame {
+            center_kpc: [5.0, 0.0, 0.0],
+            vsys_kms: [0.0; 3],
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+            inclination_deg: 0.0,
+            tracer: cgs_core::frame::FrameTracer::Stars,
+            n_tracer: 100,
+        };
+        drop(first);
+        assert!(s.state.recenter_loaded_snapshot_if_version(ver, &frame).is_some());
+        assert_eq!(s.save(&body, "fits", Some(&id)).await.1, 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_render_is_never_kept() {
+        let s = Server::new(AppState::new("/nonexistent-ui", crate::test_temp::unique_test_dir("maps-kept-cancel")));
+        s.state.set_loaded_snapshot_arc(local(20_000, 4));
+        let shown = json!({ "field": "nH", "n_pix": 64, "half_extent_kpc": 90.0 });
+        let kept = s.job(&shown).await;
+        // a job task holds a clone of the state until it ends
+        let idle = Arc::strong_count(&s.state.counters);
+        let big = with(&shown, json!({ "n_pix": 1024 }));
+        // cancel while the renderer works; a render that won the race is tried again
+        let cancelled = loop {
+            let before = s.state.kept_map.renders.load(SeqCst);
+            let (_, j) = call_json(&s.app, "POST", "/api/maps/jobs", big.clone()).await;
+            let id = j["id"].as_str().unwrap().to_string();
+            while s.state.kept_map.renders.load(SeqCst) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let (_, d) = call_json(&s.app, "DELETE", &format!("/api/maps/jobs/{id}"), Value::Null).await;
+            while Arc::strong_count(&s.state.counters) > idle {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if d["state"] == "cancelled" {
+                break id;
+            }
+            s.job(&shown).await;
+        };
+        assert!(s.state.kept_map.get(&cancelled).is_none(), "a cancelled map was kept");
+        assert_eq!(s.save(&big, "fits", Some(&cancelled)).await.1, 1);
+        // the map still on screen is still there, unless a lost race replaced it
+        if s.state.kept_map.get(&kept).is_some() {
+            s.assert_same_files(&shown, &kept).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bricked_view_is_not_kept() {
+        let _g = BRICKED_LOCK.lock().await;
+        let mock = Mock::start().await;
+        mock.put_pack("920101", &pack_world(8000, 920101), 256);
+        let s = Server::new(mock.state("maps-kept-bricked"));
+        let body = json!({ "source": "hosted_cells", "object_id": "cgm-920101", "n_pix": 64, "half_extent_kpc": 30.0, "depth_kpc": 60.0 });
+        let id = s.job(&body).await;
+        assert!(s.state.kept_map.get(&id).is_none());
+        assert_eq!(s.save(&body, "fits", Some(&id)).await.1, 1);
+    }
+}
+
 /// Bricked tests share one view cap override and one set of range counters.
 static BRICKED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1954,7 +2312,11 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     assert_eq!(status, StatusCode::OK, "{got}");
 
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
-    let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
+    let snaps = bytes.map(|b| {
+        let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
+        snap.apply_eeos_cold_phase();
+        snap
+    });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
     // through text, as the answer went
     let want = serde_json::to_string(&compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();

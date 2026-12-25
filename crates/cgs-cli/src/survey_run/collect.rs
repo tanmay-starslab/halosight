@@ -66,7 +66,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     }
     cols!(
         key, obj, suite, source, prov, dprov, idx, b, az, inc, seed, b_turb, ion, lam, logn, ew, ewe, ews,
-        logaod, logaode, dv90, vc, sat, fitn, chi2, fitlogn, fitst, fitlim, fitoff, fitwarn, ncell, nh, model, hisrc, estim, url
+        logaod, logaode, dv90, vc, sat, fitn, chi2, fitlogn, fitst, fitlim, fitoff, fitwarn, ncell, nh, model, hisrc, cold, estim, url
     );
     let (
         mut c_key,
@@ -147,6 +147,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
             nh.push(jf(r, "total_nh_cm2"));
             model.push(js(r, "model"));
             hisrc.push(js(r, "hi_source"));
+            cold.push(js(r, "cold_phase"));
             estim.push(js(r, "estimator"));
             url.push(js(r, "bundle_url"));
             for (i, c) in comps.iter().enumerate() {
@@ -200,6 +201,7 @@ pub fn build_tables(spec: &Spec, recs: &[Value]) -> Tables {
     ray_t.push("total_nh_cm2", Col::F64(nh));
     ray_t.push("ionization_model", Col::Str(model));
     ray_t.push("hi_source", Col::Str(hisrc));
+    ray_t.push("cold_phase", Col::Str(cold));
     ray_t.push("estimator", Col::Str(estim));
     ray_t.push("bundle_url", Col::Str(url));
 
@@ -753,6 +755,8 @@ pub struct MethodsFacts {
     pub counts: Counts,
     pub models: BTreeSet<String>,
     pub hi_sources: BTreeSet<String>,
+    /// Star-forming gas rules the server reported (`GasSnapshot::cold_phase`).
+    pub cold_phases: BTreeSet<String>,
     pub estimators: BTreeSet<String>,
     pub n_components: usize,
     pub version: String,
@@ -851,6 +855,8 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         })
         .collect::<Vec<_>>()
         .join(" or ");
+    let cold: Vec<_> = f.cold_phases.iter().map(|c| tex_esc(c)).collect();
+    let cold = if cold.is_empty() { "unreported".to_string() } else { cold.join("; ") };
     let estimators = if estimators.is_empty() { "an unrecorded estimator".to_string() } else { estimators };
     let mut s = String::new();
     if f.counts.stand_in > 0 {
@@ -867,6 +873,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
          Ion abundances were taken from {} tables with the {} ultraviolet background, \
          attenuated for self-shielding as built into those tables (Rahmati et al. 2013 prescription), \
          with the neutral hydrogen fraction from the source \\texttt{{{}}}. \
+         Gas on an effective equation of state was treated by the rule: {}. \
          For each sightline we synthesized Voigt-profile absorption spectra of {} over $[{}, {}]$ km s$^{{-1}}$ in {} pixels at a resolving power of $R = {}$ with {}. {}{} \
          The covering fraction $f_c$ in each impact-parameter bin is the fraction of sightlines with {}, \
          quoted with 68\\% Wilson score intervals \\citep{{Wilson1927}}.",
@@ -881,6 +888,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         cloudy,
         uvb,
         hi,
+        cold,
         ions,
         o.velocity_window_kms[0],
         o.velocity_window_kms[1],

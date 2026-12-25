@@ -1,3 +1,4 @@
+import { coldPhaseWarning } from '../lib/mapSpectraRules';
 import {
   applyMapOptions,
   buildExportBody,
@@ -631,6 +632,8 @@ interface BackendFieldMapResponse {
   model?: string;
   model_label?: string;
   hi_source?: string;
+  /** Rule the server followed for star-forming gas on an effective equation of state. */
+  cold_phase?: string;
   /** Real-cell maps: what the server drew from (see `lib/hostedCells.ts`). */
   provenance?: unknown;
   /** `kernel`, `halosight`, `temet`, `custom` or `none`, with the factor used. */
@@ -3796,6 +3799,7 @@ export class FitsWorkspace {
       if (!full.ok) return fail(full);
       const payload = await readPayload<{ result?: BackendFieldMapResponse }>(full);
       if (!payload.result) throw new Error('Invalid backend 2D map payload');
+      this.mapJobs.set(body, id);
       return payload.result;
     } finally {
       signal.removeEventListener('abort', drop);
@@ -4395,9 +4399,10 @@ export class FitsWorkspace {
         : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
+      const coldPhase = ionTag ? coldPhaseWarning(resp.cold_phase) : '';
       // the subsampling note, then the smoothing preset and cell set the server reports (nothing for the
       // defaults), so a narrow badge truncates the source and not these
-      const tags = [mapSamplingLabel(resp.provenance), ...mapOptionTags(resp)].filter(Boolean);
+      const tags = [mapSamplingLabel(resp.provenance), coldPhase, ...mapOptionTags(resp)].filter(Boolean);
       const backendProvenance = tags.length > 0 || ionTag ? joinInlineParts([...tags, baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
@@ -5907,6 +5912,8 @@ export class FitsWorkspace {
 
   /** Last render the server answered for the shown map; null when the shown map came from elsewhere. */
   private lastRenderBody: MapRenderBody | null = null;
+  /** The job that made a map, by its render body: the server still has the last one and saves it as it is. */
+  private readonly mapJobs = new WeakMap<MapRenderBody, string>();
   private exporting = false;
 
   private async exportServerMap(): Promise<void> {
@@ -5929,7 +5936,7 @@ export class FitsWorkspace {
       const res = await fetch(`${API_BASE}/api/maps/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, job: this.mapJobs.get(body) }),
         signal: ac.signal,
       });
       if (this.destroyed || ac.signal.aborted) return;

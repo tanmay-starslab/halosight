@@ -312,6 +312,9 @@ fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
     }
     push_f64(&mut buf, snap.meta.rvir_kpc);
     push_f64(&mut buf, snap.meta.redshift);
+    // The star-forming gas rule changes temperatures and H I that the 16 cells sampled below can miss.
+    buf.extend_from_slice(snap.cold_phase().as_bytes());
+    buf.push(0);
     for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
         for c in vec3 {
             push_f64(&mut buf, c);
@@ -563,6 +566,7 @@ pub struct AppState {
     pub halo_cells: Arc<RwLock<Option<(u64, cgs_core::io::HaloCells)>>>,
     /// How the last opened snapshot was subsampled, if it was (see [`LoadSamplingNote`]).
     pub load_sampling: Arc<RwLock<Option<LoadSamplingNote>>>,
+    pub(crate) kept_map: Arc<maps_jobs::KeptSlot>,
     pub superres_seq: Arc<AtomicU64>,
     pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
@@ -843,6 +847,7 @@ impl AppState {
             star_hsml: Arc::default(),
             halo_cells: Arc::default(),
             load_sampling: Arc::default(),
+            kept_map: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
             superres_streams: Arc::new(Mutex::new(HashMap::new())),
             superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -1612,6 +1617,7 @@ impl AppState {
     }
 
     fn clear_local_viz_caches(&self) {
+        self.kept_map.clear();
         self.local_viz_prewarm_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
@@ -3401,6 +3407,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-height"),
         axum::http::HeaderName::from_static("x-cgs-hi"),
         axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-cold-phase"),
         axum::http::HeaderName::from_static("x-cgs-eps-ref"),
         axum::http::HeaderName::from_static("x-cgs-ionization-model"),
         axum::http::HeaderName::from_static("x-cgs-level-ranges"),

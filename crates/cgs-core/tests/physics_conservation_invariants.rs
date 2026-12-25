@@ -399,6 +399,7 @@ fn build_conservation_test_snapshot() -> GasSnapshot {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc: coords.iter().map(|c| c[0]).collect(),
         y_kpc: coords.iter().map(|c| c[1]).collect(),

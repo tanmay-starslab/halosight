@@ -831,6 +831,7 @@ pub async fn manifest_v2_handler(
         "ionization_model": model.id(),
         "ionization_model_label": model.label(),
         "hi_source": loaded.snapshot.hi_source(),
+        "cold_phase": loaded.snapshot.cold_phase(),
         "generator": {
             "deposit": "cgs-core.volume/2",
             "vizpack": "cgs-server.local_viz/2",
@@ -1567,6 +1568,7 @@ pub async fn gas_cube_handler(
     };
 
     let hi_source = loaded.snapshot.hi_source();
+    let cold_phase = loaded.snapshot.cold_phase();
     let n = clamp_n(q.n);
     let requested_stretch = q
         .stretch
@@ -1616,6 +1618,7 @@ pub async fn gas_cube_handler(
         HeaderValue::from_static(model.id()),
     );
     headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
+    let _ = HeaderValue::from_str(&cold_phase).map(|v| headers.insert("x-cgs-cold-phase", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z1))
         .map(|v| headers.insert("x-cgs-z1", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z2))

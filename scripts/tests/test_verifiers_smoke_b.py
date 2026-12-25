@@ -143,10 +143,6 @@ def _scaffold_release_repo(root: Path, version: str = "0.6.0") -> Path:
             f'<span class="brand-badge">v{version}</span>\n'
             f"<span>HaloSight v{version} | Docs</span>\n"
         ),
-        "paper/paper.md": (
-            f"**HaloSight** (v{version}, MIT License)\n"
-            f"Table 1 summarizes metrics on HaloSight v{version}.\n"
-        ),
         "ui/src/data/catalog.ts": f"export const APP_VERSION = '{version}';\n",
         "CITATION.cff": f'cff-version: 1.2.0\nversion: "{version}"\n',
         ".zenodo.json": json.dumps({"title": "HaloSight", "version": version}),

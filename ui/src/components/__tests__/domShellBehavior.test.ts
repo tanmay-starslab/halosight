@@ -1096,7 +1096,7 @@ describe('Shell DOM behavior (happy-dom)', () => {
           window.getComputedStyle = origGetComputedStyle;
         }
 
-        // StorageEvent cross-tab sync
+        // Another tab dragged its divider: this one stays
         window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, '0.6000');
         window.dispatchEvent(
           new window.StorageEvent('storage', {
@@ -1104,8 +1104,7 @@ describe('Shell DOM behavior (happy-dom)', () => {
             newValue: '0.6000',
           }),
         );
-        assert.equal(Math.round(split.getRatio() * 100), 60);
-        assert.equal(divider.getAttribute('aria-valuenow'), '60');
+        assert.equal(Math.round(split.getRatio() * 100), 44);
 
         // Layout transitions update ARIA tabpanel visibility cleanly
         store.patch({ layoutMode: '3d' });

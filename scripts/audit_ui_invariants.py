@@ -3,7 +3,7 @@
 
 Pure-stdlib Python 3 static quality guard verifying five repository invariants:
   1. Zero middle dots / bullets ('\\u00b7' / '\\u2022') across ui/src/, ui/index.html,
-     portals/unified3d/index.html, README.md, and paper/paper.md.
+     portals/unified3d/index.html, and README.md.
   2. Zero raw LaTeX `$...$` strings inside canvas `fillText(` calls across
      ui/src/components/*.ts (properly ignoring JavaScript `${...}` template literals).
   3. Every `*Modal.ts` component imported in ui/src/main.ts is instantiated and
@@ -62,7 +62,6 @@ def check_no_middle_dots(root: Path) -> Tuple[int, List[str]]:
         "ui/index.html",
         "portals/unified3d/index.html",
         "README.md",
-        "paper/paper.md",
     ):
         p = root / rel
         if p.is_file():

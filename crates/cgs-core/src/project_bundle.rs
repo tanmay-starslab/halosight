@@ -1042,7 +1042,7 @@ pub fn build_reproducibility_card(
     };
 
     let methods_text = format!(
-        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}.{}{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
+        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}.{}{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
         normalized.title,
         normalized.app_version,
         normalized.schema_version,
