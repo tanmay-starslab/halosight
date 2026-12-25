@@ -4200,6 +4200,31 @@ mod tests {
     }
 
     #[test]
+    fn an_outflowing_line_has_the_width_of_its_doppler_shift() {
+        // Centroid and variance of a thin line; the resolution adds the same variance at any speed.
+        let line = |v_out: f64| {
+            let snap = build_uniform_foreground_slab(1e-4, 1.0e4, 0.1, v_out, 5.0, 3.0, 2.0, 8, 4, 0.7);
+            let req = OutflowAnalysisRequest {
+                dtb_ion: Some("Mg II".into()), inclination_deg: Some(0.0), dtb_b_turb_kms: Some(50.0), ..Default::default()
+            };
+            let r = synthesize_down_the_barrel(&snap, &req);
+            let tau: Vec<f64> = r.flux_abs_blue.iter().map(|f| -f.ln()).collect();
+            let m = |k: i32, c: f64| r.velocity_kms.iter().zip(&tau).map(|(v, t)| t * (v - c).powi(k)).sum::<f64>();
+            let mean = m(1, 0.0) / m(0, 0.0);
+            (mean, m(2, mean) / m(0, 0.0))
+        };
+        let ((v1, w1), (v2, w2)) = (line(70.0), line(600.0));
+        let stretch = |v: f64| (1.0 + v / C_LIGHT_KMS).powi(2);
+        let want = 1250.0 * (stretch(v2) - stretch(v1));
+        assert!(v2 < -400.0 && (w2 - w1 - want).abs() < 0.2 * want.abs(), "{v1} {w1}, {v2} {w2}, want {want}");
+    }
+
+    #[test]
+    fn energies_use_the_solar_mass_of_the_readers() {
+        assert!((MSUN_YR_KMS2_TO_ERG_S * SEC_PER_YR / 1.988_409_870_698_051e43 - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
     fn outflows_batch8_dtb_fg_parcel_voigt_parity() {
         // Build a foreground outflow slab + distant off-axis cells (outside aperture) to verify
         // that filtering foreground aperture parcels and evaluating Voigt once per parcel matches

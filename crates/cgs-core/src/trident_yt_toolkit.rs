@@ -1423,6 +1423,14 @@ impl VoigtC64 {
     }
 }
 
+/// Add one line's optical depth at the velocities `velocity_kms`.
+fn add_line(tau: &mut [f64], velocity_kms: &[f64], v0: f64, b_kms: f64, tau_0: f64, a: f64) {
+    let (x0, inv_b) = crate::voigt::line_in_frequency(v0, b_kms);
+    for (tau, &v) in tau.iter_mut().zip(velocity_kms) {
+        *tau += tau_0 * voigt_h(a, (crate::voigt::frequency_offset(v) - x0) * inv_b);
+    }
+}
+
 /// Humlicek (1982, JQSRT 27, 437) W4 rational approximation to the Voigt function
 /// `H(a, u) = Re[w(u + i a)]` (normalized so `H(0, 0) = 1`, `int H(a, u) du = sqrt(pi)`).
 #[inline]
@@ -1805,11 +1813,8 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
                 // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
                 let tau_0 = tau0_prefactor * d_col * inv_b_eff;
                 let damp_a = damp_prefactor * inv_b_eff;
-                let (x0, inv_b) = crate::voigt::line_in_frequency(s.v_los_kms, b_eff);
                 // The whole window: cut off at a few b, a damped line loses its wings.
-                for (tau, &v) in tau_grid.iter_mut().zip(&velocity_kms) {
-                    *tau += tau_0 * voigt_h(damp_a, (crate::voigt::frequency_offset(v) - x0) * inv_b);
-                }
+                add_line(&mut tau_grid, &velocity_kms, s.v_los_kms, b_eff, tau_0, damp_a);
             }
         }
 
@@ -2196,6 +2201,17 @@ mod tests {
     use std::process::Command;
 
     /// The damped H I line keeps its wings: 2199 mA with Trident 1.4.2, 2014 when they were cut at 12 b.
+    #[test]
+    fn a_moving_line_is_wider_by_its_doppler_shift() {
+        let v: Vec<f64> = (0..4001).map(|i| -1000.0 + 0.5 * i as f64).collect();
+        let area = |v0: f64| {
+            let mut tau = vec![0.0; v.len()];
+            add_line(&mut tau, &v, v0, 20.0, 1.0, 0.0);
+            tau.iter().sum::<f64>()
+        };
+        assert!((area(800.0) / area(0.0) - 1.0 - 800.0 / 299_792.458).abs() < 1e-4);
+    }
+
     #[test]
     fn damped_line_width_follows_trident() {
         let ew = run_trident_yt_toolkit(&TridentYtRequest::default()).unwrap().ion_summaries[0].ew_rest_ma;

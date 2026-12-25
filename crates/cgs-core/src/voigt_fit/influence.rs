@@ -12,9 +12,9 @@
 //!    and no re-synthesis. The component count is held fixed; edits for which that is unlikely to
 //!    hold are flagged.
 //!
-//! Model derivatives (u = (v_i - v)/b, a = A/b, tau = tau0 H(a, u), tau0 ~ N/b, w = H + iL):
+//! Model derivatives (u = (v_i - v)/(b (1 + v_i/c)), a = A/b, tau = tau0 H(a, u), tau0 ~ N/b, w = H + iL):
 //! `dH/du = -2 (u H - a L)`, `dH/da = 2 (u L + a H) - 2/sqrt(pi)`,
-//! `dtau/dv = -tau0 H_u / (b (1 + v/c))`, `dtau/dlog10N = ln10 tau`, `dtau/db = -(tau0/b)(H + a H_a + u H_u)`.
+//! `dtau/dv = -tau0 H_u / (b (1 + v_i/c))`, `dtau/dlog10N = ln10 tau`, `dtau/db = -(tau0/b)(H + a H_a + u H_u)`.
 //! The flux is `LSF * exp(-tau)`, so `dM = LSF * (-exp(-tau) dtau)`.
 
 use super::*;
