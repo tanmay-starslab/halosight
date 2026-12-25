@@ -940,7 +940,7 @@ fn build_preset_background(
         .sfr_msun_yr
         .filter(|v| v.is_finite())
         .unwrap_or(preset.sfr_msun_yr)
-        .clamp(0.005, 1000.0);
+        .clamp(0.0, 1.0e6);
     let sigma_gas = req
         .sigma_gas_msun_pc2
         .filter(|v| v.is_finite())
@@ -1383,7 +1383,7 @@ pub fn compute_gamma_calorimetry(
         .sfr_msun_yr
         .filter(|v| v.is_finite())
         .unwrap_or(preset.sfr_msun_yr)
-        .clamp(1.0e-6, 1000.0);
+        .clamp(0.0, 1.0e6);
     let sigma_gas = req
         .sigma_gas_msun_pc2
         .filter(|v| v.is_finite())
@@ -3104,6 +3104,21 @@ mod tests {
         assert!((res.b0_ug - 3.0).abs() < 1.0e-6, "{}", res.b0_ug);
         assert!(res.shells.iter().all(|s| (s.nh_cm3 - 0.25).abs() < 1.0e-6 && (s.b_ug - 3.0).abs() < 1.0e-6));
         assert!(radii_without_gas(&snap, &req).is_none());
+        // the injection and the gamma rays use one rate, whether the file or the request gives it
+        for rate in [1.0e-8, 5.0e-4, 5000.0] {
+            snap.sfr_msun_yr[0] = rate as f32;
+            for sent in [None, Some(rate)] {
+                let res = analyze_cosmic_rays(&CosmicRayTransportRequest { sfr_msun_yr: sent, ..req.clone() }, Some((&snap, "dwarf")));
+                let e_dot = sn_cr_injection_erg_s(rate, res.epsilon_cr);
+                for (got, want) in [
+                    (res.summary.e_dot_cr_erg_s, e_dot),
+                    (res.summary.l_gamma_cal_erg_s, GAMMA_BAND_FRACTION * e_dot),
+                    (res.calorimetry.sfr_msun_yr, rate),
+                ] {
+                    assert!((got / want - 1.0).abs() < 1.0e-6, "{rate} {sent:?}: {got} {want}");
+                }
+            }
+        }
         // a box of a few pc has no gas at the radii of a halo
         for v in [&mut snap.x_kpc, &mut snap.y_kpc, &mut snap.z_kpc] {
             v.iter_mut().for_each(|x| *x *= 1.0e-6);
