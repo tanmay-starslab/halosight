@@ -1158,6 +1158,28 @@ mod tests {
         s.temp_k = (0..cells.len()).map(|i| 1e4 * (1 + i * 7 % 91) as f32).collect();
         let cam = tilts()[2];
         let chord = Chord::new(&cam);
+        s.vx_kms = vec![0.0; cells.len()];
+        s.vy_kms = vec![0.0; cells.len()];
+        s.vz_kms = (0..cells.len()).map(|i| (i * 13 % 101) as f32).collect();
+        // a dispersion, which is not linear in the depth of a cell, on pixels far smaller than the cells
+        let req = MapRequest { field: MapField::VelSigmaLos, method: MapMethod::Weighted, ..request(cam, 1.6, 100) };
+        let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
+        for (p, v) in map.values.iter().enumerate() {
+            let (x, y) = ((p % 100) as f64 * 0.032 - 1.6, (p / 100) as f64 * 0.032 - 1.6);
+            let (mut w0, mut w1, mut w2) = (0.0, 0.0, 0.0);
+            for (i, (c, d)) in cells.iter().enumerate() {
+                let m = c.map(|v| v + 0.5 * d);
+                let (u, w) = (dot(m, cam.right), dot(m, cam.up));
+                if (x - u).abs().max((y - w).abs()) > d + 0.032 {
+                    continue;
+                }
+                let mass = chord.volume([(x - u) / d, (x + 0.032 - u) / d, (y - w) / d, (y + 0.032 - w) / d], None) * s.mass_msun[i] as f64;
+                let vel = s.vz_kms[i] as f64 * cam.los[2];
+                (w0, w1, w2) = (w0 + mass, w1 + mass * vel, w2 + mass * vel * vel);
+            }
+            let want = (w2 / w0 - (w1 / w0).powi(2)).sqrt();
+            assert!((*v as f64 - want.log10()).abs() < 1e-3 || (*v as f64 - want).abs() < 1e-3, "sigma pixel {p}: {v} {want}");
+        }
         for (method, half, n) in [MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Weighted].into_iter().flat_map(|m| [(m, 7.5, 44), (m, 1.6, 100)]) {
             let pix = 2.0 * half / n as f64;
             let req = MapRequest { field: MapField::Cell(VolumeField::T), method, ..request(cam, half, n) };

@@ -118,7 +118,25 @@ five objects still use the nearest stored centre.
 
 **Accuracy** (`scripts/validate_grid_maps.py`, `benchmarks/results/grid_cell_maps.json`):
 
-@@TABLE@@
+| Data | new, worst pixel | before: median, worst | zoom, 1 percent of the box, before | 4096 pixels, before and now | 4096 pixels tilted, before and now |
+|---|---|---|---|---|---|
+| RAMSES `output_00080` | 1.9e-06 | 0.049, 0.92 | 0.037, 0.21 | 12.8 s, 1.4 s | 11.4 s, 3.0 s |
+| Enzo `IsolatedGalaxy` | 1.9e-06 | 0.037, 0.54 | 0.030, 0.56 | 5.4 s, 1.2 s | 5.2 s, 2.7 s |
+| FLASH `GasSloshing` | 1.9e-06 | 0.002, 0.10 | 0.034, 0.15 | 23.4 s, 1.7 s | 22.9 s, 6.4 s |
+| TIGRESS `r8_4pc_s0240` | 1.9e-06 | 0.036, 0.13 | 0.073, 0.32 | 18.9 s, 1.3 s | 17.7 s, 4.6 s |
+| SILCC `b6_1pc_s6000` | 1.9e-06 | 0.030, 0.77 | 0.096, 0.50 | 22.0 s, 1.6 s | 20.5 s, 5.8 s |
+| The Well, 60 pc blast | 1.9e-06 | 0.068, 0.83 | 0.075, 0.41 | 3.3 s, 1.1 s | 3.1 s, 2.4 s |
+| The Well, cooling turbulence | 1.9e-06 | 0.060, 0.85 | 0.095, 0.38 | 3.7 s, 1.5 s | 3.2 s, 2.4 s |
+
+Differences are in dex per pixel over the whole box at 256 pixels, against a sum over the cells written apart from the
+renderer. yt gives the same to 1.9e-6 dex for RAMSES, Enzo and FLASH at every size tried, but for 5 pixels of one
+RAMSES view, where yt's own image is up to 0.009 dex off the sum of the cell masses. Times are for 16 threads on shared
+nodes. In 133 timed cases the median is 0.52 of the time before; 9 tilted cases are slower, by up to 1.24 (thin slabs at
+512 pixels, 0.03 s) and 1.10 (a 4096 pixel zoom, 0.5 s).
+
+Sky maps, 1500 pixels of a 512 by 256 map against the mean of 25 sightlines from the observer in each: median and worst
+difference 0.0000 and 0.0003 dex for an observer in the densest RAMSES cell (round kernels: 3.4 and 4.3), 0.0001 and
+0.027 dex for one in the Enzo halo (0.004 and 0.083).
 
 ## Cell sets
 
