@@ -3349,7 +3349,8 @@ export class Viewport3D {
         store.updateLayers(layerPatch);
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
-      this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
+      // a failed capture leaves the picture before it, and that picture's line
+      if (typeof msg.dataUrl === 'string') this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
       if (
         Array.isArray(msg.fieldRange) &&
         msg.fieldRange.length === 2 &&
