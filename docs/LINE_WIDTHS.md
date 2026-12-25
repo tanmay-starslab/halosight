@@ -204,15 +204,15 @@ the rates on the other half, without the damped lines (`benchmarks/results/fit_v
 | R | measured before, now | missed before, now | needless before, now |
 |--:|--:|--:|--:|
 | 2,000 | 5,554, 922 | 2,168 (39%), 10 (1.1%) | 50%, 87% |
-| 5,000 | 8,032, 3,474 | 1,294 (16%), 23 (0.7%) | 52%, 75% |
-| 20,000 | 13,059, 12,181 | 233 (1.8%), 23 (0.2%) | 53%, 56% |
-| 50,000 | 14,950, 14,744 | 61 (0.4%), 12 (0.1%) | 56%, 57% |
-| 100,000 | 17,360, 16,112 | 79 (0.5%), 7 (0.0%) | 54%, 57% |
-| all | 58,955, 47,433 | 3,835 (6.5%), 75 (0.2%) | 54%, 60% |
+| 5,000 | 8,032, 3,476 | 1,294 (16%), 23 (0.7%) | 52%, 75% |
+| 20,000 | 13,059, 12,257 | 233 (1.8%), 27 (0.2%) | 53%, 56% |
+| 50,000 | 14,950, 14,870 | 61 (0.4%), 15 (0.1%) | 56%, 57% |
+| 100,000 | 17,360, 16,530 | 79 (0.5%), 7 (0.0%) | 54%, 57% |
+| all | 58,955, 48,055 | 3,835 (6.5%), 82 (0.2%) | 54%, 60% |
 
-These are for the Spectra pane. A ray request misses 74 (3,506 before). So below R = 7,500 most columns are now lower
+These are for the Spectra pane. A ray request misses 81 (3,506 before). So below R = 7,500 most columns are now lower
 limits: from one such spectrum the column cannot be known better than a factor of 2, even where the fit happens to be right.
-Of the 156,000 fits, 285 have a lower limit above the true column (92 before), 143 of them by more than 0.05 dex.
+Of the 158,000 fits, 297 have a lower limit above the true column (92 before), 152 of them by more than 0.05 dex.
 
 **Real gas.** 28 rays per set (TNG50, AGORA-AREPO, TIGRESS, SILCC, FIRE-2; S/N 30, lines above 20 mÅ) at three azimuths,
 made with `scripts/validate_fit_columns.py`; the results are in `benchmarks/results/fit_columns_28_rays.json`. Ray requests: three
@@ -221,22 +221,22 @@ used to choose the rule, set 3 was not. All sets together:
 
 | Fitter, R | fits before, now | off by > 0.3 dex | missed before, now | off by > 1 dex and missed | measured before, now | needless before, now |
 |:--|--:|--:|--:|--:|--:|--:|
-| ray request, 20,000 | 3,468, 3,400 | 1,536, 1,317 | 15, 16 | 0, 0 | 733, 873 | 1,214 of 1,932, 1,226 of 2,083 |
-| app, 20,000 | 1,376, 1,376 | 570, 511 | 2, 0 | 0, 0 | 380, 373 | 428 of 806, 492 of 865 |
-| ray request, 5,000 | 3,350, 2,987 | 2,223, 1,938 | 30, 3 | 3, 0 | 309, 128 | 848 of 1,127, 924 of 1,049 |
-| app, 5,000 | 1,200, 1,200 | 827, 769 | 30, 1 | 11, 0 | 240, 53 | 163 of 373, 379 of 431 |
-| ray request, 2,000 | 3,149, 2,476 | 2,278, 1,799 | 101, 0 | 36, 0 | 261, 30 | 711 of 871, 647 of 677 |
-| app, 2,000 | 1,006, 1,006 | 775, 741 | 140, 0 | 97, 0 | 273, 14 | 98 of 231, 251 of 265 |
+| ray request, 20,000 | 3,468, 3,436 | 1,536, 1,314 | 15, 15 | 0, 0 | 733, 910 | 1,214 of 1,932, 1,227 of 2,122 |
+| app, 20,000 | 1,376, 1,380 | 570, 511 | 2, 0 | 0, 0 | 380, 377 | 428 of 806, 492 of 869 |
+| ray request, 5,000 | 3,350, 3,035 | 2,223, 1,945 | 30, 3 | 3, 0 | 309, 130 | 848 of 1,127, 963 of 1,090 |
+| app, 5,000 | 1,200, 1,211 | 827, 772 | 30, 1 | 11, 0 | 240, 53 | 163 of 373, 387 of 439 |
+| ray request, 2,000 | 3,149, 2,585 | 2,278, 1,841 | 101, 0 | 36, 0 | 261, 30 | 711 of 871, 714 of 744 |
+| app, 2,000 | 1,006, 1,028 | 775, 745 | 140, 0 | 97, 0 | 273, 14 | 98 of 231, 269 of 283 |
 
 - **Fewer fits in ray requests.** A fit that is not significant is no longer returned.
 - **Flagged values.** They are not better than before, and at R = 5,000 and below more of those of a ray request are more than
-  1 dex off (1,289 against 1,061 at 5,000): one shallow component replaces several saturated ones. Quote the limit.
+  1 dex off (1,292 against 1,061 at 5,000): one shallow component replaces several saturated ones. Quote the limit.
 - **Where it helps.** At R = 5,000 and below. At R = 20,000 the old rules already missed few columns of these rays, and ray requests
-  miss as many as before. On set 3 alone, missed of measured, before and now: ray request 7 of 283, 5 of 322 (R = 20,000), 11 of 134,
+  miss as many as before. On set 3 alone, missed of measured, before and now: ray request 7 of 283, 5 of 333 (R = 20,000), 11 of 134,
   0 of 39 (5,000), 34 of 104, 0 of 12 (2,000); app 0 of 143, 0 of 141, then 11 of 89, 0 of 12, then 42 of 87, 0 of 6.
-- **R = 10,000 and noisy spectra.** On set 3 (one seed, 0 and 5 km/s) the app misses 4 of 96 at R = 10,000 and S/N 30 (8 of 121 before)
-  and 5 of 70 at R = 20,000 and S/N 10 (7 of 80 before); a ray request misses 7 of 60 in the latter (6 of 67 before).
-- **Limits.** Of 7,832 lower limits of ray requests two lie above the gas column, one of them by more than 0.05 dex.
+- **R = 10,000 and noisy spectra.** On set 3 (one seed, 0 and 5 km/s) the app misses 4 of 100 at R = 10,000 and S/N 30 (8 of 121 before)
+  and 5 of 78 at R = 20,000 and S/N 10 (7 of 80 before); a ray request misses 7 of 68 in the latter (6 of 67 before).
+- **Limits.** Of 7,986 lower limits of ray requests two lie above the gas column, one of them by more than 0.05 dex.
 - **Independence.** The mocks have one component, a Gaussian instrument profile and a perfect continuum. Blends with lines of other
   ions are not modelled, so on real data a weaker line can be contaminated where this one is not.
 
@@ -246,27 +246,29 @@ used to choose the rule, set 3 was not. All sets together:
 | R, S/N | app: missed of measured | by > 1 dex | ray request: missed of measured | by > 1 dex | verdicts that differ |
 |:--|--:|--:|--:|--:|--:|
 | 5,000, 30 | 21 of 65, 4 of 17 | 12, 3 | 5 of 24, 4 of 17 | 0, 3 | 46, 2 of 280 |
-| 10,000, 30 | 6 of 73, 3 of 69 | 2, 1 | 6 of 51, 4 of 70 | 2, 1 | 36, 9 of 280 |
-| 20,000, 10 | 13 of 53, 4 of 39 | 9, 3 | 7 of 36, 5 of 40 | 3, 3 | 22, 9 of 280 |
-| 20,000, 30 | 3 of 82, 2 of 76 | 1, 0 | 2 of 74, 2 of 80 | 0, 0 | 20, 8 of 280 |
-| 45,000, 30 | 1 of 87, 1 of 83 | 0, 0 | 3 of 84, 2 of 86 | 0, 0 | 17, 7 of 280 |
+| 10,000, 30 | 6 of 73, 3 of 70 | 2, 1 | 6 of 51, 4 of 71 | 2, 1 | 36, 9 of 280 |
+| 20,000, 10 | 13 of 53, 4 of 40 | 9, 3 | 7 of 36, 5 of 41 | 3, 3 | 22, 9 of 280 |
+| 20,000, 30 | 3 of 82, 2 of 78 | 1, 0 | 2 of 74, 2 of 82 | 0, 0 | 20, 8 of 280 |
+| 45,000, 30 | 1 of 87, 2 of 84 | 0, 0 | 3 of 84, 3 of 87 | 0, 0 | 17, 7 of 280 |
 
 **Cold interstellar gas can still pass as measured, more than 3 dex too low.** All seven columns of each fitter that are more than 1 dex off are O I
 in a STARFORGE cloud. The likely reason is very narrow, cold components that hold nearly all of the column and add almost no absorption, so that
-the line and its weaker lines look like those of a small column. A lower limit on b for 100 K instead of 10⁴ K does not catch them. An earlier
+the line and its weaker lines look like those of a small column. Ray requests did not have this error at R = 5,000 before: they
+kept several narrow components, which were flagged, where the BIC prefers one broad one. A lower limit on b for 100 K instead of 10⁴ K does not catch them. An earlier
 set of 40 rays had two more such cases at R = 5,000 (Fe II in STARFORGE, 3.3 dex low, and Si III, 1.0 dex low); it was not run again.
 
 ### Two fitters, one verdict
 
 The Spectra pane adds components one by one (`auto_deblend_voigt`). A ray request starts from the peaks of the apparent
 optical depth (`fit_voigt_components_with_lsf_at_z`), which is up to 4 times faster. They share the verdict, the test for "no absorption" and
-the damped search, and the ray request hands a spectrum to the pane's search when its own fit misses absorption. Given the same
+the damped search, and both start a line search at the deepest pixel or, where that is noise, at the most significant absorption
+of any width: a noise spike or a deep trough in bad pixels no longer hides a shallow line. The ray request hands a spectrum to the pane's search when its own fit misses absorption. Given the same
 spectra they almost always reach the same verdict:
 
 | Spectra | verdicts that differ before | now |
 |:--|--:|--:|
-| 480,000 mocks | 22,902 | 98 |
-| real rays, R = 20,000 | 92 of 1,393 | 21 |
+| 480,000 mocks | 22,902 | 30 |
+| real rays, R = 20,000 | 92 of 1,393 | 22 |
 | real rays, R = 5,000 | 180 of 1,393 | 14 |
 | real rays, R = 2,000 | 298 of 1,393 | 8 |
 

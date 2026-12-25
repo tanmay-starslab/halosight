@@ -11,12 +11,12 @@
     "needless": 39
    },
    "now": {
-    "fits": 243,
+    "fits": 247,
     "measured": 17,
     "missed": 4,
     "missed_1_dex": 3,
-    "near": 94,
-    "needless": 81
+    "near": 97,
+    "needless": 84
    }
   },
   "ray_request": {
@@ -29,12 +29,12 @@
     "needless": 54
    },
    "now": {
-    "fits": 243,
+    "fits": 247,
     "measured": 17,
     "missed": 4,
     "missed_1_dex": 3,
-    "near": 93,
-    "needless": 80
+    "near": 96,
+    "needless": 83
    }
   },
   "verdicts_differ": {
@@ -59,12 +59,12 @@
     "needless": 58
    },
    "now": {
-    "fits": 261,
-    "measured": 69,
+    "fits": 262,
+    "measured": 70,
     "missed": 3,
     "missed_1_dex": 1,
     "near": 136,
-    "needless": 70
+    "needless": 69
    }
   },
   "ray_request": {
@@ -77,12 +77,12 @@
     "needless": 78
    },
    "now": {
-    "fits": 261,
-    "measured": 70,
+    "fits": 262,
+    "measured": 71,
     "missed": 4,
     "missed_1_dex": 1,
     "near": 141,
-    "needless": 75
+    "needless": 74
    }
   },
   "verdicts_differ": {
@@ -107,11 +107,11 @@
     "needless": 62
    },
    "now": {
-    "fits": 239,
-    "measured": 39,
+    "fits": 240,
+    "measured": 40,
     "missed": 4,
     "missed_1_dex": 3,
-    "near": 114,
+    "near": 115,
     "needless": 79
    }
   },
@@ -125,12 +125,12 @@
     "needless": 75
    },
    "now": {
-    "fits": 239,
-    "measured": 40,
+    "fits": 240,
+    "measured": 41,
     "missed": 5,
     "missed_1_dex": 3,
-    "near": 111,
-    "needless": 76
+    "near": 113,
+    "needless": 77
    }
   },
   "verdicts_differ": {
@@ -155,11 +155,11 @@
     "needless": 74
    },
    "now": {
-    "fits": 272,
-    "measured": 76,
+    "fits": 273,
+    "measured": 78,
     "missed": 2,
     "missed_1_dex": 0,
-    "near": 162,
+    "near": 164,
     "needless": 88
    }
   },
@@ -173,11 +173,11 @@
     "needless": 82
    },
    "now": {
-    "fits": 272,
-    "measured": 80,
+    "fits": 273,
+    "measured": 82,
     "missed": 2,
     "missed_1_dex": 0,
-    "near": 165,
+    "near": 167,
     "needless": 87
    }
   },
@@ -203,9 +203,9 @@
     "needless": 91
    },
    "now": {
-    "fits": 276,
-    "measured": 83,
-    "missed": 1,
+    "fits": 277,
+    "measured": 84,
+    "missed": 2,
     "missed_1_dex": 0,
     "near": 188,
     "needless": 106
@@ -221,12 +221,12 @@
     "needless": 98
    },
    "now": {
-    "fits": 276,
-    "measured": 86,
-    "missed": 2,
+    "fits": 277,
+    "measured": 87,
+    "missed": 3,
     "missed_1_dex": 0,
-    "near": 184,
-    "needless": 100
+    "near": 185,
+    "needless": 101
    }
   },
   "verdicts_differ": {

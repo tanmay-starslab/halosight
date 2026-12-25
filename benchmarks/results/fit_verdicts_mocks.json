@@ -56,53 +56,53 @@
    },
    "now": {
     "all": {
-     "fits": 155736,
-     "measured": 47520,
-     "missed": 76,
+     "fits": 157264,
+     "measured": 48098,
+     "missed": 84,
      "missed1": 4,
-     "near": 119350,
-     "needless": 71906,
-     "lim>true": 268
+     "near": 120777,
+     "needless": 72763,
+     "lim>true": 275
     },
     "R 2000": {
-     "fits": 17039,
+     "fits": 17062,
      "measured": 730,
      "missed": 18,
      "missed1": 2,
-     "near": 6723,
-     "needless": 6011
+     "near": 6732,
+     "needless": 6020
     },
     "R 5000": {
-     "fits": 26047,
+     "fits": 26100,
      "measured": 3654,
      "missed": 22,
      "missed1": 2,
-     "near": 13781,
-     "needless": 10149
+     "near": 13815,
+     "needless": 10183
     },
     "R 20000": {
-     "fits": 35272,
-     "measured": 12409,
-     "missed": 19,
+     "fits": 35461,
+     "measured": 12434,
+     "missed": 21,
      "missed1": 0,
-     "near": 27492,
-     "needless": 15102
+     "near": 27640,
+     "needless": 15227
     },
     "R 50000": {
-     "fits": 38317,
-     "measured": 14965,
-     "missed": 10,
+     "fits": 38754,
+     "measured": 15187,
+     "missed": 14,
      "missed1": 0,
-     "near": 34285,
-     "needless": 19330
+     "near": 34703,
+     "needless": 19530
     },
     "R 100000": {
-     "fits": 39061,
-     "measured": 15762,
-     "missed": 7,
+     "fits": 39887,
+     "measured": 16093,
+     "missed": 9,
      "missed1": 0,
-     "near": 37069,
-     "needless": 21314
+     "near": 37887,
+     "needless": 21803
     }
    }
   },
@@ -160,53 +160,53 @@
    },
    "now": {
     "all": {
-     "fits": 155773,
-     "measured": 47525,
-     "missed": 77,
+     "fits": 157265,
+     "measured": 48104,
+     "missed": 85,
      "missed1": 4,
-     "near": 119282,
-     "needless": 71834,
-     "lim>true": 265
+     "near": 120696,
+     "needless": 72677,
+     "lim>true": 272
     },
     "R 2000": {
-     "fits": 17039,
+     "fits": 17062,
      "measured": 732,
      "missed": 18,
      "missed1": 2,
-     "near": 6727,
-     "needless": 6013
+     "near": 6734,
+     "needless": 6020
     },
     "R 5000": {
-     "fits": 26048,
+     "fits": 26100,
      "measured": 3654,
      "missed": 22,
      "missed1": 2,
-     "near": 13763,
-     "needless": 10131
+     "near": 13795,
+     "needless": 10163
     },
     "R 20000": {
-     "fits": 35276,
-     "measured": 12412,
-     "missed": 20,
+     "fits": 35461,
+     "measured": 12438,
+     "missed": 22,
      "missed1": 0,
-     "near": 27441,
-     "needless": 15049
+     "near": 27588,
+     "needless": 15172
     },
     "R 50000": {
-     "fits": 38337,
-     "measured": 14965,
-     "missed": 10,
+     "fits": 38754,
+     "measured": 15187,
+     "missed": 14,
      "missed1": 0,
-     "near": 34277,
-     "needless": 19322
+     "near": 34691,
+     "needless": 19518
     },
     "R 100000": {
-     "fits": 39073,
-     "measured": 15762,
-     "missed": 7,
+     "fits": 39888,
+     "measured": 16093,
+     "missed": 9,
      "missed1": 0,
-     "near": 37074,
-     "needless": 21319
+     "near": 37888,
+     "needless": 21804
     }
    }
   },
@@ -216,7 +216,7 @@
     240000
    ],
    "now": [
-    48,
+    13,
     240000
    ]
   }
@@ -276,53 +276,53 @@
    },
    "now": {
     "all": {
-     "fits": 156130,
-     "measured": 47433,
-     "missed": 75,
+     "fits": 157786,
+     "measured": 48055,
+     "missed": 82,
      "missed1": 2,
-     "near": 119566,
-     "needless": 72208,
-     "lim>true": 285
+     "near": 121059,
+     "needless": 73086,
+     "lim>true": 297
     },
     "R 2000": {
-     "fits": 17228,
+     "fits": 17252,
      "measured": 922,
      "missed": 10,
      "missed1": 0,
-     "near": 6773,
-     "needless": 5861
+     "near": 6779,
+     "needless": 5867
     },
     "R 5000": {
-     "fits": 25951,
-     "measured": 3474,
+     "fits": 25997,
+     "measured": 3476,
      "missed": 23,
      "missed1": 1,
-     "near": 13909,
-     "needless": 10458
+     "near": 13928,
+     "needless": 10475
     },
     "R 20000": {
-     "fits": 35507,
-     "measured": 12181,
-     "missed": 23,
+     "fits": 35753,
+     "measured": 12257,
+     "missed": 27,
      "missed1": 1,
-     "near": 27521,
-     "needless": 15363
+     "near": 27691,
+     "needless": 15461
     },
     "R 50000": {
-     "fits": 38026,
-     "measured": 14744,
-     "missed": 12,
+     "fits": 38508,
+     "measured": 14870,
+     "missed": 15,
      "missed1": 0,
-     "near": 34155,
-     "needless": 19423
+     "near": 34600,
+     "needless": 19745
     },
     "R 100000": {
-     "fits": 39418,
-     "measured": 16112,
+     "fits": 40276,
+     "measured": 16530,
      "missed": 7,
      "missed1": 0,
-     "near": 37208,
-     "needless": 21103
+     "near": 38061,
+     "needless": 21538
     }
    }
   },
@@ -380,53 +380,53 @@
    },
    "now": {
     "all": {
-     "fits": 156152,
-     "measured": 47429,
-     "missed": 74,
+     "fits": 157784,
+     "measured": 48053,
+     "missed": 81,
      "missed1": 2,
-     "near": 119550,
-     "needless": 72195,
-     "lim>true": 283
+     "near": 121036,
+     "needless": 73064,
+     "lim>true": 295
     },
     "R 2000": {
-     "fits": 17228,
+     "fits": 17252,
      "measured": 922,
      "missed": 10,
      "missed1": 0,
-     "near": 6769,
-     "needless": 5857
+     "near": 6776,
+     "needless": 5864
     },
     "R 5000": {
-     "fits": 25951,
-     "measured": 3472,
+     "fits": 25997,
+     "measured": 3474,
      "missed": 23,
      "missed1": 1,
-     "near": 13909,
-     "needless": 10460
+     "near": 13928,
+     "needless": 10477
     },
     "R 20000": {
-     "fits": 35513,
-     "measured": 12182,
-     "missed": 22,
+     "fits": 35753,
+     "measured": 12258,
+     "missed": 26,
      "missed1": 1,
-     "near": 27504,
-     "needless": 15344
+     "near": 27670,
+     "needless": 15438
     },
     "R 50000": {
-     "fits": 38031,
-     "measured": 14743,
-     "missed": 12,
+     "fits": 38507,
+     "measured": 14869,
+     "missed": 15,
      "missed1": 0,
-     "near": 34155,
-     "needless": 19424
+     "near": 34597,
+     "needless": 19743
     },
     "R 100000": {
-     "fits": 39429,
-     "measured": 16110,
+     "fits": 40275,
+     "measured": 16530,
      "missed": 7,
      "missed1": 0,
-     "near": 37213,
-     "needless": 21110
+     "near": 38065,
+     "needless": 21542
     }
    }
   },
@@ -436,7 +436,7 @@
     240000
    ],
    "now": [
-    50,
+    17,
     240000
    ]
   }
