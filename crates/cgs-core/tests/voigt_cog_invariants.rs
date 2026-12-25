@@ -346,8 +346,17 @@ fn hi_lya_curve_of_growth_linear_flat_and_dla_damping_wings() {
             "DLA core flux at logN={log_n} should be black, got {}",
             sp.flux_true[4000]
         );
-        // Symmetric profile -> centroid near 0, dv90 > 0
-        assert!(sp.v_centroid_kms.abs() < 1e-6);
+        // Symmetric in frequency, so on the wavelength axis the centroid lies to the red: here from the wing
+        // tau = c_wing / u^2, u = v / (1 + v/c), with the centroid's floor of 1e-3 in flux.
+        let c_wing_kms2 = (e2_over_mec * n_col * f_osc * gamma_s * lam_cm * lam_cm) / (4.0 * PI * 1.0e10);
+        let (mut t, mut tv) = (0.0, 0.0);
+        for &v in &sp.velocity_kms {
+            let tau = (c_wing_kms2 * ((1.0 + v / C_KMS) / v).powi(2)).min(1.0e3_f64.ln());
+            t += tau;
+            tv += tau * v;
+        }
+        let want = tv / t;
+        assert!(want > 1.0 && (sp.v_centroid_kms / want - 1.0).abs() < 0.01, "{} {want}", sp.v_centroid_kms);
         assert!(sp.dv90_kms > 100.0);
 
         let ew_total = sp.ew_angstrom + dla_tail_a(n_col);
