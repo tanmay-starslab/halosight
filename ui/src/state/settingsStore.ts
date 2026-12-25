@@ -2380,11 +2380,13 @@ export class SettingsStore {
           );
           return;
         }
+        // On its own key: when another tab has saved the same value before, the settings themselves do not change.
+        if (ev.key === WINDOW_VIEWS_KEY) this.applyStorageUpdate({ ...readWindowView(this.group) });
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
         const fresh = parsePersistedSettingsPayload(ev.newValue);
         if (fresh && Object.keys(fresh).length > 0) {
           for (const key of VIEW_SETTINGS) delete fresh[key];
-          this.applyStorageUpdate({ ...fresh, ...readWindowView(this.group) });
+          this.applyStorageUpdate(fresh);
         }
       };
       window.addEventListener('storage', this.storageHandler);
@@ -2986,7 +2988,6 @@ export class SettingsStore {
       if (typeof localStorage === 'undefined') return true;
       const kept = changed ? pickViewSettings(readPersistedSettings()) : {};
       for (const key of VIEW_SETTINGS) if (changed?.has(key)) delete kept[key];
-      // Before the settings themselves: their storage event makes this window's pop-outs read it.
       const others = readWindowViews().filter(([id]) => id !== this.group);
       localStorage.setItem(
         WINDOW_VIEWS_KEY,

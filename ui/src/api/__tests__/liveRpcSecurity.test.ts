@@ -271,6 +271,7 @@ describe('live_token and OAuth code URL scrubbing', () => {
   it('suppresses sync_ui_state echo while applying server-pushed field updates', async () => {
     const sentPayloads: Array<Record<string, unknown>> = [];
     const windowEvents: string[] = [];
+    let frameLoaded: (ev: unknown) => void = () => undefined;
     const prevState = store.get();
     const prevScale = prevState.activeScale;
     const prevObject = prevState.activeObject;
@@ -297,6 +298,10 @@ describe('live_token and OAuth code URL scrubbing', () => {
     (globalThis as Record<string, unknown>).window = mockWindow;
     (globalThis as Record<string, unknown>).document = {
       querySelector: () => null,
+      addEventListener: (type: string, cb: (ev: unknown) => void) => {
+        if (type === 'load') frameLoaded = cb;
+      },
+      removeEventListener: () => undefined,
       documentElement: {
         classList: { add: () => undefined, remove: () => undefined },
         setAttribute: () => undefined,
@@ -459,6 +464,14 @@ describe('live_token and OAuth code URL scrubbing', () => {
       for (const sequence of [11, 12]) push({ change: 'field', origin, state: { ...own, sequence, field: 'nH', projection: 'ortho' } });
       liveRpcClient.windowFocused();
       assert.equal(sentPayloads.length, 0, 'once is enough');
+
+      // Working in the 3D view, which is a frame, counts too.
+      push({ change: 'field', origin: other, state: theirs });
+      const frame = new EventTarget();
+      frameLoaded({ target: { contentWindow: frame } });
+      frame.dispatchEvent(new Event('focus'));
+      assert.equal((sentPayloads.pop()?.params as Record<string, unknown> | undefined)?.origin, origin);
+      push({ change: 'field', origin, state: { ...own, sequence: 12, field: 'nH', projection: 'ortho' } });
       takeRetiredPresetNote();
       const realNow = Date.now;
       Date.now = () => realNow() + 60_000;
@@ -506,18 +519,30 @@ describe('live_token and OAuth code URL scrubbing', () => {
       const { localFileLost } = store;
       const realFetch = globalThis.fetch;
       store.localFileLost = (by) => void lost.push(by ?? 'restart');
-      store.patch({ nativeSnapshots: [{ ...prevObject, id: 'native-ours' }] });
+      store.patch({ nativeSnapshots: [{ ...prevObject, id: 'native-ours', name: 'fire', cells: 500 }] });
       try {
         push({ change: 'field', origin: 'other', state: { ...own, sequence: 8, object_id: 'native-theirs' } });
         push({ change: 'field', origin: other, state: { ...own, sequence: 8, object_id: 'native-theirs' } });
         assert.deepEqual(lost, ['native-theirs', 'native-theirs']);
         lost.pop();
-        for (const active_snapshot of [{ name: 'fire' }, null, { name: 'demo-cgm (halo)' }]) {
+        for (const active_snapshot of [
+          { name: 'fire', num_cells: 500 },
+          null,
+          { name: 'demo-cgm (halo)' },
+          { name: 'fire', num_cells: 9 },
+          { name: 'other', num_cells: 500 },
+        ]) {
           globalThis.fetch = (async () => Response.json({ active_snapshot })) as typeof fetch;
+          sentPayloads.length = 0;
           sock.emit('open');
+          assert.equal(sentPayloads.length, 0, 'nothing is announced before the file is checked');
           await new Promise((r) => setTimeout(r, 5));
         }
-        assert.deepEqual(lost, ['native-theirs', 'restart', 'restart'], 'a short break alone changes nothing');
+        assert.deepEqual(
+          lost,
+          ['native-theirs', 'restart', 'restart', 'native-other', 'native-other'],
+          'a short break alone changes nothing, another file does',
+        );
       } finally {
         store.localFileLost = localFileLost;
         globalThis.fetch = realFetch;

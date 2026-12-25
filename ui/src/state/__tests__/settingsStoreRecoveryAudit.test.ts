@@ -374,7 +374,15 @@ describe('settings and other tabs', () => {
 
   it('keeps the view settings of each window through a reload and in its pop-outs', () => {
     const env = installFakeEnv();
-    const tell = () => env.fireStorageEvent(SETTINGS_STORAGE_KEY, env.local.getItem(SETTINGS_STORAGE_KEY) ?? '');
+    // Like a browser: an event only for a key whose value changed.
+    const last = new Map<string, string>();
+    const tell = () => {
+      for (const key of ['cgs.window-views', SETTINGS_STORAGE_KEY]) {
+        const value = env.local.getItem(key) ?? '';
+        if (last.get(key) !== value) env.fireStorageEvent(key, value);
+        last.set(key, value);
+      }
+    };
     try {
       const a = new SettingsStore('cgs-tab-a');
       const b = new SettingsStore('cgs-tab-b');
@@ -396,6 +404,13 @@ describe('settings and other tabs', () => {
       a.update({ velocityFrame: 'observed' });
       tell();
       assert.deepEqual([popOut, reloaded, fresh].map((s) => s.get().velocityFrame), ['observed', 'rest', 'rest']);
+
+      a.update({ ionizationTable: 'fg11', velocityFrame: 'rest' });
+      b.update({ ionizationTable: 'fg20', velocityFrame: 'rest' });
+      tell();
+      a.update({ ionizationTable: 'fg20' });
+      tell();
+      assert.equal(popOut.get().ionizationTable, 'fg20', 'also when another tab had saved that value before');
 
       a.reset();
       assert.equal(saved(env).ionizationTable, 'fg20', 'a reset covers every setting');

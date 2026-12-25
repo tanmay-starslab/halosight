@@ -493,8 +493,8 @@ export class LiveRpcClient {
       this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
       if (this.wasConnected) {
-        void this.checkLocalFile();
-        this.replaceLastPage();
+        // The file first: announcing one the server no longer holds would close the right one elsewhere.
+        void this.checkLocalFile().then(() => this.replaceLastPage());
       } else {
         this.announce(!workspaceRouter.isCompanion());
       }
@@ -677,14 +677,17 @@ export class LiveRpcClient {
     this.lastDrivenAt = now;
   }
 
-  /** Back after a break: a server that restarted holds no file, or its own demo gas. */
+  /** Back after a break: a server that restarted holds no file or its own demo gas, and someone may have opened another. */
   private async checkLocalFile(): Promise<void> {
     if (!store.get().nativeSnapshots.length) return;
     try {
       const res = await fetch(`${API_BASE}/api/telemetry`);
       if (!res.ok) return;
-      const held = ((await res.json()) as { active_snapshot?: { name?: string } | null }).active_snapshot;
+      const held = ((await res.json()) as { active_snapshot?: { name?: string; num_cells?: number } | null })
+        .active_snapshot;
+      const ours = store.heldFile();
       if (!held || held.name?.startsWith('demo-cgm')) store.localFileLost();
+      else if (ours && (held.name !== ours.name || held.num_cells !== ours.cells)) store.localFileLost('native-other');
     } catch {
       // Gone again: the next connection asks once more.
     }
@@ -862,10 +865,20 @@ export function initLiveRpcSync(token?: string): () => void {
   const unsubLeft = workspaceRouter.onPageLeft((origin) => liveRpcClient.pageLeft(origin));
   const onFocus = () => liveRpcClient.windowFocused();
   window.addEventListener?.('focus', onFocus);
+  // The 3D view is a frame: working in it, or coming back to it, gives this window no focus event.
+  const onFrameLoad = (ev: Event) => {
+    try {
+      (ev.target as HTMLIFrameElement).contentWindow?.addEventListener('focus', onFocus);
+    } catch {
+      // a frame of another origin
+    }
+  };
+  document.addEventListener?.('load', onFrameLoad, true);
   return () => {
     unsub();
     unsubLeft();
     window.removeEventListener?.('focus', onFocus);
+    document.removeEventListener?.('load', onFrameLoad, true);
     liveRpcClient.disconnect();
   };
 }
