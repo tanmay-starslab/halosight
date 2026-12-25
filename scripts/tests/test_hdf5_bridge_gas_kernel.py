@@ -158,3 +158,15 @@ def test_stars_without_a_mass_are_left_out(tmp_path):
     _, _, stars, stats = _load(path)
     assert stars is None or stars["x_kpc"].size == 0
     assert any("stars are not loaded" in w for w in stats["unit_warnings"])
+
+
+def test_black_holes_without_a_mass_are_left_out(tmp_path):
+    path = _snapshot(tmp_path / "s.hdf5")
+    with h5py.File(path, "a") as f:
+        f["PartType5/Coordinates"] = np.full((2, 3), 500.0)
+    warned = []
+    args = dict(coord_scale=1.0, mass_scale_msun=1.0, vel_scale=1.0, mdot_scale_msun_yr=1.0, egy_scale_erg=1.0,
+                center=np.zeros(3), v_sys=np.zeros(3), rot_mat=np.eye(3), warn=warned.append)
+    got = bridge._load_black_holes_multifile([str(path)], **args)
+    assert got is None or got["mass_msun"].size == 0
+    assert any("Black hole masses not found" in w for w in warned)

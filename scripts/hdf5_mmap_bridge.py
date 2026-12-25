@@ -3704,6 +3704,7 @@ def _load_black_holes_multifile(
     active_shard_indices: Optional[list[int]] = None,
     a: float = 1.0,
     h: float = 1.0,
+    warn=lambda m: None,
 ) -> Optional[dict]:
     """Stream & stitch PartType5 supermassive black holes across 1..N shards."""
     import numpy as np
@@ -3721,6 +3722,10 @@ def _load_black_holes_multifile(
             pt5 = sf["PartType5"]
             n_bh = int(pt5["Coordinates"].shape[0])
             if n_bh == 0:
+                continue
+            m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
+            if m_key is None:
+                warn("Black hole masses not found; the black holes are left out")
                 continue
             local_coord_scale = _local_scale(pt5["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
             c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * local_coord_scale
@@ -3747,17 +3752,8 @@ def _load_black_holes_multifile(
                 if vel_key is not None
                 else np.zeros((nb, 3), dtype=np.float64)
             )
-            m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
-            local_mass_scale = (
-                _local_scale(pt5[m_key], a, h, MSUN_G, mass_scale_msun)
-                if m_key is not None
-                else mass_scale_msun
-            )
-            m_sel = (
-                np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * local_mass_scale
-                if m_key is not None
-                else np.full(nb, 1e6, dtype=np.float64)
-            )
+            local_mass_scale = _local_scale(pt5[m_key], a, h, MSUN_G, mass_scale_msun)
+            m_sel = np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * local_mass_scale
             mdot_key = _first_present(pt5, ("BH_Mdot", "AccretionRates"))
             local_mdot_scale = (
                 _local_scale(pt5[mdot_key], a, h, MSUN_G / YR_TO_S, mdot_scale_msun_yr)
@@ -4966,6 +4962,7 @@ def load_parttype0_multifile(
         active_shard_indices=None,
         a=a,
         h=h,
+        warn=_warn_once,
     )
 
     # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
@@ -5695,7 +5692,7 @@ def amr_cells_from_yt(
         "velocity_x": ("km/s", 0.0),
         "velocity_y": ("km/s", 0.0),
         "velocity_z": ("km/s", 0.0),
-        "temperature": ("K", 1e5),
+        "temperature": ("K", None),
         # Same solar scale and 0.3 Zsun default as the HDF5 path.
         "metallicity": ("dimensionless", 0.3 * Z_SOLAR),
         "cell_volume": ("kpc**3", None),
@@ -5714,7 +5711,10 @@ def amr_cells_from_yt(
     fields = set(getattr(ds, "derived_field_list", ()) or ())
     missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
     if missing:
-        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
+        hint = ""
+        if code_type == 5 and names["temperature"] in missing:
+            hint = ". For an isothermal Athena++ run, keep its athinput file with iso_sound_speed next to it"
+        raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field{hint}")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
     # Preserve native neutral-hydrogen field when the dataset carries one (otherwise x_hi stays 0

@@ -285,7 +285,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
 
     def test_cells_that_are_not_known_cubes_say_why(self):
         shape = (8, 8, 8)
-        data = {"density": (np.full(shape, 1e-26), "g/cm**3")}
+        data = {"density": (np.full(shape, 1e-26), "g/cm**3"), "temperature": (np.full(shape, 2e5), "K")}
         for side, word in ((40.0, "differ"), (80.0, None), (4e-3, "floor")):
             bbox = np.array([[0.0, 80.0 if word != "floor" else side], [0.0, 80.0 if word != "floor" else side], [0.0, side]])
             ds = yt.load_uniform_grid(data, shape, length_unit="kpc", bbox=bbox)
@@ -309,7 +309,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertFalse(meta_crop["periodic"])
         n = 8
         ds_nonper = yt.load_uniform_grid(
-            {"density": (np.full((n, n, n), 1e-26), "g/cm**3")},
+            {"density": (np.full((n, n, n), 1e-26), "g/cm**3"), "temperature": (np.full((n, n, n), 2e5), "K")},
             (n, n, n),
             length_unit="kpc",
             bbox=np.array([[0.0, 80.0]] * 3),
@@ -438,6 +438,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
         data = {
             "density": (np.full(shape, 1e-26), "g/cm**3"),
             "x": (np.full(shape, np.nan), "kpc"),
+            "temperature": (np.full(shape, 2e5), "K"),
         }
         ds_nan = yt.load_uniform_grid(
             data, shape, length_unit="kpc", bbox=np.array([[0.0, 80.0]] * 3)
