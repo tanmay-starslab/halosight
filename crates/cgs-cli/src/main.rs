@@ -6,7 +6,7 @@
 
 use cgs_core::kernel_ray::{EstimatorRecord, RayEstimator};
 use cgs_core::{
-    all_16_ion_densities_with_model, compute_kinematics, compute_radial_ensemble_stats,
+    compute_kinematics, compute_radial_ensemble_stats,
     format_radial_ensemble_csv, format_radial_ensemble_latex, spice_extract_ions,
     synthesize_all_16_ions, synthesize_all_16_ions_scalar, voxelize_cube, DerivedCacheKey,
     DerivedDiskCache, EnsembleSightlineSample, GasSnapshot, IonId, IonizationModel,
@@ -2428,14 +2428,9 @@ fn apply_ionization_model_to_raycast(
     }
     const KPC_TO_CM: f64 = 3.085677581491367e21;
     let mut column_densities_cm2 = [0.0_f64; 16];
+    let lut = cgs_core::ionization::FixedRedshiftCloudyLut::all_ions(redshift, model);
     for sample in &mut rc.samples {
-        sample.ion_densities = all_16_ion_densities_with_model(
-            sample.nh_cm3,
-            sample.temp_k,
-            sample.z_zsun,
-            redshift,
-            model,
-        );
+        sample.ion_densities = lut.all_16_ion_densities(sample.nh_cm3, sample.temp_k, sample.z_zsun);
         snapshot.apply_hi_model(sample.cell_index, &mut sample.ion_densities, hi_model);
         snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;

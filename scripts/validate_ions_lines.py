@@ -139,7 +139,7 @@ class StageTable:
         zpos = np.where(np.isfinite(zsun) & (zsun > 0), zsun, 0.0)
         log_z = np.where(zpos > 0, np.log10(np.maximum(zpos, 1e-6)), m["Z_min"])
         val = interpolate_logf(
-            self.logf(row), *self.axes.values(), np.full(nh.shape, float(redshift)),
+            self.logf(row), "fg20", *self.axes.values(), np.full(nh.shape, float(redshift)),
             np.log10(np.maximum(nh, 1e-12)), log_z, np.log10(np.maximum(temp, 10.0)))
         ok = (val > m["logf_min"] + 1e-12) & (nh > 0) & (temp > 0)
         return np.where(ok, 10.0 ** np.minimum(val, m["logf_max"]), 0.0)

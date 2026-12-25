@@ -17,7 +17,7 @@ use cgs_core::{
     emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
-        all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
+        compute_cloudy_ion_ratio_with_model,
         evaluate_all_ion_fractions_with_model, ion_fraction_slice_with_model,
         ionization_model_catalog, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
         IonId, IonizationModel, IonizationModelInfo, ALL_IONS,
@@ -217,14 +217,9 @@ pub(crate) fn apply_ionization_model_to_raycast(
     }
     const KPC_TO_CM: f64 = 3.085677581491367e21;
     let mut column_densities_cm2 = [0.0_f64; 16];
+    let lut = cgs_core::ionization::FixedRedshiftCloudyLut::all_ions(redshift, model);
     for sample in &mut rc.samples {
-        sample.ion_densities = all_16_ion_densities_with_model(
-            sample.nh_cm3,
-            sample.temp_k,
-            sample.z_zsun,
-            redshift,
-            model,
-        );
+        sample.ion_densities = lut.all_16_ion_densities(sample.nh_cm3, sample.temp_k, sample.z_zsun);
         snapshot.apply_hi_model(sample.cell_index, &mut sample.ion_densities, hi_model);
         snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;

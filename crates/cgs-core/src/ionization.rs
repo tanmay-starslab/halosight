@@ -849,6 +849,25 @@ pub(crate) struct InterpCoords4D {
     t: (usize, [f64; 4]),
 }
 
+/// `(log10 nH, log10 Z/Zsun, log10 T)` on the axes of the tables; `None` for unphysical gas.
+#[inline]
+fn log_gas_state(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64) -> Option<(f64, f64, f64)> {
+    if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        return None;
+    }
+    let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+    let log_z = if z_pos > 0.0 {
+        z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
+    } else {
+        Z_MIN
+    };
+    Some((
+        n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX),
+        log_z,
+        temp_k.max(10.0).log10().clamp(T_MIN, T_MAX),
+    ))
+}
+
 #[inline]
 fn is_valid_physical_gas_state(n_h_cm3: f64, temp_k: f64) -> bool {
     n_h_cm3.is_finite() && n_h_cm3 > 0.0 && temp_k.is_finite() && temp_k > 0.0
@@ -888,17 +907,7 @@ impl InterpCoords4D {
         redshift: f64,
         model: IonizationModel,
     ) -> Option<Self> {
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
-            return None;
-        }
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
-        };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
+        let (log_nh, log_z, log_t) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun)?;
         Some(Self::from_log(log_nh, log_z, log_t, redshift, model))
     }
 
@@ -1079,24 +1088,107 @@ pub fn log10_ion_fraction(
         .unwrap_or(f64::NEG_INFINITY)
 }
 
+/// Rows of a table at one redshift: `log10 f` on the `(nH, Z, T)` nodes, with the rule of
+/// [`InterpCoords4D`] applied once along redshift. Stored `[i_nh][i_z][i_t][column]`: the rows of
+/// one node lie together, so a cell reads eight short runs whatever their number.
+#[derive(Debug, Clone)]
+pub(crate) struct RedshiftSlice {
+    columns: usize,
+    data: Vec<f64>,
+}
+
+impl RedshiftSlice {
+    const NODES_PER_NH: usize = Z_LEN * T_LEN;
+
+    /// Slice `rows` (indices into `lut`, a table of `model`), in the order of the columns.
+    pub(crate) fn new(lut: &[u8], rows: &[usize], redshift: f64, model: IonizationModel) -> Self {
+        let columns = rows.len();
+        let nodes = redshift_nodes(redshift, model);
+        let mut data = vec![0.0; NH_LEN * Self::NODES_PER_NH * columns];
+        for (j, out) in data.chunks_exact_mut(Self::NODES_PER_NH * columns).enumerate() {
+            for (column, row) in rows.iter().enumerate() {
+                let mut sum = [0.0; Self::NODES_PER_NH];
+                for (offset, w) in density_node_rows(&nodes, j) {
+                    let at = row * LUT_ION_STRIDE + offset;
+                    for (v, &q) in sum.iter_mut().zip(&lut[at..at + Self::NODES_PER_NH]) {
+                        *v += w * f64::from(q);
+                    }
+                }
+                for (v, q) in out[column..].iter_mut().step_by(columns).zip(sum) {
+                    *v = LOGF_MIN + (q / 255.0) * (LOGF_MAX - LOGF_MIN);
+                }
+            }
+        }
+        Self { columns, data }
+    }
+
+    /// The 32 nodes around a point as `(offset of a run of four nodes, weights)`.
+    #[inline]
+    fn runs(&self, log_nh: f64, log_z: f64, log_t: f64) -> [(usize, [f64; 4]); 8] {
+        let (i_nh0, f_nh) = FixedRedshiftCloudyLut::nh_axis_coords(log_nh);
+        let (i_z0, f_z, i_t0, f_t) = FixedRedshiftCloudyLut::zt_axis_coords(log_z, log_t);
+        let (first, w_nh) = cubic_window(i_nh0, f_nh, NH_LEN);
+        let (i_t, w_t) = cubic_window(i_t0, f_t, T_LEN);
+        std::array::from_fn(|k| {
+            let w = w_nh[k / 2] * if k % 2 == 0 { 1.0 - f_z } else { f_z };
+            let at = (first + k / 2) * Self::NODES_PER_NH + (i_z0 + k % 2) * T_LEN + i_t;
+            (at * self.columns, w_t.map(|t| w * t))
+        })
+    }
+
+    /// `log10 f` of one column; `LOGF_MIN` at the table floor.
+    #[inline]
+    fn log10_fraction(&self, column: usize, log_nh: f64, log_z: f64, log_t: f64) -> f64 {
+        let n = self.columns;
+        let mut val = 0.0;
+        for (at, w) in self.runs(log_nh, log_z, log_t) {
+            let run = &self.data[at..at + 4 * n];
+            val += w[0] * run[column] + w[1] * run[n + column] + w[2] * run[2 * n + column] + w[3] * run[3 * n + column];
+        }
+        if val <= LOGF_MIN + 1e-12 {
+            LOGF_MIN
+        } else {
+            val.min(LOGF_MAX)
+        }
+    }
+
+    /// `log10 f` of every column, not clamped to the table range.
+    #[inline]
+    fn log10_fractions(&self, log_nh: f64, log_z: f64, log_t: f64) -> [f64; NUM_IONS] {
+        let n = self.columns;
+        let mut sum = [0.0; NUM_IONS];
+        for (at, w) in self.runs(log_nh, log_z, log_t) {
+            for (node, w) in self.data[at..at + 4 * n].chunks_exact(n).zip(w) {
+                for (s, v) in sum[..n].iter_mut().zip(node) {
+                    *s += w * v;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Fraction in `[0, 1]` of one column; `0.0` for unphysical gas and at the table floor.
+    #[inline]
+    pub(crate) fn fraction(&self, column: usize, n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64) -> f64 {
+        log_gas_state(n_h_cm3, temp_k, metallicity_zsun)
+            .map(|(log_nh, log_z, log_t)| self.log10_fraction(column, log_nh, log_z, log_t))
+            .filter(|&log_f| log_f > LOGF_MIN)
+            .map_or(0.0, |log_f| (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0))
+    }
+}
+
 /// Fixed-redshift 3D slice of the 4D CLOUDY ionization LUT for a subset of ions.
 ///
 /// Pre-interpolates along the redshift axis once at construction so repeated MCMC / nested-sampling
 /// lookups at fixed absorber redshift skip the redshift axis.
 #[derive(Debug, Clone)]
 pub struct FixedRedshiftCloudyLut {
-    /// Column of each `IonId::index()` in `data` (`usize::MAX` if not sliced).
+    /// Column of each `IonId::index()` in `slice` (`usize::MAX` if not sliced).
     column: [usize; NUM_IONS],
-    /// Number of sliced ions.
-    n_ions: usize,
-    /// `log10(f_ion)` at this redshift, `[i_nh][i_z][i_t][column]`: the ions of one node lie
-    /// together, so a cell reads eight short runs whatever the number of ions.
-    data: Vec<f64>,
+    slice: RedshiftSlice,
 }
 
 impl FixedRedshiftCloudyLut {
-    const ROW_LEN: usize = Z_LEN * T_LEN;
-
     /// The slice of all 16 ions, shared by everything that reads this redshift: building it costs
     /// more than a short ray, so the last few are kept.
     pub fn all_ions(redshift: f64, model: IonizationModel) -> Arc<Self> {
@@ -1119,46 +1211,15 @@ impl FixedRedshiftCloudyLut {
     /// Build a fixed-redshift 3D LUT slice for the requested `ions` (plus `IonId::HI` automatically).
     pub fn new(redshift: f64, model: IonizationModel, ions: &[IonId]) -> Self {
         let mut column = [usize::MAX; NUM_IONS];
-        let mut n_ions = 0;
+        let mut rows = Vec::with_capacity(NUM_IONS);
         for ion in ALL_IONS {
             if ion == IonId::HI || ions.contains(&ion) {
-                column[ion.index()] = n_ions;
-                n_ions += 1;
+                column[ion.index()] = rows.len();
+                rows.push(ion.index());
             }
         }
-        let nodes = redshift_nodes(redshift, model);
-        let lut = model.lut();
-        let mut data = vec![0.0; NH_LEN * Self::ROW_LEN * n_ions];
-        for (j, out) in data.chunks_exact_mut(Self::ROW_LEN * n_ions).enumerate() {
-            for ion in ALL_IONS.iter().filter(|i| column[i.index()] != usize::MAX) {
-                let mut sum = [0.0; Self::ROW_LEN];
-                for (row, w) in density_node_rows(&nodes, j) {
-                    let at = ion.index() * LUT_ION_STRIDE + row;
-                    for (v, &q) in sum.iter_mut().zip(&lut[at..at + Self::ROW_LEN]) {
-                        *v += w * f64::from(q);
-                    }
-                }
-                for (v, q) in out[column[ion.index()]..].iter_mut().step_by(n_ions).zip(sum) {
-                    *v = LOGF_MIN + (q / 255.0) * (LOGF_MAX - LOGF_MIN);
-                }
-            }
-        }
-        Self { column, n_ions, data }
-    }
-
-    /// The 32 nodes around a point of the slice as `(offset of a run of four nodes, weights)`, with
-    /// the rule of [`InterpCoords4D`].
-    #[inline]
-    fn runs(&self, log_nh: f64, log_z: f64, log_t: f64) -> [(usize, [f64; 4]); 8] {
-        let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh);
-        let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z, log_t);
-        let (first, w_nh) = cubic_window(i_nh0, f_nh, NH_LEN);
-        let (i_t, w_t) = cubic_window(i_t0, f_t, T_LEN);
-        std::array::from_fn(|k| {
-            let w = w_nh[k / 2] * if k % 2 == 0 { 1.0 - f_z } else { f_z };
-            let at = (first + k / 2) * Self::ROW_LEN + (i_z0 + k % 2) * T_LEN + i_t;
-            (at * self.n_ions, w_t.map(|t| w * t))
-        })
+        let slice = RedshiftSlice::new(model.lut(), &rows, redshift, model);
+        Self { column, slice }
     }
 
     #[inline]
@@ -1203,20 +1264,7 @@ impl FixedRedshiftCloudyLut {
         if column == usize::MAX {
             return LOGF_MIN;
         }
-        let mut val = 0.0;
-        for (at, w) in self.runs(log_nh, log_z_sun, log_t) {
-            let run = &self.data[at..at + 4 * self.n_ions];
-            val += w[0] * run[column]
-                + w[1] * run[self.n_ions + column]
-                + w[2] * run[2 * self.n_ions + column]
-                + w[3] * run[3 * self.n_ions + column];
-        }
-        let val = val.clamp(LOGF_MIN, LOGF_MAX);
-        if val <= LOGF_MIN + 1e-12 {
-            LOGF_MIN
-        } else {
-            val
-        }
+        self.slice.log10_fraction(column, log_nh, log_z_sun, log_t)
     }
 
     /// Evaluate linear ionization fraction `f_ion` in `[0, 1]` using the pre-sliced 3D LUT.
@@ -1246,18 +1294,11 @@ impl FixedRedshiftCloudyLut {
         temp_k: f64,
         metallicity_zsun: f64,
     ) -> f64 {
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        let Some((log_nh, log_z, log_t)) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun) else {
             return 0.0;
-        }
+        };
         let spec = ion.spec();
         let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
-        };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
         let f_ion = self.ion_fraction_from_log(ion, log_nh, log_z, log_t);
         let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
         n_h_cm3 * spec.solar_abundance * z_factor * f_ion
@@ -1275,27 +1316,11 @@ impl FixedRedshiftCloudyLut {
         metallicity_zsun: f64,
     ) -> [f64; N] {
         let mut out = [0.0_f64; N];
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        let Some((log_nh, log_z, log_t)) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun) else {
             return out;
-        }
-        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
         };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
-        let n = self.n_ions;
-        let mut sum = [0.0; NUM_IONS];
-        let sum = &mut sum[..n];
-        for (at, w) in self.runs(log_nh, log_z, log_t) {
-            for (node, w) in self.data[at..at + 4 * n].chunks_exact(n).zip(w) {
-                for (s, v) in sum.iter_mut().zip(node) {
-                    *s += w * v;
-                }
-            }
-        }
+        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+        let sum = self.slice.log10_fractions(log_nh, log_z, log_t);
         for (k, &ion) in ions.iter().enumerate() {
             let column = self.column[ion.index()];
             if column == usize::MAX {

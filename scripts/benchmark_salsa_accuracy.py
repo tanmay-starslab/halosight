@@ -158,7 +158,7 @@ def interp_ion_table(
     ):
         raise ValueError("Query arrays must contain only finite values")
     return interpolate_logf(
-        grid, z_grid, np.linspace(nh_min, nh_max, nnh), np.linspace(z_min, z_max, nmet),
+        grid, "fg11", z_grid, np.linspace(nh_min, nh_max, nnh), np.linspace(z_min, z_max, nmet),
         np.linspace(t_min, t_max, nt), z_arr, nh_arr, met_arr, t_arr,
     )
 

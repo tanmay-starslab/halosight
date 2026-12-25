@@ -43,7 +43,7 @@
 //!   redshift nodes, and gas colder than 1e3 K evaluated at the grid edge
 //!   ([`crate::ionization::REDSHIFT_GRID`]).
 
-use crate::ionization::{InterpCoords4D, IonizationModel, NH_LEN, T_LEN, Z_LEN, Z_RED_LEN};
+use crate::ionization::{InterpCoords4D, IonizationModel, RedshiftSlice, NH_LEN, T_LEN, Z_LEN, Z_RED_LEN};
 use std::io::Read;
 use std::sync::OnceLock;
 
@@ -150,6 +150,12 @@ impl StageTable {
         InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift, self.model())
             .eval_log10_fraction_in(&self.data, row.0)
             .unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// The row at one redshift, for reading many cells: `slice.fraction(0, n_H, T, Z)` is
+    /// [`Self::fraction`] there.
+    pub(crate) fn at_redshift(&self, row: StageRow, redshift: f64) -> RedshiftSlice {
+        RedshiftSlice::new(&self.data, &[row.0], redshift, self.model())
     }
 
     /// Stage fraction in `[0, 1]` at `(n_H [cm^-3], T [K], Z [Zsun], z)`.
