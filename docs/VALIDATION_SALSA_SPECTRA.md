@@ -15,16 +15,17 @@ sightline at a time, using exactly the same TNG50-1 gas cells. The closed-form c
   X_H block). The result matches the tracked reference to better than 1e-4 dex. Against SALSA
   (asserted): N within -0.049 to +0.018 dex, EW within -0.023 to +0.007 dex, centroid within
   2.32 km/s, RMS at most 0.025.
-- **Before the fix**, the ray caster used solar ratios scaled by Z. C IV came out 0.19 to 0.22 dex
+- **Before the fix** (numbers of that time), the ray caster used solar ratios scaled by Z. C IV came out 0.19 to 0.22 dex
   high (flux RMS 0.07 to 0.11) and O VI 0.08 to 0.11 dex low. Mg II was within 0.024 dex, closer
-  than with tracked Mg (-0.035 to -0.063 dex, with the linear table lookup of that time). SALSA uses tracked Mg, so solar-scaled Mg is not the
+  than with tracked Mg (-0.035 to -0.063 dex). SALSA uses tracked Mg, so solar-scaled Mg is not the
   matched comparison; why it lands closer was not traced. Snapshots without element fractions
-  still fall back to this rule. Ray and spectrum responses now report which rule was used
+  still fall back to this rule; today it gives C IV 0.12 to 0.29 dex high, O VI 0.06 to 0.47 dex low
+  and Mg II 0.03 to 0.06 dex low, no closer than tracked Mg. Ray and spectrum responses now report which rule was used
   (`abundance_source`).
-- **Per-cell X_H matters at the limit.** n_X / n_H = (X_el / X_H)(m_H / m_X) needs the same X_H
+- **Per-cell X_H matters near the limit.** n_X / n_H = (X_el / X_H)(m_H / m_X) needs the same X_H
   that was used to build n_H. A CGS1 cache written before X_H was stored falls back to 0.76. That
-  shifts N by up to 0.023 dex and moves the O VI centroid on sightline 671057 by 0.8 km/s, to
-  3.48 km/s, which is over the 3 km/s limit. Re-import such a cutout to get the X_H block.
+  shifts N by up to 0.024 dex and moves the O VI centroid on sightline 671057 by 0.8 km/s, to
+  2.71 km/s, close to the 3 km/s limit (3.48 km/s, over it, with the linear table interpolation). Re-import such a cutout to get the X_H block.
 
 ## What is compared
 
