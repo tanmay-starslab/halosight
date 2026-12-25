@@ -7,6 +7,9 @@ import { ION_CUBE_NOTE, ionCubeModel, ionModelNote } from '../lib/ionCubeModel';
 import * as portal from '../../../portals/shared/js/ion_cube_model.js';
 // @ts-expect-error -- plain JS shared portal module
 import { buildFigureVisualCaption, buildLatexCaption } from '../../../portals/shared/js/export3d.js';
+import { Viewport3D } from '../components/Viewport3D';
+import { store } from '../state/store';
+import { withDom } from '../test/domHarness';
 import { buildOfflineVolumeHtml, type ExportCube } from '../lib/offlineVolumeHtml';
 
 interface Rec {
@@ -88,5 +91,32 @@ describe('ion model of the hosted cubes, from their own records', () => {
     } as ExportCube;
     assert.ok(buildOfflineVolumeHtml({ ...cube, note: ION_CUBE_NOTE }).includes(`zoom. ${ION_CUBE_NOTE}</div>`));
     assert.ok(!buildOfflineVolumeHtml(cube).includes('older ionization model'));
+  });
+
+  it('the 3D badge names the model of the manifest, and exported figures get the line from it', async () => {
+    await withDom(async ({ document }) => {
+      const prevFetch = globalThis.fetch, prev = store.get();
+      const manifest = { schema: 'tng50-viz/2', levels: {}, ...of('cgm-tng50-1') };
+      const served = { ...manifest, gas: { levels: [], ...manifest.gas } };
+      globalThis.fetch = (async (u: RequestInfo | URL) =>
+        String(u).includes('manifest_v2') ? new Response(JSON.stringify(served)) : new Response('{}', { status: 404 })) as typeof fetch;
+      const at = (n: string) => ({ ...prev.activeObject, id: n, vizBaseUrl: `https://example.test/${n}/`, vizManifestUrl: `https://example.test/${n}/manifest_v2.json` });
+      store.patch({ activeObject: at('badge-a'), activeField: 'OVI', renderMode: 'volume' });
+      const vp = new Viewport3D({});
+      document.body.appendChild(vp.el);
+      const badge = () => vp.el.querySelector<HTMLElement>('[data-slot="cloudy-grid-badge"]');
+      try {
+        for (let k = 0; k < 100 && !vp.shownIonNote(); k++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(vp.shownIonNote(), ION_CUBE_NOTE);
+        assert.match(badge()?.textContent ?? '', /Trident HM2012/);
+        assert.equal(badge()?.getAttribute('data-tooltip'), ION_CUBE_NOTE);
+        store.patch({ activeField: 'nH' });
+        assert.equal(vp.shownIonNote(), '', 'gas density');
+      } finally {
+        vp.dispose();
+        globalThis.fetch = prevFetch;
+        store.patch({ activeObject: prev.activeObject, activeField: prev.activeField, renderMode: prev.renderMode });
+      }
+    });
   });
 });

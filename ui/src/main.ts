@@ -3277,6 +3277,7 @@ function bootstrap(): () => void {
       theme: st.theme,
       topIons,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
+      note3d: viewport.shownIonNote(),
       captureSpectraCanvas: (themeOverride?: 'dark' | 'light') => {
         const rendered = spectra.renderExportCanvas(themeOverride);
         if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;

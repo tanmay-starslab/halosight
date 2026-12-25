@@ -2,6 +2,7 @@ import '../styles/observatory-2d-inspector.css';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
+import { noteLines } from '../lib/ionCubeModel';
 import { setElementCursor, type CursorToken } from '../lib/cursorState';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { renderSkeletonLines } from '../lib/skeletonMarkup';
@@ -3944,7 +3945,7 @@ export class Observatory2DInspector {
           object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
           simcode: map.simcode,
           // one sentence per COMMENT card: a longer note would be cut inside a word
-          notes: map.note ? [...(map.settings ?? []), ...map.note.split(/(?<=\.) /)] : map.settings,
+          notes: map.note ? [...(map.settings ?? []), ...noteLines(map.note)] : map.settings,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
           ...directFitsSkyFields(map),

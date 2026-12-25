@@ -767,6 +767,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     hostedBaseUrl: isLocal ? undefined : (obj.baseUrl ?? ''),
     spectraReady: () => host.spectra.whenDrawn?.() ?? Promise.resolve(),
     capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),
+    note3d: host.viewport.shownIonNote?.(),
     captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
       const curTab = host.getActiveRightTab(host.spectra.el);
       if (curTab === 'analysis') {

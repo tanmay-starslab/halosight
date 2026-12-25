@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { buildReproducibleScriptsForContext, ExportModal, type ExportContext } from '../components/ExportModal';
+import { ION_CUBE_NOTE } from '../lib/ionCubeModel';
 import { withDom } from '../test/domHarness';
 
 const base = {
@@ -68,6 +69,27 @@ describe('publication figure', () => {
         modal.open('figure' as never);
         await modal.refreshPreview();
         assert.deepEqual(seen.at(-1), { b: 108, n: 1 });
+      } finally {
+        modal.destroy();
+      }
+    });
+  });
+
+  it('says under the 3D view that its ions use an older model, only when they do', async () => {
+    await withDom(async ({ document }) => {
+      const modal = new ExportModal({ getContext: () => ({}) as ExportContext, onImportSession: () => {} });
+      const canvas = document.createElement('canvas') as unknown as HTMLCanvasElement;
+      const words: string[] = [];
+      const ctx2d = new Proxy({}, { get: (_t, k) => (k === 'fillText' ? (s: string) => void words.push(s) : k === 'measureText' ? () => ({ width: 10 }) : () => {}), set: () => true });
+      canvas.getContext = (() => ctx2d) as never;
+      const draw = modal as unknown as { compositeFigure: (...a: unknown[]) => void };
+      try {
+        for (const note3d of [ION_CUBE_NOTE, '']) {
+          words.length = 0;
+          draw.compositeFigure(canvas, 1, 'dark', { ...base, note3d }, null, []);
+          assert.ok(words.some((w) => w.startsWith('(a) 3D')), 'the figure is drawn');
+          assert.equal(words.includes(ION_CUBE_NOTE), Boolean(note3d));
+        }
       } finally {
         modal.destroy();
       }

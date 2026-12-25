@@ -44,6 +44,9 @@ export function ionCubeModel(manifest: unknown, field: string): string {
 /** The line shown beside an ion view, '' when its model is one spectra use. */
 export const ionModelNote = (model: string): string => (!model || CURRENT.includes(model) ? '' : ION_CUBE_NOTE);
 
+/** The line cut into its sentences, for narrow panels and 72-character FITS cards. */
+export const noteLines = (note: string | undefined): string[] => note?.match(/[^.]+\./g)?.map((s) => s.trim()) ?? [];
+
 /** Plain name of a model id, '' when the record names none. */
 export const ionModelLabel = (model: string | undefined): string =>
   !model || model === 'not recorded' ? '' : Object.hasOwn(LABELS, model) ? LABELS[model] : model;

@@ -170,8 +170,8 @@ pub struct VolumeQueryRequest {
     pub model: Option<String>,
 }
 
-/// Ion model of the hosted ion cubes: Trident's HM2012 table, a solar metal pattern and no rule for
-/// star-forming gas. Not an [`IonizationModel`]: the server cannot compute with it.
+/// Ion model of the hosted metal ion cubes: Trident's HM2012 table, a solar metal pattern and no rule for
+/// star-forming gas. Hosted H I is mostly the simulation's own, so its model is left to the manifest. Not an [`IonizationModel`]: the server cannot compute with it.
 const HOSTED_ION_CUBE_MODEL: &str = "trident-hm2012";
 
 /// `x-cgs-ionization-model` (CLOUDY grid id used for ion fields) and `x-cgs-hi-source`
@@ -569,7 +569,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                     headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
                     headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
                     headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                    if is_ion {
+                    if is_ion && field != VolumeField::Ion(cgs_core::ionization::IonId::HI) {
                         headers.insert("x-cgs-ionization-model", HeaderValue::from_static(HOSTED_ION_CUBE_MODEL));
                     }
                     let _ = HeaderValue::from_str(&requested_res.to_string())
@@ -3113,6 +3113,10 @@ mod tests {
         assert_eq!(hosted.status(), StatusCode::OK);
         assert_eq!(header_of(&hosted, "x-cgs-source").as_deref(), Some("hf-remote"));
         assert_eq!(header_of(&hosted, "x-cgs-ionization-model").as_deref(), Some("trident-hm2012"));
+        std::fs::write(cache_path.with_file_name("demo-cgm-488530_HI.bin"), &raw_bytes).unwrap();
+        let h1 = app.clone().oneshot(ion_request(serde_json::json!({ "field": "HI" }))).await.unwrap();
+        assert_eq!(header_of(&h1, "x-cgs-source").as_deref(), Some("hf-remote"));
+        assert_eq!(header_of(&h1, "x-cgs-ionization-model"), None, "hosted H I is not from the metal table");
         for model in ["c23-fg20", "c17-fg11"] {
             let named = app
                 .clone()

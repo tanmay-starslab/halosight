@@ -2142,6 +2142,12 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
+  /** The line a picture of this view needs when its ion cube uses an older model, else ''. */
+  shownIonNote(): string {
+    const badge = this.cloudyGridBadgeEl;
+    return badge && !badge.hidden ? ionModelNote(badge.getAttribute('data-cloudy-grid') ?? '') : '';
+  }
+
   /** Label hosted ion cubes with the model their manifest records and local cubes with the selected grid. */
   private syncCloudyGridBadge(state: StudioState): void {
     if (this.disposed || this.destroyed) return;
