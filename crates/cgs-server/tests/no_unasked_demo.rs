@@ -232,6 +232,15 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
     let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
     let layer = serde_json::from_slice::<Value>(&bytes).unwrap()["stars"].clone();
     assert_eq!((&layer["levels"], &layer["cubes"]), (&json!([]), &json!({})), "the shape the viewer reads as no stars");
+    // stars without ages carry no starlight model and no metal budget
+    snap.stars = stars.clone();
+    snap.stars.as_mut().unwrap().age_gyr.clear();
+    open(&state, snap.clone(), "no_ages.hdf5");
+    for (uri, body) in [("/api/nebular/sed", json!({})), ("/api/chem/metal-budget", json!({ "source": "active" }))] {
+        let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_stars")), "{uri}");
+    }
     snap.stars = stars;
     open(&state, snap, "no_holes.hdf5");
     let (status, _, bytes) = call(&state, Method::POST, "/api/agn/scaling", &json!({ "use_active_snapshot": true })).await;
@@ -246,7 +255,7 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
     snap.meta.format = SimFormat::ArepoTng;
     snap.sfr_msun_yr = vec![0.0; snap.len()];
-    snap.temp_k.iter_mut().for_each(|t| *t = t.min(4.0e5));
+    snap.temp_k.iter_mut().for_each(|t| *t = t.min(4.0e6)); // 0.34 keV, below what the X-ray lab models
     (snap.bx_ug, snap.by_ug, snap.bz_ug) = (Vec::new(), Vec::new(), Vec::new());
     open(&state, snap, "hydro_only.hdf5");
     for (uri, body, code) in [
@@ -262,7 +271,13 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
         ("/api/cr/transport", json!({ "preset": "active", "sfr_msun_yr": 2.0 }), "no_bfield"),
         ("/api/cr/transport", json!({ "preset": "active", "b0_ug": 1.0 }), "no_sfr"),
         ("/api/cr/export", json!({ "format": "csv", "request": { "preset": "active" } }), "no_bfield"),
+        ("/api/export/fits-2d", json!({ "field": "Bmag", "axis": "z", "nx": 32, "ny": 32 }), "no_bfield"),
+        ("/api/export/fits-cube", json!({ "field": "PlasmaBeta", "grid_n": 16 }), "no_bfield"),
+        ("/api/volume/svo-manifest", json!({ "field": "Bmag" }), "no_bfield"),
+        ("/api/maps/render", json!({ "field": "T", "weight": "Bmag", "n_pix": 32, "method": "weighted" }), "no_bfield"),
         ("/api/outflows/loading", json!({}), "no_sfr"),
+        ("/api/outflows/loading", json!({ "sfr_override_msun_yr": 0.0 }), "no_sfr"),
+        ("/api/outflows/analyze", json!({ "m_star_override_msun": 1.0e10 }), "no_sfr"),
     ] {
         let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
         let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -288,6 +303,12 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let (status, _, bytes) = call(&other, Method::POST, "/api/nebular/bpt", &json!({})).await;
     let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_sfr")));
+    // the potential and the spectrum need no rate
+    for uri in ["/api/outflows/bernoulli", "/api/outflows/down-the-barrel"] {
+        assert_eq!(call(&state, Method::POST, uri, &json!({})).await.0, StatusCode::OK, "{uri}");
+    }
+    let own = json!({ "sfr_override_msun_yr": 2.0 });
+    assert_eq!(call(&state, Method::POST, "/api/outflows/analyze", &own).await.0, StatusCode::OK);
     // the caller's own field and rate are not made up
     let given = json!({ "preset": "active", "b0_ug": 1.0, "sfr_msun_yr": 2.0 });
     assert_eq!(call(&state, Method::POST, "/api/cr/transport", &given).await.0, StatusCode::OK);
@@ -299,6 +320,24 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let (status, _, bytes) = call(&state, Method::POST, "/api/analysis/environment", &json!({})).await;
     let j: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!((status, &j["disperse"]), (StatusCode::OK, &Value::Null), "no catalogue, no distances");
+}
+
+/// The X-ray maps need 128 cells; below that they would be drawn from the preset cluster.
+#[tokio::test]
+async fn a_handful_of_hot_cells_is_no_cluster() {
+    for (n, want) in [(200, StatusCode::OK), (100, StatusCode::UNPROCESSABLE_ENTITY)] {
+        let state = state(&format!("hot-{n}"));
+        let mut snap = GasSnapshot::load_preset("demo-icm", Some(n)).unwrap();
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.temp_k = vec![5.0e7; snap.len()];
+        // all inside the core
+        for v in [&mut snap.x_kpc, &mut snap.y_kpc, &mut snap.z_kpc] {
+            v.iter_mut().for_each(|x| *x *= 0.01);
+        }
+        open(&state, snap, "hot.hdf5");
+        let got = call(&state, Method::POST, "/api/xrism/spectrum", &json!({ "preset": "active_snapshot" })).await.0;
+        assert_eq!(got, want, "{n} cells");
+    }
 }
 
 /// A misspelt name is an error, not the default model.

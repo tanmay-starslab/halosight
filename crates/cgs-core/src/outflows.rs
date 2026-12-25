@@ -901,7 +901,7 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
             if let Some(stars) = &snap.stars {
                 if !stars.mass_msun.is_empty() {
                     let s: f64 = stars.mass_msun.iter().map(|&m| (m as f64).max(0.0)).sum();
-                    if s > 1.0e2 {
+                    if s > 0.0 {
                         return s;
                     }
                 }
@@ -918,7 +918,7 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
     let sfr_msun_yr = req
         .sfr_override_msun_yr
         .filter(|v| v.is_finite() && *v > 1.0e-6)
-        .unwrap_or(if sfr_sum > 1.0e-6 { sfr_sum } else { sfr_fallback });
+        .unwrap_or(if sfr_sum > 0.0 { sfr_sum } else { sfr_fallback });
 
     let r_sf_min = (0.01 * rvir_kpc).clamp(0.02, 0.8);
     let r_sf_max = (0.15 * rvir_kpc).clamp(0.1, 12.0);

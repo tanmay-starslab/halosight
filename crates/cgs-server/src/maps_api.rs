@@ -698,8 +698,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
-    if let (false, MapField::Cell(f)) = (unloaded, field) {
-        crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
+    let drawn = if let MapField::Cell(f) = field { Some(f) } else { None };
+    let weighing = if let MapWeight::Field(f) = weight { Some(f) } else { None };
+    for f in drawn.into_iter().chain(weighing).filter(|_| !unloaded) {
+        // the stand-in of a bricked pack has no cells yet, its column list says what they hold
+        let in_bricks = matches!(f, cgs_core::VolumeField::Bmag | cgs_core::VolumeField::PlasmaBeta)
+            && bricked.as_ref().is_some_and(|pr| pr.pack.meta.columns.iter().any(|c| c == "bx"));
+        if !in_bricks {
+            crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
+        }
     }
     let mut cell_range = None;
     let mut cell_set_label =

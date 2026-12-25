@@ -155,6 +155,28 @@ describe('the page asks for no demo the user did not choose', () => {
     });
   });
 
+  it('the cosmic ray lab sends no rate of a model for the opened file, only the one the user sets', async () => {
+    await withDom(async ({ document }) => {
+      const calls = serve(() => reply({ error: 'no', code: 'no_sfr' }, 422));
+      const modal = new CosmicRaysModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      await settle();
+      const rates = () => calls.filter((c) => c.url.includes('/api/cr/transport') && c.body.preset === 'active').map((c) => c.body.sfr_msun_yr);
+      const select = [...modal.el.querySelectorAll('select')].find((s) => s.querySelector('[value="active"]'))!;
+      select.value = 'active';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+      assert.deepEqual(rates(), [undefined]);
+      const slider = modal.el.querySelector<HTMLInputElement>('[data-slot="sfr"]')!;
+      slider.value = '1';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(rates().at(-1), 10);
+      modal.close();
+    });
+  });
+
   it('a refused source takes the figures of the source before it off the screen', async () => {
     const labs = {
       ChemEvoModal, CosmicRaysModal, DmHaloLabModal, DustPolarizationModal, JwstAlmaModal, LyaMcrtModal,

@@ -98,8 +98,8 @@ impl std::fmt::Display for NoData {
             Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
             Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
             Self::Bfield => f.write_str("The open snapshot has no magnetic field. Open a file with one, or choose a demo by name."),
-            Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, or choose a demo by name."),
-            Self::HotGas => f.write_str("The open snapshot has too little gas above 5e5 K. Open a file with hot gas, or choose a model cluster."),
+            Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, set a rate if this lab takes one, or choose a demo by name."),
+            Self::HotGas => f.write_str("The open snapshot has too few cells of hot gas at its centre, or the gas is cooler than 0.8 keV (9e6 K). Open a cluster or group, or choose a model cluster."),
             Self::NotGas => f.write_str("The open FITS cube holds brightness, not gas cells. Open a simulation file for this."),
         }
     }

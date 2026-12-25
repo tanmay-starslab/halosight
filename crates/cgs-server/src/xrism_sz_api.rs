@@ -161,12 +161,12 @@ pub struct XrismExportApiResponse {
     pub content: String,
 }
 
-/// The cluster temperature, density and velocities come from gas above 5e5 K, and the maps from at least 128 cells;
-/// without them they would be a preset's.
+/// The cluster temperature, density and velocities come from hot gas near the centre, and the maps from at least 128
+/// cells; without them they would be a preset's.
 fn with_hot_gas(state: &AppState, wanted: bool) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
     let active = state.active_if(wanted)?;
     match &active {
-        Some(l) if l.snapshot.len() < 128 || !l.snapshot.temp_k.iter().any(|&t| t >= 5.0e5) => Err(crate::NoData::HotGas),
+        Some(l) if l.snapshot.len() < 128 || !cgs_core::xrism_sz::snapshot_is_cluster(&l.snapshot) => Err(crate::NoData::HotGas),
         _ => Ok(active),
     }
 }
