@@ -19,7 +19,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
 | `no_bfield` | `422` | The opened snapshot has no magnetic field: maps and volumes of `Bmag` or `PlasmaBeta`, `/api/mhd/*`, `/api/radio/synchrotron`, `/api/radio/fits`, `/api/dust-pol/*` on the snapshot, and `/api/cr/*` on the snapshot without `b0_ug`. |
 | `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/*`, `/api/nebular*` when the file records no rates, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
-| `no_hot_gas` | `422` | The opened snapshot has no gas above 5e5 K, which `/api/xrism/*` on the snapshot needs. |
+| `no_hot_gas` | `422` | The opened snapshot has fewer than 128 cells or none above 5e5 K, which `/api/xrism/*` on the snapshot needs. |
 | `not_gas` | `422` | The opened file is a FITS cube. It holds brightness, so it can be drawn in 3D but not computed with. |
 | `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
 

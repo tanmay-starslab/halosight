@@ -161,11 +161,12 @@ pub struct XrismExportApiResponse {
     pub content: String,
 }
 
-/// The cluster temperature, density and velocities come from gas above 5e5 K; without any they would be a preset's.
+/// The cluster temperature, density and velocities come from gas above 5e5 K, and the maps from at least 128 cells;
+/// without them they would be a preset's.
 fn with_hot_gas(state: &AppState, wanted: bool) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
     let active = state.active_if(wanted)?;
     match &active {
-        Some(l) if !l.snapshot.temp_k.iter().any(|&t| t >= 5.0e5) => Err(crate::NoData::HotGas),
+        Some(l) if l.snapshot.len() < 128 || !l.snapshot.temp_k.iter().any(|&t| t >= 5.0e5) => Err(crate::NoData::HotGas),
         _ => Ok(active),
     }
 }
@@ -709,9 +710,7 @@ mod tests {
         let json_sz: serde_json::Value = serde_json::from_slice(&body_sz).unwrap();
         assert_json_all_finite(&json_sz, "xrism-active-snap-sz");
         assert!(json_sz["y500_mpc2"].as_f64().unwrap() > 0.0);
-        assert_eq!(
-            json_sz["source_note"].as_str().unwrap(),
-            "Projected directly from active 3D GasSnapshot"
-        );
+        let note = json_sz["source_note"].as_str().unwrap();
+        assert!(note.starts_with("Projected directly from active 3D GasSnapshot; beta-model comparison assumes"), "{note}");
     }
 }
