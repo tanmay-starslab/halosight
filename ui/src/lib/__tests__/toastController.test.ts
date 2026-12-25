@@ -290,6 +290,22 @@ describe('toastController hardening', () => {
       ac.abort();
       assert.equal(abortCtrl.getActiveCount(), 0);
 
+      // A notice is a sentence to read: it outlives an ordinary message.
+      const timeouts: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: () => void, ms: number) => (ms ? timeouts.push(ms) : realSetTimeout(fn, 0))) as unknown as typeof setTimeout;
+      const noticeCtrl = createToastController(document.body);
+      try {
+        noticeCtrl('Read me', undefined, { tone: 'notice' });
+        noticeCtrl('Saved');
+        await flushMicrotasks();
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+      }
+      assert.ok(document.querySelector('.cgs-toast.is-notice'));
+      assert.deepEqual(timeouts, [15_000, 2400]);
+      noticeCtrl.dispose();
+
       assert.equal(document.querySelectorAll('.cgs-toast').length, 0);
     });
   });
