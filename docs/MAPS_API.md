@@ -135,7 +135,9 @@ nodes. In 133 timed cases the median is 0.52 of the time before; 9 tilted cases 
 runs, on busy nodes, found slower ones. Tilted zooms at 4096 pixels take 2.5 to 2.7 times the time before for Enzo `Enzo_64`
 (2.6 s, before 0.9 s), 1.5 times for FLASH (7.0 s) and 1.4 times for RAMSES (4.7 s); at 2048 pixels Enzo takes 1.6 times (0.7 s).
 Thin tilted slabs at 512 pixels take up to 1.5 times (0.1 s). A view tilted by less than 0.0006 degrees clips every cell to
-every pixel and can take 5 times as long (2.4 s for FLASH at 512 pixels).
+every pixel. Over the whole box it takes 1.7 to 5 times the time before (15 s for FLASH at 2048 pixels, 72 s at 4096); zoomed to
+5 percent of the box at 4096 pixels it takes 15 to 19 times (43 s for FLASH, before 2.9 s). Tilted maps of the velocity dispersion at
+4096 pixels take 3.6 times the time before for Enzo (11 s) and half of it for FLASH (24 s).
 
 Sky maps, 1500 pixels of a 512 by 256 map against the mean of 25 sightlines from the observer in each: median and worst
 difference 0.0000 and 0.0003 dex for an observer in the densest RAMSES cell (round kernels: 3.4 and 4.3), 0.0001 and
