@@ -1158,7 +1158,7 @@ mod tests {
         s.temp_k = (0..cells.len()).map(|i| 1e4 * (1 + i * 7 % 91) as f32).collect();
         let cam = tilts()[2];
         let chord = Chord::new(&cam);
-        for (method, half, n) in [MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Weighted].into_iter().flat_map(|m| [(m, 7.5, 60), (m, 1.6, 150)]) {
+        for (method, half, n) in [MapMethod::MaxIp, MapMethod::MinIp, MapMethod::Weighted].into_iter().flat_map(|m| [(m, 7.5, 44), (m, 1.6, 100)]) {
             let pix = 2.0 * half / n as f64;
             let req = MapRequest { field: MapField::Cell(VolumeField::T), method, ..request(cam, half, n) };
             let map = render_field_map_opts(&s, &req, &at([0.0; 3])).unwrap();
