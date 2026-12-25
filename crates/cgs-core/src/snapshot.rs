@@ -213,7 +213,8 @@ pub struct SfGasRecord {
     /// suite records which cells are on it: the rule is then not applied, and replies say so.
     pub model: Option<SfGasModel>,
     /// The suite's stated star-formation threshold when it is not the model's default, as total gas
-    /// density in units of n_H at `X_H = 0.76` [cm^-3]. Used where no SFR is recorded.
+    /// density in units of n_H at `X_H = 0.76` [cm^-3]. Used where no SFR is recorded. It can only
+    /// raise the model's own cut: a value below 0.10 cm^-3 has no effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nh_threshold_cm3: Option<f64>,
     /// Where the statement comes from, or why the rule cannot be applied.

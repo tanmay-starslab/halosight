@@ -7490,6 +7490,7 @@ with h5py.File(path, "w") as f:
         let objects: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json")).unwrap();
         let mut seen = std::collections::BTreeMap::new();
+        let mut own_threshold = 0;
         for o in &objects {
             let suite = format!("{} {}", o["scale"].as_str().unwrap(), o["suite"].as_str().unwrap());
             // No cell bundle is hosted for the IGM boxes and the DREAMS halos.
@@ -7499,8 +7500,18 @@ with h5py.File(path, "w") as f:
             let url = format!("any/resolve/main/{}/gas.cgs1", o["rawId"].as_str().unwrap());
             let r = crate::hosted_raycast::hosted_gas_record(&url).sf_gas.unwrap_or_else(|| panic!("{suite}: no sf_gas record"));
             assert!(r.source.len() > 20, "{suite}");
-            seen.insert(suite, (r.model, r.nh_threshold_cm3));
+            // a lower value would be reported in the reply and change nothing
+            assert!(r.nh_threshold_cm3.is_none_or(|t| t >= 0.10), "{suite}");
+            // Auriga runs whose gas joins the equation of state far below the cut
+            let raw = o["rawId"].as_str().unwrap();
+            if raw.starts_with("AuD") || raw.starts_with("AuL") || raw == "Au38_L3" {
+                assert!(r.model.is_none() && r.source.contains("near n_H = 0.0"), "{raw}: {r:?}");
+                own_threshold += 1;
+                continue;
+            }
+            assert_eq!(*seen.entry(suite.clone()).or_insert((r.model, r.nh_threshold_cm3)), (r.model, r.nh_threshold_cm3), "{suite} {raw}");
         }
+        assert_eq!(own_threshold, 22);
         let with = |m: Option<SfGasModel>| -> Vec<&str> {
             seen.iter().filter(|(_, v)| v.0 == m).map(|(k, _)| k.as_str()).collect()
         };

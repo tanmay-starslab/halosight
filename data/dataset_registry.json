@@ -2638,7 +2638,141 @@
    ],
    "sf_gas": {
     "model": "SpringelHernquist03",
-    "source": "Springel & Hernquist (2003) two-phase gas (Grand et al. 2017, arXiv:1610.01159). The paper derives a threshold of 0.13 cm^-3, but the stored cells reach the equation of state at n_H = 0.10 to 0.11 cm^-3, so the model's default is used"
+    "source": "Springel & Hernquist (2003) two-phase gas (Grand et al. 2017, arXiv:1610.01159). The paper derives a threshold of 0.13 cm^-3, but the stored cells of the main haloes reach the equation of state at n_H = 0.10 to 0.13 cm^-3, so the model's default is used; the dwarf and low-mass series and Au38_L3 have records of their own"
+   },
+   "object_overrides": {
+    "cgm-AuD0": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD1": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD2": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD4": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD5": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD6": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD7": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD8": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD9": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD10": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD11": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL1": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL2": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL5": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL6": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL7": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL8": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL9": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL10": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-Au38_L3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    }
    }
   },
   {
