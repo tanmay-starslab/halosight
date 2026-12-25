@@ -199,6 +199,10 @@ fn default_model_provenance() -> String {
     IonizationModel::Cloudy17Fg11.provenance().to_string()
 }
 
+/// Name of the interpolation rule of the ion tables, part of the keys of products kept on disk.
+/// Change it with the rule, or ion cubes and profiles of the old one are served again.
+pub const ION_INTERPOLATION_RULE: &str = "cubic-constant-u";
+
 pub const Z_RED_LEN: usize = 5;
 /// Tabulated redshift nodes of the embedded 4D ionization grids.
 pub const REDSHIFT_GRID: [f64; Z_RED_LEN] = [0.0, 0.5, 1.0, 2.0, 3.0];

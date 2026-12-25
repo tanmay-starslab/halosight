@@ -17,7 +17,6 @@ near 0 where the cut fits a run, near 100 where the run puts gas on its equation
 from __future__ import annotations
 
 import collections
-import itertools
 import json
 import sys
 from pathlib import Path
@@ -25,6 +24,10 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO / "scripts"))
+from ion_table_interp import interpolate_logf  # noqa: E402
+
 SH03_NH, SIMBA_NH, HOT_K, X_H = 0.10, 0.13, 5.0e5, 0.76
 # model of a file without a suite record, by its format number
 BY_CODE = {0: "SpringelHernquist03", 1: "SpringelHernquist03", 3: "SimbaPressurizedIsm", 4: "EaglePolytrope", 13: "EaglePolytrope"}
@@ -91,27 +94,21 @@ def server_temp(path, object_id=None):
 
 
 class Table:
-    """The shipped c23.01 / FG20 fractions at z = 0, linear in log f."""
+    """The shipped c23.01 / FG20 fractions at z = 0, with the engine's interpolation."""
 
     def __init__(self):
         d = REPO / "crates/cgs-core/data"
         m = json.loads((d / "cloudy_ions_c23_fg20_meta.json").read_text())
-        self.ions, self.lo, self.hi = m["ions"], m["logf_min"], m["logf_max"]
-        self.q = np.fromfile(d / "cloudy_ions_16_c23_fg20.bin", np.uint8).reshape(m["shape"])[:, 0]
-        self.ax = [(m[f"{k}_min"], m[f"{k}_max"], m[f"{k}_len"]) for k in ("nH", "Z", "T")]
+        q = np.fromfile(d / "cloudy_ions_16_c23_fg20.bin", np.uint8).reshape(m["shape"])
+        self.ions, self.z_axis = m["ions"], m["redshifts"]
+        self.logf = m["logf_min"] + q / 255.0 * (m["logf_max"] - m["logf_min"])
+        self.ax = [np.linspace(m[f"{k}_min"], m[f"{k}_max"], m[f"{k}_len"]) for k in ("nH", "Z", "T")]
 
     def frac(self, ion, *state):
-        q, xs = self.q[self.ions.index(ion)], []
-        for v, (lo, hi, n) in zip(state, self.ax):
-            x = (np.clip(np.log10(np.maximum(v, 1e-30)), lo, hi) - lo) * (n - 1) / (hi - lo)
-            i = np.minimum(x.astype(int), n - 2)
-            xs.append((i, x - i))
-        logf = sum(
-            np.prod([f if up else 1 - f for (_, f), up in zip(xs, c)], axis=0)
-            * (self.lo + q[tuple(i + up for (i, _), up in zip(xs, c))] / 255.0 * (self.hi - self.lo))
-            for c in itertools.product((0, 1), repeat=3)
-        )
-        return 10.0**logf
+        state = [np.log10(np.maximum(v, 1e-30)) for v in state]
+        z = np.zeros(state[0].shape)
+        logf = interpolate_logf(self.logf[self.ions.index(ion)], "fg20", self.z_axis, *self.ax, z, *state)
+        return np.where(logf > -12.0 + 1e-12, 10.0 ** np.minimum(logf, 0.0), 0.0)
 
 
 def ion_mass(c, table, sel, temp):
