@@ -1134,8 +1134,8 @@ fn render_field_map_opts_impl(
     }) };
 
     let (n_cells, stride) = (cells.len(), exact_stride(cells.len()));
-    const BLOCK: usize = 512;
-    let blocks = n_cells / BLOCK;
+    const RUN: usize = 512;
+    let blocks = n_cells / RUN;
     let block_stride = exact_stride(blocks) as usize;
     let g = if let Some(g) = voronoi_grid { g } else { (0..n_cells)
         .into_par_iter()
@@ -1148,8 +1148,8 @@ fn render_field_map_opts_impl(
             let i = cells.start
                 + if exact.is_some() {
                     (k as u64 * stride % n_cells as u64) as usize
-                } else if grid.is_some() && k < blocks * BLOCK {
-                    (k / BLOCK) * block_stride % blocks * BLOCK + k % BLOCK
+                } else if grid.is_some() && k < blocks * RUN {
+                    (k / RUN) * block_stride % blocks * RUN + k % RUN
                 } else {
                     k
                 };

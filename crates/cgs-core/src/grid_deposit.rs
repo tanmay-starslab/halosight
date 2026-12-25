@@ -184,7 +184,12 @@ impl GridDeposit {
     fn aligned(&self, axes: &[(usize, f64); 3], side: f64, lo: V3, hi: V3, s: &mut Scratch, row: &mut impl FnMut(usize, &[f64])) -> bool {
         let range = |(k, sign): (usize, f64)| if sign > 0.0 { (lo[k], hi[k]) } else { (-hi[k], -lo[k]) };
         let (d0, d1) = range(axes[2]);
-        let depth = if self.f.half_depth.is_finite() { self.depth_share(side, d0, d1) } else { 1.0 };
+        let depth = match self.f.period {
+            _ if self.f.half_depth == f64::INFINITY => 1.0,
+            Some(l) if self.f.half_depth >= 0.5 * l => 1.0,
+            Some(l) => [-l, 0.0, l].iter().map(|s| self.depth_share(side, d0 + s, d1 + s)).sum(),
+            None => self.depth_share(side, d0, d1),
+        };
         if depth <= 0.0 {
             return false;
         }
@@ -1096,6 +1101,10 @@ mod tests {
         for center in [[6.0; 3], [1.3, 7.9, 0.2]] {
             let f = Frame { period: Some(12.0), ..frame(face(), center, 6.0, 50) };
             assert!(column(&s, f, false).iter().all(|v| (v / 12.0 - 1.0).abs() < 1e-12));
+            for depth in [11.7, 12.0, 30.0] {
+                let f = Frame { period: Some(12.0), half_depth: 0.5 * depth, ..frame(face(), center, 6.0, 50) };
+                assert!(column(&s, f, false).iter().all(|v| (v / depth.min(12.0) - 1.0).abs() < 1e-12), "depth {depth}");
+            }
         }
     }
 
