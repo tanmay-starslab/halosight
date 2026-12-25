@@ -7259,6 +7259,9 @@ mod tests {
         for (wrote, exact) in [(3.085678e21, KPC_CM), (3.086e21, KPC_CM), (3.08568e24, MPC_CM), (3.09e18, 3.09e18), (1.0, 1.0)] {
             assert_eq!(exact_length_unit(wrote), exact, "{wrote}");
         }
+        let tng = r#"{"sim_code":"Gadget-4","Header":{"Time":1.0,"HubbleParam":0.6774,"UnitLength_in_cm":3.085678e21},"PartType0":{"Coordinates":[[1,2,3]],"Density":[1e-5],"InternalEnergy":[100]}}"#;
+        let raw = parse_dataset_bytes(tng.as_bytes(), Some("snap.gadget.json")).unwrap();
+        assert_eq!(inspect_parsed_dataset(&raw, None, None).unwrap().suggested_units.unit_length_cm, KPC_CM);
     }
 
     fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
