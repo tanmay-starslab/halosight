@@ -132,6 +132,10 @@ One damped line at the centre of a wide window, b = 15 to 40 km/s, 40 noise seed
 | Spectra pane, R ≥ 2,000, S/N ≥ 5 | 7,946, 14,767 of 15,000 | 8,100, 1,701 | 73, 53 |
 | ray request, R ≥ 2,000, S/N ≥ 5 | 12,132, 14,767 of 15,000 | 3,598, 1,701 | 210, 53 |
 
+The damping rules were chosen on this set. On the test half of the 480,000 mocks below, log N 19 and 20.3, both fitters now find 9,597 of
+9,600 columns within 0.1 dex at R ≥ 5,000 and S/N ≥ 10 (5,613 for the pane and 8,407 for a ray request before), and none of the
+other three goes unflagged.
+
 A window that the trough fills shows no continuum, and the column is then flagged: ±600 km/s is too narrow
 above log N = 19.2.
 
@@ -227,11 +231,30 @@ used to choose the rule, set 3 was not. All sets together:
 - **Fewer fits in ray requests.** A fit that is not significant is no longer returned.
 - **Flagged values.** They are not better than before, and at R = 5,000 and below more of those of a ray request are more than
   1 dex off (1,289 against 1,061 at 5,000): one shallow component replaces several saturated ones. Quote the limit.
-- **R = 10,000.** The weakest point of the rule. On 28 rays that were not used to choose it (S/N 30, one seed, 0 and 5 km/s), 4 of 96
-  measured columns of the app are missed (8 of 121 before), by less than 1 dex.
+- **Where it helps.** At R = 5,000 and below. At R = 20,000 the old rules already missed few columns of these rays, and ray requests
+  miss as many as before. On set 3 alone, missed of measured, before and now: ray request 7 of 283, 5 of 322 (R = 20,000), 11 of 134,
+  0 of 39 (5,000), 34 of 104, 0 of 12 (2,000); app 0 of 143, 0 of 141, then 11 of 89, 0 of 12, then 42 of 87, 0 of 6.
+- **R = 10,000 and noisy spectra.** On set 3 (one seed, 0 and 5 km/s) the app misses 4 of 96 at R = 10,000 and S/N 30 (8 of 121 before)
+  and 5 of 70 at R = 20,000 and S/N 10 (7 of 80 before); a ray request misses 7 of 60 in the latter (6 of 67 before).
 - **Limits.** Of 7,832 lower limits of ray requests two lie above the gas column, one of them by more than 0.05 dex.
 - **Independence.** The mocks have one component, a Gaussian instrument profile and a perfect continuum. Blends with lines of other
   ions are not modelled, so on real data a weaker line can be contaminated where this one is not.
+
+**Other objects.** After the rule was final: 40 random oblique rays through ten objects, seven of them from simulations not used above
+(`benchmarks/results/fit_verdicts_fresh_rays.json`). Before, now:
+
+| R, S/N | app: missed of measured | by > 1 dex | ray request: missed of measured | by > 1 dex | verdicts that differ |
+|:--|--:|--:|--:|--:|--:|
+| 5,000, 30 | 21 of 65, 4 of 17 | 12, 3 | 5 of 24, 4 of 17 | 0, 3 | 46, 2 of 280 |
+| 10,000, 30 | 6 of 73, 3 of 69 | 2, 1 | 6 of 51, 4 of 70 | 2, 1 | 36, 9 of 280 |
+| 20,000, 10 | 13 of 53, 4 of 39 | 9, 3 | 7 of 36, 5 of 40 | 3, 3 | 22, 9 of 280 |
+| 20,000, 30 | 3 of 82, 2 of 76 | 1, 0 | 2 of 74, 2 of 80 | 0, 0 | 20, 8 of 280 |
+| 45,000, 30 | 1 of 87, 1 of 83 | 0, 0 | 3 of 84, 2 of 86 | 0, 0 | 17, 7 of 280 |
+
+**Cold interstellar gas can still pass as measured, more than 3 dex too low.** All seven columns of each fitter that are more than 1 dex off are O I
+in a STARFORGE cloud. The likely reason is very narrow, cold components that hold nearly all of the column and add almost no absorption, so that
+the line and its weaker lines look like those of a small column. A lower limit on b for 100 K instead of 10⁴ K does not catch them. An earlier
+set of 40 rays had two more such cases at R = 5,000 (Fe II in STARFORGE, 3.3 dex low, and Si III, 1.0 dex low); it was not run again.
 
 ### Two fitters, one verdict
 
