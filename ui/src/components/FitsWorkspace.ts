@@ -3796,6 +3796,7 @@ export class FitsWorkspace {
       if (!full.ok) return fail(full);
       const payload = await readPayload<{ result?: BackendFieldMapResponse }>(full);
       if (!payload.result) throw new Error('Invalid backend 2D map payload');
+      this.mapJobs.set(body, id);
       return payload.result;
     } finally {
       signal.removeEventListener('abort', drop);
@@ -5907,6 +5908,8 @@ export class FitsWorkspace {
 
   /** Last render the server answered for the shown map; null when the shown map came from elsewhere. */
   private lastRenderBody: MapRenderBody | null = null;
+  /** The job that made a map, by its render body: the server still has the last one and saves it as it is. */
+  private readonly mapJobs = new WeakMap<MapRenderBody, string>();
   private exporting = false;
 
   private async exportServerMap(): Promise<void> {
@@ -5929,7 +5932,7 @@ export class FitsWorkspace {
       const res = await fetch(`${API_BASE}/api/maps/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, job: this.mapJobs.get(body) }),
         signal: ac.signal,
       });
       if (this.destroyed || ac.signal.aborted) return;
