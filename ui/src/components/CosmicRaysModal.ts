@@ -777,6 +777,8 @@ export class CosmicRaysModal {
   private log10Kappa = 29.48;
   private epsilonCr = 0.1;
   private sfrMsunYr = 2.5;
+  /** The user moved the slider since the source was chosen; before that an opened file gives its own rate. */
+  private sfrGiven = false;
   private presets: CrHaloPresetSpec[] = [];
   private result: CosmicRayTransportResult | null = null;
   private latexCache = '';
@@ -1160,6 +1162,8 @@ export class CosmicRaysModal {
       () => {
         uisfx.play('select');
         this.presetId = this.presetSelectEl.value || 'active';
+        this.sfrGiven = false;
+        if (this.presetId === 'active' && this.sfrValEl) this.sfrValEl.textContent = 'file';
         const matched = this.presets.find((p) => p.id === this.presetId);
         if (matched) {
           this.log10Kappa = clampFinite(matched.log10_kappa_par, KAPPA_MIN, KAPPA_MAX, this.log10Kappa);
@@ -1220,6 +1224,7 @@ export class CosmicRaysModal {
         if (!raw || !Number.isFinite(parsed)) return;
         const logSfr = clampFinite(parsed, LOG_SFR_MIN, LOG_SFR_MAX, Math.log10(clampFinite(this.sfrMsunYr, SFR_MIN, SFR_MAX, 2.5)));
         this.sfrMsunYr = clampFinite(Math.pow(10, logSfr), SFR_MIN, SFR_MAX, this.sfrMsunYr);
+        this.sfrGiven = true;
         const label = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
         if (this.sfrValEl) this.sfrValEl.textContent = label;
         this.sfrSliderEl.setAttribute('aria-valuetext', `${label} Msun/yr`);
@@ -1330,7 +1335,7 @@ export class CosmicRaysModal {
           transport_mode: safeMode,
           log10_kappa_par: safeKappa,
           epsilon_cr: safeEps,
-          sfr_msun_yr: safeSfr,
+          ...(this.presetId === 'active' && !this.sfrGiven ? {} : { sfr_msun_yr: safeSfr }),
         }),
       });
       if (!resp.ok) {

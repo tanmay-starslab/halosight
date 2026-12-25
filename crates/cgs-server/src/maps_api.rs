@@ -698,7 +698,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
-    if let (false, MapField::Cell(f)) = (unloaded, field) {
+    // a bricked pack holds no cells yet: it is asked once its bricks are read
+    if let (false, None, MapField::Cell(f)) = (unloaded, &bricked, field) {
         crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
     }
     let mut cell_range = None;
@@ -947,6 +948,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         };
         let (b, stats) = crate::maps_hosted::bricked::load(pr, sel, ids, *bytes, stages, cancel).await.map_err(hosted_err)?;
         loaded = b.loaded.clone();
+        if let (false, MapField::Cell(f)) = (loaded.snapshot.is_empty(), field) {
+            crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
+        }
         bricked_block = Some(crate::maps_hosted::bricked::provenance_block(&stats, *bytes));
         bundle = Some(b);
     }

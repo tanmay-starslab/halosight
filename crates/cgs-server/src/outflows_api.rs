@@ -75,9 +75,27 @@ fn get_demo_outflow_snapshot(preset: OutflowDemoPreset) -> Arc<LoadedSnapshot> {
     }
 }
 
+/// Stellar mass sets the potential of the Bernoulli part; the caller may give it.
+fn need_mass(snap: &cgs_core::GasSnapshot, p: &OutflowAnalysisRequest) -> Result<(), crate::NoData> {
+    if p.m_star_override_msun.is_some_and(|m| m.is_finite() && m > 1.0e2) {
+        return Ok(());
+    }
+    crate::api_helpers::need_stars(snap, 1)
+}
+
+/// Every loading factor is divided by the star formation rate as well; the caller may give it.
+fn need_mass_and_rate(snap: &cgs_core::GasSnapshot, p: &OutflowAnalysisRequest) -> Result<(), crate::NoData> {
+    need_mass(snap, p)?;
+    if p.sfr_override_msun_yr.is_some_and(|s| s.is_finite() && s > 1.0e-6) {
+        return Ok(());
+    }
+    crate::api_helpers::need_sfr(snap)
+}
+
 fn resolve_outflow_snapshot(
     state: &AppState,
     source_req: Option<&str>,
+    need: impl FnOnce(&cgs_core::GasSnapshot) -> Result<(), crate::NoData>,
 ) -> Result<(Arc<LoadedSnapshot>, String, String), Response> {
     let raw = source_req.unwrap_or("active").trim();
     if let Some(preset) = OutflowDemoPreset::from_name(raw) {
@@ -92,12 +110,7 @@ fn resolve_outflow_snapshot(
     }
 
     if raw.eq_ignore_ascii_case("active") || raw.is_empty() {
-        // stellar mass sets the potential and the star formation rate divides every loading factor
-        let ready = state.active_snapshot().and_then(|l| {
-            crate::api_helpers::need_stars(&l.snapshot, 1)?;
-            crate::api_helpers::need_sfr(&l.snapshot).map(|()| l)
-        });
-        return match ready {
+        return match state.active_snapshot().and_then(|l| need(&l.snapshot).map(|()| l)) {
             Ok(l) => {
                 let label = format!("Active Snapshot ({})", l.source);
                 Ok((l, "active".to_string(), label))
@@ -172,7 +185,7 @@ pub async fn outflows_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<OutflowsApiRequest>,
 ) -> Response {
-    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key()) {
+    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key(), |s| need_mass_and_rate(s, &req.params)) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -202,7 +215,7 @@ pub async fn outflows_loading_handler(
     State(state): State<AppState>,
     Json(req): Json<OutflowsApiRequest>,
 ) -> Response {
-    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key()) {
+    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key(), |s| need_mass_and_rate(s, &req.params)) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -234,7 +247,7 @@ pub async fn outflows_bernoulli_handler(
     State(state): State<AppState>,
     Json(req): Json<OutflowsApiRequest>,
 ) -> Response {
-    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key()) {
+    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key(), |s| need_mass(s, &req.params)) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -267,7 +280,7 @@ pub async fn outflows_dtb_handler(
     State(state): State<AppState>,
     Json(req): Json<OutflowsApiRequest>,
 ) -> Response {
-    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key()) {
+    let (loaded, source, source_label) = match resolve_outflow_snapshot(&state, req.source_key(), |_| Ok(())) {
         Ok(v) => v,
         Err(resp) => return resp,
     };

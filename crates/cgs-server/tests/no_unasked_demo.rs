@@ -246,7 +246,7 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
     snap.meta.format = SimFormat::ArepoTng;
     snap.sfr_msun_yr = vec![0.0; snap.len()];
-    snap.temp_k.iter_mut().for_each(|t| *t = t.min(4.0e5));
+    snap.temp_k.iter_mut().for_each(|t| *t = t.min(4.0e6)); // 0.34 keV, below what the X-ray lab models
     (snap.bx_ug, snap.by_ug, snap.bz_ug) = (Vec::new(), Vec::new(), Vec::new());
     open(&state, snap, "hydro_only.hdf5");
     for (uri, body, code) in [
@@ -263,6 +263,8 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
         ("/api/cr/transport", json!({ "preset": "active", "b0_ug": 1.0 }), "no_sfr"),
         ("/api/cr/export", json!({ "format": "csv", "request": { "preset": "active" } }), "no_bfield"),
         ("/api/outflows/loading", json!({}), "no_sfr"),
+        ("/api/outflows/loading", json!({ "sfr_override_msun_yr": 0.0 }), "no_sfr"),
+        ("/api/outflows/analyze", json!({ "m_star_override_msun": 1.0e10 }), "no_sfr"),
     ] {
         let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
         let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -288,6 +290,12 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let (status, _, bytes) = call(&other, Method::POST, "/api/nebular/bpt", &json!({})).await;
     let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_sfr")));
+    // the potential and the spectrum need no rate
+    for uri in ["/api/outflows/bernoulli", "/api/outflows/down-the-barrel"] {
+        assert_eq!(call(&state, Method::POST, uri, &json!({})).await.0, StatusCode::OK, "{uri}");
+    }
+    let own = json!({ "sfr_override_msun_yr": 2.0 });
+    assert_eq!(call(&state, Method::POST, "/api/outflows/analyze", &own).await.0, StatusCode::OK);
     // the caller's own field and rate are not made up
     let given = json!({ "preset": "active", "b0_ug": 1.0, "sfr_msun_yr": 2.0 });
     assert_eq!(call(&state, Method::POST, "/api/cr/transport", &given).await.0, StatusCode::OK);

@@ -2045,7 +2045,7 @@ pub fn compute_broadband_sed(
         }
     }
 
-    if stellar_bins.is_empty() || total_m_star < 1.0e6 {
+    if stellar_bins.is_empty() {
         // Composite main-sequence stellar population anchored to snapshot SFR & halo scale
         let m_star_est = (1.8e10 * (sfr_eff / 2.5).powf(0.85)).clamp(3.0e8, 3.0e11);
         total_m_star = m_star_est;
@@ -2941,6 +2941,36 @@ mod tests {
         assert!(csv.contains("jwst_f444w") && csv.contains("alma_b6"));
         let tex = format_nebular_apj_latex(&full);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("Energy Balance"));
+    }
+
+    /// The spectrum follows the rate and the stellar mass of the file, without a least value for either.
+    #[test]
+    fn a_quiet_galaxy_gets_no_star_formation_and_a_small_one_no_extra_stars() {
+        let one = |v: f32| vec![v; 4];
+        let sed = |rate: f32, m_star: f32| {
+            let mut snap = GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
+            let n = snap.len();
+            snap.sfr_msun_yr = vec![rate / n as f32; n];
+            snap.stars = Some(crate::snapshot::StarParticles {
+                x_kpc: one(0.0), y_kpc: one(0.0), z_kpc: one(0.0), hsml_kpc: one(0.1),
+                lum_g: one(1.0), lum_r: one(1.0), lum_i: one(1.0),
+                vx_kms: one(0.0), vy_kms: one(0.0), vz_kms: one(0.0),
+                mass_msun: one(m_star / 4.0), age_gyr: one(8.0), metallicity_zsun: one(0.2),
+            });
+            compute_broadband_sed(&snap, &NebularSedRequest::default(), None)
+        };
+        let mut uv = 0.0;
+        for rate in [0.0_f32, 0.01, 0.15, 2.0] {
+            let s = sed(rate, 1.0e8);
+            assert!((s.sfr_msun_yr - rate as f64).abs() < 1.0e-6, "{rate}: {}", s.sfr_msun_yr);
+            assert!(s.nu_fnu_total_cgs.iter().all(|v| v.is_finite()) && s.l_uv_lsun > uv, "{rate}: {}", s.l_uv_lsun);
+            uv = s.l_uv_lsun;
+        }
+        // the least rate of 0.15 Msun/yr that this lab once had gave a dead galaxy 41 times the UV light of its stars
+        assert!(sed(0.0, 1.0e8).l_uv_lsun < 0.05 * sed(0.15, 1.0e8).l_uv_lsun);
+        let (dwarf, big) = (sed(0.0, 1.0e5), sed(0.0, 1.0e8));
+        assert!((dwarf.m_star_msun - 1.0e5).abs() < 1.0, "{}", dwarf.m_star_msun);
+        assert!((dwarf.l_bol_lsun / big.l_bol_lsun / 1.0e-3 - 1.0).abs() < 0.1, "{} {}", dwarf.l_bol_lsun, big.l_bol_lsun);
     }
 
     #[test]

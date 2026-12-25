@@ -41,16 +41,21 @@ fn check_preset(req: &CosmicRayTransportRequest) -> Result<(), &'static str> {
 fn active_background(
     state: &AppState,
     req: Option<&CosmicRayTransportRequest>,
-) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, crate::NoData> {
+) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, Box<Response>> {
+    let refuse = |e: crate::NoData| Box::new(e.into_response());
     let Some(req) = req.filter(|r| asks_active(r)) else {
         return Ok(None);
     };
-    let l = state.active_snapshot()?;
+    let l = state.active_snapshot().map_err(refuse)?;
     if req.b0_ug.is_none() {
-        crate::api_helpers::need_bfield(&l.snapshot)?;
+        crate::api_helpers::need_bfield(&l.snapshot).map_err(refuse)?;
     }
     if req.sfr_msun_yr.is_none() {
-        crate::api_helpers::need_sfr(&l.snapshot)?;
+        crate::api_helpers::need_sfr(&l.snapshot).map_err(refuse)?;
+    }
+    if let Some((lo, hi)) = cgs_core::cosmic_rays::radii_without_gas(&l.snapshot, req) {
+        let msg = format!("The open snapshot has no gas between {lo} and {hi} kpc from its centre. Set r_min_kpc and r_max_kpc to its size, or choose a model halo");
+        return Err(Box::new(crate::api_helpers::bad_request(msg)));
     }
     Ok(Some(l))
 }
@@ -65,7 +70,7 @@ pub async fn cr_transport_handler(
     }
     let loaded_opt = match active_background(&state, Some(&req)) {
         Ok(l) => l,
-        Err(e) => return e.into_response(),
+        Err(resp) => return *resp,
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -138,7 +143,7 @@ pub async fn cr_export_handler(
     let wanted = req.request.as_ref().filter(|_| req.result.is_none());
     let loaded_opt = match active_background(&state, wanted) {
         Ok(l) => l,
-        Err(e) => return e.into_response(),
+        Err(resp) => return *resp,
     };
 
     let res = tokio::task::spawn_blocking(
