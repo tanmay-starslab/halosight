@@ -128,9 +128,11 @@ cells drawn by their share of the column of each of the 16 ions, on 40 rays each
 
 The storage step alone allows 0.024 dex. A subset of 742 of these models, and 160 with c17.03 / FG11
 at the cells of published SALSA sightlines (z = 0.099: mean -0.032 to -0.003, 95% 0.101 to 0.021), is
-kept as a test (`crates/cgs-core/tests/ion_table_direct_cloudy.rs`). The plain cubic made O I and
-Fe II worse than the linear rule at z = 0.1 and 0.25. A monotone cubic was no better than the plain
-one, and the global spline temet uses overshoots between z = 0 and 0.5 on these five nodes.
+kept as a test (`crates/cgs-core/tests/ion_table_direct_cloudy.rs`). The plain cubic moved O I further
+from CLOUDY than the linear rule (mean +0.013 to -0.036 dex at z = 0.1) and Fe II too (-0.022 to
+-0.040). A monotone cubic was no better than the plain one (95% 0.063 and 0.112 at z = 0.1 and 1.5),
+and the global spline temet uses overshoots between z = 0 and 0.5 on these five nodes (95% 0.130 dex
+at z = 0.1).
 
 **At the nodes** the table is the CLOUDY result to half a storage step: 18 direct single-model
 runs, 4,770 values above the floor, worst difference 0.0235 dex, every stage outside the 16-ion
