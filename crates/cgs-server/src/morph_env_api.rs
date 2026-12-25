@@ -48,11 +48,24 @@ fn wants_active(preset: Option<&str>) -> bool {
     preset.map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("active"))
 }
 
+/// A name that is no model is an error, not the default model.
+fn check_preset(preset: Option<&str>) -> Result<(), &'static str> {
+    let known = |p: &str| ["spiral_disk", "elliptical_bulge", "major_merger"].iter().any(|k| p.trim().eq_ignore_ascii_case(k));
+    if wants_active(preset) || preset.is_some_and(known) {
+        Ok(())
+    } else {
+        Err("Unknown galaxy. Use active, spiral_disk, elliptical_bulge or major_merger")
+    }
+}
+
 /// `POST /api/analysis/morphology`
 pub async fn morphology_analysis_handler(
     State(state): State<AppState>,
     Json(req): Json<MorphologyAnalysisRequest>,
 ) -> Response {
+    if let Err(msg) = check_preset(req.preset.as_deref()) {
+        return crate::api_helpers::bad_request(msg);
+    }
     let mut loaded = match state.active_if(wants_active(req.preset.as_deref())) {
         Ok(l) => l,
         Err(e) => return e.into_response(),
@@ -106,6 +119,9 @@ pub async fn environment_analysis_handler(
     State(state): State<AppState>,
     Json(req): Json<EnvironmentAnalysisRequest>,
 ) -> Response {
+    if let Err(msg) = check_preset(req.preset.as_deref()) {
+        return crate::api_helpers::bad_request(msg);
+    }
     let loaded = match state.active_if(wants_active(req.preset.as_deref())) {
         Ok(l) => l,
         Err(e) => return e.into_response(),

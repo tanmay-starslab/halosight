@@ -1170,7 +1170,7 @@ export class MorphEnvModal {
         this.disperseBoxEl.innerHTML = `
           <div class="me-disperse-title">
             <span>DisPerSE Compass</span>
-            <span class="mono">${d?.from_catalog ? 'Catalog Match' : 'T-Web Ref'}</span>
+            <span class="mono">${d ? 'Catalog Match' : 'No catalogue'}</span>
           </div>
           <div class="me-disperse-grid">
             <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_skel')}</span><span class="me-kpi-v">${safeFixed(d?.d_skel_mpc_h, 2)} Mpc/h</span></div>

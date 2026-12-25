@@ -870,7 +870,8 @@ pub struct EnvironmentAnalysisResponse {
     pub slice_log_one_plus_delta: Vec<f32>,
     /// Flattened `grid_n x grid_n` midplane tidal shear $q_R$.
     pub slice_shear_qr: Vec<f32>,
-    pub disperse: DisperseCompass,
+    /// `None` without a DisPerSE catalogue.
+    pub disperse: Option<DisperseCompass>,
 }
 
 /// Build a physically realistic synthetic large-scale cosmic-web density box (`N^3`)
@@ -1157,43 +1158,12 @@ pub fn analyze_environment(
         }
     }
 
-    // DisPerSE compass: prefer joined catalog when loaded (and not overridden by non-active preset)
+    // Distances to the filament skeleton come from a loaded DisPerSE catalogue only.
     let disperse = if effective_preset == "active" {
         lookup_disperse_from_catalog(catalog, subhalo_id)
     } else {
         None
-    }
-    .unwrap_or_else(|| {
-        // Derive a clearly labeled T-Web reference compass from the halo's cosmic web class & density
-        let (d_skel, d_node, d_sad1, d_sad2, d_min, delta_5) = match (effective_preset.as_str(), halo_class) {
-            ("elliptical_bulge", _) | (_, CosmicWebClass::Node) => {
-                (0.18, 0.26, 1.15, Some(2.40), 7.85, (14.2 + halo_overdensity.max(0.0) * 3.5).min(60.0))
-            }
-            ("major_merger", _) => {
-                (0.32, 0.94, 0.82, Some(2.15), 6.10, (7.4 + halo_overdensity.max(0.0) * 2.2).min(45.0))
-            }
-            (_, CosmicWebClass::Filament) => {
-                (0.41, 3.25, 1.48, Some(2.90), 5.40, (2.15 + halo_overdensity.max(0.0) * 1.1).min(25.0))
-            }
-            (_, CosmicWebClass::Sheet) => {
-                (1.75, 5.60, 2.85, Some(1.40), 3.60, (0.35 + halo_overdensity * 0.4).clamp(-0.6, 8.0))
-            }
-            (_, CosmicWebClass::Void) => {
-                (4.65, 9.80, 5.90, Some(3.10), 0.92, (-0.72 + halo_overdensity * 0.15).clamp(-0.92, 0.2))
-            }
-        };
-        DisperseCompass {
-            d_skel_mpc_h: d_skel,
-            d_node_mpc_h: d_node,
-            d_saddle_1_mpc_h: d_sad1,
-            d_saddle_2_mpc_h: d_sad2,
-            d_minima_mpc_h: d_min,
-            delta_5,
-            subhalo_id,
-            from_catalog: false,
-            source_label: "T-Web Reference Compass (Load DisPerSE Catalog for Exact IDs)".to_string(),
-        }
-    });
+    };
 
     Ok(EnvironmentAnalysisResponse {
         source_label,
@@ -1352,9 +1322,9 @@ mod tests {
             Some(488530),
         )
         .unwrap();
-        assert!(res.disperse.from_catalog);
-        assert_eq!(res.disperse.subhalo_id, Some(488530));
-        assert!(res.disperse.d_skel_mpc_h > 0.0);
+        assert!(res.disperse.as_ref().unwrap().from_catalog);
+        assert_eq!(res.disperse.as_ref().unwrap().subhalo_id, Some(488530));
+        assert!(res.disperse.as_ref().unwrap().d_skel_mpc_h > 0.0);
         let vol_sum = res.fractions.f_vol_node
             + res.fractions.f_vol_filament
             + res.fractions.f_vol_sheet

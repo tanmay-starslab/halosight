@@ -43,6 +43,10 @@ pub enum NoData {
     Stars,
     /// The opened snapshot has no black hole particles.
     BlackHoles,
+    /// The opened snapshot has no magnetic field.
+    Bfield,
+    /// The opened snapshot has no star formation rates, or all are zero.
+    Sfr,
     /// The opened file is a FITS cube: brightness, laid out as cells only to be drawn in 3D.
     NotGas,
 }
@@ -51,7 +55,7 @@ impl NoData {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Object(_) => StatusCode::NOT_FOUND,
-            Self::Stars | Self::BlackHoles | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Stars | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::CONFLICT,
         }
     }
@@ -65,6 +69,8 @@ impl NoData {
             Self::Catalog => "no_catalog",
             Self::Stars => "no_stars",
             Self::BlackHoles => "no_black_holes",
+            Self::Bfield => "no_bfield",
+            Self::Sfr => "no_sfr",
             Self::NotGas => "not_gas",
         }
     }
@@ -88,6 +94,8 @@ impl std::fmt::Display for NoData {
             Self::Catalog => f.write_str("No loaded catalogue has cluster radii and velocities. Load one first, or choose a model cluster."),
             Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
             Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
+            Self::Bfield => f.write_str("The open snapshot has no magnetic field. Open a file with one, or choose a demo by name."),
+            Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, or choose a demo by name."),
             Self::NotGas => f.write_str("The open FITS cube holds brightness, not gas cells. Open a simulation file for this."),
         }
     }
@@ -140,6 +148,33 @@ pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData
         Ok(())
     } else {
         Err(NoData::Stars)
+    }
+}
+
+/// The labs draw a stand-in field when a snapshot has none; only a demo may show it.
+pub fn need_bfield(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    if is_demo(snap) || snap.has_bfield() {
+        Ok(())
+    } else {
+        Err(NoData::Bfield)
+    }
+}
+
+/// Starlight and magnetic layers of a snapshot that holds neither would show gas, or a constant.
+pub fn need_field(snap: &cgs_core::GasSnapshot, field: cgs_core::VolumeField) -> Result<(), NoData> {
+    match field {
+        cgs_core::VolumeField::StarsGri => need_stars(snap, 1),
+        cgs_core::VolumeField::Bmag | cgs_core::VolumeField::PlasmaBeta => need_bfield(snap),
+        _ => Ok(()),
+    }
+}
+
+/// The labs assume a rate when a snapshot has none; only a demo may show it.
+pub fn need_sfr(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    if is_demo(snap) || snap.sfr_msun_yr.iter().any(|&s| s > 0.0) {
+        Ok(())
+    } else {
+        Err(NoData::Sfr)
     }
 }
 

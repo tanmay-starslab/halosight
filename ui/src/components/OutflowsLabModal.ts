@@ -1,6 +1,7 @@
 import '../styles/outflows-lab-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
@@ -1198,7 +1199,7 @@ export class OutflowsLabModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(await readApiErrorMessage(resp));
       }
       const payload: unknown = await resp.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
@@ -1260,7 +1261,7 @@ export class OutflowsLabModal {
         }),
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.dtbReqSeq) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const dtbResp: unknown = await resp.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.dtbReqSeq || !this.data) return;
       if (!isValidDtbResult(dtbResp)) {

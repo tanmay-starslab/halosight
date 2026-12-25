@@ -197,6 +197,10 @@ pub async fn nebular_sed_analyze_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // the starlight of the spectrum; line ratios alone need none
+    if let Err(e) = crate::api_helpers::need_stars(&loaded.snapshot, 1) {
+        return e.into_response();
+    }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
         Ok(r) => r,
         Err(msg) => {
@@ -268,6 +272,10 @@ pub async fn nebular_sed_only_handler(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // the starlight of the spectrum; line ratios alone need none
+    if let Err(e) = crate::api_helpers::need_stars(&loaded.snapshot, 1) {
+        return e.into_response();
+    }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
         Ok(r) => r,
         Err(msg) => {

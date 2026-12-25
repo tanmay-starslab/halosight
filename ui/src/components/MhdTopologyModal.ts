@@ -1,6 +1,7 @@
 import '../styles/mhd-topology-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
@@ -908,7 +909,7 @@ export class MhdTopologyModal {
           sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = (await resp.json()) as MhdAnalyzeResponse;
       if (seq !== this.reqSeq || ctrl.signal.aborted) return;
       if (!json || typeof json !== 'object') {
@@ -967,7 +968,7 @@ export class MhdTopologyModal {
           sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = (await resp.json()) as RmSynthesisPayload & { source: string };
       if (seq !== this.rmSeq || ctrl.signal.aborted) return;
       if (!json || typeof json !== 'object') {

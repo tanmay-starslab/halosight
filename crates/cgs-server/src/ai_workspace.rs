@@ -5320,10 +5320,20 @@ fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastA
     serde_json::from_value(payload).map_err(|e| format!("Invalid raycast arguments: {e}"))
 }
 
+/// Whether the points of a survey carry an impact parameter in kpc. An unknown survey is left to the cross-match itself.
+fn survey_in_kpc(state: &AppState, id: &str) -> bool {
+    let mut all = cgs_core::obs_benchmarks::builtin_obs_surveys();
+    if let Ok(custom) = state.custom_obs_surveys.read() {
+        all.extend(custom.iter().cloned());
+    }
+    all.iter()
+        .find(|s| s.id.eq_ignore_ascii_case(id.trim()))
+        .is_none_or(|s| s.domain == cgs_core::obs_benchmarks::ObsDomain::CgmRadial && s.x_alt_unit.as_deref() == Some("kpc"))
+}
+
 /// log10 columns of `ion` (H I when not given) on sightlines through the open snapshot, by impact parameter in kpc.
-async fn snapshot_columns(state: &AppState, ion: Option<&str>) -> Result<(Vec<f64>, Vec<f64>), crate::NoData> {
+async fn snapshot_columns(state: &AppState, ion: cgs_core::ionization::IonId) -> Result<(Vec<f64>, Vec<f64>), crate::NoData> {
     let loaded = state.active_snapshot()?;
-    let ion = ion.and_then(cgs_core::ionization::IonId::from_name).unwrap_or(cgs_core::ionization::IonId::HI);
     let cast = move || {
         [25.0, 50.0, 85.0, 125.0, 175.0]
             .iter()
@@ -5657,7 +5667,21 @@ pub async fn execute_scientific_tool(
         "obs_crossmatch" => {
             let mut args = args.clone();
             if args.get("sim_x").is_none() && args.get("sim_y").is_none() {
-                match snapshot_columns(state, args.get("ion").and_then(Value::as_str)).await {
+                // one ion on both sides, at impact parameters in kpc on both sides
+                let ion = match args.get("ion").and_then(Value::as_str).map(str::trim).filter(|i| !i.is_empty()) {
+                    None => Some(cgs_core::ionization::IonId::HI),
+                    Some(i) => cgs_core::ionization::IonId::from_name(i),
+                };
+                let Some(ion) = ion else {
+                    return (StatusCode::BAD_REQUEST, json!({ "error": "Unknown ion. Use a name such as OVI or MgII" }), None);
+                };
+                if args.get("survey_id").and_then(Value::as_str).is_some_and(|id| !survey_in_kpc(state, id)) {
+                    let error = "This survey has no impact parameters in kpc. Send sim_x and sim_y in its own units";
+                    return (StatusCode::BAD_REQUEST, json!({ "error": error }), None);
+                }
+                args["ion"] = json!(format!("{ion:?}"));
+                args["use_x_alt"] = json!(true);
+                match snapshot_columns(state, ion).await {
                     Ok((x, y)) => {
                         args["sim_x"] = json!(x);
                         args["sim_y"] = json!(y);
@@ -13756,7 +13780,19 @@ mod tests {
         assert_eq!((status, &val["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{val}");
 
         let state = state.with_demo();
-        let (x, y) = snapshot_columns(&state, Some("O VI")).await.unwrap();
+        // the reply compares one ion in one unit whatever the caller left out
+        let explicit = json!({ "survey_id": "cos_halos", "ion": "OVI", "use_x_alt": true });
+        let (_, want, _) = execute_scientific_tool(&state, "obs_crossmatch", &explicit, "t").await;
+        let (status, got, _) =
+            execute_scientific_tool(&state, "obs_crossmatch", &json!({ "survey_id": "cos_halos", "ion": "O VI" }), "t").await;
+        assert_eq!((status, &got["chi2_red"]), (StatusCode::OK, &want["chi2_red"]), "{got}");
+        let (status, hi, _) = execute_scientific_tool(&state, "obs_crossmatch", &json!({ "survey_id": "cos_halos" }), "t").await;
+        assert_eq!((status, &hi["ion"]), (StatusCode::OK, &json!("HI")), "{hi}");
+        for bad in [json!({ "survey_id": "cos_halos", "ion": "Zz IX" }), json!({ "survey_id": "accept" })] {
+            let (status, val, _) = execute_scientific_tool(&state, "obs_crossmatch", &bad, "t").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} {val}");
+        }
+        let (x, y) = snapshot_columns(&state, cgs_core::ionization::IonId::OVI).await.unwrap();
         assert!(x.len() >= 3, "{x:?}");
         let ovi = cgs_core::ionization::IonId::OVI as usize;
         for (b, log_n) in x.iter().zip(&y) {

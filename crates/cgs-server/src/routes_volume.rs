@@ -606,6 +606,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 
     let (loaded, source) = match resolve_drawable(
         &state,
+        Some(field),
         req.object_id,
         req.scale,
         req.suite,
@@ -798,19 +799,24 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 }
 
 /// [`resolve_snapshot_for_request`], and also an opened FITS cube: it can be drawn, though it is no gas to compute with.
+/// `field` is refused when the snapshot does not hold it.
 async fn resolve_drawable(
     state: &AppState,
+    field: Option<VolumeField>,
     object_id: Option<String>,
     scale: Option<String>,
     suite: Option<String>,
     box_size: Option<f64>,
 ) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
-    if object_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
-            return Ok((loaded, "rust-loaded".to_string()));
-        }
+    let opened = state.loaded.read().ok().and_then(|g| g.clone());
+    let found = match opened {
+        Some(loaded) if object_id.as_deref().is_none_or(|s| s.trim().is_empty()) => (loaded, "rust-loaded".to_string()),
+        _ => resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await?,
+    };
+    if let Some(field) = field {
+        crate::api_helpers::need_field(&found.0.snapshot, field).map_err(|e| Box::new(e.into_response()))?;
     }
-    resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await
+    Ok(found)
 }
 
 pub(crate) async fn volume_voxelize_handler(
@@ -1041,6 +1047,7 @@ pub(crate) async fn volume_compare_handler(
 
     let (loaded_a, _) = match resolve_drawable(
         &state,
+        Some(field_a),
         req.object_id_a,
         req.scale_a,
         req.suite_a,
@@ -1061,6 +1068,7 @@ pub(crate) async fn volume_compare_handler(
     {
         match resolve_drawable(
             &state,
+            Some(field_b),
             req.object_id_b,
             req.scale_b,
             req.suite_b,
@@ -1072,6 +1080,9 @@ pub(crate) async fn volume_compare_handler(
             Err(resp) => return *resp,
         }
     } else {
+        if let Err(e) = crate::api_helpers::need_field(&loaded_a.snapshot, field_b) {
+            return e.into_response();
+        }
         Arc::clone(&loaded_a)
     };
 
@@ -1402,6 +1413,7 @@ async fn execute_multilevel_volume_request(
 
     let (loaded, source) = match resolve_drawable(
         &state,
+        Some(field),
         req.object_id,
         req.scale,
         req.suite,
@@ -2044,6 +2056,7 @@ pub(crate) async fn local_viz_superres_handler(
     } else if has_object_id {
         match resolve_drawable(
             &state,
+            None,
             trimmed_object_id.clone(),
             req.scale,
             req.suite,
@@ -2059,6 +2072,11 @@ pub(crate) async fn local_viz_superres_handler(
     } else {
         return (StatusCode::PRECONDITION_FAILED, Json(crate::NoData::Snapshot.body())).into_response();
     };
+    if let Some(field) = VolumeField::from_name(&req.field) {
+        if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, field) {
+            return e.into_response();
+        }
+    }
 
     let width = req.width;
     let height = req.height;
@@ -2461,6 +2479,7 @@ pub(crate) async fn local_viz_clipmap_handler(
     {
         match resolve_drawable(
             &state,
+            None,
             req.object_id,
             req.scale,
             req.suite,
@@ -2476,6 +2495,10 @@ pub(crate) async fn local_viz_clipmap_handler(
     } else {
         return crate::NoData::Snapshot.into_response();
     };
+
+    if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, field) {
+        return e.into_response();
+    }
 
     let center_kpc = req.center_kpc;
     let half_size_kpc = req.half_size_kpc;

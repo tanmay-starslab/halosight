@@ -217,10 +217,10 @@ impl DustPolPreset {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::OrionAAlma => "Orion A Filament / ALMA Band 7",
-            Self::Planck353Cloud => "Planck 353 GHz Molecular Cloud",
-            Self::Fire2SpiralHawc => "FIRE-2 Magnetized Spiral Arm / HAWC+",
-            Self::StarforgeCorePol2 => "STARFORGE Dense Core / POL-2",
+            Self::OrionAAlma => "Model: Orion A Filament / ALMA Band 7",
+            Self::Planck353Cloud => "Model: Planck 353 GHz Molecular Cloud",
+            Self::Fire2SpiralHawc => "Model: FIRE-2 Magnetized Spiral Arm / HAWC+",
+            Self::StarforgeCorePol2 => "Model: STARFORGE Dense Core / POL-2",
             Self::ActiveSnapshot => "Active Loaded Simulation Snapshot",
         }
     }

@@ -698,6 +698,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
+    if let (false, MapField::Cell(f)) = (unloaded, field) {
+        crate::api_helpers::need_field(&loaded.snapshot, f).map_err(|e| Box::new(e.into_response()))?;
+    }
     let mut cell_range = None;
     let mut cell_set_label =
         if sel.is_some() && particle == ParticleType::Gas { "All hosted cells" } else { "All loaded cells" }.to_string();
@@ -1472,6 +1475,13 @@ pub async fn maps_panel_grid_handler(
     } else {
         loaded
     };
+    for p in &parsed_panels {
+        if let PanelKind::Field { field: MapField::Cell(f), .. } = p {
+            if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, *f) {
+                return e.into_response();
+            }
+        }
+    }
     let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);

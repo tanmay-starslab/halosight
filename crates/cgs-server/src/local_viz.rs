@@ -677,6 +677,9 @@ pub async fn manifest_v2_handler(
 
     let mut gas_fields = serde_json::Map::new();
     for spec in GAS_FIELD_SPECS {
+        if VolumeField::from_name(spec.key).is_some_and(|f| crate::api_helpers::need_field(&loaded.snapshot, f).is_err()) {
+            continue;
+        }
         let mut cubes = serde_json::Map::new();
         for i in 0..MULTILEVEL_HALF_FRACTIONS.len() {
             let lvl = format!("L{i}");
@@ -902,7 +905,7 @@ pub async fn manifest_v2_handler(
                 }
             }
         },
-        "stars": {
+        "stars": crate::api_helpers::need_stars(&loaded.snapshot, 1).is_ok().then(|| serde_json::json!({
             "levels": ["S0", "S1", "S2", "S3", "S4"],
             "bands": ["i", "r", "g"],
             "display": {
@@ -913,7 +916,7 @@ pub async fn manifest_v2_handler(
                 "formula": "lupton2004"
             },
             "cubes": star_cubes
-        },
+        })),
         "luts": {
             "path": "luts/luts.json",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1379,6 +1382,7 @@ async fn get_or_compute_cached_level(
     stretch: StretchMode,
     model: IonizationModel,
 ) -> Result<(Arc<CachedLocalVizLevel>, &'static str), Box<Response>> {
+    crate::api_helpers::need_field(&loaded.snapshot, field).map_err(|e| Box::new(e.into_response()))?;
     let loaded = if field == VolumeField::StarsGri {
         crate::star_hsml::ensure(state, loaded).await?
     } else {

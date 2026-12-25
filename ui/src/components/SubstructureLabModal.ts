@@ -552,10 +552,10 @@ export class SubstructureLabModal {
 
           <div class="sub-header-controls">
             <select class="sub-select" data-slot="sub-preset" aria-label="Host and simulation preset">
-              <option value="milky_way_tng50" selected>Milky Way + TNG50</option>
-              <option value="m31_elvis_pair">M31 / ELVIS Pair</option>
-              <option value="fire2_baryonic_vs_dmo">FIRE-2 Baryonic vs DMO</option>
-              <option value="saga_analog">SAGA Analog</option>
+              <option value="milky_way_tng50" selected>Model: Milky Way + TNG50</option>
+              <option value="m31_elvis_pair">Model: M31 / ELVIS Pair</option>
+              <option value="fire2_baryonic_vs_dmo">Model: FIRE-2 Baryonic vs DMO</option>
+              <option value="saga_analog">Model: SAGA Analog</option>
             </select>
 
             <div class="sub-seg-group" role="group" aria-label="Physics mode">

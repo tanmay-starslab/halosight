@@ -2003,9 +2003,9 @@ pub fn compute_broadband_sed(
         1.0
     };
     let sfr_eff = if let Some(b) = bpt_opt {
-        b.sfr_ha_msun_yr.max(total_sfr).max(0.15)
+        b.sfr_ha_msun_yr.max(total_sfr)
     } else {
-        total_sfr.max(0.15)
+        total_sfr
     };
     let m_dust_eff = total_dust_msun.max(1.0e6 * sfr_eff.sqrt());
 

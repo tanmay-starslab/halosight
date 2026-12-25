@@ -27,12 +27,43 @@ fn asks_active(req: &CosmicRayTransportRequest) -> bool {
     req.preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("active"))
 }
 
+/// A name that is no halo is an error, not the default halo.
+fn check_preset(req: &CosmicRayTransportRequest) -> Result<(), &'static str> {
+    match req.preset.as_deref().map(str::trim) {
+        Some(p) if !asks_active(req) && !p.is_empty() && cgs_core::cosmic_rays::CrHaloPresetId::from_name(p).is_none() => {
+            Err("Unknown halo. Use active, fire2_m12i, m82_starburst, dwarf_m11 or thermal_control")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The opened snapshot when the request asks for it, with the field and the rate that the request does not give itself.
+fn active_background(
+    state: &AppState,
+    req: Option<&CosmicRayTransportRequest>,
+) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    let Some(req) = req.filter(|r| asks_active(r)) else {
+        return Ok(None);
+    };
+    let l = state.active_snapshot()?;
+    if req.b0_ug.is_none() {
+        crate::api_helpers::need_bfield(&l.snapshot)?;
+    }
+    if req.sfr_msun_yr.is_none() {
+        crate::api_helpers::need_sfr(&l.snapshot)?;
+    }
+    Ok(Some(l))
+}
+
 /// `POST /api/cr/transport`
 pub async fn cr_transport_handler(
     State(state): State<AppState>,
     Json(req): Json<CosmicRayTransportRequest>,
 ) -> Response {
-    let loaded_opt = match state.active_if(asks_active(&req)) {
+    if let Err(msg) = check_preset(&req) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let loaded_opt = match active_background(&state, Some(&req)) {
         Ok(l) => l,
         Err(e) => return e.into_response(),
     };
@@ -101,8 +132,11 @@ pub async fn cr_export_handler(
     Json(req): Json<CrExportRequest>,
 ) -> Response {
     let format = req.format.trim().to_ascii_lowercase();
-    let wanted = req.result.is_none() && req.request.as_ref().is_some_and(asks_active);
-    let loaded_opt = match state.active_if(wanted) {
+    if let Some(Err(msg)) = req.request.as_ref().map(check_preset) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let wanted = req.request.as_ref().filter(|_| req.result.is_none());
+    let loaded_opt = match active_background(&state, wanted) {
         Ok(l) => l,
         Err(e) => return e.into_response(),
     };

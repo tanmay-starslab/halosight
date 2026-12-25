@@ -92,7 +92,12 @@ fn resolve_outflow_snapshot(
     }
 
     if raw.eq_ignore_ascii_case("active") || raw.is_empty() {
-        return match state.active_snapshot() {
+        // stellar mass sets the potential and the star formation rate divides every loading factor
+        let ready = state.active_snapshot().and_then(|l| {
+            crate::api_helpers::need_stars(&l.snapshot, 1)?;
+            crate::api_helpers::need_sfr(&l.snapshot).map(|()| l)
+        });
+        return match ready {
             Ok(l) => {
                 let label = format!("Active Snapshot ({})", l.source);
                 Ok((l, "active".to_string(), label))

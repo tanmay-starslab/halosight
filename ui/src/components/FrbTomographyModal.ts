@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -150,7 +151,7 @@ interface HaloImpactBin {
   dm_pc_cm3: number;
   dm_p16: number;
   dm_p84: number;
-  rm_abs_rad_m2: number;
+  rm_abs_rad_m2: number | null;
   sm_kpc_m20_3: number;
   tau_sc_ms: number;
 }
@@ -1527,7 +1528,7 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as Partial<MacquartAnalysisResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       if (!isPlainObject(raw)) throw new Error('Invalid Macquart response payload');
@@ -1586,7 +1587,7 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as Partial<HaloProfileResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       if (!isPlainObject(raw) || !Array.isArray(raw.regime_curves)) {
@@ -1646,7 +1647,7 @@ export class FrbTomographyModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const data = (await resp.json()) as Partial<FrbExportResponse> | null;
       if (this.destroyed || controller.signal.aborted) return;
       if (!isPlainObject(data)) throw new Error('Invalid export response payload');
@@ -1784,7 +1785,7 @@ export class FrbTomographyModal {
     }
 
     const srcPill = this.el.querySelector('[data-slot="halo-source-pill"]');
-    if (srcPill) srcPill.textContent = !d.snapshot_curve ? 'Models only' : d.snapshot_has_bfield ? 'MHD B-Field Active' : 'Equipartition B';
+    if (srcPill) srcPill.textContent = !d.snapshot_curve ? 'Models only' : d.snapshot_has_bfield ? 'MHD B-Field Active' : 'No magnetic field';
 
     const tbody = this.el.querySelector('[data-slot="halo-table-body"]');
     if (tbody) {

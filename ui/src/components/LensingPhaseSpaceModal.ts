@@ -1126,8 +1126,8 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Lens preset">
-            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'cluster_macs_nfw' ? 'true' : 'false'}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">TNG-Cluster Strong Lens</button>
-            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'galaxy_sie_lens' ? 'true' : 'false'}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">SIE Galaxy Lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'cluster_macs_nfw' ? 'true' : 'false'}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">Model: cluster lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'galaxy_sie_lens' ? 'true' : 'false'}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">Model: SIE lens</button>
             <button type="button" class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'active' ? 'true' : 'false'}" data-lens-preset="active" data-cursor="pointer">Active Snapshot</button>
           </div>
           <label class="lp-slider-group">

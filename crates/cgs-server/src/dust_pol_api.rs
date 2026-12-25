@@ -132,7 +132,11 @@ fn clone_active_snapshot(
     state: &AppState,
     preset: DustPolPreset,
 ) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
-    state.active_if(preset == DustPolPreset::ActiveSnapshot)
+    let active = state.active_if(preset == DustPolPreset::ActiveSnapshot)?;
+    if let Some(l) = &active {
+        crate::api_helpers::need_bfield(&l.snapshot)?;
+    }
+    Ok(active)
 }
 
 /// `POST /api/dust-pol/analyze`: atomic single-snapshot synthesis + HRO/DCF analysis.

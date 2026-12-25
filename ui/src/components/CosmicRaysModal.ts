@@ -1,5 +1,6 @@
 import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -320,10 +321,10 @@ function isAbortError(err: unknown): boolean {
 }
 
 const FALLBACK_PRESETS: Array<{ id: string; name: string; sfr: number; logK: number; eps: number; mode: CrTransportMode }> = [
-  { id: 'fire2_m12i', name: 'FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
-  { id: 'm82_starburst', name: 'M82 Nuclear Starburst Calorimeter', sfr: 10.0, logK: 28.48, eps: 0.1, mode: 'combined' },
-  { id: 'dwarf_m11', name: 'Dwarf Galaxy CR-Dominated CGM (m11)', sfr: 0.22, logK: 29.0, eps: 0.12, mode: 'combined' },
-  { id: 'thermal_control', name: 'Thermal-Only Control (No CR)', sfr: 2.5, logK: 29.48, eps: 0.0, mode: 'combined' },
+  { id: 'fire2_m12i', name: 'Model: FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
+  { id: 'm82_starburst', name: 'Model: M82 Nuclear Starburst Calorimeter', sfr: 10.0, logK: 28.48, eps: 0.1, mode: 'combined' },
+  { id: 'dwarf_m11', name: 'Model: Dwarf Galaxy CR-Dominated CGM (m11)', sfr: 0.22, logK: 29.0, eps: 0.12, mode: 'combined' },
+  { id: 'thermal_control', name: 'Model: Thermal-Only Control (No CR)', sfr: 2.5, logK: 29.48, eps: 0.0, mode: 'combined' },
 ];
 
 function ensureCosmicRaysStyles(): void {
@@ -1332,7 +1333,7 @@ export class CosmicRaysModal {
         }),
       });
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(await readApiErrorMessage(resp));
       }
       const data: unknown = await resp.json();
       if (ctrl.signal.aborted || this.disposed || seq !== this.fetchSeq) return;
@@ -1374,7 +1375,7 @@ export class CosmicRaysModal {
         signal: ctrl.signal,
         body: JSON.stringify({ format, result: sourceResult }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const text = await resp.text();
       if (ctrl.signal.aborted || this.disposed) return;
       if (!text) throw new Error('Empty export payload');

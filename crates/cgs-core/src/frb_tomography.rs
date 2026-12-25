@@ -1150,7 +1150,8 @@ pub struct HaloImpactBin {
     pub dm_pc_cm3: f64,
     pub dm_p16: f64,
     pub dm_p84: f64,
-    pub rm_abs_rad_m2: f64,
+    /// `None` when the snapshot has no magnetic field.
+    pub rm_abs_rad_m2: Option<f64>,
     pub sm_kpc_m20_3: f64,
     pub tau_sc_ms: f64,
 }
@@ -1293,7 +1294,7 @@ pub fn compute_analytical_halo_curve(
                 dm_pc_cm3: dm,
                 dm_p16: dm * 0.78,
                 dm_p84: dm * 1.26,
-                rm_abs_rad_m2: rm_abs,
+                rm_abs_rad_m2: Some(rm_abs),
                 sm_kpc_m20_3: sm,
                 tau_sc_ms,
             }
@@ -1468,7 +1469,6 @@ pub fn raytrace_snapshot_halo_profile(
     let z_halo = snapshot.meta.redshift.max(0.0);
     let has_b = snapshot.has_bfield();
     let two_pi_over_n = 2.0 * std::f64::consts::PI / (n_az as f64);
-    let rm_fallback_scale = RM_PREFACTOR * 0.45 / (1.0 + z_halo);
     let tau_pref = 560.0 * freq_ghz.max(0.05).powf(-4.4) / (1.0 + z_halo).powf(3.4);
 
     let bins: Vec<HaloImpactBin> = rho_over_r200_grid
@@ -1513,13 +1513,7 @@ pub fn raytrace_snapshot_halo_profile(
                     &mut neighbors,
                 );
                 dms_buf[k] = res.dm_pc_cm3;
-                rms_buf[k] = if has_b {
-                    res.rm_rad_m2.abs()
-                } else {
-                    // Graceful equipartition B ~ 0.5 uG fallback if snapshot lacks MHD B-field.
-                    // res.dm_pc_cm3 is already in observer frame (1/(1+z)); RM scales as (1+z)^(-2).
-                    res.dm_pc_cm3 * rm_fallback_scale
-                };
+                rms_buf[k] = res.rm_rad_m2.abs();
                 sms_buf[k] = emission_measure_to_sm(res.em_pc_cm6, 2.2e-3);
             }
 
@@ -1547,7 +1541,7 @@ pub fn raytrace_snapshot_halo_profile(
                 dm_pc_cm3: dm_med,
                 dm_p16,
                 dm_p84,
-                rm_abs_rad_m2: rm_med,
+                rm_abs_rad_m2: has_b.then_some(rm_med),
                 sm_kpc_m20_3: sm_med,
                 tau_sc_ms,
             }
@@ -2892,39 +2886,19 @@ mod tests {
     }
 
     #[test]
-    fn raytrace_snapshot_no_bfield_rm_fallback_scales_as_inv_1pz_squared() {
-        let mut snap_z0 = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
-        snap_z0.bx_ug.clear();
-        snap_z0.by_ug.clear();
-        snap_z0.bz_ug.clear();
-        snap_z0.meta.redshift = 0.0;
-        assert!(!snap_z0.has_bfield());
-
-        let mut snap_z1 = snap_z0.clone();
-        snap_z1.meta.redshift = 1.0;
-
-        let idx_z0 = SpatialIndex::build(&snap_z0);
-        let idx_z1 = SpatialIndex::build(&snap_z1);
-
-        let grid = [0.25, 0.5];
-        let prof_z0 = raytrace_snapshot_halo_profile(&snap_z0, &idx_z0, "z0", &grid, 4, 1.0);
-        let prof_z1 = raytrace_snapshot_halo_profile(&snap_z1, &idx_z1, "z1", &grid, 4, 1.0);
-
-        for (b0, b1) in prof_z0.bins.iter().zip(prof_z1.bins.iter()) {
-            assert!(b0.dm_pc_cm3 > 0.0 && b1.dm_pc_cm3 > 0.0);
-            let expected_rm_z1 = RM_PREFACTOR * b1.dm_pc_cm3 * 0.45 / 2.0;
-            assert!(
-                (b1.rm_abs_rad_m2 - expected_rm_z1).abs() < 1e-10 * expected_rm_z1.max(1.0),
-                "RM fallback at z=1 missing 1/(1+z): got {}, expected {}",
-                b1.rm_abs_rad_m2,
-                expected_rm_z1
-            );
-            let ratio = b1.rm_abs_rad_m2 / b0.rm_abs_rad_m2;
-            assert!(
-                (ratio - 0.25).abs() < 1e-10,
-                "Expected RM(z=1)/RM(z=0) = 1/(1+1)^2 = 0.25, got {ratio}"
-            );
-        }
+    fn a_snapshot_without_a_field_has_no_rotation_measure() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        snap.bx_ug = vec![1.0; snap.len()];
+        snap.by_ug = snap.bx_ug.clone();
+        snap.bz_ug = snap.bx_ug.clone();
+        let idx = SpatialIndex::build(&snap);
+        let with = raytrace_snapshot_halo_profile(&snap, &idx, "with", &[0.25, 0.5], 4, 1.0);
+        assert!(with.bins.iter().all(|b| b.rm_abs_rad_m2.is_some_and(|v| v > 0.0)));
+        snap.bx_ug.clear();
+        snap.by_ug.clear();
+        snap.bz_ug.clear();
+        let without = raytrace_snapshot_halo_profile(&snap, &idx, "without", &[0.25, 0.5], 4, 1.0);
+        assert!(without.bins.iter().all(|b| b.rm_abs_rad_m2.is_none() && b.dm_pc_cm3 > 0.0));
     }
 
     #[test]

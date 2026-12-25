@@ -82,7 +82,7 @@ fn resolve_mhd_snapshot(
             "demo_turbulent_dynamo".to_string(),
             false,
         )),
-        "active" | "" => match state.active_snapshot() {
+        "active" | "" => match state.active_snapshot().and_then(|l| crate::api_helpers::need_bfield(&l.snapshot).map(|()| l)) {
             Ok(l) => Ok((l, "active".to_string(), false)),
             Err(e) => Err(e.into_response()),
         },

@@ -474,7 +474,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
     vec![
         CrHaloPresetSpec {
             id: "fire2_m12i".to_string(),
-            name: "FIRE-2 MW-Mass CR Halo (m12i)".to_string(),
+            name: "Model: FIRE-2 MW-Mass CR Halo (m12i)".to_string(),
             short_label: "FIRE-2 m12i (MW)".to_string(),
             category: "L* Spiral CGM".to_string(),
             description: "Milky Way-mass halo with fiducial FIRE-2 CR diffusion (kappa_par = 3e29 cm^2/s, epsilon_CR = 0.10) showing strong non-thermal CGM support (P_CR/P_th ~ 2 to 8) and boosted O VI covering fractions.".to_string(),
@@ -498,7 +498,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "m82_starburst".to_string(),
-            name: "M82 Nuclear Starburst Calorimeter".to_string(),
+            name: "Model: M82 Nuclear Starburst Calorimeter".to_string(),
             short_label: "M82 Starburst".to_string(),
             category: "Starburst Calorimeter".to_string(),
             description: "Compact nuclear starburst with high Sigma_gas, intense 60 uG magnetic fields, fast 350 km/s wind, and strong Fermi-LAT hadronic gamma-ray calorimetry (f_cal ~ 0.35 to 0.50).".to_string(),
@@ -522,7 +522,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "dwarf_m11".to_string(),
-            name: "Dwarf Galaxy CR-Dominated CGM (m11)".to_string(),
+            name: "Model: Dwarf Galaxy CR-Dominated CGM (m11)".to_string(),
             short_label: "Dwarf m11 (CR-Dom)".to_string(),
             category: "Low-Mass Dwarf".to_string(),
             description: "Low-mass dwarf halo (M_200c = 8e10 Msun) where shallow potential and low thermal pressure allow CRs to dominate halo support out to R_200c while remaining strongly sub-calorimetric in gamma rays.".to_string(),
@@ -546,7 +546,7 @@ pub fn builtin_cr_presets() -> Vec<CrHaloPresetSpec> {
         },
         CrHaloPresetSpec {
             id: "thermal_control".to_string(),
-            name: "Thermal-Only Control (No CR)".to_string(),
+            name: "Model: Thermal-Only Control (No CR)".to_string(),
             short_label: "Thermal Control".to_string(),
             category: "No-CR Baseline".to_string(),
             description: "Matched Milky Way-mass halo with zero CR injection (epsilon_CR = 0) demonstrating unmodified thermal instability (t_cool/t_ff < 10) and baseline Mg II / C IV / O VI covering fractions.".to_string(),

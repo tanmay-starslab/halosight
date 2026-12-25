@@ -215,16 +215,90 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
         ("/api/sps/mock-image", json!({ "preset": "active_snapshot" })),
         ("/api/sps/export", json!({ "params": { "preset": "active_snapshot" } })),
         ("/api/agn/scaling", json!({ "use_active_snapshot": true })),
+        ("/api/chem/metal-budget", json!({ "source": "active" })),
+        ("/api/nebular/sed", json!({})),
+        ("/api/outflows/analyze", json!({})),
     ] {
         let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
         let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_stars")), "{uri}");
     }
+    for uri in ["/api/volume?field=stars&resolution=16", "/api/local-viz/stars/S0/gri.rgba.gz?n=16"] {
+        let (status, _, bytes) = call(&state, Method::GET, uri, &Value::Null).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_stars")), "{uri}");
+    }
+    // the 3D view reads the manifest to offer its star layer
+    let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["stars"], Value::Null);
     snap.stars = stars;
     open(&state, snap, "no_holes.hdf5");
     let (status, _, bytes) = call(&state, Method::POST, "/api/agn/scaling", &json!({ "use_active_snapshot": true })).await;
     let j: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_black_holes")));
+}
+
+/// Many simulations store no magnetic field, and a gas file may hold no star formation rates.
+#[tokio::test]
+async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
+    let state = state("no-field");
+    let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.sfr_msun_yr = vec![0.0; snap.len()];
+    (snap.bx_ug, snap.by_ug, snap.bz_ug) = (Vec::new(), Vec::new(), Vec::new());
+    open(&state, snap, "hydro_only.hdf5");
+    for (uri, body, code) in [
+        ("/api/mhd/analyze", json!({}), "no_bfield"),
+        ("/api/mhd/lic-slice", json!({}), "no_bfield"),
+        ("/api/mhd/rm-synthesis", json!({}), "no_bfield"),
+        ("/api/dust-pol/analyze", json!({ "preset": "active_snapshot" }), "no_bfield"),
+        ("/api/dust-pol/export", json!({ "params": { "preset": "active_snapshot" } }), "no_bfield"),
+        ("/api/cr/transport", json!({ "preset": "active", "sfr_msun_yr": 2.0 }), "no_bfield"),
+        ("/api/cr/transport", json!({ "preset": "active", "b0_ug": 1.0 }), "no_sfr"),
+        ("/api/cr/export", json!({ "format": "csv", "request": { "preset": "active" } }), "no_bfield"),
+        ("/api/outflows/loading", json!({}), "no_sfr"),
+    ] {
+        let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!(code)), "{uri} {body}");
+    }
+    for uri in ["/api/volume?field=Bmag&resolution=16", "/api/local-viz/gas/L0/PlasmaBeta.u8.gz?n=16"] {
+        let (status, _, bytes) = call(&state, Method::GET, uri, &Value::Null).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_bfield")), "{uri}");
+    }
+    let (status, _, _) = call(&state, Method::POST, "/api/maps/render", &json!({ "field": "Bmag", "n_pix": 32, "method": "weighted" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a map of a field that is not there");
+    let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
+    let fields = serde_json::from_slice::<Value>(&bytes).unwrap()["gas"]["fields"].clone();
+    assert!(fields.get("nH").is_some() && fields.get("Bmag").is_none(), "the 3D view is not offered it either");
+    // the caller's own field and rate are not made up
+    let given = json!({ "preset": "active", "b0_ug": 1.0, "sfr_msun_yr": 2.0 });
+    assert_eq!(call(&state, Method::POST, "/api/cr/transport", &given).await.0, StatusCode::OK);
+    let (status, _, bytes) = call(&state, Method::POST, "/api/frb/halo-profile", &json!({})).await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    let bin = &j["snapshot_curve"]["bins"][0];
+    assert_eq!((status, &bin["rm_abs_rad_m2"]), (StatusCode::OK, &Value::Null), "{bin}");
+    assert!(bin["dm_pc_cm3"].as_f64().is_some_and(|v| v > 0.0));
+    let (status, _, bytes) = call(&state, Method::POST, "/api/analysis/environment", &json!({})).await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((status, &j["disperse"]), (StatusCode::OK, &Value::Null), "no catalogue, no distances");
+}
+
+/// A misspelt name is an error, not the default model.
+#[tokio::test]
+async fn an_unknown_model_name_is_an_error() {
+    let state = state("wrong-name");
+    for (uri, body) in [
+        ("/api/lensing/analyze", json!({ "preset": "zzz" })),
+        ("/api/cr/transport", json!({ "preset": "zzz" })),
+        ("/api/spectra/blind-find", json!({ "preset": "zzz" })),
+        ("/api/analysis/morphology", json!({ "preset": "zzz" })),
+        ("/api/analysis/environment", json!({ "preset": "zzz" })),
+    ] {
+        let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {}", String::from_utf8_lossy(&bytes[..bytes.len().min(120)]));
+    }
 }
 
 /// A FITS cube is opened as cells whose density and temperature stand for brightness. It is drawn, never computed with.

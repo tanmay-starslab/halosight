@@ -2756,7 +2756,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
     vec![
         FinderPresetInfo {
             id: "cos_ovi_civ".into(),
-            title: "HST/COS Warm-Hot O VI + C IV System".into(),
+            title: "Demo: HST/COS Warm-Hot O VI + C IV System".into(),
             instrument: "HST/COS G130M + G160M".into(),
             redshift_hint: 0.2270,
             resolving_power: 18_000.0,
@@ -2766,7 +2766,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
         },
         FinderPresetInfo {
             id: "hires_mgii_feii".into(),
-            title: "Keck/HIRES 2-Component Mg II + Fe II System".into(),
+            title: "Demo: Keck/HIRES 2-Component Mg II + Fe II System".into(),
             instrument: "Keck/HIRES".into(),
             redshift_hint: 0.6540,
             resolving_power: 45_000.0,
@@ -2776,7 +2776,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
         },
         FinderPresetInfo {
             id: "uves_civ_siiv".into(),
-            title: "VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
+            title: "Demo: VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
             instrument: "VLT/UVES".into(),
             redshift_hint: 1.4250,
             resolving_power: 50_000.0,
@@ -2900,7 +2900,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "hires_mgii_feii".into(),
-                title: "Keck/HIRES 2-Component Mg II + Fe II System".into(),
+                title: "Demo: Keck/HIRES 2-Component Mg II + Fe II System".into(),
                 instrument: "Keck/HIRES".into(),
                 resolving_power: r,
                 snr,
@@ -2964,7 +2964,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "uves_civ_siiv".into(),
-                title: "VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
+                title: "Demo: VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
                 instrument: "VLT/UVES".into(),
                 resolving_power: r,
                 snr,
@@ -3028,7 +3028,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "cos_ovi_civ".into(),
-                title: "HST/COS Warm-Hot O VI + C IV System".into(),
+                title: "Demo: HST/COS Warm-Hot O VI + C IV System".into(),
                 instrument: "HST/COS G130M + G160M".into(),
                 resolving_power: r,
                 snr,

@@ -1,6 +1,7 @@
 import '../styles/chem-evo-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1105,7 +1106,7 @@ export class ChemEvoModal {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = (await resp.json()) as unknown;
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!isValidChemEvoResult(json)) {
@@ -1121,7 +1122,10 @@ export class ChemEvoModal {
       if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.isInactive()) {
         return;
       }
-      if (this.statusEl) this.statusEl.textContent = 'Backend offline';
+      if (this.statusEl) {
+        this.statusEl.textContent = err instanceof Error ? err.message : 'Backend offline';
+        this.statusEl.dataset.tooltip = this.statusEl.textContent;
+      }
     } finally {
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
@@ -1146,7 +1150,7 @@ export class ChemEvoModal {
         }),
       });
       if (ctrl.signal.aborted || this.isInactive()) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as unknown;
       if (ctrl.signal.aborted || this.isInactive()) return;
       if (!isRecord(raw)) {
