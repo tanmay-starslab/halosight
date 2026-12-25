@@ -236,6 +236,8 @@ export function syncTooltipAriaLabel(el: Element): void {
   if (el.hasAttribute('data-cgs-title')) return;
   const text = (el.getAttribute('data-tooltip') ?? '').trim();
   const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
+  // nothing to set or take back: skip the label and text lookups, the main cost on long lists
+  if (!text && !isAutoAria) return;
   if (!isAutoAria && (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'))) return;
   // a form control named by a <label> keeps that name; aria-label would override it
   const labelled =

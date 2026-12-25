@@ -1055,6 +1055,7 @@ function syncTooltipAriaLabel(el) {
   if (el.hasAttribute("data-cgs-title")) return;
   const text = (el.getAttribute("data-tooltip") ?? "").trim();
   const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === "1";
+  if (!text && !isAutoAria) return;
   if (!isAutoAria && (el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby"))) return;
   const labelled = (el.labels?.length ?? 0) > 0 || typeof el.closest === "function" && el.closest("label") !== null;
   if (!text || labelled || (el.textContent ?? "").trim().length > 0) {
