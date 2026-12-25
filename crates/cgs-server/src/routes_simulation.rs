@@ -2872,7 +2872,7 @@ pub(crate) async fn simulation_recenter_handler(
     let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) else {
         return (
             StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({ "error": "No snapshot loaded." })),
+            Json(crate::NoData::Snapshot.body()),
         )
             .into_response();
     };

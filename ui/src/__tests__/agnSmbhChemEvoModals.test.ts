@@ -894,6 +894,12 @@ describe('ChemEvoModal hardening (lifecycle, benchmark abort, clamping, races, a
         globalThis.fetch = (async () => makeJsonResponse({ oops: true })) as typeof fetch;
         await (modal as unknown as { fetchEvolution: () => Promise<void> }).fetchEvolution();
         assert.equal(modal.el.querySelector('[data-slot="ce-status"]')?.textContent, 'Backend offline');
+        // A refused request shows the reason the server gives
+        const noStars = { error: 'The open snapshot has too few star particles for this.', code: 'no_stars' };
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify(noStars), { status: 422, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+        await (modal as unknown as { fetchEvolution: () => Promise<void> }).fetchEvolution();
+        assert.equal(modal.el.querySelector('[data-slot="ce-status"]')?.textContent, noStars.error);
         assert.equal(modal.el.querySelector('[data-slot="ce-kpi-strip"]')?.getAttribute('aria-busy'), 'false');
 
         // Non-finite t_max_gyr renders all tracks safely with finite yield plot bounds

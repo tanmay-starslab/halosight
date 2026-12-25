@@ -1098,6 +1098,7 @@ export class ChemEvoModal {
     if (this.statusEl) this.statusEl.textContent = 'Integrating RK4...';
     this.kpiStripEl?.setAttribute('aria-busy', 'true');
 
+    let failure = 'Backend offline';
     try {
       const resp = await fetch(`${API_BASE}/api/chem/evolve`, {
         method: 'POST',
@@ -1106,7 +1107,10 @@ export class ChemEvoModal {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
-      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
+      if (!resp.ok) {
+        failure = await readApiErrorMessage(resp);
+        throw new Error(failure);
+      }
       const json = (await resp.json()) as unknown;
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!isValidChemEvoResult(json)) {
@@ -1123,8 +1127,8 @@ export class ChemEvoModal {
         return;
       }
       if (this.statusEl) {
-        this.statusEl.textContent = err instanceof Error ? err.message : 'Backend offline';
-        this.statusEl.dataset.tooltip = this.statusEl.textContent;
+        this.statusEl.textContent = failure;
+        this.statusEl.dataset.tooltip = failure;
       }
     } finally {
       if (this.abortCtrl === ctrl) {
