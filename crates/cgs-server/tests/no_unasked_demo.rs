@@ -230,7 +230,8 @@ async fn a_snapshot_without_stars_gets_no_made_up_stars() {
     }
     // the 3D view reads the manifest to offer its star layer
     let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["stars"], Value::Null);
+    let layer = serde_json::from_slice::<Value>(&bytes).unwrap()["stars"].clone();
+    assert_eq!((&layer["levels"], &layer["cubes"]), (&json!([]), &json!({})), "the shape the viewer reads as no stars");
     snap.stars = stars;
     open(&state, snap, "no_holes.hdf5");
     let (status, _, bytes) = call(&state, Method::POST, "/api/agn/scaling", &json!({ "use_active_snapshot": true })).await;
@@ -245,6 +246,7 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3000)).unwrap();
     snap.meta.format = SimFormat::ArepoTng;
     snap.sfr_msun_yr = vec![0.0; snap.len()];
+    snap.temp_k.iter_mut().for_each(|t| *t = t.min(4.0e5));
     (snap.bx_ug, snap.by_ug, snap.bz_ug) = (Vec::new(), Vec::new(), Vec::new());
     open(&state, snap, "hydro_only.hdf5");
     for (uri, body, code) in [
@@ -255,6 +257,8 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
         ("/api/dust-pol/export", json!({ "params": { "preset": "active_snapshot" } }), "no_bfield"),
         ("/api/radio/synchrotron", json!({}), "no_bfield"),
         ("/api/radio/fits", json!({}), "no_bfield"),
+        ("/api/xrism/spectrum", json!({ "preset": "active_snapshot" }), "no_hot_gas"),
+        ("/api/xrism/sz-hydrostatic", json!({ "preset": "active_snapshot" }), "no_hot_gas"),
         ("/api/cr/transport", json!({ "preset": "active", "sfr_msun_yr": 2.0 }), "no_bfield"),
         ("/api/cr/transport", json!({ "preset": "active", "b0_ug": 1.0 }), "no_sfr"),
         ("/api/cr/export", json!({ "format": "csv", "request": { "preset": "active" } }), "no_bfield"),
@@ -274,6 +278,16 @@ async fn a_snapshot_without_a_field_or_star_formation_gets_neither() {
     let (_, _, bytes) = call(&state, Method::GET, "/api/local-viz/manifest_v2.json", &Value::Null).await;
     let fields = serde_json::from_slice::<Value>(&bytes).unwrap()["gas"]["fields"].clone();
     assert!(fields.get("nH").is_some() && fields.get("Bmag").is_none(), "the 3D view is not offered it either");
+    // recorded zeros are a galaxy that forms no stars; no record at all is nothing to draw lines from
+    let quenched = call(&state, Method::POST, "/api/nebular/bpt", &json!({})).await;
+    assert_eq!(quenched.0, StatusCode::OK);
+    let mut unrecorded = state.loaded.read().unwrap().as_ref().unwrap().snapshot.clone();
+    unrecorded.sfr_msun_yr = Vec::new();
+    let other = self::state("no-sfr-record");
+    open(&other, unrecorded, "no_record.hdf5");
+    let (status, _, bytes) = call(&other, Method::POST, "/api/nebular/bpt", &json!({})).await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_sfr")));
     // the caller's own field and rate are not made up
     let given = json!({ "preset": "active", "b0_ug": 1.0, "sfr_msun_yr": 2.0 });
     assert_eq!(call(&state, Method::POST, "/api/cr/transport", &given).await.0, StatusCode::OK);

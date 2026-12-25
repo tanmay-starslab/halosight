@@ -7531,6 +7531,15 @@ with h5py.File(path, "w") as f:
         assert_eq!(own, [("CGM Illustris-1", 0.13)]);
     }
 
+    /// Cubes on disk made under another star-forming gas rule are not reused, also when the sampled cells agree.
+    #[test]
+    fn the_snapshot_fingerprint_follows_the_star_forming_gas_rule() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(500, 3);
+        let before = snapshot_content_fingerprint(&snap);
+        snap.meta.sf_gas = Some(cgs_core::SfGasRecord::as_given("why"));
+        assert_ne!(before, snapshot_content_fingerprint(&snap));
+    }
+
     /// The hosted files carry no kernel record: it comes from the registry, by object.
     #[test]
     fn hosted_objects_take_their_kernel_record_from_the_registry() {

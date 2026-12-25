@@ -796,8 +796,10 @@ pub async fn manifest_v2_handler(
         );
     }
 
+    // no levels is how the 3D view learns that an object has no stars
+    let has_stars = crate::api_helpers::need_stars(&loaded.snapshot, 1).is_ok();
     let mut star_cubes = serde_json::Map::new();
-    for (i, &(vmin, vmax)) in STARS_LEVEL_BOUNDS.iter().enumerate() {
+    for (i, &(vmin, vmax)) in STARS_LEVEL_BOUNDS.iter().enumerate().filter(|_| has_stars) {
         let lvl = format!("S{i}");
         star_cubes.insert(
             lvl.clone(),
@@ -905,8 +907,8 @@ pub async fn manifest_v2_handler(
                 }
             }
         },
-        "stars": crate::api_helpers::need_stars(&loaded.snapshot, 1).is_ok().then(|| serde_json::json!({
-            "levels": ["S0", "S1", "S2", "S3", "S4"],
+        "stars": {
+            "levels": if has_stars { &["S0", "S1", "S2", "S3", "S4"][..] } else { &[] },
             "bands": ["i", "r", "g"],
             "display": {
                 "Q": 8.0,
@@ -916,7 +918,7 @@ pub async fn manifest_v2_handler(
                 "formula": "lupton2004"
             },
             "cubes": star_cubes
-        })),
+        },
         "luts": {
             "path": "luts/luts.json",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
