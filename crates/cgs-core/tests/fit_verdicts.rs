@@ -186,6 +186,31 @@ fn saturated_lines_side_by_side_are_not_damped() {
     assert!(c.reasons.iter().any(|r| r == "The line is saturated."), "{c:?}");
 }
 
+/// The core of a cold cloud is so narrow that only its damping wings absorb. At low resolution a broad thin line with
+/// 1000 times less column has the same profile, and both fits stop there: in these 40 spectra the rules before this
+/// test called 9 such columns of the pane and 10 of the ray request measured, though the damped line fits better. A
+/// column 0.3 dex higher is ruled out, so only the damped line tells.
+#[test]
+fn a_damped_metal_line_is_not_measured_as_a_thin_one() {
+    let cases = [(IonId::OI, 18.4), (IonId::MgII, 17.3)];
+    let mocks = cases.into_iter().flat_map(|(ion, n)| (1..21).map(move |seed| Mock::one(ion, n, 0.7, 5000.0, 30.0, seed)));
+    for (m, v) in all(mocks.collect()) {
+        for c in v.iter().flatten() {
+            let off = (c.log10_n_fit - m.lines[0].1).abs();
+            assert!(c.status != ColumnStatus::Measured || off < 0.3, "{:?} seed {}: {c:?}", m.ion, m.seed);
+        }
+    }
+}
+
+/// Six equal lines, none with a fifth of the column: the largest is judged all the same.
+#[test]
+fn many_equal_lines_are_judged_too() {
+    let lines: Vec<_> = (0..6).map(|i| (-125.0 + 50.0 * i as f64, 13.3, 3.0)).collect();
+    let (line, _) = Mock { ion: IonId::SiIII, lines: lines.clone(), r: 20_000.0, snr: 30.0, seed: 1 }.spectra();
+    let c = check_column(&line, &lines, []);
+    assert!(c.reasons.iter().any(|r| r == "The line is narrower than the instrument profile."), "{c:?}");
+}
+
 /// Neither fit reports a line in pure noise.
 #[test]
 fn noise_has_no_line() {

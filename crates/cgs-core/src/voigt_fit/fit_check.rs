@@ -9,7 +9,7 @@
 use crate::kinematics::{AOD_CONST, C_KMS};
 use crate::line_catalog::{find_line, line_catalog, LineSpec};
 use crate::voigt_fit::{
-    resolve_transition, with_scratch, CompState, ResolvedTransition, TauState, evaluate_voigt_transition_flux_with_lsf_at_z, lookup_line, TransitionSpectrumInput, B_KMS_MAX, B_KMS_MIN, MASKED_FLUX_ERR,
+    resolve_transition, with_scratch, CompState, ResolvedTransition, TauState, evaluate_voigt_transition_flux_with_lsf_at_z, lookup_line, TransitionSpectrumInput, B_KMS_MAX, B_KMS_MIN, LOG_N_MAX, MASKED_FLUX_ERR,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -32,6 +32,8 @@ const DAMPED_FWHM: f64 = 2.5;
 pub const GAS_DISAGREEMENT_DEX: f64 = 0.3;
 /// A solution is ruled out when its chi^2 is this much above that of the fit (2 sigma for one parameter).
 const RULED_OUT_CHI2: f64 = 4.0;
+/// The same for a damped line in the fitted line alone (4 sigma): it is not the best fit there, only a possible one.
+const DAMPED_LINE_CHI2: f64 = 16.0;
 /// Narrowest line the alternatives may use: the thermal width of gas at this temperature [K].
 const NARROWEST_TEMP_K: f64 = 1e4;
 /// Instrument profiles wider than this [km/s] (R below 7,500) can hide a comb of separate narrow lines.
@@ -249,52 +251,102 @@ impl Trial {
     }
 }
 
+/// chi^2 of the spectra `lines` for a trial `(log N, b)` of component `j`, with the others as they are; b no less than `narrowest`.
+fn chi2_with(lines: &[TransitionSpectrumInput], components: &[(f64, f64, f64)], j: usize, narrowest: f64) -> impl FnMut(f64, f64) -> f64 {
+    let others = components.iter().enumerate().filter(|(i, _)| *i != j);
+    let frozen: Vec<_> = others.map(|(_, &(v, log_n, b))| CompState { v, log_n, b }).collect();
+    let mut trials: Vec<_> = lines.iter().filter_map(|t| Trial::new(t, &frozen, narrowest)).collect();
+    let v = components[j].0;
+    move |log_n, b| trials.iter_mut().map(|t| t.chi2(CompState { v, log_n, b })).sum()
+}
+
+/// The components that can carry another column: those with a fifth of `total`, and the largest whatever its share.
+fn carriers(components: &[(f64, f64, f64)], total: f64) -> impl Iterator<Item = usize> + '_ {
+    let least = components.iter().map(|c| 10f64.powf(c.1)).fold(0.0, f64::max).min(0.2 * total);
+    (0..components.len()).filter(move |&j| 10f64.powf(components[j].1) >= least)
+}
+
 /// Whether the spectra `lines` also allow a summed column `dex` away from the fitted one. One component carries the
 /// change, with b free from `b_floor` up.
 fn allows_column(lines: &[TransitionSpectrumInput], components: &[(f64, f64, f64)], dex: f64, b_floor: f64) -> bool {
     let total: f64 = components.iter().map(|c| 10f64.powf(c.1)).sum();
-    (0..components.len()).any(|j| {
-        let (v, log_n, b) = components[j];
-        let n = 10f64.powf(log_n);
-        let to = n + (10f64.powf(dex) - 1.0) * total;
-        if n < 0.2 * total || to <= 0.0 {
+    carriers(components, total).any(|j| {
+        let (_, log_n, b) = components[j];
+        let to = 10f64.powf(log_n) + (10f64.powf(dex) - 1.0) * total;
+        if to <= 0.0 {
             return false;
         }
         // more column needs a narrower line, less a broader one
         let (lo, hi) = if dex > 0.0 { (b_floor.min(b), 1.5 * b) } else { (0.7 * b, 5.0 * b) };
         let (lo, hi) = (lo.clamp(B_KMS_MIN, B_KMS_MAX), hi.clamp(B_KMS_MIN, B_KMS_MAX));
-        let others = components.iter().enumerate().filter(|(i, _)| *i != j);
-        let frozen: Vec<_> = others.map(|(_, &(v, log_n, b))| CompState { v, log_n, b }).collect();
-        let mut trials: Vec<_> = lines.iter().filter_map(|t| Trial::new(t, &frozen, lo.min(b))).collect();
-        let mut chi2 = |log_n: f64, b: f64| trials.iter_mut().map(|t| t.chi2(CompState { v, log_n, b })).sum::<f64>();
-        let fitted = chi2(log_n, b);
-        let mut rise = |ln_b: f64| chi2(to.log10(), ln_b.exp()) - fitted;
-        let (lo, hi) = (lo.ln(), hi.ln());
-        let mut step = (hi - lo) / 6.0;
-        let (mut at, mut least) = (lo, f64::INFINITY);
-        for i in 0..7 {
-            let x = lo + i as f64 * step;
-            let r = rise(x);
-            if r <= RULED_OUT_CHI2 {
-                return true;
-            }
-            if r < least {
-                (at, least) = (x, r);
-            }
+        let mut chi2 = chi2_with(lines, components, j, lo.min(b));
+        let allowed = chi2(log_n, b) + RULED_OUT_CHI2;
+        least_below(lo.ln(), hi.ln(), 6, 4, allowed, |ln_b| chi2(to.log10(), ln_b.exp()))
+    })
+}
+
+/// Distance from the centre of a line [km/s] at which the damping wings of `strength` = 1.4975e-15 N f lambda have tau = 1.
+fn wing_kms(t: &TransitionSpectrumInput, strength: f64) -> f64 {
+    (t.gamma_s.unwrap_or(0.0) * t.lambda_rest_a.unwrap_or(0.0) * 1e-13 / (4.0 * PI) * strength / PI.sqrt()).sqrt()
+}
+
+/// Whether the spectra also allow one damped line in place of a component, or, at its velocity, of them all. The
+/// equivalent width of a narrow line hardly grows with N until damping wings make it, so a broad thin line and a narrow
+/// one with 1000 times the column can look the same while every column between them is ruled out. The equivalent width
+/// gives the column of the damped line, 2 sqrt(pi) times the distance at which its wings have tau = 1. Columns near it are
+/// tried where that distance is over 3 `b_floor` and the column 10 times the fitted one. Such wings do not depend on b,
+/// so here b may be that of colder gas.
+fn allows_damped(lines: &[TransitionSpectrumInput], components: &[(f64, f64, f64)], b_floor: f64) -> bool {
+    let line = &lines[0];
+    let per_n = 1.4975e-15 * line.f_osc.unwrap_or(f64::NAN) * line.lambda_rest_a.unwrap_or(f64::NAN);
+    let total: f64 = components.iter().map(|c| 10f64.powf(c.1)).sum();
+    let chi2 = |lines: &[TransitionSpectrumInput]| chi2_with(lines, components, 0, components[0].2)(components[0].1, components[0].2);
+    let (allowed, allowed_line) = (chi2(lines) + RULED_OUT_CHI2, chi2(&lines[..1]) + DAMPED_LINE_CHI2);
+    // `of` with component `j` damped, where `alike` is what that component stands for in the fit
+    let fits = |of: &[(f64, f64, f64)], j: usize, alike: &[(f64, f64, f64)]| {
+        let ew = model_of(line, &line.vel_kms, alike).iter().map(|f| 1.0 - f).sum::<f64>() * pixel_kms(line);
+        let log_n = |wing: f64| total.log10() + 2.0 * (wing / wing_kms(line, per_n * total)).log10();
+        let from_ew = log_n(ew / (2.0 * PI.sqrt()));
+        // the core adds to the equivalent width, and the fit misses part of the wings
+        let lo = (from_ew - 0.2).max(log_n(3.0 * b_floor)).max(total.log10() + 1.0);
+        let hi = (from_ew + 0.4).min(LOG_N_MAX);
+        if lo.is_nan() || lo >= hi {
+            return false;
         }
-        for _ in 0..4 {
-            step *= 0.5;
-            for x in [(at - step).max(lo), (at + step).min(hi)] {
-                let r = rise(x);
-                if r <= RULED_OUT_CHI2 {
-                    return true;
+        [(B_KMS_MIN * b_floor).sqrt(), B_KMS_MIN].into_iter().any(|b| {
+            let mut one = chi2_with(&lines[..1], of, j, b);
+            least_below(lo, hi, 4, 2, allowed_line, |to| one(to, b))
+                && {
+                    let mut all = chi2_with(lines, of, j, b);
+                    least_below(lo, hi, 4, 3, allowed, |to| all(to, b))
                 }
-                if r < least {
-                    (at, least) = (x, r);
-                }
-            }
+        })
+    };
+    carriers(components, total).any(|j| {
+        let own = components[j];
+        fits(&[own], 0, components) || (components.len() > 1 && fits(components, j, &[own]))
+    })
+}
+
+/// Whether `f` falls to `allowed` between `lo` and `hi`: on `steps` equal steps, then around the least of them, halving
+/// the step `halvings` times.
+fn least_below(lo: f64, hi: f64, steps: usize, halvings: usize, allowed: f64, mut f: impl FnMut(f64) -> f64) -> bool {
+    let mut step = (hi - lo) / steps as f64;
+    let (mut at, mut least) = (lo, f64::INFINITY);
+    let mut try_at = |x: f64, at: &mut f64| {
+        let y = f(x);
+        if y < least {
+            (*at, least) = (x, y);
         }
-        false
+        y <= allowed
+    };
+    if (0..=steps).any(|i| try_at(lo + i as f64 * step, &mut at)) {
+        return true;
+    }
+    (0..halvings).any(|_| {
+        step *= 0.5;
+        let near = [(at - step).max(lo), (at + step).min(hi)];
+        near.into_iter().any(|x| try_at(x, &mut at))
     })
 }
 
@@ -415,8 +467,7 @@ pub fn check_column(
     // wing fixes N when it stands well clear of the instrument profile, and weaker lines then add nothing:
     // their cores depend on the b of components hidden in the trough. A blend of saturated lines can look
     // like a damped trough, and then only the shape tells: chi^2 has to be within 3 sigma of the noise.
-    let total = strength(&(0.0, out.log10_n_fit, 0.0));
-    let wing_kms = (line.gamma_s.unwrap_or(0.0) * lambda * 1e-13 / (4.0 * PI) * total / PI.sqrt()).sqrt();
+    let wing_kms = wing_kms(line, strength(&(0.0, out.log10_n_fit, 0.0)));
     // The trough must also be no wider than its wing makes it, or narrow lines are filling it.
     let deepest = components.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |c| c.0);
     let edge = |side: f64| {
@@ -479,7 +530,7 @@ pub fn check_column(
             reasons.push("No weaker line of this ion is there to test for hidden saturation.".into());
         }
         let b_lsf = fwhm / (4.0 * std::f64::consts::LN_2).sqrt();
-        if components.iter().any(|c| 10f64.powf(c.1) > 0.2 * n_fit && c.2 < b_lsf && strength(c) > c.2) {
+        if carriers(components, n_fit).map(|j| &components[j]).any(|c| c.2 < b_lsf && strength(c) > c.2) {
             reasons.push("The line is narrower than the instrument profile.".into());
         }
     }
@@ -490,6 +541,8 @@ pub fn check_column(
             reasons.push("A narrower line with twice the column fits as well.".into());
         } else if allows_column(&lines, components, -GAS_DISAGREEMENT_DEX, b_floor) {
             reasons.push("A broader line with half the column fits as well.".into());
+        } else if !damped && allows_damped(&lines, components, b_floor) {
+            reasons.push("A damped line with a much larger column fits as well.".into());
         } else if !damped
             && fwhm > COMB_FWHM_KMS
             && fitted > 2.0 * b_floor // the least a line that narrow absorbs when it hides half its column
