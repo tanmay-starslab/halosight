@@ -2364,7 +2364,7 @@
   };
   const urls = [
     ...js("cgm", "vizdata uisound webgpu_engine renderStudioCompat"),
-    ...js("shared", "view3d_rules colormaps displayprefs astroSplatStageController studioHostBridge svo_zoom_ladder picker raymarch unifiedTooltip adaptiveQuality"),
+    ...js("shared", "view3d_rules ion_cube_model colormaps displayprefs astroSplatStageController studioHostBridge svo_zoom_ladder picker raymarch unifiedTooltip adaptiveQuality"),
     ...js(portal, "viewer3d"),
     ...(portal === "cgm"
       ? [...js("cgm", "liquidtabs colormaps temet cloudy_emissivity raymarch hybrid_zoom vizload tf tfeditor state unifiedTooltip"), ...js("cgm", "vizdata", "?v=20261124c"), ...js("shared", "progressive_lod")]
@@ -2538,6 +2538,7 @@
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
 import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { shownIonNote } from "/portals/shared/js/ion_cube_model.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { restoreFrame, installFramePrefs } from "/portals/shared/js/displayprefs.js";
@@ -9171,6 +9172,7 @@ function capture3dFrameToParent(requestId) {
         width: canvas.width,
         height: canvas.height,
         fieldRange,
+        ionNote: shownIonNote(document.getElementById("v3-ion-note")),
       });
     } catch (err) {
       console.warn("[unified3d] cgs:capture-frame failed:", err);

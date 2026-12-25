@@ -17,6 +17,7 @@ import {
   sig2,
   stageText,
 } from '../lib/hostedCells';
+import { ION_CUBE_NOTE } from '../lib/ionCubeModel';
 import { hostedMapLimits, parseMapsLimits, describeMapHttpError } from '../lib/maps2dControls';
 import { store } from '../state/store';
 import { withDom } from '../test/domHarness';
@@ -41,11 +42,13 @@ async function vizPack() {
   const raw = new Uint8Array(n ** 3);
   for (let i = 0; i < raw.length; i++) raw[i] = 60 + (i % 90);
   const gz = await gzip(raw);
+  const cubes = { L0: { vmin: -4, vmax: -1, raw_bytes: raw.length, raw_sha256: await sha256(raw), gz: { path: 'gas/L0/nH.gz' } } };
   const manifest = {
     schema: 'tng50-viz/2',
     frame: { rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
     levels: { L0: { half_kpc: 200, n, voxel_kpc: 50 } },
-    gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -4, vmax: -1, raw_bytes: raw.length, raw_sha256: await sha256(raw), gz: { path: 'gas/L0/nH.gz' } } } } } },
+    generator: { gas: 'tngsight.volume/2' },
+    gas: { levels: ['L0'], fields: { nH: { cubes }, OVI: { cubes } } },
   };
   return { manifest, gz };
 }
@@ -305,6 +308,54 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       assert.equal(job.body?.scale, undefined);
       assert.ok(mock.calls.some((c) => c.method === 'DELETE'), 'the finished job is freed');
       assert.equal(text(fw, 'status-note'), '');
+    });
+  });
+
+  it('an ion map from the cube names its older model on the map, in the figure and in the FITS notes; real cells and gas do not', async () => {
+    const shown = (fw: FitsWorkspace) => (fw as unknown as { currentMap: { note?: string; settings?: string[]; volumeProvenance?: string } | null }).currentMap;
+    await mount({ capability: false }, async ({ fw }) => {
+      const stage = q<HTMLElement>(fw, 'canvas-stage');
+      await until(() => shown(fw) !== null);
+      assert.equal(cellNote(fw), '', 'gas density');
+      assert.ok(stage.classList.contains('has-cell-note'), 'the room for the line is kept before an ion is picked');
+      store.patch({ activeField: 'OVI' });
+      await until(() => cellNote(fw) === ION_CUBE_NOTE);
+      assert.equal(shown(fw)?.note, ION_CUBE_NOTE);
+      assert.match(shown(fw)?.volumeProvenance ?? '', /Hosted Trident HM2012/);
+      const words: string[] = [];
+      const proto = HTMLCanvasElement.prototype as unknown as { getContext: (...a: unknown[]) => unknown };
+      const stub = proto.getContext;
+      proto.getContext = function (...a: unknown[]) {
+        const ctx = stub.apply(this, a) as Record<string, unknown> | null;
+        if (ctx && a[0] === '2d') ctx.fillText = (s: string) => void words.push(s);
+        return ctx;
+      };
+      try {
+        fw.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')!.click();
+      } finally {
+        proto.getContext = stub;
+      }
+      assert.ok(words.includes(ION_CUBE_NOTE), words.join(' / '));
+      let notes: string[] = [];
+      const prev = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith('/api/export/fits-2d')) notes = JSON.parse(String(init?.body)).notes;
+        return prev(input, init);
+      }) as typeof fetch;
+      fw.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')!.click();
+      await until(() => notes.length > 0);
+      assert.equal(notes.slice(-2).join(' '), ION_CUBE_NOTE);
+      assert.ok(notes.slice(-2).every((n) => n.length <= 72), 'each sentence fits one FITS card');
+      store.patch({ activeField: 'nH' });
+      await until(() => shown(fw)?.note === undefined);
+      assert.equal(cellNote(fw), '');
+    });
+    await mount({ cached: true }, async ({ fw }) => {
+      store.patch({ activeField: 'OVI' });
+      await until(() => /^Real gas cells/.test(cellNote(fw)) && /CLOUDY/.test(shown(fw)?.volumeProvenance ?? ''));
+      assert.doesNotMatch(cellNote(fw), /older ionization model/);
+      assert.equal(shown(fw)?.note, undefined);
+      store.patch({ activeField: 'nH' });
     });
   });
 

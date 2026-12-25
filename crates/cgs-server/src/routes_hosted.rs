@@ -399,14 +399,6 @@ pub(crate) async fn hf_proxy_handler(
     harden_proxy_response(hf_proxy(state, req_headers, q, path).await)
 }
 
-fn is_hosted_volume_cube_path(rel: &str) -> bool {
-    let low = rel.to_ascii_lowercase();
-    low.starts_with("volumes/")
-        || low.contains("/volumes/")
-        || low.starts_with("gas/")
-        || low.contains("/gas/")
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct HfProxyQuery {
     #[serde(default)]
@@ -457,10 +449,6 @@ async fn hf_proxy(
     .await
     {
         Ok((file, cache_header)) => {
-            let extra_header = is_hosted_volume_cube_path(&rel).then_some((
-                "x-cgs-ionization-model",
-                cgs_core::ionization::IonizationModel::Cloudy17Fg11.id(),
-            ));
             serve_cached_hf_response(
                 &req_headers,
                 &state.cache,
@@ -469,7 +457,6 @@ async fn hf_proxy(
                 content_type,
                 cache_header,
                 precompressed,
-                extra_header,
             )
             .await
         }
@@ -1129,7 +1116,6 @@ async fn compute_cached_hf_etag(
     Some(format!("\"{len:x}-{mtime_ns:x}\""))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_cached_hf_response(
     req_headers: &HeaderMap,
     cache: &DiskCache,
@@ -1138,7 +1124,6 @@ async fn serve_cached_hf_response(
     content_type: &'static str,
     cache_header: &'static str,
     precompressed: bool,
-    extra_header: Option<(&'static str, &'static str)>,
 ) -> Response {
     let cache_control: &'static str = if DiskCache::is_mutable_json_path(cache_path) {
         "no-cache"
@@ -1157,11 +1142,6 @@ async fn serve_cached_hf_response(
             if let Ok(val) = HeaderValue::from_str(etag_str) {
                 headers.insert(header::ETAG, val);
             }
-            if let Some((name, val)) = extra_header {
-                if let Ok(hn) = header::HeaderName::from_bytes(name.as_bytes()) {
-                    headers.insert(hn, HeaderValue::from_static(val));
-                }
-            }
             return (StatusCode::NOT_MODIFIED, headers).into_response();
         }
     }
@@ -1179,11 +1159,6 @@ async fn serve_cached_hf_response(
             if let Some(ref etag_str) = etag {
                 if let Ok(val) = HeaderValue::from_str(etag_str) {
                     resp.headers_mut().insert(header::ETAG, val);
-                }
-            }
-            if let Some((name, val)) = extra_header {
-                if let Ok(hn) = header::HeaderName::from_bytes(name.as_bytes()) {
-                    resp.headers_mut().insert(hn, HeaderValue::from_static(val));
                 }
             }
             resp
@@ -2199,7 +2174,6 @@ async fn hf_cache_query(state: AppState, req_headers: HeaderMap, q: HfCacheQuery
                 content_type,
                 cache_header,
                 precompressed,
-                None,
             )
             .await
         }
@@ -5675,7 +5649,8 @@ mod tests {
         assert_eq!(html_resp.status(), StatusCode::BAD_GATEWAY);
         assert!(!root.join("cache/cgm/soft404.json").exists());
 
-        // 4. Live /api/hf/* miss -> disk -> hit + x-cgs-ionization-model header + try_fetch_remote_hf_bytes
+        // 4. Live /api/hf/* miss -> disk -> hit + try_fetch_remote_hf_bytes. The proxy names no ion model: the
+        // object's own manifest does.
         let miss_resp = app
             .clone()
             .oneshot(
@@ -5688,10 +5663,7 @@ mod tests {
             .unwrap();
         assert_eq!(miss_resp.status(), StatusCode::OK);
         assert_eq!(miss_resp.headers().get("x-cgs-cache").unwrap(), "MISS");
-        assert_eq!(
-            miss_resp.headers().get("x-cgs-ionization-model").unwrap(),
-            cgs_core::ionization::IonizationModel::Cloudy17Fg11.id()
-        );
+        assert!(miss_resp.headers().get("x-cgs-ionization-model").is_none());
         let etag = miss_resp
             .headers()
             .get(header::ETAG)

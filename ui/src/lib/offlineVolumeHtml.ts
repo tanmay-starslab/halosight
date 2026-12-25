@@ -35,6 +35,8 @@ export interface ExportCube {
   lut: Uint8Array;
   camera: { pos: number[]; target: number[]; up: number[]; fov: number };
   galaxy: { sim: string; id: string | number; z: number | null };
+  /** What the reader must know about the cube's ion model; empty for gas fields. */
+  note?: string;
 }
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -150,6 +152,7 @@ export function parseExportCube(raw: unknown): ExportCube | string {
   const gZ = ownGet(g, 'z');
   const field = safeStr(ownGet(raw, 'field'));
   const labelRaw = ownGet(raw, 'label');
+  const note = safeStr(ownGet(raw, 'note'));
   return {
     n: core.n,
     half: core.half,
@@ -175,6 +178,7 @@ export function parseExportCube(raw: unknown): ExportCube | string {
       id: typeof gId === 'number' ? (Number.isFinite(gId) ? gId : '') : safeStr(gId),
       z: finite(gZ) ? gZ : null,
     },
+    ...(note ? { note } : {}),
   };
 }
 
@@ -236,6 +240,7 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
   const label = safeStr(ownGet(c, 'label'));
   const units = safeStr(ownGet(c, 'units'));
   const level = safeStr(ownGet(c, 'level'));
+  const note = safeStr(ownGet(c, 'note'));
   const cmap = safeStr(ownGet(c, 'cmap'));
   const meta = {
     n: core.n,
@@ -258,7 +263,7 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
     `${core.lo.toFixed(2)} to ${core.hi.toFixed(2)}${escHtml(z)}`;
   const provenance =
     `Gas only, ${core.n}<sup>3</sup> voxels over ${(2 * core.half).toFixed(0)} kpc (level ${escHtml(level)}, ` +
-    `downsampled from the live view), colour map ${escHtml(cmap)}. Drag to rotate, scroll to zoom.`;
+    `downsampled from the live view), colour map ${escHtml(cmap)}. Drag to rotate, scroll to zoom.${note ? ` ${escHtml(note)}` : ''}`;
   const metaJson = JSON.stringify(meta)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')

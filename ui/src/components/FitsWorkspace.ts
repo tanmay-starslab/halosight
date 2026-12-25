@@ -130,6 +130,7 @@ import {
 import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
 import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
+import { ionModelNote } from '../lib/ionCubeModel';
 import { mapSamplingLabel } from '../lib/loadSampling';
 import { FIELDS } from '../data/catalog';
 import {
@@ -2773,12 +2774,13 @@ export class FitsWorkspace {
         ctx.fillStyle = muted;
         ctx.font = '11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
         ctx.fillText(desc.settings.join(', '), 24, 36, baseW - 48);
+        if (desc.note) ctx.fillText(desc.note, 24, 50, baseW - 48);
       }
 
       // Plot geometry (leaving margins for coordinate axes and right colorbar)
       const padL = 76;
       const padR = 112;
-      const padT = 52;
+      const padT = desc.note ? 66 : 52;
       const padB = 64;
       const availW = baseW - padL - padR;
       const availH = baseH - padT - padB;
@@ -4083,6 +4085,7 @@ export class FitsWorkspace {
       cube.source === 'hf-cloud',
     );
     const provenance = joinInlineParts([baseProvenance, ionTag]);
+    const ionNote = ionTag && hasHostedVizPack(obj) ? ionModelNote(cube.ionizationModel ?? 'not recorded') : '';
     const unitLabel = getVolume2DUnit(field, this.ytMode);
     const fieldName = mapQuantityLabel(meta.label, unitLabel);
     const modeTag =
@@ -4180,6 +4183,7 @@ export class FitsWorkspace {
       volumeMode: this.ytMode,
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
+      ...(ionNote ? { note: ionNote } : {}),
       ...pvFields,
     }, this.mapKey(obj, field, axis));
     this.syncToolbarUi();
@@ -6285,18 +6289,18 @@ export class FitsWorkspace {
       // Collapse out of flex flow when idle without hidden/aria-hidden so status-note remains exposed in the accessibility tree.
       statusBox.classList.toggle('is-on', statusOn);
     }
-    // The line under the map: what it is drawn from. Its space is kept whenever real cells are on offer, so nothing moves.
-    this.canvasStageEl.classList.toggle('has-cell-note', hostedOn);
+    // The line under the map: what it is drawn from. Its space is kept for every hosted object, so nothing moves.
+    this.canvasStageEl.classList.toggle('has-cell-note', hostedOn || (!fits && hasHostedVizPack(obj)));
     const cn = this.el.querySelector<HTMLElement>('[data-slot="cell-note"]');
     if (cn) {
       const cell = this.cellMap && this.cellMap.objId === store.get().activeObject.id ? this.cellMap.prov : null;
       const main = !hostedOn ? '' : cell ? provenanceLine(cell) : this.cubePreview && this.activeVolumeCube ? previewLabel(this.cubePreview.dim, this.cubePreview.voxelKpc) : '';
-      const warn = hostedOn && cell ? cellWarning(cell) : '';
+      const warn = hostedOn && cell ? cellWarning(cell) : (this.currentMap?.note ?? '');
       const m = cn.querySelector<HTMLElement>('[data-slot="cell-note-main"]');
       const w = cn.querySelector<HTMLElement>('[data-slot="cell-note-warn"]');
       if (m) m.textContent = main;
       if (w) w.textContent = warn;
-      cn.hidden = main === '';
+      cn.hidden = main === '' && warn === '';
     }
     const bar = q<HTMLElement>('job-bar');
     if (bar) {
