@@ -362,6 +362,22 @@ describe('saved sessions keep what is on screen', () => {
       resetObservatory();
     }, at('')));
 
+  it('a session that names an ion model opens with it, another keeps the current one', () =>
+    withDom(async () => {
+      const host = makeHost();
+      const calls: string[] = [];
+      Object.assign(host.spectra, {
+        setSelectedCloudyModel: (model: string) => calls.push(model) > 0,
+        castRay: () => calls.push('cast'),
+      });
+      const session = { schema: 'cgs-session', schemaVersion: 1 };
+      await handleImportSessionAction(host as never, { ...session, analysis: { cloudyModel: 'c17-fg11' } });
+      assert.deepEqual(calls, ['c17-fg11', 'cast']);
+      await handleImportSessionAction(host as never, { ...session, analysis: { cloudyModel: 'unknown' } });
+      await handleImportSessionAction(host as never, session);
+      assert.equal(calls.length, 2);
+    }, at('')));
+
   it('the portable workspace file does too, and one without the field still opens', () =>
     withDom(async () => {
       const handlers = createProjectBundleHandlers({

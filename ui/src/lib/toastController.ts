@@ -1,6 +1,7 @@
 import { noteToastForFeedback } from './feedbackToastLog';
 import { setInlineParts } from './inlineParts';
-export type ToastTone = 'info' | 'error';
+/** `'notice'`: a sentence or two that must be read, so it wraps and stays longer. */
+export type ToastTone = 'info' | 'error' | 'notice';
 
 export interface ToastShowOptions {
   /** Use `'error'` for failure notifications that need assertive alert semantics. */
@@ -28,7 +29,7 @@ export interface ToastController {
 interface ActiveToastEntry {
   el: HTMLElement;
   key: string;
-  isError: boolean;
+  tone: ToastTone;
   timer: ReturnType<typeof setTimeout> | null;
   dismissed: boolean;
 }
@@ -42,6 +43,7 @@ interface PendingToastEntry {
 
 const DEFAULT_TOAST_DURATION_MS = 2400;
 const DEFAULT_ERROR_TOAST_DURATION_MS = 4000;
+const NOTICE_TOAST_DURATION_MS = 15_000;
 const MIN_TOAST_DURATION_MS = 100;
 const MAX_TOAST_DURATION_MS = 300_000;
 const DEFAULT_MAX_VISIBLE_TOASTS = 3;
@@ -102,6 +104,11 @@ function normalizeSub(sub: ToastSub | undefined): ToastSub | undefined {
   return undefined;
 }
 
+function toastTone(opts: ToastShowOptions | undefined): ToastTone {
+  const tone = opts && typeof opts === 'object' ? opts.tone : undefined;
+  return tone === 'error' || tone === 'notice' ? tone : 'info';
+}
+
 function buildToastKey(message: string, sub: ToastSub | undefined, tone: ToastTone): string {
   const subKey = sub === undefined ? null : typeof sub === 'string' ? [sub] : sub;
   return JSON.stringify([tone, message, subKey]);
@@ -150,9 +157,10 @@ export function createToastController(
   const pendingQueue: PendingToastEntry[] = [];
 
   const syncOffsets = () => {
-    for (let i = 0; i < activeToasts.length; i += 1) {
-      const offsetPx = i * TOAST_STACK_STEP_PX;
-      activeToasts[i].el.style.setProperty('--cgs-toast-offset', `${offsetPx}px`);
+    let offsetPx = 0;
+    for (const { el } of activeToasts) {
+      el.style.setProperty('--cgs-toast-offset', `${offsetPx}px`);
+      offsetPx += Math.max(TOAST_STACK_STEP_PX, (el.offsetHeight || 0) + 6);
     }
   };
 
@@ -182,7 +190,7 @@ export function createToastController(
       () => {
         dismissEntry(entry);
       },
-      entry.isError ? errorDurationMs : durationMs,
+      { info: durationMs, error: errorDurationMs, notice: NOTICE_TOAST_DURATION_MS }[entry.tone],
     );
   };
 
@@ -217,9 +225,10 @@ export function createToastController(
       dismissEntry(oldest);
     }
 
-    const isError = Boolean(opts && typeof opts === 'object' && opts.tone === 'error');
+    const tone = toastTone(opts);
+    const isError = tone === 'error';
     const toastEl = document.createElement('div');
-    toastEl.className = isError ? 'cgs-toast is-error' : 'cgs-toast';
+    toastEl.className = tone === 'info' ? 'cgs-toast' : `cgs-toast is-${tone}`;
     toastEl.setAttribute('role', isError ? 'alert' : 'status');
     toastEl.setAttribute('aria-live', isError ? 'assertive' : 'polite');
     toastEl.setAttribute('aria-atomic', 'true');
@@ -239,15 +248,15 @@ export function createToastController(
       toastEl.appendChild(subSpan);
     }
 
-    const entry: ActiveToastEntry = { el: toastEl, key, isError, timer: null, dismissed: false };
+    const entry: ActiveToastEntry = { el: toastEl, key, tone, timer: null, dismissed: false };
     activeToasts.push(entry);
-    syncOffsets();
     try {
       root.appendChild(toastEl);
     } catch {
       dismissEntry(entry);
       return;
     }
+    syncOffsets();
     toastEl.classList.add('visible');
     scheduleEntryTimer(entry);
   };
@@ -302,9 +311,9 @@ export function createToastController(
     if (!cleanMessage) return;
     const cleanSub = normalizeSub(sub);
     noteToastForFeedback(message, sub);
-    const isError = Boolean(opts && typeof opts === 'object' && opts.tone === 'error');
-    const safeOpts: ToastShowOptions | undefined = isError ? { tone: 'error' } : undefined;
-    const key = buildToastKey(cleanMessage, cleanSub, isError ? 'error' : 'info');
+    const tone = toastTone(opts);
+    const safeOpts: ToastShowOptions | undefined = tone === 'info' ? undefined : { tone };
+    const key = buildToastKey(cleanMessage, cleanSub, tone);
     if (toastCssLoaded) {
       showNow(cleanMessage, cleanSub, safeOpts, key);
       return;

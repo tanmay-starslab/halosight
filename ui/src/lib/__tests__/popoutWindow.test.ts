@@ -5,6 +5,8 @@ import { describe, it } from 'node:test';
 import { setupDom } from '../../test/domHarness';
 import {
   POPOUT_MEMORY_PARAM,
+  readWindowGroup,
+  WINDOW_GROUP,
   POPOUT_SIZE_KEY,
   computePopoutRect,
   installPopoutSizeMemory,
@@ -94,6 +96,34 @@ describe('popout size policy', () => {
   });
 });
 
+describe('window group: which window a pop-out follows', () => {
+  const at = (url: string, stored: string | null, navType: string) => {
+    const dom = setupDom({ url });
+    const entries = performance.getEntriesByType;
+    performance.getEntriesByType = (() => [{ type: navType }]) as unknown as typeof entries;
+    if (stored) window.sessionStorage.setItem('cgs.window-group', stored);
+    try {
+      return { group: readWindowGroup(), search: window.location.search, saved: window.sessionStorage.getItem('cgs.window-group') };
+    } finally {
+      performance.getEntriesByType = entries;
+      dom.teardown();
+    }
+  };
+
+  it('a pop-out takes its parent from the address, which then no longer carries it', () => {
+    const r = at('http://localhost:5173/?popout=1&group=cgs-tab-parent', null, 'navigate');
+    assert.deepEqual(r, { group: 'cgs-tab-parent', search: '?popout=1', saved: 'cgs-tab-parent' });
+  });
+
+  it('a reload keeps the group, so open pop-outs still follow; a duplicated tab starts its own', () => {
+    assert.equal(at('http://localhost:5173/', 'cgs-tab-mine', 'reload').group, 'cgs-tab-mine');
+    const copy = at('http://localhost:5173/', 'cgs-tab-mine', 'navigate');
+    assert.notEqual(copy.group, 'cgs-tab-mine');
+    assert.equal(copy.saved, copy.group);
+    assert.match(at('http://localhost:5173/?group=%3Cb%3E', null, 'navigate').group, /^cgs-tab-[a-z0-9-]+$/);
+  });
+});
+
 describe('openPopoutWindow security & popup-blocked handling', () => {
   it('allows same-origin and relative urls with pw=1 and handles blocked/null/throwing window.open', () => {
     const dom = setupDom({ url: 'http://localhost:5173/?workspace=cgm' });
@@ -110,7 +140,7 @@ describe('openPopoutWindow security & popup-blocked handling', () => {
       assert.equal(win, fakePopup);
       assert.equal(fakePopup.opener, null);
       assert.equal(calls.length, 1);
-      assert.equal(calls[0][0], 'http://localhost:5173/?toolkit=cloudy&pw=1');
+      assert.equal(calls[0][0], `http://localhost:5173/?toolkit=cloudy&pw=1&group=${WINDOW_GROUP}`);
       assert.equal(calls[0][1], '_blank');
       assert.ok(String(calls[0][2]).includes('noopener,noreferrer'));
 
@@ -183,8 +213,8 @@ describe('openPopoutWindow security & popup-blocked handling', () => {
       openPopoutWindow('/?toolkit=vpfit');
       openPopoutWindow('https://evil.example/?toolkit=cloudy');
       assert.deepEqual(calls, [
-        'tauri://localhost/?toolkit=cloudy&pw=1',
-        'tauri://localhost/?toolkit=vpfit&pw=1',
+        `tauri://localhost/?toolkit=cloudy&pw=1&group=${WINDOW_GROUP}`,
+        `tauri://localhost/?toolkit=vpfit&pw=1&group=${WINDOW_GROUP}`,
       ]);
 
       calls.length = 0;
@@ -197,7 +227,7 @@ describe('openPopoutWindow security & popup-blocked handling', () => {
       };
       openPopoutWindow('http://localhost:5173/?toolkit=cloudy');
       openPopoutWindow('javascript:alert(1)');
-      assert.deepEqual(calls, ['http://localhost:5173/?toolkit=cloudy&pw=1']);
+      assert.deepEqual(calls, [`http://localhost:5173/?toolkit=cloudy&pw=1&group=${WINDOW_GROUP}`]);
     } finally {
       g.window = prevWin;
     }

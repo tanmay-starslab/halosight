@@ -27,6 +27,7 @@ import {
   hasOpenMenuOrNonModalDrawer,
   hasOpenModalOverlay,
 } from '../lib/modalOverlayGuard';
+import { WINDOW_GROUP, WINDOW_GROUP_PARAM } from '../lib/popoutWindow';
 import { isPtyShellTarget } from '../lib/shortcutKeys';
 import {
   lockGlobalCursor,
@@ -908,7 +909,8 @@ export class FloatingWindowManager {
     this.disposed = false;
     this.popoutClosedSent = false;
     if (!this.channel) {
-      const ch = this.broadcastChannelFactory(WINDOW_SYNC_CHANNEL);
+      // One channel per window: other tabs are not followed.
+      const ch = this.broadcastChannelFactory(`${WINDOW_SYNC_CHANNEL}:${WINDOW_GROUP}`);
       if (ch) {
         ch.onmessage = (event: { data: unknown }) => {
           this.handleIncomingChannelMessage(event?.data);
@@ -1900,7 +1902,9 @@ export class FloatingWindowManager {
       (typeof window !== 'undefined' && typeof window.open === 'function')
     ) {
       try {
-        popup = this.windowOpener(url, target, features);
+        const own = new URL(url, window.location?.href ?? 'http://localhost/');
+        own.searchParams.set(WINDOW_GROUP_PARAM, WINDOW_GROUP);
+        popup = this.windowOpener(own.toString(), target, features);
         if (popup && !isPopupClosed(popup)) {
           try {
             popup.opener = null;
