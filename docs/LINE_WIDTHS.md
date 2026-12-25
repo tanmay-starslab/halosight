@@ -238,8 +238,8 @@ used to choose the rule, set 3 was not. All sets together:
 - **Where it helps.** At R = 5,000 and below. At R = 20,000 the old rules already missed few columns of these rays, and ray requests
   miss as many as before. On set 3 alone, missed of measured, before and now: ray request 7 of 283, 5 of 329 (R = 20,000), 11 of 134,
   0 of 37 (5,000), 34 of 104, 0 of 12 (2,000); app 0 of 143, 0 of 141, then 11 of 89, 0 of 12, then 42 of 87, 0 of 6.
-- **R = 10,000 and noisy spectra.** On set 3 (one seed, 0 and 5 km/s) the app misses 4 of 100 at R = 10,000 and S/N 30 (8 of 121 before)
-  and 5 of 78 at R = 20,000 and S/N 10 (7 of 80 before); a ray request misses 7 of 68 in the latter (6 of 67 before).
+- **R = 10,000 and noisy spectra.** On set 3 (one seed, 0 and 5 km/s) the app misses 3 of 98 at R = 10,000 and S/N 30 (8 of 121 before)
+  and 5 of 76 at R = 20,000 and S/N 10 (7 of 80 before); a ray request misses 7 of 65 in the latter (6 of 67 before).
 - **Limits.** Of 7,998 lower limits of ray requests two lie above the gas column, one of them by more than 0.05 dex.
 - **Independence.** The mocks have one component, a Gaussian instrument profile and a perfect continuum. Blends with lines of other
   ions are not modelled, so on real data a weaker line can be contaminated where this one is not.
