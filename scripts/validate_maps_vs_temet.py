@@ -31,6 +31,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cold_phase_by_suite import server_temp  # noqa: E402
 from validate_hires_maps import KPC_TO_CM, VOLC, Bundle, Srv  # noqa: E402
 
 # A large finite box, never 0: with boxSizeSim=0 temet truncates negative pixel coordinates toward zero and
@@ -99,7 +100,7 @@ def compare(args):
     srv, B = Srv(args.server), Bundle(args.bundle)
     W, D, N = args.width, args.depth, args.npix
     cen = [0.0, 0.0, 0.0]  # bundle positions are relative to the halo centre
-    pos, mass, T, H = B.pos, B.m, B.T, B.h
+    pos, mass, T, H = B.pos, B.m, server_temp(args.bundle, args.object), B.h
     extra = dict(source="hosted_cells", object_id=args.object) if args.object else {}
     nhk = VOLC * KPC_TO_CM  # Msun kpc^-2 -> cm^-2 of hydrogen at a mass fraction of 0.76
     mass_h = B.nh * B.vol / VOLC  # the cells' own hydrogen, in units of 0.76 of their mass

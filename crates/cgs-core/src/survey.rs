@@ -128,6 +128,9 @@ pub struct SurveyResult {
     /// Estimator every sightline of the table was computed with.
     #[serde(default)]
     pub estimator: crate::kernel_ray::EstimatorRecord,
+    /// The star-forming gas rule the cells follow ([`GasSnapshot::cold_phase`]).
+    #[serde(default)]
+    pub cold_phase: String,
 }
 
 use crate::math_util::SplitMix64;
@@ -596,6 +599,9 @@ pub struct SurveyAbsorberCatalogResult {
     /// Estimator every sightline of the table was computed with.
     #[serde(default)]
     pub estimator: crate::kernel_ray::EstimatorRecord,
+    /// The star-forming gas rule the cells follow ([`GasSnapshot::cold_phase`]).
+    #[serde(default)]
+    pub cold_phase: String,
 }
 
 /// Precomputed `ln(k!)` for `k = 0..=301`, used to evaluate exact Poisson upper tails
@@ -868,11 +874,12 @@ fn escape_csv_field(raw: &str) -> String {
 }
 
 /// Format all per-ion CDDF tables from a survey result as RFC-4180 CSV.
-pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary], estimator: &str) -> String {
+pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary], estimator: &str, cold_phase: &str) -> String {
+    let cold_phase = escape_csv_field(cold_phase);
     let total_rows: usize = ion_summaries.iter().map(|s| s.cddf.len()).sum();
     let mut out = String::with_capacity(140 + total_rows * 112);
     out.push_str(
-        "ion,log10_n_mid,delta_log10_n,count,delta_n_cm2,delta_x,f_nx,f_nx_lo,f_nx_hi,log10_f_nx,err_lo,err_hi,is_upper_limit,estimator\n",
+        "ion,log10_n_mid,delta_log10_n,count,delta_n_cm2,delta_x,f_nx,f_nx_lo,f_nx_hi,log10_f_nx,err_lo,err_hi,is_upper_limit,estimator,cold_phase\n",
     );
     for s in ion_summaries {
         let ion_csv = escape_csv_field(&s.ion);
@@ -899,7 +906,7 @@ pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary], estimator: &str) -> 
                 }
                 (None, None) => {}
             }
-            let _ = writeln!(out, ",{:.5},{:.5},{},{estimator}", b.err_lo, b.err_hi, b.is_upper_limit);
+            let _ = writeln!(out, ",{:.5},{:.5},{},{estimator},{cold_phase}", b.err_lo, b.err_hi, b.is_upper_limit);
         }
     }
     out
@@ -1037,15 +1044,16 @@ pub fn compute_kinematic_alignments(
 }
 
 /// Format a flat absorber catalog table as RFC-4180 CSV with standard SALSA column headers.
-pub fn format_absorber_catalog_csv(catalog: &[AbsorberCatalogRow], estimator: &str) -> String {
+pub fn format_absorber_catalog_csv(catalog: &[AbsorberCatalogRow], estimator: &str, cold_phase: &str) -> String {
+    let cold_phase = escape_csv_field(cold_phase);
     let mut out = String::with_capacity(140 + catalog.len() * 112);
     out.push_str(
-        "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator\n",
+        "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator,cold_phase\n",
     );
     for row in catalog {
         let _ = writeln!(
             out,
-            "{},{:.4},{:.4},{},{:.4},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{},{:.4},{:.4},{estimator}",
+            "{},{:.4},{:.4},{},{:.4},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{},{:.4},{:.4},{estimator},{cold_phase}",
             escape_csv_field(&row.ray_id),
             row.b_kpc,
             row.azimuth_deg,
@@ -1263,6 +1271,7 @@ pub fn cast_sightline_survey(
         let z_clamped = empty_acc.is_z_outside(snapshot.meta.redshift);
         return SurveyResult {
             estimator,
+            cold_phase: snapshot.cold_phase(),
             entries: Vec::new(),
             n_rays: 0,
             b_min_kpc: plan.b_min_kpc,
@@ -1367,6 +1376,7 @@ pub fn cast_sightline_survey(
 
     SurveyResult {
         estimator,
+        cold_phase: snapshot.cold_phase(),
         n_rays: entries.len(),
         entries,
         b_min_kpc: plan.b_min_kpc,
@@ -1438,6 +1448,7 @@ pub fn cast_survey_absorber_catalog(
         let z_clamped = empty_acc.is_z_outside(snapshot.meta.redshift);
         return SurveyAbsorberCatalogResult {
             estimator,
+            cold_phase: snapshot.cold_phase(),
             rays: Vec::new(),
             catalog: Vec::new(),
             ion_summaries,
@@ -1756,6 +1767,7 @@ pub fn cast_survey_absorber_catalog(
 
     SurveyAbsorberCatalogResult {
         estimator,
+        cold_phase: snapshot.cold_phase(),
         n_rays,
         n_absorbers: catalog.len(),
         rays,
@@ -2161,18 +2173,18 @@ mod tests {
         );
 
         // Verify CSV formatting: header, row count, and column count
-        let csv1 = format_absorber_catalog_csv(&r1.catalog, "nearest_cell");
-        let csv2 = format_absorber_catalog_csv(&r2.catalog, "nearest_cell");
+        let csv1 = format_absorber_catalog_csv(&r1.catalog, "nearest_cell", "none: test");
+        let csv2 = format_absorber_catalog_csv(&r2.catalog, "nearest_cell", "none: test");
         assert_eq!(csv1, csv2);
         let lines: Vec<&str> = csv1.lines().collect();
         assert_eq!(lines.len(), 1 + r1.catalog.len());
         assert_eq!(
             lines[0],
-            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator"
+            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator,cold_phase"
         );
         for line in &lines[1..] {
-            assert_eq!(line.split(',').count(), 14);
-            assert!(line.ends_with(",nearest_cell"));
+            assert_eq!(line.split(',').count(), 15);
+            assert!(line.ends_with(",nearest_cell,none: test"));
         }
 
         // Verify Wilson 68% CI, CDDF normalization, Delta X, and kinematic alignments
@@ -2336,7 +2348,7 @@ mod tests {
             cddf: bins,
             radial_bins: Vec::new(),
         };
-        let csv = format_cddf_csv(&[dummy_summary], "nearest_cell");
+        let csv = format_cddf_csv(&[dummy_summary], "nearest_cell", "none: test");
         let csv_lines: Vec<&str> = csv.lines().collect();
         assert_eq!(csv_lines.len(), 6);
         assert!(csv_lines[0].starts_with("ion,log10_n_mid,delta_log10_n,count,"));
@@ -2949,6 +2961,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3112,6 +3125,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,
@@ -3224,7 +3238,7 @@ mod tests {
             s_start_kpc: 10.0,
             s_end_kpc: 20.0,
         }];
-        let csv = format_absorber_catalog_csv(&rows, "kernel_integral");
+        let csv = format_absorber_catalog_csv(&rows, "kernel_integral", "none: test");
         let data_line = csv.lines().nth(1).unwrap();
         assert!(
             data_line.starts_with("\"'=cmd,\"\"bad,id\"\"\","),

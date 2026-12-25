@@ -509,6 +509,8 @@ pub struct FieldMap {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
     pub hi_source: &'static str,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
     /// Explicit warning when an emission-line surface brightness map uses the embedded `z = 0`
     /// FG11 UVB CLOUDY emissivity table at `z > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1643,6 +1645,7 @@ fn render_field_map_opts_impl(
         model: effective_model.id(),
         model_label: effective_model.label(),
         hi_source: snap.hi_source(),
+        cold_phase: snap.cold_phase(),
         uvb_warning: if is_sb {
             crate::emissivity::sb_line_warning(z, req.model)
         } else {
@@ -2595,6 +2598,7 @@ pub fn render_panel_grid(
     let default_half_depth = depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d);
     let z = snap.meta.redshift.max(0.0);
     let hi_source = snap.hi_source();
+    let cold_phase = snap.cold_phase();
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let has_stars = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
@@ -3725,6 +3729,7 @@ pub fn render_panel_grid(
                         req.model.label()
                     },
                     hi_source,
+                    cold_phase: cold_phase.clone(),
                     uvb_warning: if is_sb {
                         crate::emissivity::sb_line_warning(z, req.model)
                     } else {
@@ -3995,6 +4000,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc: x,
             y_kpc: y,

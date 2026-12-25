@@ -49,7 +49,12 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 Every route that casts rays takes `estimator` (`auto`, `kernel` or `nearest_cell`, default `auto`) and returns `estimator: { id, reason, gas_kernel }`. `provenance.column_estimator` repeats the id.
 `auto` integrates the smoothing kernel of each particle when the data records one, crosses each cell's own box when it records cubic grid cells, and uses the nearest cell otherwise. `kernel` on data without a usable record is a 422 that says what is missing.
 Definitions, kernels per code, measurements and limits: [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
-Survey CSV exports end with an `estimator` column, spectrum FITS files carry `ESTIMATR`.
+Survey CSV exports end with an `estimator` and a `cold_phase` column, spectrum FITS files carry `ESTIMATR` and `SFGAS`.
+
+### Star-forming gas
+
+Every reply that computes ions from cells names the rule its star-forming gas follows in `cold_phase` (header `x-cgs-cold-phase` on cubes, `SFGAS`, `SFGAS2`, ... cards in FITS files, which split the text after 64 characters). It starts with the model (`sh03_eeos`, `eagle_polytrope`, `simba_pressurized_ism`) and says how the cells were recognised, or with `none:` for gas that is not on an effective equation of state, or with `not applied:` and the reason when the data do not say which cells are on it. The rule and the choice per suite are in [IONS_AND_LINES.md](IONS_AND_LINES.md), section 3.
+
 Every spectrum also carries the turbulent broadening it was made with as `b_turb_kms` ([LINE_WIDTHS.md](LINE_WIDTHS.md)); exports of spectra name both. For rows a client sends to `/api/vo/votable`, `b_turb_kms` and `estimator` in the request say what made them.
 
 ### Lines beyond the 16 ions

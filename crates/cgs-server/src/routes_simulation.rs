@@ -1267,6 +1267,7 @@ fn fits_cube_to_gas_snapshot(
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc,
         y_kpc,
@@ -2475,6 +2476,8 @@ pub struct CastSurveyResponse {
     pub lut_out_of_range: cgs_core::LutOutOfRange,
     /// Estimator every sightline of the survey was computed with.
     pub estimator: EstimatorRecord,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
 }
 
 fn static_all_ion_names() -> &'static [&'static str] {
@@ -2612,6 +2615,7 @@ pub(crate) async fn simulation_cast_survey_handler(
             galaxy,
             lut_out_of_range: survey.lut_out_of_range,
             estimator: survey.estimator,
+            cold_phase: survey.cold_phase,
         }
     })
     .await;
@@ -2808,11 +2812,11 @@ pub(crate) async fn survey_absorber_catalog_handler(
             SurveyExportFormat::Json => Ok(result),
             SurveyExportFormat::CatalogCsv => Err((
                 "salsa_absorber_catalog.csv",
-                format_absorber_catalog_csv(&result.catalog, &result.estimator.id),
+                format_absorber_catalog_csv(&result.catalog, &result.estimator.id, &result.cold_phase),
             )),
             SurveyExportFormat::CddfCsv => Err((
                 "salsa_absorber_cddf.csv",
-                cgs_core::format_cddf_csv(&result.ion_summaries, &result.estimator.id),
+                cgs_core::format_cddf_csv(&result.ion_summaries, &result.estimator.id, &result.cold_phase),
             )),
         }
     })

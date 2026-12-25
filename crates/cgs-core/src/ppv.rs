@@ -517,6 +517,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc: f(0, 0),
             y_kpc: f(1, 0),

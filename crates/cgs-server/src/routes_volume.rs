@@ -171,8 +171,17 @@ pub struct VolumeQueryRequest {
 }
 
 /// `x-cgs-ionization-model` (CLOUDY grid id used for ion fields) and `x-cgs-hi-source`
-/// (`snapshot_x_HI` or `cloudy_table`) on every voxel response.
-fn insert_ionization_headers(headers: &mut HeaderMap, model: IonizationModel, hi_source: &'static str) {
+/// (`snapshot_x_HI` or `cloudy_table`) on every voxel response, with the star-forming gas rule
+/// in `x-cgs-cold-phase` when cells were voxelized here.
+fn insert_ionization_headers(
+    headers: &mut HeaderMap,
+    model: IonizationModel,
+    hi_source: &'static str,
+    cold_phase: Option<&str>,
+) {
+    if let Some(v) = cold_phase.and_then(|c| HeaderValue::from_str(c).ok()) {
+        headers.insert("x-cgs-cold-phase", v);
+    }
     headers.insert("x-cgs-ionization-model", HeaderValue::from_static(model.id()));
     headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
 }
@@ -557,7 +566,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                     headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
                     headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
                     headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table");
+                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table", None);
                     let _ = HeaderValue::from_str(&requested_res.to_string())
                         .map(|v| headers.insert("x-cgs-resolution", v));
                     let _ = HeaderValue::from_str(&min_val.to_string())
@@ -628,6 +637,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let cold_phase = loaded.snapshot.cold_phase();
     let counters = state.counters.clone();
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -718,7 +728,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, effective_model, hi_source);
+        insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
         if let Some(ref warn) = cube.uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
@@ -754,7 +764,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
-    insert_ionization_headers(&mut headers, effective_model, hi_source);
+    insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
     if let Some(ref warn) = cube.uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -1420,6 +1430,7 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let cold_phase = loaded.snapshot.cold_phase();
     let raw_effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
     let effective_z = if raw_effective_z.is_finite() && raw_effective_z >= 0.0 {
         raw_effective_z
@@ -1510,7 +1521,7 @@ async fn execute_multilevel_volume_request(
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+        insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
         if let Some(ref warn) = ml_uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
@@ -1554,7 +1565,7 @@ async fn execute_multilevel_volume_request(
     let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
-    insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+    insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
     if let Some(ref warn) = ml_uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -2673,6 +2684,7 @@ mod tests {
                 file_to_local_basis: None,
                 sanitized_counts: Default::default(),
                 gas_kernel: None,
+                sf_gas: None,
             },
             x_kpc,
             y_kpc,

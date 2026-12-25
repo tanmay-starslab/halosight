@@ -276,7 +276,9 @@ pub async fn load_pack_entry(base: &str) -> Result<Option<PackEntry>, String> {
         .ok_or_else(|| format!("{base}: {META_FILE} present but {INDEX_FILE} missing"))?;
     let mut p = BrickedPack::parse(&meta, &idx)?;
     let snap_meta = &mut p.meta.snapshot;
-    snap_meta.gas_kernel = snap_meta.gas_kernel.take().or_else(|| crate::hosted_raycast::hosted_gas_kernel(&base));
+    let record = crate::hosted_raycast::hosted_gas_record(&base);
+    snap_meta.gas_kernel = snap_meta.gas_kernel.take().or(record.gas_kernel);
+    snap_meta.sf_gas = snap_meta.sf_gas.take().or(record.sf_gas);
     let p = Arc::new(p);
     let mut both = meta;
     both.extend_from_slice(&idx);
