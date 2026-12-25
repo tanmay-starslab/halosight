@@ -7,7 +7,7 @@ use cgs_core::maps::{
 };
 use cgs_core::projections::{project_multi_messenger_maps_with, ProjectionCamera, ProjectionConfig, ProjectionMapKind};
 use cgs_core::raycast::RaySpec;
-use cgs_core::snapshot::{GasSnapshot, StarParticles};
+use cgs_core::snapshot::{GasSnapshot, SimFormat, StarParticles};
 use cgs_core::sph_deposit::{Deposition, SphKernel};
 use cgs_core::survey::{cast_sightline_survey, cast_survey_absorber_catalog, SurveyAbsorberCatalogConfig, SurveyConfig};
 use cgs_core::voigt::{synthesize_all_16_ions, SynthesisConfig};
@@ -162,6 +162,35 @@ fn results_have_the_same_bits_on_any_number_of_threads() {
     };
     let bad = differing(load, 150.0, 32, (1, false));
     assert!(bad.is_empty(), "bits follow the threads: {bad:#?}");
+}
+
+/// Grid codes deposit exact cell projections, a path of its own.
+#[test]
+fn maps_of_a_grid_code_have_the_same_bits_on_any_number_of_threads() {
+    let (m, dx) = (32usize, 4.0_f64);
+    let mut s = GasSnapshot::generate_synthetic_cgm(m * m * m, 7);
+    s.meta.format = SimFormat::Ramses;
+    let at = |i: usize| ((i as f64 + 0.5 - 0.5 * m as f64) * dx) as f32;
+    for i in 0..s.len() {
+        (s.x_kpc[i], s.y_kpc[i], s.z_kpc[i], s.hsml_kpc[i]) = (at(i % m), at((i / m) % m), at(i / (m * m)), dx as f32);
+    }
+    let camera = ProjectionCamera::from_angles(33.0, 21.0, 0.0);
+    let maps = |n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| {
+            [("nH", MapMethod::Column), ("T", MapMethod::Weighted), ("vel_sigma_los", MapMethod::Weighted)].map(|(f, method)| {
+                let req = MapRequest {
+                    field: MapField::from_name(f).unwrap(), weight: MapWeight::Mass, method, camera, half_extent_kpc: 70.0, box_rvir: None,
+                    depth_kpc: None, n_pix: 64, deposition: Deposition::Fast, model: Default::default(),
+                };
+                text(render_field_map(&s, &req).unwrap())
+            })
+        })
+    };
+    let one = maps(1);
+    for n in POOLS {
+        assert!(maps(n) == one, "{n} threads");
+    }
 }
 
 /// The same on a real file: `CGS_THREAD_SNAP=cutout.hdf5 cargo test --release --test thread_count_bits -- --ignored --nocapture`
