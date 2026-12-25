@@ -48,10 +48,6 @@ def _scaffold_valid_repo(tmp: Path, version: str = "0.6.0") -> Path:
             f'<span class="brand-badge">v{version}</span>\n'
             f"<span>HaloSight v{version} | Docs</span>\n"
         ),
-        "paper/paper.md": (
-            f"**HaloSight** (v{version}, MIT License)\n"
-            f"Table 1 summarizes metrics on HaloSight v{version}.\n"
-        ),
         "README.md": f"  version      = {{{version}}},\n",
         "CITATION.cff": f'cff-version: 1.2.0\nversion: "{version}"\n',
         ".zenodo.json": json.dumps({"title": "HaloSight", "version": version}),
@@ -230,7 +226,7 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
             ):
                 self.assertIn(expected_file, joined)
 
-    def test_detects_stale_lockfiles_paper_readme_and_non_executable_hpc(self) -> None:
+    def test_detects_stale_lockfiles_readme_and_non_executable_hpc(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _scaffold_valid_repo(Path(td), version="0.8.2")
             (repo / "Cargo.lock").write_text('[[package]]\nname = "cgs-core"\nversion = "0.8.1"\n', encoding="utf-8")
@@ -238,7 +234,6 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
                 '[[package]]\nname = "halosight-desktop"\nversion = "0.8.1"\n',
                 encoding="utf-8",
             )
-            (repo / "paper/paper.md").write_text("**HaloSight** (v0.8.1, MIT)\nHaloSight v0.8.1.\n", encoding="utf-8")
             (repo / "README.md").write_text("## Citation\n\nSingh et al. (in prep.)\n", encoding="utf-8")
             hpc = repo / "scripts" / "halosight-hpc"
             hpc.chmod(0o644)
@@ -247,7 +242,6 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
             joined = "\n".join(violations)
             self.assertIn("Cargo.lock package cgs-core (0.8.1)", joined)
             self.assertIn("src-tauri/Cargo.lock package halosight-desktop (0.8.1)", joined)
-            self.assertIn("paper/paper.md", joined)
             self.assertNotIn("README.md BibTeX", joined)
             self.assertIn("scripts/halosight-hpc is not executable", joined)
 

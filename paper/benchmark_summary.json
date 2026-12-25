@@ -15,16 +15,6 @@
     "title": "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations",
     "valid": true
   },
-  "paper_validation": {
-    "paper_path": "paper/paper.md",
-    "bib_path": "paper/paper.bib",
-    "cited_count": 69,
-    "bib_entries_count": 69,
-    "unresolved_citations": [],
-    "unused_bib_entries": [],
-    "word_count_approx": 2737,
-    "valid": true
-  },
   "benchmarks": [
     {
       "details": {

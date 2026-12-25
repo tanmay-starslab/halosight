@@ -1,6 +1,6 @@
 # 2-Minute Conference & Referee Live Demo Script
 
-A timed, reproducible 120-second walkthrough designed for AAS talks, group meetings, or JOSS / ApJ referee inspections. Works 100% offline once one CGM galaxy has been cached on local SSD (or using the built-in `demo-cgm` snapshot).
+A timed, reproducible 120-second walkthrough designed for AAS talks, group meetings, or referee inspections. Works 100% offline once one CGM galaxy has been cached on local SSD (or using the built-in `demo-cgm` snapshot).
 
 ---
 

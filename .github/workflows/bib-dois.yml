@@ -1,0 +1,27 @@
+name: Bibliography DOIs
+
+on:
+  push:
+    branches: [main]
+    paths: ["paper/**", "scripts/check_bib_dois.py", ".github/workflows/bib-dois.yml"]
+  pull_request:
+    paths: ["paper/**", "scripts/check_bib_dois.py", ".github/workflows/bib-dois.yml"]
+  schedule:
+    - cron: "17 6 * * 1"  # weekly: registry records can change after publication
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bib-dois:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check every bib entry against upstream registries and URLs
+        run: python3 scripts/check_bib_dois.py

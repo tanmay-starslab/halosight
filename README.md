@@ -237,7 +237,7 @@ A Rust engine (`cgs-core`) does the ray casting, Voigt profiles and ionization. 
   <img src="assets/diagrams/architecture-light.svg" alt="Architecture in four columns: what you use (desktop app, browser, command line, Python and MCP), cgs-server, cgs-core, and data" width="100%">
 </picture>
 
-Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/benchmark_summary.md) and [paper/paper.md](paper/paper.md). `make bench` reproduces the local ray-cast and voxelizer timings.
+Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/benchmark_summary.md). `make bench` reproduces the local ray-cast and voxelizer timings.
 
 </details>
 

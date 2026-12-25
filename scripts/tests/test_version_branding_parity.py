@@ -139,12 +139,6 @@ def collect_version_mismatches(root: Path = ROOT) -> list[str]:
         if not [ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("[")]:
             errors.append(f"CHANGELOG.md section [{expected}] is empty")
 
-    paper_md = _read("paper/paper.md", root)
-    if f"**HaloSight** (v{expected}, " not in paper_md:
-        errors.append(f"paper/paper.md Summary missing v{expected}")
-    if f"on HaloSight v{expected}." not in paper_md:
-        errors.append(f"paper/paper.md Table 1 caption missing v{expected}")
-
     bench_json = json.loads(_read("paper/benchmark_summary.json", root))
     if bench_json.get("software_version") != expected:
         errors.append(f"paper/benchmark_summary.json software_version: {bench_json.get('software_version')} != {expected}")
@@ -250,7 +244,6 @@ def test_version_parity_catches_lockfile_benchmark_and_ac_paper_drift() -> None:
             "docs/GUIDE.md": f"# HaloSight — User Guide (v{ver})\n",
             "README.md": f"version      = {{{ver}}},\n",
             "CHANGELOG.md": f"## [{ver}] - 2026-12-03\n- Release.\n",
-            "paper/paper.md": f"**HaloSight** (v{ver}, MIT)\non HaloSight v{ver}.\n",
             "paper/benchmark_summary.json": json.dumps({"software_version": "0.8.0", "citation_cff": {"version": "0.8.1"}}),
             "paper/benchmark_summary.md": "- **Software Version:** `0.8.0`\n",
             "paper/ac_astro3dgs/manuscript.tex": "\\halosight{} (v0.8.0)\n",

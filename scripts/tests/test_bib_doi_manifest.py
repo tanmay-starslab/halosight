@@ -24,7 +24,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_bib_dois as cbd  # noqa: E402
 
-PAPER_MD = ROOT / "paper" / "paper.md"
 MANUSCRIPT = ROOT / "paper" / "ac_astro3dgs" / "manuscript.tex"
 
 
@@ -66,15 +65,13 @@ class TestBibDoiManifest(unittest.TestCase):
                     self.assertEqual(entries[key]["doi"], doi)
 
     def test_salsa_style_claims_cite_nelson2026(self) -> None:
-        for path, cite in ((PAPER_MD, "@Nelson2026salsa"), (MANUSCRIPT, r"\citep{Nelson2026salsa}")):
-            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if "SALSA-style" in line or ("SALSA" in line and "Voronoi" in line):
-                    self.assertIn(cite, line, f"{path.name}:{n} claims SALSA Voronoi stepping without citing Nelson+2026")
+        for n, line in enumerate(MANUSCRIPT.read_text(encoding="utf-8").splitlines(), 1):
+            if "SALSA-style" in line or ("SALSA" in line and "Voronoi" in line):
+                self.assertIn(r"\citep{Nelson2026salsa}", line, f"{MANUSCRIPT.name}:{n} claims SALSA Voronoi stepping without citing Nelson+2026")
 
     def test_thor_not_described_as_voronoi_renderer(self) -> None:
-        for path in (PAPER_MD, MANUSCRIPT):
-            text = path.read_text(encoding="utf-8")
-            self.assertNotRegex(text, r"(?i)THOR[^.]{0,80}(real-time|volumetric rendering)[^.]{0,40}Voronoi")
+        text = MANUSCRIPT.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?i)THOR[^.]{0,80}(real-time|volumetric rendering)[^.]{0,40}Voronoi")
 
     def test_manuscript_cites_resolve(self) -> None:
         tex = MANUSCRIPT.read_text(encoding="utf-8")
