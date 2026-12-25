@@ -116,6 +116,18 @@ fn a_column_twice_or_half_as_large_must_be_ruled_out() {
     assert_eq!(high.reasons, ["A broader line with half the column fits as well."], "{high:?}");
 }
 
+/// The threshold itself: a perfect fit to a line without noise, whose chi^2 against another column goes as 1 / error^2.
+#[test]
+fn another_column_is_ruled_out_at_two_sigma() {
+    let check = |err: f64| {
+        let (mut line, _) = Mock::one(IonId::CIV, 13.3, 12.0, 20_000.0, 1e4, 1).spectra();
+        line.flux_err.fill(err);
+        check_column(&line, &[(1.0, 13.3, 12.0)], [])
+    };
+    assert_eq!(check(0.12).status, ColumnStatus::Measured);
+    assert_eq!(check(0.154).reasons, ["A narrower line with twice the column fits as well."]);
+}
+
 /// The other side: where the data do fix the column, no warning is raised.
 #[test]
 fn a_column_the_spectra_fix_is_measured() {

@@ -3760,6 +3760,22 @@ pub fn synthesize_flat_noise_spectrum(
 mod tests {
     use super::*;
 
+    /// Noise off the centre of a broad shallow line moves the start only when it lies outside that line.
+    #[test]
+    fn the_fit_starts_at_the_deepest_pixel_unless_that_is_noise_beside_the_line() {
+        let start = |spike: f64| {
+            let vel_kms: Vec<f64> = (-100..=100).map(|i| 5.0 * i as f64).collect();
+            let depth = |v: f64| if v.abs() < 81.0 { 0.2 } else { 0.0 } + if (v - spike).abs() < 6.0 { 0.25 } else { 0.0 };
+            let flux: Vec<f64> = vel_kms.iter().map(|&v| 1.0 - depth(v)).collect();
+            let t = serde_json::json!({"line_id": "CIV_1548", "lambda_rest_a": 1548.2, "f_osc": 0.19, "vel_kms": vel_kms,
+                "flux_err": vec![0.2; flux.len()], "flux": flux});
+            deepest_start(&serde_json::from_value(t).unwrap())
+        };
+        let (inside, outside) = (start(40.0), start(300.0));
+        assert_eq!((inside.v_center_kms, inside.b_kms), (40.0, 20.0));
+        assert!(outside.v_center_kms.abs() < 20.0 && outside.b_kms > 40.0, "{outside:?}");
+    }
+
     #[test]
     fn test_recover_2comp_civ_doublet_with_exact_bic_selection() {
         // Synthesize a 2-component C IV 1548/1551 doublet at z_true = 1.2345 on a sloped continuum
