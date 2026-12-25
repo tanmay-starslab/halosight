@@ -4,8 +4,11 @@
 //! The core renderer has no progress or cancel hook, so progress is an estimate from elapsed time
 //! against the time estimate (never above 0.95 until done) and cancelling a running job discards
 //! its result at once while the render itself runs to the end and then frees its memory.
+//!
+//! The map of the last finished job outlives its job for a while ([`KeptSlot`]), so that saving the map
+//! on screen does not render it again.
 
-use crate::maps_api::{render_inner, MapRenderRequest, Outcome, RenderMode, Rendered};
+use crate::maps_api::{render_inner, reserve_map_bytes, MadeFrom, MapRenderRequest, MemReservation, Outcome, RenderMode, Rendered};
 use crate::maps_hosted::Stages;
 use crate::AppState;
 use axum::{
@@ -102,6 +105,69 @@ fn registry() -> &'static Mutex<HashMap<String, Job>> {
     R.get_or_init(Default::default)
 }
 
+/// The map of a finished job, kept for `POST /api/maps/export`.
+pub(crate) struct KeptMap {
+    /// The job id. It is random and only the client that made the map was told it.
+    id: String,
+    pub map: Arc<Rendered>,
+    pub made_from: MadeFrom,
+    at: Instant,
+    /// Its bytes count against the map memory budget.
+    _held: MemReservation,
+}
+
+/// Room for one map: the last one a job of this server finished.
+#[derive(Default)]
+pub(crate) struct KeptSlot {
+    slot: Mutex<Option<Arc<KeptMap>>>,
+    /// Maps rendered by this server.
+    #[cfg(test)]
+    pub renders: std::sync::atomic::AtomicU64,
+}
+
+impl KeptSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<KeptMap>>> {
+        self.slot.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keep `map` in place of the last one, unless its snapshot is gone or the memory budget is taken.
+    fn keep(self: &Arc<Self>, id: &str, map: &Arc<Rendered>, made_from: MadeFrom) {
+        let mut slot = self.lock();
+        *slot = None;
+        if made_from.snapshot.strong_count() == 0 {
+            return;
+        }
+        let bytes = std::mem::size_of_val(map.map.values.as_slice()) as u64;
+        let Some(held) = reserve_map_bytes(bytes, map_mem_budget_bytes()) else { return };
+        *slot = Some(Arc::new(KeptMap { id: id.to_string(), map: map.clone(), made_from, at: Instant::now(), _held: held }));
+        // give the memory back without waiting for another request
+        let (me, id) = (Arc::downgrade(self), id.to_string());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if me.upgrade().is_none_or(|s| s.get(&id).is_none()) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The map job `id` made, if it is still kept. Drops a map that is too old or whose snapshot was
+    /// closed or evicted.
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<KeptMap>> {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|k| k.at.elapsed() >= RESULT_TTL || k.made_from.snapshot.strong_count() == 0) {
+            *slot = None;
+        }
+        slot.as_ref().filter(|k| k.id == id).cloned()
+    }
+
+    /// Drop the kept map; false when there was none.
+    pub(crate) fn clear(&self) -> bool {
+        self.lock().take().is_some()
+    }
+}
+
 fn permits() -> Arc<Semaphore> {
     static S: OnceLock<Arc<Semaphore>> = OnceLock::new();
     S.get_or_init(|| Arc::new(Semaphore::new(max_running()))).clone()
@@ -185,7 +251,7 @@ pub async fn maps_estimate_handler(Query(q): Query<EstimateQuery>) -> Response {
 pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): Json<MapRenderRequest>) -> Response {
     let (est_bytes, mpix, hosted) = match render_inner(&state, req.clone(), RenderMode::Plan).await {
         Ok(Outcome::Planned { est_bytes, mpix, hosted }) => (est_bytes, mpix, hosted),
-        Ok(Outcome::Done(_)) => unreachable!("RenderMode::Plan never renders"),
+        Ok(Outcome::Done(..)) => unreachable!("RenderMode::Plan never renders"),
         Err(resp) => return *resp,
     };
     let id = {
@@ -236,13 +302,13 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
         }
         let task_stages = stages.clone();
         let out = match render_inner(&state, req, RenderMode::Job(cancel, stages)).await {
-            Ok(Outcome::Done(r)) => {
+            Ok(Outcome::Done(r, made_from)) => {
                 if let Some(st) = &task_stages {
                     st.finish(2);
                     st.begin(3);
                     st.finish(3);
                 }
-                Ok(*r)
+                Ok((r, made_from))
             }
             Ok(Outcome::Planned { .. }) => unreachable!(),
             Err(resp) => {
@@ -258,8 +324,9 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
             return; // cancelled meanwhile: drop the result
         }
         match out {
-            Ok(r) => {
-                j.result = Some(Arc::new(r));
+            Ok((r, made_from)) => {
+                state.kept_map.keep(&task_id, &r, made_from);
+                j.result = Some(r);
                 j.finish(JobState::Done);
             }
             Err(e) => {
@@ -343,7 +410,7 @@ pub async fn maps_job_get_handler(Path(id): Path<String>, Query(q): Query<HashMa
 }
 
 /// `DELETE /api/maps/jobs/{id}`: cancels a queued or running job (200, state `cancelled`); on a
-/// finished job it removes the stored result (200, state `deleted`).
+/// finished job it removes the stored result (200, state `deleted`), all but the kept map of [`KeptSlot`].
 pub async fn maps_job_delete_handler(Path(id): Path<String>) -> Response {
     let mut jobs = registry().lock().unwrap();
     let Some(j) = jobs.get_mut(&id) else {

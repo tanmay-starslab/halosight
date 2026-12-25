@@ -295,10 +295,22 @@ describe('2D maps presets and jobs: mounted workspace', () => {
       assert.ok(calls.some((c) => c.method === 'GET' && /jobs\/job1$/.test(c.url) && c.accept?.includes('x-cgs-bin')), 'map fetched in binary');
       assert.ok(deleted >= 1, 'the job is freed');
       assert.equal(priv(fw).getDisplayMap()!.width, 2048);
-      // A small map stays synchronous.
+      // Saving names the job and repeats its settings exactly, so the server writes the map it still has.
+      const save = async (): Promise<Record<string, unknown>> => {
+        q<HTMLButtonElement>(fw, 'export-save').click();
+        await tick(100);
+        return calls.filter((c) => c.url.endsWith('/api/maps/export')).pop()!.body!;
+      };
+      const made = calls.find((c) => c.url.endsWith('/api/maps/jobs') && c.method === 'POST')!.body!;
+      const { job, format: _f, vmin: _a, vmax: _b, colormap: _c, ...settings } = await save();
+      assert.equal(job, 'job1');
+      assert.deepEqual(settings, made);
+      // A small map stays synchronous, and its file never names the job of the map before it.
       await setNum(fw, 'pix-input', '512');
       assert.ok(renders(calls).length > n);
+      assert.equal('job' in (await save()), false);
     }, (c) => {
+      if (c.url.endsWith('/api/maps/export')) return new Response('data', { status: 200, headers: { 'Content-Disposition': 'attachment; filename="m.png"' } });
       if (c.url.endsWith('/api/maps/jobs') && c.method === 'POST') return json({ id: 'job1', state: 'queued', progress: 0 }, 202);
       if (/\/jobs\/job1/.test(c.url) && c.method === 'DELETE') {
         deleted++;
