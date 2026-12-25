@@ -142,7 +142,7 @@ describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
     };
     const support = customRaySupport(hostedGalaxy);
     assert.equal(support.ok, true);
-    assert.match(support.text, /simulation cells if hosted/);
+    assert.match(support.text, /hosted simulation cells/);
     assert.doesNotMatch(support.text, /needs to be loaded locally/i);
 
     const outcome = customRayOutcome({

@@ -127,6 +127,8 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** How the opened file was thinned by the cell budget; absent for a full load. */
+  loadSampling?: string;
   /** Region and cell limit a local file was opened with; absent when it cannot be opened again the same way. */
   openedWith?: { center_kpc?: [number, number, number]; radius_kpc?: number; max_cells?: number };
   /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
@@ -200,7 +202,6 @@ export interface RadialSightlinePoint {
   orientation: string;
   isActive: boolean;
   isStarred: boolean;
-  isEstimated: boolean;
   nComp: number;
 }
 

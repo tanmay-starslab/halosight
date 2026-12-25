@@ -646,7 +646,6 @@ describe('IonZoomModal hardening (offline)', () => {
       const origCreateObjectURL = URL.createObjectURL;
 
       const rafQueue = new Map<number, FrameRequestCallback>();
-      const canceledRafs: number[] = [];
       let nextRafId = 1;
       const installControlledRaf = () => {
         const rafStub = ((cb: FrameRequestCallback) => {
@@ -655,7 +654,6 @@ describe('IonZoomModal hardening (offline)', () => {
           return id;
         }) as typeof requestAnimationFrame;
         const cancelStub = ((id: number) => {
-          canceledRafs.push(id);
           rafQueue.delete(id);
         }) as typeof cancelAnimationFrame;
         globalThis.requestAnimationFrame = rafStub;
@@ -676,42 +674,37 @@ describe('IonZoomModal hardening (offline)', () => {
       const civ = makePartnerSpectrum();
 
       try {
-        modal.open(makeZoomContext(hi, [hi, civ]));
+        let settle: (err: Error) => void = () => {};
+        const ctx = () => ({
+          ...makeZoomContext(hi, [hi, civ]),
+          requestRefit: () => new Promise<never>((_res, rej) => (settle = rej)),
+        });
+        modal.open(ctx());
         drainRaf();
 
         const refitBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!;
         const initialRefitHtml = refitBtn.innerHTML;
 
-        // Start refit, then close() before the scheduled rAF fires
+        // Start refit, then close() before the server answers
         refitBtn.click();
         assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), true);
         assert.match(refitBtn.textContent ?? '', /Refitting/);
-        assert.equal(rafQueue.size, 1);
-
         modal.close({ silent: true });
-        assert.equal(canceledRafs.length, 1);
-        assert.equal(rafQueue.size, 0);
         assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
         assert.equal(refitBtn.innerHTML, initialRefitHtml);
 
-        // Reopen and run a complete refit: must restore original HTML, never stale "Refitting…"
-        modal.open(makeZoomContext(hi, [hi, civ]));
+        // The late answer of the closed refit must not touch the reopened view; a failed one restores the button
+        const late = settle;
+        modal.open(ctx());
         drainRaf();
-        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
-        assert.equal(refitBtn.innerHTML, initialRefitHtml);
-
         refitBtn.click();
-        assert.equal(rafQueue.size, 1);
-        drainRaf();
+        late(new Error('late'));
+        await new Promise((r) => origSetTimeout.call(window, r as never, 0));
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), true);
+        settle(new Error('no fit'));
+        await new Promise((r) => origSetTimeout.call(window, r as never, 0));
         assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
         assert.equal(refitBtn.innerHTML, initialRefitHtml);
-
-        // Fallback when requestAnimationFrame is unavailable
-        (globalThis as Record<string, unknown>).requestAnimationFrame = undefined;
-        refitBtn.click();
-        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
-        assert.equal(refitBtn.innerHTML, initialRefitHtml);
-        installControlledRaf();
 
         // Descending velocity grid in updateHoverHud must not collapse negative vSpan to 1e-6
         const descV = new Float32Array([200, 100, 0, -100, -200]);

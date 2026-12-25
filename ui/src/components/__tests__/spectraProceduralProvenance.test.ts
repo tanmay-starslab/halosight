@@ -148,28 +148,6 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     );
   });
 
-  it('castSightlineRay labels /api/spectrum procedural fallback as procedural, not Live Rust SALSA + CLOUDY', async () => {
-    globalThis.fetch = (async () =>
-      makeServerSpectrumResponse({
-        source: 'rust-object-local',
-        synthetic: true,
-      })) as typeof fetch;
-
-    const res = await castSightlineRay({
-      engineMode: 'hf-cloud',
-      object: catalogObject,
-      ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 },
-      controls,
-      customRay: true,
-    });
-
-    assert.equal(res.source, 'rust-local');
-    assert.equal(res.serverSource, 'rust-object-local');
-    assert.equal(res.serverSynthetic, true);
-    assert.equal(res.provenance, PROCEDURAL_OBJECT_PROVENANCE);
-    assert.doesNotMatch(res.provenance, /Live Rust SALSA/);
-  });
-
   it('castSightlineRay labels loaded demo-cgm (/api/ray/cast with Synthetic) as procedural, real HDF5 as live', async () => {
     globalThis.fetch = (async () =>
       makeServerSpectrumResponse({
@@ -181,7 +159,7 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
 
     const demoRes = await castSightlineRay({
       engineMode: 'rust-local',
-      object: localObject,
+      object: { ...localObject, suite: 'Synthetic Demo' },
       ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 },
       controls,
     });
@@ -314,54 +292,5 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     assert.equal(hostedOptionBView.badgeText, HOSTED_OPTION_B_PROVENANCE);
     assert.equal(hostedOptionBView.badgeColor, 'var(--emerald)');
     assert.match(hostedOptionBView.detailHtml, /Hosted Option B \(HF\)/);
-  });
-
-  it('castSightlineRay cleanly falls back to /api/spectrum procedural preview with fallbackReason when /api/hosted/raycast returns 404', async () => {
-    const seenUrls: string[] = [];
-    globalThis.fetch = (async (u: string | URL | Request) => {
-      const url = String(u);
-      seenUrls.push(url);
-      if (url.endsWith('/api/hosted/raycast')) {
-        return new Response(
-          JSON.stringify({
-            available: false,
-            source: 'hosted_option_b_unavailable',
-            fallback_reason: 'No Option B CGS1 gas bundle is published on Hugging Face yet for cgm-488530.',
-          }),
-          { status: 404, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      return makeServerSpectrumResponse({
-        source: 'rust-object-local',
-        synthetic: true,
-        provenance: capsule('Synthetic'),
-      });
-    }) as typeof fetch;
-
-    const res = await castSightlineRay({
-      engineMode: 'hf-cloud',
-      object: catalogObject,
-      ray: { impactB: 0.25, azimuthDeg: 30, inclinationDeg: 60 },
-      controls,
-      customRay: true,
-      rayEndpoints: { p0: [20, -100, 0], p1: [20, 100, 0] },
-    });
-
-    assert.equal(seenUrls.length, 2);
-    assert.match(seenUrls[0], /\/api\/hosted\/raycast$/);
-    assert.match(seenUrls[1], /\/api\/spectrum$/);
-    assert.equal(res.serverSynthetic, true);
-    assert.equal(res.provenance, PROCEDURAL_OBJECT_PROVENANCE);
-    assert.match(res.fallbackReason ?? '', /No Option B CGS1 gas bundle/);
-
-    const fallbackView = resolveSpectraProvenanceDisplay(
-      baseDisplayInput({
-        isCustomRay: true,
-        hostedFallbackReason: res.fallbackReason,
-      }),
-    );
-    assert.equal(fallbackView.badgeText, 'Procedural object model');
-    assert.equal(fallbackView.badgeColor, 'var(--gold)');
-    assert.match(fallbackView.detailTip ?? '', /No Option B CGS1 gas bundle/);
   });
 });

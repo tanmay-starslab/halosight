@@ -807,7 +807,7 @@ export function renderEmissionSbStripDom(
     : '';
   el.innerHTML = `
     <div class="emission-sb-meta">
-      <span class="emission-sb-title" data-tip-title="CLOUDY Surface Brightness" data-tip="${escapeHtml(metaTitle)}">CLOUDY SB</span>
+      <span class="emission-sb-title" data-tip-title="CLOUDY Surface Brightness" data-tip="${escapeHtml(metaTitle)}">Uniform model slab, not this object</span>
       <span class="v-sep" aria-hidden="true"></span>
       <span class="emission-sb-unit mono" data-tip-title="CLOUDY Surface Brightness" data-tip="${escapeHtml(metaTitle)}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
       ${warningHtml}

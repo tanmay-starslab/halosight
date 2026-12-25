@@ -1483,7 +1483,7 @@ pub(crate) async fn hosted_raycast_handler(
                     )
                 } else {
                     format!(
-                        "No Option B CGS1 gas bundle is published on Hugging Face yet for {object_id}. Use procedural preview or open a local HDF5 cutout."
+                        "No gas cells are published for {object_id}. Open a local HDF5 cutout to cast rays."
                     )
                 };
                 return (
@@ -2168,7 +2168,7 @@ mod tests {
         assert_eq!(status3, StatusCode::NOT_FOUND, "body={body3}");
         assert_eq!(body3["available"], false);
         assert_eq!(body3["source"], "hosted_option_b_unavailable");
-        assert!(body3["fallback_reason"].as_str().unwrap().contains("No Option B"));
+        assert!(body3["fallback_reason"].as_str().unwrap().contains("No gas cells are published"));
         assert!(!body3["checked_urls"].as_array().unwrap().is_empty());
 
         srv.abort();

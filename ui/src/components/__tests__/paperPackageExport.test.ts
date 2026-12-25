@@ -19,6 +19,7 @@ function makeMockContext(overrides: Partial<ExportContext> = {}): ExportContext 
     rVirKpc: 215,
     redshift: 0.25,
     activeField: 'OVI',
+    rayEnds: { p0: [0, 45, -250], p1: [0, 45, 250] },
     activeTab: 'spectra',
     theme: 'light',
     rUV: 20000,
@@ -98,8 +99,8 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     assert.deepEqual(payload.active_toolkits, ['cloudy', 'voigtfit']);
     assert.ok(payload.reproduce_script.includes('from cgs_client import CgsClient'));
     assert.ok(
-      payload.reproduce_script.includes('cgs.radial_profiles(scale="CGM", n_bins=24)'),
-      'radial_profiles call must only pass supported CgsClient.radial_profiles kwargs',
+      payload.reproduce_script.includes('cgs.radial_profiles(n_bins=24)') && payload.reproduce_script.includes("profiles['bins']"),
+      'the profile is of the open file: `scale` would bin the demo halo',
     );
     assert.ok(
       !/radial_profiles\([^)]*(?:object_id|suite)=/.test(payload.reproduce_script),

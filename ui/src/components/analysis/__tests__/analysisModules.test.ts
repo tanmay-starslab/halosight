@@ -17,7 +17,6 @@ import {
   computeRunningIqrProfile,
   computeRunningProfile,
   deriveSightlineAzimuthDeg,
-  estimateMissingIonLogN,
   extractMarchingSquaresPolylines,
   findAxisBracket,
   fionColor,
@@ -299,14 +298,7 @@ describe('analysisStats', () => {
     assert.match(phaseName(6.2), /Hot/);
   });
 
-  it('estimates missing ion column densities, normalizes LOS profiles, and bins covering fractions & running profiles', () => {
-    const entry = { id: 's1', b_kpc: 40, logN: { HI: 17.5, OVII: 15.8 } } as HostedSightlineEntry;
-    assert.equal(estimateMissingIonLogN(entry, 'HI', MOCK_OBJECT), 17.5);
-    const estOviii = estimateMissingIonLogN(entry, 'OVIII', MOCK_OBJECT);
-    assert.ok(estOviii !== null && estOviii >= 10.5);
-    const estCiv = estimateMissingIonLogN(entry, 'CIV', MOCK_OBJECT);
-    assert.ok(estCiv !== null && estCiv >= 10.2);
-
+  it('normalizes LOS profiles, and bins covering fractions & running profiles', () => {
     const los = normalizeLosProfileSamples([
       { s_kpc: 100, log_nh: -3.5, log_t: 5.2, log_z: -0.5, v_los_kms: 20 },
       { s_kpc: 0, log_nh: -12.0, log_t: 11.0, log_z: 2.0, v_los_kms: -15 },
@@ -331,7 +323,6 @@ describe('analysisStats', () => {
       orientation: 'random',
       isStarred: false,
       isActive: i === 0,
-      isEstimated: false,
     }));
     const fc = computeCoveringFractionBins(pts, 14.2);
     assert.equal(fc.overallN, 40);
