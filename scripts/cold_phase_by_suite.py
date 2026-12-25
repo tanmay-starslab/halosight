@@ -108,7 +108,7 @@ class Table:
         state = [np.log10(np.maximum(v, 1e-30)) for v in state]
         z = np.zeros(state[0].shape)
         logf = interpolate_logf(self.logf[self.ions.index(ion)], "fg20", self.z_axis, *self.ax, z, *state)
-        return np.where(logf > -12.0 + 1e-12, 10.0 ** np.minimum(logf, 0.0), 0.0)
+        return np.where(logf > -12.0 + 1e-12, 10.0**logf, 0.0)
 
 
 def ion_mass(c, table, sel, temp):

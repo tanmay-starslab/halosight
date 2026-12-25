@@ -52,7 +52,10 @@ def linear(axis: np.ndarray, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 
 
 def interpolate_logf(grid, uvb, z_axis, nh_axis, met_axis, t_axis, z, log_nh, log_z, log_t) -> np.ndarray:
-    """log10 f at 1-D arrays of points in `grid[z, nH, Z, T]`; points beyond an axis take its edge."""
+    """log10 f at 1-D arrays of points in `grid[z, nH, Z, T]`; points beyond an axis take its edge.
+
+    Never above 0, as in the engine: next to a peak the cubic can pass f = 1 by a few hundredths of a dex.
+    """
     z_axis, nh_axis = np.asarray(z_axis, dtype=float), np.asarray(nh_axis, dtype=float)
     z = np.clip(z, z_axis[0], z_axis[-1])
     iz, wz = cubic(np.log1p(z_axis), np.log1p(z))
@@ -70,4 +73,4 @@ def interpolate_logf(grid, uvb, z_axis, nh_axis, met_axis, t_axis, z, log_nh, lo
                 for m, wmet in zip(im, wm):
                     for t, wtemp in zip(it, wt):
                         out += w * wmet * wtemp * grid[iz[a], i_s[c], m, t]
-    return out
+    return np.minimum(out, 0.0)

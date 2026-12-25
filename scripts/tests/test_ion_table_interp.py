@@ -82,3 +82,11 @@ def test_the_document_quotes_the_direct_models():
             quoted = " | ".join(f"{e.mean():+.3f}, {np.percentile(np.abs(e), 95):.3f}" for e in errors)
             row = f"| {name} | {z:.3g} | {len(at)} | {quoted} |"
             assert row in doc, row
+
+
+def test_a_fraction_never_exceeds_one():
+    """At log nH = -1, log Z = 1, log T = 4.05 the bare cubic gives log f(H I) = +0.018 (c17, z = 0); the engine stops at 0."""
+    q = np.fromfile(DATA / "cloudy_ions_16.bin", np.uint8).reshape(16, 5, 56, 6, 61)[0]
+    axes = (np.array([0.0, 0.5, 1.0, 2.0, 3.0]), np.linspace(-7, 4, 56), np.linspace(-3, 1, 6), np.linspace(3, 9, 61))
+    p = [np.array([v]) for v in (0.0, -1.0, 1.0, 4.05)]
+    assert iti.interpolate_logf(-12.0 + q / 255.0 * 12.0, "fg11", *axes, *p)[0] == 0.0
