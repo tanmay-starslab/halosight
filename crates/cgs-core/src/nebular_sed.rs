@@ -2947,7 +2947,7 @@ mod tests {
     #[test]
     fn a_quiet_galaxy_gets_no_star_formation_and_a_small_one_no_extra_stars() {
         let one = |v: f32| vec![v; 4];
-        let sed = |rate: f32, m_star: f32| {
+        let galaxy = |rate: f32, m_star: f32| {
             let mut snap = GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
             let n = snap.len();
             snap.sfr_msun_yr = vec![rate / n as f32; n];
@@ -2957,8 +2957,12 @@ mod tests {
                 vx_kms: one(0.0), vy_kms: one(0.0), vz_kms: one(0.0),
                 mass_msun: one(m_star / 4.0), age_gyr: one(8.0), metallicity_zsun: one(0.2),
             });
-            compute_broadband_sed(&snap, &NebularSedRequest::default(), None)
+            snap
         };
+        let sed = |rate: f32, m_star: f32| compute_broadband_sed(&galaxy(rate, m_star), &NebularSedRequest::default(), None);
+        // with the emission lines the rate is theirs, which has no least value either
+        let both = analyze_nebular_and_sed(&galaxy(0.0, 1.0e8), &NebularSedRequest::default());
+        assert!(both.bpt.sfr_ha_msun_yr < 0.15 && both.sed.sfr_msun_yr == both.bpt.sfr_ha_msun_yr, "{}", both.sed.sfr_msun_yr);
         let mut uv = 0.0;
         for rate in [0.0_f32, 0.01, 0.15, 2.0] {
             let s = sed(rate, 1.0e8);
