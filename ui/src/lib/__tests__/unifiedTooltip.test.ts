@@ -640,6 +640,20 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(input.hasAttribute('aria-label'), false);
   });
 
+  it('never reads the text or labels of an element that has no tooltip', () => {
+    // a list of 672 sightlines adds this many such rows at once
+    const row = mockDoc.createElement('div');
+    const looked: string[] = [];
+    for (const name of ['textContent', 'labels', 'closest']) {
+      Object.defineProperty(row, name, { configurable: true, get: () => (looked.push(name), undefined) });
+    }
+    syncTooltipAriaLabel(row as unknown as Element);
+    row.setAttribute('data-tooltip', '  ');
+    syncTooltipAriaLabel(row as unknown as Element);
+    assert.deepEqual(looked, []);
+    assert.equal(row.hasAttribute('aria-label'), false);
+  });
+
   it('re-renders the visible tooltip and aria-label on a dynamic data-tooltip mutation', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');

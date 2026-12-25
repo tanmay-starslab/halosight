@@ -1485,6 +1485,9 @@ pub(crate) struct SpectrumExportRequest {
     /// Estimator id of the sightline the spectrum comes from, written to the file header.
     #[serde(default)]
     estimator: String,
+    /// Star-forming gas rule of the reply the spectrum comes from, written to the file header.
+    #[serde(default)]
+    cold_phase: String,
     vel_kms: Vec<f64>,
     flux: Vec<f64>,
     #[serde(default)]
@@ -1605,6 +1608,7 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         snr: req.snr,
         b_turb_kms: req.b_turb_kms,
         estimator: req.estimator,
+        cold_phase: req.cold_phase,
     };
     let obj_tok = sanitize_filename_token(&meta.object, "sightline");
     let ion_tok = sanitize_filename_token(&meta.ion, "ion");
@@ -1848,6 +1852,8 @@ pub struct RayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
     /// Estimator of the path elements, with the smoothing kernel of particle data.
     pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
@@ -2183,6 +2189,7 @@ pub(crate) async fn ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            cold_phase: loaded.snapshot.cold_phase(),
             estimator: rc.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
@@ -2269,6 +2276,8 @@ pub struct CompoundRayCastApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
     /// Estimator of the path elements, with the smoothing kernel of particle data.
     pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
@@ -2527,6 +2536,7 @@ pub(crate) async fn compound_ray_cast_handler(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            cold_phase: loaded.snapshot.cold_phase(),
             estimator: compound.ray.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             z_start: compound.z_start,
@@ -3043,6 +3053,8 @@ pub struct SpectrumApiResponse {
     pub model_label: &'static str,
     /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
+    /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
+    pub cold_phase: String,
     /// Estimator of the path elements, with the smoothing kernel of particle data.
     pub estimator: EstimatorRecord,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
@@ -3364,6 +3376,7 @@ async fn execute_spectrum_request(
             model: model.id(),
             model_label: model.label(),
             hi_source: loaded.snapshot.hi_source_for(hi_model),
+            cold_phase: loaded.snapshot.cold_phase(),
             estimator: rc.estimator.clone(),
             abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,

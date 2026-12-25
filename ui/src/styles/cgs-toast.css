@@ -67,6 +67,10 @@
   }
 }
 
+.cgs-toast.is-notice .cgs-toast-text {
+  white-space: normal;
+}
+
 .cgs-toast.is-error {
   border-color: color-mix(in srgb, var(--accent-crimson) 55%, transparent);
 }

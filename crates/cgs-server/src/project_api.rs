@@ -258,7 +258,7 @@ pub async fn project_export_citation_handler(
             "methods" | "text" | "txt" => (
                 "methods",
                 "txt",
-                format!("Analysis used HaloSight v{ENGINE_VERSION} (Singh et al., JOSS in prep.). No project bundle was supplied, so no dataset or simulation suite is cited."),
+                format!("Analysis used HaloSight v{ENGINE_VERSION} (Singh et al., in prep.). No project bundle was supplied, so no dataset or simulation suite is cited."),
             ),
             _ => (
                 "markdown",

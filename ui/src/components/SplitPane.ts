@@ -74,14 +74,6 @@ export class SplitPane {
   private resizeRaf: number | null = null;
   private abortActiveDrag: (() => void) | null = null;
   private destroyed = false;
-  private readonly onWindowStorage = (ev: StorageEvent): void => {
-    if (this.destroyed || ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
-    this.ratio = readPersistedSplitRatio();
-    const cur = store.get();
-    const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
-    this.applySizes(effectiveMode, cur.swapPanes);
-    this.scheduleResizeTimeout();
-  };
   private readonly onWindowResize = (): void => {
     if (this.destroyed) return;
     this.syncDividerOrientation();
@@ -126,7 +118,6 @@ export class SplitPane {
     this.unsubStore = store.subscribe((state) => this.sync(state));
     this.unsubWorkspace = workspaceRouter.subscribe(() => this.sync(store.get()));
 
-    window.addEventListener('storage', this.onWindowStorage);
     window.addEventListener('resize', this.onWindowResize);
   }
 
@@ -445,7 +436,6 @@ export class SplitPane {
     this.unsubStore = null;
     this.unsubWorkspace?.();
     this.unsubWorkspace = null;
-    window.removeEventListener('storage', this.onWindowStorage);
     window.removeEventListener('resize', this.onWindowResize);
     this.el.remove();
   }

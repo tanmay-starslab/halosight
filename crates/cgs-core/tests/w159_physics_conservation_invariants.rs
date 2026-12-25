@@ -480,6 +480,7 @@ fn invariant_02_redshift_wavelength_scaling_and_optical_depth_invariance() {
                 snr: 0.0,
                 b_turb_kms: None,
                 estimator: String::new(),
+                cold_phase: String::new(),
             };
             let ascii = format_spectrum_ascii(
                 &spec_z.velocity_kms,
@@ -1012,6 +1013,7 @@ fn build_eeos_probe_snapshot(format: SimFormat, with_sfr: bool) -> GasSnapshot {
             file_to_local_basis: None,
             sanitized_counts: Default::default(),
             gas_kernel: None,
+            sf_gas: None,
         },
         x_kpc: vec![-20.0, -10.0, 0.0, 10.0, 20.0],
         y_kpc: vec![0.0; n],
@@ -1122,18 +1124,19 @@ fn invariant_06_simba_vs_sh03_eeos_separation_and_diagnostics_parity() {
         assert_rel_close(&format!("FIRE-2 cell {i}"), got as f64, exp as f64, 1e-6);
     }
 
-    // 4. Without per-cell SFR: SIMBA rejects hot shocked/AGN dense gas (cell 3 at 10^6 K)
-    //    above T_floor(0.5) * 10^0.5, whereas SH03 flags all n_H >= 0.10 cm^-3.
+    // 4. Without per-cell SFR both models leave hot shocked/AGN dense gas alone (cell 3 at 10^6 K):
+    //    SIMBA above T_floor(0.5) * 10^0.5, SH03 above EEOS_NOSFR_MAX_TEMP_K. In the TNG cutouts that
+    //    record it, the SFR of every such cell is zero.
     let mut sh03_nosfr = build_eeos_probe_snapshot(SimFormat::ArepoTng, false);
     let mut simba_nosfr = build_eeos_probe_snapshot(SimFormat::Simba, false);
 
     let sh03_nosfr_cnt = sh03_nosfr.apply_eeos_cold_phase();
     let simba_nosfr_cnt = simba_nosfr.apply_eeos_cold_phase();
 
-    assert_eq!(sh03_nosfr_cnt, 4, "SH03 no-SFR flags cells 1, 2, 3, 4");
+    assert_eq!(sh03_nosfr_cnt, 3, "SH03 no-SFR flags cells 1, 2, 4");
     assert_rel_close("SH03 no-SFR cell 1", sh03_nosfr.temp_k[1] as f64, 1.0e3, 1e-6);
     assert_rel_close("SH03 no-SFR cell 2", sh03_nosfr.temp_k[2] as f64, 1.0e3, 1e-6);
-    assert_rel_close("SH03 no-SFR cell 3", sh03_nosfr.temp_k[3] as f64, 1.0e3, 1e-6);
+    assert_rel_close("SH03 no-SFR cell 3", sh03_nosfr.temp_k[3] as f64, 1.0e6, 1e-6);
     assert_rel_close("SH03 no-SFR cell 4", sh03_nosfr.temp_k[4] as f64, 400.0, 1e-6);
 
     let t_max_05 = SfGasModel::simba_pressurized_floor_temp_k(0.50)

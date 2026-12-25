@@ -25,6 +25,7 @@ import {
   cosGratingReason,
   effectiveMaps2DMode,
   effectiveUvLsf,
+  coldPhaseWarning,
   estimatorLabel,
   LIBRARY_RAY_REASON,
   map2DFieldReason,
@@ -145,6 +146,9 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   it('a library ray keeps its estimator until a generated line that uses it is shown; the shown name is the one the server used', () => {
     assert.equal(spectraControlRules(spectra({ hosted: true })).estimator, LIBRARY_RAY_REASON);
     assert.equal(spectraControlRules(spectra({ hosted: true, generatedLines: true })).estimator, null);
+    assert.equal(coldPhaseWarning('not applied: each GZ28 zoom varies its threshold'), 'Star-forming gas not corrected');
+    assert.equal(coldPhaseWarning('sh03_eeos: cells with SFR > 0 at 1000 K'), '');
+    assert.equal(coldPhaseWarning(undefined), '');
     assert.equal(estimatorLabel('kernel_integral'), 'Kernel integral');
     assert.equal(estimatorLabel('grid_cell_intersection'), 'Grid cells');
     assert.equal(estimatorLabel('nearest_cell'), 'Nearest cell');

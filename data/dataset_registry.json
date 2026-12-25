@@ -149,6 +149,10 @@
     "radius": "unknown",
     "lattice": "centres_to_faces",
     "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "the Well grids follow cooling explicitly; no effective equation of state"
    }
   },
   {
@@ -329,6 +333,10 @@
     "radius": "unknown",
     "lattice": "centres_to_faces",
     "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "the Well grids follow cooling explicitly; no effective equation of state"
    }
   },
   {
@@ -404,6 +412,10 @@
     "radius": "stored",
     "neighbour_number": 32.0,
     "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "Grackle cooling to low temperature; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)"
    }
   },
   {
@@ -479,6 +491,10 @@
     "radius": "stored",
     "neighbour_number": 32.0,
     "source": "SmoothingLength of the snapshot; GIZMO default cubic spline and 32 neighbours; the stored densities follow the cubic spline with a scatter of 0.2 to 0.3 percent about a constant 2.3 to 2.7 percent offset (the hydrogen fraction)"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "Grackle cooling to low temperature; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)"
    }
   },
   {
@@ -555,6 +571,10 @@
     "kernel": "cubic_spline",
     "radius": "stored",
     "source": "SmoothingLength of the snapshot; cubic spline is GADGET-4's default kernel and reproduces the stored densities to 0.26 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "Springel & Hernquist (2003) in GADGET-4; the bundle records the star formation rate (docs/dataset_cards/ism-the-well-web-0.md)"
    }
   },
   {
@@ -623,7 +643,11 @@
       "non-equilibrium 5-species SGChem chemistry (H2, HI, H+, CO, C+) yields x_hi=clip(1-x_Hp-2*x_H2, 0, 1) (hi_source='snapshot_x_HI', 42 cells clipped from ~ -1e-11 rounding) and ne_cm3=n_H*(x_Hp+max(1.4e-4-x_CO,0)) under flags=3074 (NE|VSYS|FILE_BASIS); uniform gas-phase metallicity Z=0.3785 Zsun (0.0048066/0.0127 from C/H=1.4e-4, O/H=3.2e-4, abundance_source='solar_scaled_Z'); cgs-core raycaster clamps initial probe steps to h_i.max(0.05) kpc and delta.clamp(1e-3, 15.0) kpc while gas.cgs1 stores exact physical kpc units"
      ]
     }
-   ]
+   ],
+   "sf_gas": {
+    "model": "None",
+    "source": "molecular clouds with an explicit chemical network, median temperature near 30 K; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)"
+   }
   },
   {
    "id": "ism-dhandha-2024-arepo-s57",
@@ -694,7 +718,11 @@
       "non-equilibrium 5-species SGChem chemistry (H2, HI, H+, CO, C+) yields x_hi=clip(1-x_Hp-2*x_H2, 0, 1) (hi_source='snapshot_x_HI', 166 cells clipped from ~ -1e-10 rounding) and ne_cm3=n_H*(x_Hp+max(1.4e-4-x_CO,0)) under flags=3074 (NE|VSYS|FILE_BASIS); uniform gas-phase metallicity Z=0.3785 Zsun (0.0048066/0.0127 from C/H=1.4e-4, O/H=3.2e-4, abundance_source='solar_scaled_Z')"
      ]
     }
-   ]
+   ],
+   "sf_gas": {
+    "model": "None",
+    "source": "molecular clouds with an explicit chemical network, median temperature near 30 K; no effective equation of state (docs/dataset_cards/ism-the-well-web-0.md)"
+   }
   },
   {
    "id": "ism-tigress-r8",
@@ -997,6 +1025,10 @@
     "radius": "cell_side",
     "lattice": "centred_box",
     "source": "native Athena cells, hsml = dx (scripts/convert_tigress_ism.py)"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "TIGRESS follows the multi-phase gas with explicit cooling; no effective equation of state"
    }
   },
   {
@@ -1301,6 +1333,10 @@
     "radius": "stored",
     "neighbour_number": 32.0,
     "source": "SmoothingLength of the snapshot; header Kernel_Function_ID 3 (cubic spline) and Effective_Kernel_NeighborNumber 32 (Grudic et al. 2021, MNRAS 506, 2199)"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "STARFORGE resolves cold cloud gas; no effective equation of state"
    }
   },
   {
@@ -1647,6 +1683,10 @@
       "source": "the cells are 0.03 percent shorter in z than in x and y"
      }
     }
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "SILCC follows the multi-phase gas with a chemical network; no effective equation of state"
    }
   },
   {
@@ -2175,6 +2215,10 @@
     "radius": "stored",
     "neighbour_number": 32.0,
     "source": "SmoothingLength of the snapshot; cubic spline with 32 neighbours (Hopkins et al. 2018, MNRAS 480, 800); (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "FIRE-2 follows cold gas explicitly; no effective equation of state (Hopkins et al. 2018)"
    }
   },
   {
@@ -2210,6 +2254,10 @@
    ],
    "exclude_objects": {
     "cgm-488530": "bundled with the app (data/gal/), no hosted viz or cells URL in the catalog; its hosted viz pack is checked by hand"
+   },
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -2247,6 +2295,10 @@
     "radius": "from_volume",
     "neighbour_number": 32.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from GIZMO's 32 neighbours and cubic spline (Hopkins et al. 2018, MNRAS 480, 800), and (4 pi / 3) H^3 rho / m of the raw snapshots is 31.9 to 32.1 (median) with 1st and 99th percentiles 31.5 and 32.5"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "FIRE-2 follows cold gas explicitly; no effective equation of state (Hopkins et al. 2018)"
    }
   },
   {
@@ -2280,6 +2332,10 @@
     "radius": "from_volume",
     "neighbour_number": 64.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SimbaPressurizedIsm",
+    "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
    }
   },
   {
@@ -2313,6 +2369,10 @@
     "radius": "from_volume",
     "neighbour_number": 64.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SimbaPressurizedIsm",
+    "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
    }
   },
   {
@@ -2339,7 +2399,11 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "None",
+    "source": "AGORA CosmoRun uses Grackle cooling with a non-thermal pressure floor and no effective equation of state (Roca-Fabrega et al. 2021, 2024, arXiv:2106.09738, arXiv:2402.06202)"
+   }
   },
   {
    "id": "cgm-camels-illustristng",
@@ -2365,7 +2429,11 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   }
   },
   {
    "id": "cgm-camels-simba",
@@ -2398,6 +2466,10 @@
     "radius": "from_volume",
     "neighbour_number": 64.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SimbaPressurizedIsm",
+    "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
    }
   },
   {
@@ -2431,6 +2503,10 @@
     "radius": "from_volume",
     "neighbour_number": 113.1,
     "source": "the bundle stores twice the volume-equivalent radius; quintic spline (Bird et al. 2022, arXiv:2111.01160) with 113.1 = (4 pi / 3) 3^3 neighbours, the value of MP-Gadget's default resolution eta = 1; it reproduces the stored densities of the hosted objects to 0.3 to 0.6 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "Springel & Hernquist (2003) multi-phase model (Bird et al. 2022, arXiv:2111.01160; Ni et al. 2023, arXiv:2304.02096); no density threshold is stated there, so the model's default is used"
    }
   },
   {
@@ -2464,6 +2540,10 @@
     "radius": "from_volume",
     "neighbour_number": 57.27,
     "source": "the bundle stores twice the volume-equivalent radius; Wendland C2 kernel with 57.27 neighbours (SWIFT eta = 1.2348), measured: it reproduces the stored densities of the hosted objects to 0.05 to 0.08 percent (median)"
+   },
+   "sf_gas": {
+    "model": "EaglePolytrope",
+    "source": "EAGLE: temperature floor of 8000 K at n_H = 0.1 cm^-3 rising as n_H^(1/3) (Schaye et al. 2015, arXiv:1407.7040)"
    }
   },
   {
@@ -2497,6 +2577,10 @@
     "radius": "from_volume",
     "neighbour_number": 120.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from the Wendland C4 kernel with 120 neighbours of Oku & Nagamine (2024, arXiv:2401.06324); it reproduces the stored densities of hosted objects to 0.18 percent (median)"
+   },
+   "sf_gas": {
+    "model": "None",
+    "source": "GADGET4-OSAKA cools gas explicitly and adds a separate Jeans pressure floor, so the stored temperature is thermal (Oku & Nagamine 2024, arXiv:2401.06324)"
    }
   },
   {
@@ -2523,7 +2607,11 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": null,
+    "source": "each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Lee et al. 2024, arXiv:2403.10609, on the parameters of Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate"
+   }
   },
   {
    "id": "cgm-auriga",
@@ -2549,7 +2637,145 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "Springel & Hernquist (2003) two-phase gas (Grand et al. 2017, arXiv:1610.01159). The paper derives a threshold of 0.13 cm^-3, but the stored cells of the main haloes reach the equation of state at n_H = 0.10 to 0.13 cm^-3, so the model's default is used; the dwarf and low-mass series and Au38_L3 have records of their own"
+   },
+   "object_overrides": {
+    "cgm-AuD0": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD1": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD2": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD4": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD5": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD6": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD7": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD8": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD9": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD10": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuD11": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.016 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL1": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL2": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL5": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL6": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL7": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL8": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL9": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-AuL10": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    },
+    "cgm-Au38_L3": {
+     "sf_gas": {
+      "model": null,
+      "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
+     }
+    }
+   }
   },
   {
    "id": "cgm-tng100-1",
@@ -2575,7 +2801,11 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   }
   },
   {
    "id": "cgm-tng300-1",
@@ -2601,7 +2831,11 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   }
   },
   {
    "id": "cgm-illustris-1",
@@ -2627,7 +2861,12 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
-   ]
+   ],
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "nh_threshold_cm3": 0.13,
+    "source": "Springel & Hernquist (2003) with a threshold of 0.13 cm^-3 (Vogelsberger et al. 2013, arXiv:1305.2913)"
+   }
   },
   {
    "id": "cgm-dreams-cdm-sb5",
@@ -3771,6 +4010,10 @@
     "icm-tngc_h19429412": {
      "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19429412/"
     }
+   },
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {
@@ -3840,6 +4083,10 @@
     "radius": "from_volume",
     "neighbour_number": 64.0,
     "source": "the bundle stores twice the volume-equivalent radius; H follows from the 64 neighbours and cubic spline of the MUFASA and SIMBA hydrodynamics (Dave et al. 2016, MNRAS 462, 3265, Section 2.1); it reproduces the stored densities of hosted objects to 0.05 to 0.11 percent (median)"
+   },
+   "sf_gas": {
+    "model": "SimbaPressurizedIsm",
+    "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
    }
   },
   {
@@ -3932,6 +4179,10 @@
     "icm-tng300_sub1451907": {
      "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1451907/"
     }
+   },
+   "sf_gas": {
+    "model": "SpringelHernquist03",
+    "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
    }
   },
   {

@@ -1348,6 +1348,7 @@
     box-shadow: 0 0 12px var(--parcel-glow), inset 0 0 6px var(--parcel-glow);
     animation: cgs-parcel-pulse 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
+  #v3d-parcel-reticle:not(.visible) .parcel-reticle-ring { animation-play-state: paused; }   /* a hidden ring costs no frames */
   .parcel-reticle-core {
     position: absolute;
     left: 50%;
@@ -2348,6 +2349,31 @@
   }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
+<script>
+/* Announce every module of this view at once, not one import level at a time. After the import map: a hint before it breaks the bare "three" import.
+   ui/src/__tests__/unified3dModulePreload.test.ts walks the imports and fails when a name here is missing or stale. */
+(() => {
+  const q = new URLSearchParams(location.search), scale = (q.get("scale") || "").toLowerCase();
+  const local = q.get("mode") === "local" || (!q.get("viz_base") && !q.get("manifest_url"));
+  const portal = !local && ["icm", "igm", "ism"].includes(scale) ? scale : "cgm";
+  const js = (dir, names, version = "") => names.split(" ").map((n) => `/portals/${dir}/js/${n}.js${version}`);
+  const preload = (href, integrity = "") => {
+    const link = Object.assign(document.createElement("link"), { rel: "modulepreload", href, integrity });
+    if (integrity) link.crossOrigin = "anonymous";
+    document.head.append(link);
+  };
+  const urls = [
+    ...js("cgm", "vizdata uisound webgpu_engine renderStudioCompat"),
+    ...js("shared", "view3d_rules colormaps displayprefs astroSplatStageController studioHostBridge svo_zoom_ladder picker raymarch unifiedTooltip adaptiveQuality"),
+    ...js(portal, "viewer3d"),
+    ...(portal === "cgm"
+      ? [...js("cgm", "liquidtabs colormaps temet cloudy_emissivity raymarch hybrid_zoom vizload tf tfeditor state unifiedTooltip"), ...js("cgm", "vizdata", "?v=20261124c"), ...js("shared", "progressive_lod")]
+      : js(portal, "liquidtabs colormaps vizdata raymarch vizload tf tfeditor state uisound unifiedTooltip" + { icm: " fast_viz_wasm", igm: " fast_viz_wasm halonodes", ism: "" }[portal], "?v=20261124c")),
+  ];
+  for (const url of urls) preload(url);
+  for (const [url, hash] of Object.entries(JSON.parse(document.querySelector('script[type="importmap"]').textContent).integrity)) preload(url, hash);
+})();
+</script>
 </head>
 <body data-tab="3d">
 <div id="unified3d-shell">

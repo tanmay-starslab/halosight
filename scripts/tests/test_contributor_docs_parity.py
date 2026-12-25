@@ -1,4 +1,4 @@
-"""Contributor docs (ARCHITECTURE, CONTRIBUTING, GUIDE, QA, DEMO, JOSS paper), container and CI parity with the code."""
+"""Contributor docs (ARCHITECTURE, CONTRIBUTING, GUIDE, QA, DEMO), container and CI parity with the code."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-THEME_DOCS = ("ARCHITECTURE.md", "CONTRIBUTING.md", "DEMO.md", "docs/GUIDE.md", "docs/QA.md", "paper/paper.md")
+THEME_DOCS = ("ARCHITECTURE.md", "CONTRIBUTING.md", "DEMO.md", "docs/GUIDE.md", "docs/QA.md")
 CONTRIB_DOCS = ("CONTRIBUTING.md", "ARCHITECTURE.md", "DEMO.md", "CODE_OF_CONDUCT.md", "CHANGELOG.md", "SECURITY.md")
 
 

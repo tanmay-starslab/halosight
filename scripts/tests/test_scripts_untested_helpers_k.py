@@ -765,7 +765,7 @@ def test_reproduce_paper_benchmarks_finite_atomic_and_cargo(tmp_path: Path, monk
         rpb.find_cargo()
 
 
-def test_reproduce_paper_benchmarks_yaml_cff_bib_and_joss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reproduce_paper_benchmarks_yaml_and_cff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _block_network(monkeypatch)
     rpb = _load("reproduce_paper_benchmarks")
 
@@ -782,42 +782,6 @@ def test_reproduce_paper_benchmarks_yaml_cff_bib_and_joss(tmp_path: Path, monkey
     empty_license_cff.write_text(cff_text.replace("license: MIT", 'license: ""'), encoding="utf-8")
     with pytest.raises(ValueError, match="must not be empty"):
         rpb.validate_citation_cff(empty_license_cff)
-
-    # BibTeX edge cases: escaped braces accepted, empty/NUL/unmatched rejected.
-    bib_esc = tmp_path / "esc.bib"
-    bib_esc.write_text(
-        "@comment{ignore}\n@article{Esc2026,\n  title={Braces \\{ok\\} and \\{},\n}\n", encoding="utf-8"
-    )
-    entries = rpb.parse_bibtex_entries(bib_esc)
-    assert list(entries.keys()) == ["Esc2026"]
-
-    for name, content, match in (
-        ("empty.bib", "", "No BibTeX entries"),
-        ("nul.bib", "@article{A,\n  title={x\x00}\n}\n", "NUL byte"),
-        ("dot.bib", "@article{A,\n  title={x\u00b7y}\n}\n", "middle-dot"),
-        ("close.bib", "@article{A,\n  title={x}}\n}\n", "Unmatched closing brace"),
-    ):
-        p = tmp_path / name
-        p.write_text(content, encoding="utf-8")
-        with pytest.raises(ValueError, match=match):
-            rpb.parse_bibtex_entries(p)
-
-    # JOSS CRLF frontmatter succeeds; NUL / missing section / no citations rejected.
-    crlf_md = tmp_path / "crlf.md"
-    crlf_md.write_bytes(
-        (
-            "---\r\ntitle: T\r\ntags: [a]\r\nauthors:\r\n  - name: X\r\n"
-            "affiliations:\r\n  - name: Y\r\n    index: 1\r\n"
-            "date: 03 December 2026\r\nbibliography: paper.bib\r\n---\r\n"
-            "# Summary\r\nSee @Esc2026.\r\n# Statement of Need\r\nBody.\r\n# References\r\n"
-        ).encode("utf-8")
-    )
-    assert rpb.validate_joss_paper(crlf_md, bib_esc)["cited_count"] == 1
-
-    nul_md = tmp_path / "nul.md"
-    nul_md.write_text("bad\x00doc", encoding="utf-8")
-    with pytest.raises(ValueError, match="NUL byte"):
-        rpb.validate_joss_paper(nul_md, bib_esc)
 
 
 def test_reproduce_paper_benchmarks_runner_schema_and_reports(
@@ -889,7 +853,6 @@ def test_reproduce_paper_benchmarks_runner_schema_and_reports(
         {"id": "b1", "name": "B1", "module": "cgs_core::a", "measured_value": "0", "tolerance": "<1", "status": "PASS"}
     ]
     cff_info = {"version": "0.9.4", "cff_version": "1.2.0", "license": "MIT", "valid": True}
-    paper_info = {"cited_count": 1, "bib_entries_count": 1, "valid": True}
     sha_calls = {"n": 0}
 
     def _fake_sha() -> str:
@@ -899,7 +862,7 @@ def test_reproduce_paper_benchmarks_runner_schema_and_reports(
     monkeypatch.setattr(rpb, "SUMMARY_JSON_PATH", json_out)
     monkeypatch.setattr(rpb, "SUMMARY_MD_PATH", md_out)
     monkeypatch.setattr(rpb, "git_sha", _fake_sha)
-    rpb.write_summary_reports(bench, cff_info, paper_info)
+    rpb.write_summary_reports(bench, cff_info)
     assert sha_calls["n"] == 1
     written = json.loads(json_out.read_text(encoding="utf-8"))
     assert written["git_sha"] == "a" * 40
@@ -918,7 +881,7 @@ def test_reproduce_paper_benchmarks_runner_schema_and_reports(
         os.umask(old_umask)
 
     with pytest.raises(ValueError, match="non-finite"):
-        rpb.write_summary_reports([{**bench[0], "measured_value": float("nan")}], cff_info, paper_info)
+        rpb.write_summary_reports([{**bench[0], "measured_value": float("nan")}], cff_info)
 
     # --verify-only rejects NaN inside summary JSON.
     nan_summary = tmp_path / "nan_summary.json"

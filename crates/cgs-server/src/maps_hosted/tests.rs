@@ -333,8 +333,15 @@ fn direct_map(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n:
 
 #[allow(clippy::too_many_arguments)]
 fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
-    let snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
-    let cam = tilt_camera(crate::xray_maps_api::resolve_camera(&snap, Some(view), None, None, None), incl, 0.0);
+    let mut snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
+    // what opening the same bytes as a local file does
+    snap.apply_eeos_cold_phase();
+    direct_map_of(&snap, field, method, view, half, n, shift, incl, depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_map_of(snap: &GasSnapshot, field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
+    let cam = tilt_camera(crate::xray_maps_api::resolve_camera(snap, Some(view), None, None, None), incl, 0.0);
     let m = MapMethod::from_name(method, Some(0.2 * half)).unwrap();
     let (_, max_acc) = plan_map_memory_px((n * n) as u64, m, false, rayon::current_num_threads(), cgs_core::maps::map_mem_budget_bytes()).unwrap();
     let r = MapRequest {
@@ -357,7 +364,89 @@ fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f
         center_kpc: Some([0.0; 3]),
         ..Default::default()
     };
-    render_field_map_opts(&snap, &r, &o).unwrap().values
+    render_field_map_opts(snap, &r, &o).unwrap().values
+}
+
+/// Hosted rays, hosted maps and bricked packs hold the gas state the same file has when it is opened
+/// locally, or the one the object's suite states, and every reply names the rule.
+#[tokio::test]
+async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    // no SFR, as in the hosted files; a dense eEOS ball around the origin inside warm gas
+    let mut snap = GasSnapshot::generate_synthetic_cgm(6000, 77);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.rvir_kpc = 200.0;
+    snap.sfr_msun_yr.clear();
+    for i in 0..snap.len() {
+        let r2 = (snap.x_kpc[i].powi(2) + snap.y_kpc[i].powi(2) + snap.z_kpc[i].powi(2)) as f64;
+        snap.nh_cm3[i] = if r2 < 60.0 * 60.0 { 0.3 } else { 1.0e-4 };
+        snap.temp_k[i] = 3.0e4;
+        snap.x_hi[i] = 0.2;
+    }
+    let bytes = snap.to_cgs1_bytes().unwrap();
+    let mut local = GasSnapshot::from_cgs1_bytes(&bytes, "local".into()).unwrap();
+    assert!(local.apply_eeos_cold_phase() > 100);
+    // gas that is not on an effective equation of state keeps its temperature and its recorded H I
+    let mut stored = GasSnapshot::from_cgs1_bytes(&bytes, "stored".into()).unwrap();
+    stored.meta.sf_gas = crate::hosted_raycast::hosted_gas_record("x/agora_arepo_mw/gas.cgs1").sf_gas;
+    assert_eq!(stored.apply_eeos_cold_phase(), 0);
+    let ray = cgs_core::raycast::RaySpec {
+        origin_kpc: [2.0, 3.0, -300.0],
+        direction: [0.0, 0.0, 1.0],
+        length_kpc: 600.0,
+        step_kpc: None,
+        num_samples: None,
+        redshift: None,
+        hubble_flow: false,
+    };
+    let columns = |s: &GasSnapshot| cgs_core::SpatialIndex::build(s).cast_ray(s, &ray).column_densities_cm2;
+    let (rule, no_rule) = (columns(&local), columns(&stored));
+    let hi = |c: &[f64]| c[cgs_core::IonId::HI.index()];
+    assert!((hi(&rule) / hi(&no_rule)).log10().abs() > 0.1, "the rule must matter here");
+
+    // object, whether it is served as a pack, the columns it must give, how its rule reads
+    let cases = [
+        ("940001", false, &rule, "sh03_eeos: cells with n_H >= 0.10 cm^-3"),
+        ("940002", true, &rule, "sh03_eeos: cells with n_H >= 0.10 cm^-3"),
+        ("agora_arepo_mw", false, &no_rule, "none: AGORA"),
+        ("camels_gz28_0", false, &no_rule, "not applied: each GZ28 zoom"),
+        ("camels_gz28_1", true, &no_rule, "not applied: each GZ28 zoom"),
+    ];
+    for (raw, pack, ..) in &cases {
+        if *pack {
+            mock.put_pack(raw, &snap, 256);
+        } else {
+            mock.put(raw, bytes.clone());
+        }
+    }
+    let map_body = |raw: &str, field: &str| {
+        json!({ "source": "hosted_cells", "object_id": format!("cgm-{raw}"), "field": field, "method": "column", "view": "face",
+                "half_extent_kpc": 80.0, "n_pix": 48 })
+    };
+    for (raw, _, want, rule_text) in &cases {
+        // each route on its own server process, so neither finds the other's parsed cells
+        let ray_app = crate::build_router(mock.state("cold-phase-ray"));
+        let base = format!("{}{SHARD}/resolve/main/{raw}/", mock.prefix);
+        let (st, reply) = call_json(&ray_app, "POST", "/api/hosted/raycast", json!({
+            "object_id": format!("cgm-{raw}"), "base_url": base, "p0": [2.0, 3.0, -300.0], "p1": [2.0, 3.0, 300.0] })).await;
+        assert_eq!(st, StatusCode::OK, "{raw}: {reply}");
+        assert!(reply["cold_phase"].as_str().unwrap().starts_with(rule_text), "{raw}: {}", reply["cold_phase"]);
+        for (k, w) in want.iter().enumerate() {
+            let got = reply["column_densities_cm2"][k].as_f64().unwrap();
+            assert!((got / w - 1.0).abs() < 1e-6 || got == *w, "{raw} ion {k}: {got} {w}");
+        }
+        let state = mock.state("cold-phase-map");
+        for field in ["HI", "MgII", "OVI"] {
+            let got = run_job(&state, map_body(raw, field)).await.unwrap_or_else(|e| panic!("{raw} {field}: {e:?}"));
+            assert!(got.map.cold_phase.starts_with(rule_text), "{raw}: {}", got.map.cold_phase);
+            assert_eq!(got.settings["cold_phase"], json!(got.map.cold_phase));
+            let cells = if std::ptr::eq(*want, &rule) { &local } else { &stored };
+            let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
+            assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
+        }
+    }
 }
 
 // (a) a hosted-cell map is the map of the same cells loaded as a full snapshot
@@ -2312,7 +2401,11 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     assert_eq!(status, StatusCode::OK, "{got}");
 
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
-    let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
+    let snaps = bytes.map(|b| {
+        let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
+        snap.apply_eeos_cold_phase();
+        snap
+    });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
     // through text, as the answer went
     let want = serde_json::to_string(&compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();

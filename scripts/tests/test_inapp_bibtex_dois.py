@@ -37,7 +37,7 @@ FORBIDDEN_STALE_TOKENS = (
     "2025A%26C....5100938B",
 )
 
-# Registry metadata verified via Crossref/doi.org for corrected toolkit entries not in paper/paper.bib.
+# Registry metadata verified via Crossref/doi.org for corrected toolkit entries not in paper/app_references.bib.
 EXTRA_VERIFIED_RECORDS = {
     "10.1086/338497": {
         "title": "Lya Line Formation in Starbursting Galaxies. II. Extremely Thick, Dustless, and Static H I Media",
@@ -159,6 +159,11 @@ class TestInAppBibtexDois(unittest.TestCase):
                 with self.subTest(file=entry["file"], key=entry["key"], doi=doi):
                     self.assertEqual(cbd.entry_mismatches(entry, records[doi]), [])
         self.assertGreaterEqual(checked, 80, "expected in-app BibTeX entries to cross-check against manifest")
+
+    def test_app_references_are_all_cited_by_the_app(self) -> None:
+        cited = {e["doi"] for path in _iter_source_files() for e in _extract_inapp_bibtex(path)}
+        listed = {e["doi"] for e in cbd.parse_bib((ROOT / "paper" / "app_references.bib").read_text(encoding="utf-8"))}
+        self.assertEqual(listed - cited, set())
 
     def test_pinned_corrected_dois_present(self) -> None:
         pinned_locations = [
