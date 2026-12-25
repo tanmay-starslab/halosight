@@ -1279,7 +1279,7 @@ pub fn cast_sightline_survey(
 
     let z_red = snapshot.meta.redshift;
     let model = cfg.ionization_model;
-    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
+    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::all_ions(z_red, model);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
     let periodic_box = plan.periodic_box;
@@ -1461,7 +1461,7 @@ pub fn cast_survey_absorber_catalog(
     }
 
     let z_red = snapshot.meta.redshift;
-    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
+    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::all_ions(z_red, model);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
     let periodic_box = plan.periodic_box;

@@ -147,7 +147,7 @@ impl StageTable {
         log_t: f64,
         redshift: f64,
     ) -> f64 {
-        InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift)
+        InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift, self.model())
             .eval_log10_fraction_in(&self.data, row.0)
             .unwrap_or(f64::NEG_INFINITY)
     }
@@ -163,7 +163,7 @@ impl StageTable {
         metallicity_zsun: f64,
         redshift: f64,
     ) -> f64 {
-        InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+        InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, self.model())
             .map_or(0.0, |c| c.eval_fraction_in(&self.data, row.0))
     }
 

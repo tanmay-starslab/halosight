@@ -1171,18 +1171,17 @@ impl SpatialIndex {
             self.trace(snapshot, &estimator, spec.origin_kpc, dir, spec.length_kpc, periodic, period)
         };
 
-        // Reuse caller-provided batch LUT when available; otherwise pre-slice the 4D CLOUDY
-        // LUT along redshift once for long sightlines (>= 512 segments).
-        let owned_lut = if shared_lut.is_none() && coalesced.len() >= 512 {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z_red,
-                crate::ionization::IonizationModel::default(),
-                &crate::ionization::ALL_IONS,
-            ))
-        } else {
-            None
+        let owned_lut;
+        let cloudy_lut = match shared_lut {
+            Some(lut) => lut,
+            None => {
+                owned_lut = crate::ionization::FixedRedshiftCloudyLut::all_ions(
+                    z_red,
+                    crate::ionization::IonizationModel::default(),
+                );
+                &owned_lut
+            }
         };
-        let cloudy_lut = shared_lut.or(owned_lut.as_ref());
 
         // Compute cell physical properties & all 16 ion densities (avoiding nested/short Rayon overhead)
         let eval_segment = |(cell_idx, s_mid, dl_kpc): (usize, f64, f64)| -> RayCellSample {
@@ -1196,7 +1195,7 @@ impl SpatialIndex {
             let ion_densities = snapshot.cell_ion_densities_with_hi_model(
                 cell_idx,
                 z_red,
-                cloudy_lut,
+                Some(cloudy_lut),
                 hi_model,
             );
 
@@ -1899,10 +1898,9 @@ impl SpatialIndex {
         let shared_lut =
             if all_same_z && specs.len() >= 2 && !snapshot.is_empty() && self.num_cells > 0 {
                 common_z.map(|z_red| {
-                    crate::ionization::FixedRedshiftCloudyLut::new(
+                    crate::ionization::FixedRedshiftCloudyLut::all_ions(
                         z_red,
                         crate::ionization::IonizationModel::default(),
-                        &crate::ionization::ALL_IONS,
                     )
                 })
             } else {
@@ -1918,7 +1916,7 @@ impl SpatialIndex {
                     false,
                     crate::snapshot::HiModel::Snapshot,
                     RayEstimator::Auto,
-                    shared_lut.as_ref(),
+                    shared_lut.as_deref(),
                     parallel_samples,
                 )
             })
