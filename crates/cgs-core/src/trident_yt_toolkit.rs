@@ -1805,9 +1805,10 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
                 // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
                 let tau_0 = tau0_prefactor * d_col * inv_b_eff;
                 let damp_a = damp_prefactor * inv_b_eff;
+                let (x0, inv_b) = crate::voigt::line_in_frequency(s.v_los_kms, b_eff);
                 // The whole window: cut off at a few b, a damped line loses its wings.
-                for (tau, v) in tau_grid.iter_mut().zip(&velocity_kms) {
-                    *tau += tau_0 * voigt_h(damp_a, (v - s.v_los_kms) * inv_b_eff);
+                for (tau, &v) in tau_grid.iter_mut().zip(&velocity_kms) {
+                    *tau += tau_0 * voigt_h(damp_a, (crate::voigt::frequency_offset(v) - x0) * inv_b);
                 }
             }
         }

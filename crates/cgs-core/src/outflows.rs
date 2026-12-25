@@ -11,7 +11,7 @@ use crate::ionization::{ion_number_density, IonId};
 use crate::profiles::{nfw_concentration_c200, nfw_enclosed_fraction};
 use crate::projections::MIN_KERNEL_SUPPORT_RCELL;
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta, SplitMix64};
-use crate::voigt::faddeeva_voigt_h;
+use crate::voigt::{faddeeva_voigt_h, frequency_offset, line_in_frequency};
 use crate::xray::cell_volume_kpc3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ pub const M_PROTON_CGS: f64 = 1.672_621_923_69e-24;
 /// Unified atomic mass unit $u$ [g] (CODATA 2018, matching `voigt::AMU_G`).
 pub const AMU_G: f64 = 1.660_539_066_60e-24;
 /// Solar mass [g].
-pub const M_SUN_G: f64 = 1.988_47e33;
+pub const M_SUN_G: f64 = crate::cosmology::MSUN_G;
 /// Julian year [s].
 pub const SEC_PER_YR: f64 = 3.155_76e7;
 /// Centimeters per kiloparsec.
@@ -2308,8 +2308,9 @@ fn synthesize_down_the_barrel_with_meta(
                 .clamp(0, (N_VEL - 1) as isize) as usize;
 
             let hit_slice = &hits[..n_hits];
+            let (x0, inv_width) = line_in_frequency(p.v_los, p.b_kms);
             for k in v_lo_idx..=v_hi_idx {
-                let u_voigt = (velocity_kms[k] - p.v_los) * inv_b;
+                let u_voigt = (frequency_offset(velocity_kms[k]) - x0) * inv_width;
                 let h_b = faddeeva_voigt_h(a_b, u_voigt) * scale_b;
                 for &(r_idx, dn_col) in hit_slice {
                     acc.tau_b[r_idx][k] += dn_col * h_b;

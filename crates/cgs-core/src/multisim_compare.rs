@@ -1457,7 +1457,7 @@ fn project_snapshot_matched(
     let min_h_units = pix_extent_units * 1.15;
     let pix_kpc = pix_extent_units * coord_div;
     let pix_area_cm2 = (pix_kpc * KPC_CM).powi(2).max(1.0);
-    let vol_over_area_prefactor = (0.76 * 1.988_47e33 / 1.672_621_9e-24) / pix_area_cm2;
+    let vol_over_area_prefactor = (0.76 * crate::cosmology::MSUN_G / 1.672_621_9e-24) / pix_area_cm2;
     let grid_scale = (grid_size as f64) / (2.0 * half_extent);
 
     // Pre-compose disk-frame rotation + camera basis + coordinate normalization into 2 dot products.

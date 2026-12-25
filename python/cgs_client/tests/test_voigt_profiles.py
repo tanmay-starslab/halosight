@@ -311,15 +311,16 @@ class TestDataclasses:
             gamma_s=LYA_GAMMA_S,
             v_center_kms=-15.0,
         )
-        grid = (-65.0, -15.0, 35.0)
+        q = 50.0 / (1.0 + 35.0 / C_KMS)  # the first pixel lies as far from the line in frequency as the last
+        grid = ((-15.0 - q) / (1.0 + q / C_KMS), -15.0, 35.0)
         res = synthesize_voigt_profile(grid, comp)
         assert isinstance(res, VoigtProfileResult)
         assert res.vel_kms == grid
         # Minimum flux / maximum tau occurs at v = v_center_kms = -15 km/s
         assert res.tau[1] > res.tau[0]
-        assert res.tau[0] == pytest.approx(res.tau[2], rel=1e-14)
+        assert res.tau[0] == pytest.approx(res.tau[2], rel=1e-11)
         assert res.flux[1] < res.flux[0]
-        assert res.flux[0] == pytest.approx(res.flux[2], rel=1e-14)
+        assert res.flux[0] == pytest.approx(res.flux[2], rel=1e-11)
         assert res.damping_a == comp.damping_a
         assert res.tau0 == comp.tau0
         assert res.equivalent_width_angstrom == comp.equivalent_width_angstrom()
@@ -391,3 +392,11 @@ def test_damping_wing_follows_frequency_as_in_trident() -> None:
     assert max(abs(a - b) for a, b in zip(got, trident)) < 1e-5
     one = voigt_optical_depth(4000.0, 10**21.5, 20.0, 1215.6701, 0.4164, 6.265e8)
     assert abs(math.exp(-one) - trident[4]) < 1e-5
+
+
+def test_a_moving_component_is_wider_by_its_doppler_shift() -> None:
+    """C IV 1548 at +500 km/s, log N = 14, b = 10 km/s, integrated in frequency with scipy's wofz; H(a, (v - v0)/b) is off by 0.002."""
+    v = [480.0, 485.0, 490.0, 495.0, 500.0, 505.0, 510.0, 515.0, 520.0]
+    want = [0.9212708, 0.6263522, 0.1969256, 0.0323735, 0.0122688, 0.0323717, 0.1968831, 0.626221, 0.9211907]
+    got = synthesize_voigt_profile(v, VoigtComponent(1e14, 10.0, 1548.204, 0.1899, 2.643e8, 500.0)).flux
+    assert max(abs(a - b) for a, b in zip(got, want)) < 1e-5

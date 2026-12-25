@@ -320,9 +320,9 @@ def line_center_optical_depth(
     return SQRT_PI_E2_OVER_MEC * n * f * (lam * _ANGSTROM_OVER_KM / b)
 
 
-def _doppler_offset(v: float, b_kms: float) -> float:
-    """Voigt argument ``u`` at pixel ``v``. The axis is ``lambda = lambda_0 (1 + v/c)`` and the profile is symmetric in frequency."""
-    return v / (b_kms * max(1.0 + v / C_KMS, 1e-6))
+def _doppler_offset(v: float, b_kms: float, v0: float = 0.0) -> float:
+    """Voigt argument ``u`` at pixel ``v`` of a line at ``v0``. The axis is ``lambda = lambda_0 (1 + v/c)`` and the profile is symmetric in frequency."""
+    return (v - v0) / (b_kms * max(1.0 + v / C_KMS, 1e-6))
 
 
 def voigt_optical_depth(
@@ -605,10 +605,9 @@ def synthesize_voigt_profile(
     velocities = _validate_velocity_grid(vel_kms_grid)
     a = component.damping_a
     tau0 = component.tau0
-    inv_b = 1.0 / component.b_kms
-    v0 = component.v_center_kms
+    b, v0 = component.b_kms, component.v_center_kms
 
-    taus = tuple(tau0 * _hjerting_h_unchecked(a, (v - v0) * inv_b) for v in velocities)
+    taus = tuple(tau0 * _hjerting_h_unchecked(a, _doppler_offset(v, b, v0)) for v in velocities)
     fluxes = tuple(math.exp(-t) for t in taus)
     ew_a = component.equivalent_width_angstrom()
 
