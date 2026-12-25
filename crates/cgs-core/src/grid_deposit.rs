@@ -270,14 +270,10 @@ impl GridDeposit {
         }
         // what rounding leaves of a pixel the cell does not reach
         let noise = 1e-14 / (width * width) * (1.0 / width).max(1.0);
+        let clean = |v: f64| if v > noise { v * scale } else { 0.0 };
         let mut hit = false;
-        let mut emit = |iy: usize, shares: &mut Vec<f64>| {
-            let mut any = false;
-            shares.iter_mut().for_each(|v| {
-                *v = if *v > noise { *v * scale } else { 0.0 };
-                any |= *v > 0.0;
-            });
-            if any {
+        let mut emit = |iy: usize, shares: &[f64]| {
+            if shares.iter().any(|v| *v > 0.0) {
                 row(iy * f.gx + xs.start, shares);
                 hit = true;
             }
@@ -290,9 +286,9 @@ impl GridDeposit {
                 s.row.clear();
                 s.row.extend(xs.clone().map(|ix| {
                     let x = (ix as f64 - cx) * step;
-                    chord.volume([x, x + step, y, y + step], window)
+                    clean(chord.volume([x, x + step, y, y + step], window))
                 }));
-                emit(iy, &mut s.row);
+                emit(iy, &s.row);
             }
             return hit;
         }
@@ -375,7 +371,7 @@ impl GridDeposit {
             if n <= LONG_ROW {
                 s.row.extend(s.parts[..n].iter().enumerate().map(|(k, r)| {
                     (a, b) = (a + r[1], b + r[2]);
-                    r[0] + a + b * (left + k as f64 + 0.5)
+                    clean(r[0] + a + b * (left + k as f64 + 0.5))
                 }));
                 s.parts[..n].fill([0.0; 3]);
             } else {
@@ -384,17 +380,17 @@ impl GridDeposit {
                 s.touched.sort_unstable();
                 for k in s.touched.iter().flat_map(|&k| [k, k + 1]).filter(|&k| k < n) {
                     if k >= s.row.len() {
-                        s.row.extend((s.row.len()..k).map(|p| a + b * (left + p as f64 + 0.5)));
+                        s.row.extend((s.row.len()..k).map(|p| clean(a + b * (left + p as f64 + 0.5))));
                         let r = std::mem::take(&mut s.parts[k]);
                         (a, b) = (a + r[1], b + r[2]);
-                        s.row.push(r[0] + a + b * (left + k as f64 + 0.5));
+                        s.row.push(clean(r[0] + a + b * (left + k as f64 + 0.5)));
                     }
                 }
-                s.row.extend((s.row.len()..n).map(|p| a + b * (left + p as f64 + 0.5)));
+                s.row.extend((s.row.len()..n).map(|p| clean(a + b * (left + p as f64 + 0.5))));
             }
             s.touched.clear();
             s.parts[n] = [0.0; 3];
-            emit(iy, &mut s.row);
+            emit(iy, &s.row);
         }
         hit
     }
