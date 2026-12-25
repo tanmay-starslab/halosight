@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 import os
-import re
 import struct
 import sys
 import types
@@ -238,12 +237,11 @@ def test_reproduce_paper_benchmarks_counts_actual_pass_statuses(tmp_path: Path) 
         {"id": "b2", "name": "B2", "module": "cgs_core::b", "measured_value": "9", "tolerance": "<1", "status": "FAIL"},
     ]
     cff_info = {"version": "0.6.0", "cff_version": "1.2.0", "license": "MIT", "valid": True}
-    paper_info = {"cited_count": 54, "bib_entries_count": 54, "valid": True}
 
     with mock.patch.object(reproduce_paper_benchmarks, "SUMMARY_JSON_PATH", json_out), mock.patch.object(
         reproduce_paper_benchmarks, "SUMMARY_MD_PATH", md_out
     ):
-        reproduce_paper_benchmarks.write_summary_reports(benchmarks, cff_info, paper_info)
+        reproduce_paper_benchmarks.write_summary_reports(benchmarks, cff_info)
 
     summary_json = json.loads(json_out.read_text(encoding="utf-8"))
     summary_md = md_out.read_text(encoding="utf-8")
@@ -254,20 +252,8 @@ def test_reproduce_paper_benchmarks_counts_actual_pass_statuses(tmp_path: Path) 
     assert "**Benchmarks Passed:** `1 / 2` (50%)" in summary_md
 
 
-def test_paper_branding_and_reconciled_metrics() -> None:
-    paper_md = (REPO_ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
-    summary_md = (REPO_ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
-    summary_json = json.loads((REPO_ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
-    core_lib = (REPO_ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
-    pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
-    spatial = next(b for b in summary_json["benchmarks"] if b["id"] == "spatial_morton_kdtree")
-    speedup_x = spatial["measured_value"].split("/")[1].strip().split()[0]
-
-    assert "Cosmic Gas Studio" not in paper_md
-    assert "Cosmic Gas Studio" not in summary_md
-    assert f"{pub_mod_count} public scientific modules" in paper_md
-    assert f"{pub_mod_count} public modules" in paper_md
-    assert f"{speedup_x}` NN speedup" in paper_md
+def test_benchmark_summary_uses_the_current_name() -> None:
+    assert "Cosmic Gas Studio" not in (REPO_ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
 
 
 def test_inspect_npz_or_npy_handles_3n_coordinates_and_single_npy(tmp_path: Path) -> None:
@@ -322,20 +308,10 @@ def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Pat
     assert cff_info["valid"] is True
     assert cff_info["cff_version"] == "1.2.0"
 
-    bib_entries = reproduce_paper_benchmarks.parse_bibtex_entries(reproduce_paper_benchmarks.PAPER_BIB_PATH)
-    assert len(bib_entries) >= 69
-
-    paper_info = reproduce_paper_benchmarks.validate_joss_paper(
-        reproduce_paper_benchmarks.PAPER_MD_PATH,
-        reproduce_paper_benchmarks.PAPER_BIB_PATH,
-    )
-    assert paper_info["valid"] is True
-    assert paper_info["unresolved_citations"] == []
-
     with mock.patch("sys.argv", ["reproduce_paper_benchmarks.py", "--verify-only"]):
         assert reproduce_paper_benchmarks.main() == 0
 
-    # 2. Failure paths: invalid YAML, mismatched Cargo.toml version, malformed BibTeX, unresolved cite
+    # 2. Failure paths: invalid YAML, mismatched Cargo.toml version
     with pytest.raises(ValueError, match="Tab indentation"):
         reproduce_paper_benchmarks.validate_yaml_lines("title:\tbad\n", "bad.yml")
     with pytest.raises(ValueError, match="top-level"):
@@ -348,40 +324,6 @@ def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Pat
     )
     with pytest.raises(ValueError, match="does not match Cargo.toml"):
         reproduce_paper_benchmarks.validate_citation_cff(bad_cff)
-
-    dup_bib = tmp_path / "dup.bib"
-    dup_bib.write_text("@article{K1,\n  title={A}\n}\n@article{K1,\n  title={B}\n}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate BibTeX key"):
-        reproduce_paper_benchmarks.parse_bibtex_entries(dup_bib)
-
-    unbal_bib = tmp_path / "unbal.bib"
-    unbal_bib.write_text("@article{K1,\n  title={A}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Unbalanced braces"):
-        reproduce_paper_benchmarks.parse_bibtex_entries(unbal_bib)
-
-    ok_bib = tmp_path / "ok.bib"
-    ok_bib.write_text("@article{Known2026,\n  author={Doe, J.},\n  title={Ok},\n  year={2026}\n}\n", encoding="utf-8")
-    bad_md = tmp_path / "paper.md"
-    bad_md.write_text(
-        "---\ntitle: T\ntags: [a]\nauthors:\n  - name: X\naffiliations:\n  - name: Y\n    index: 1\n"
-        "date: 03 December 2026\nbibliography: paper.bib\n---\n"
-        "# Summary\nSee @Known2026 and @Missing2026.\n# Statement of Need\nBody.\n# References\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Missing2026"):
-        reproduce_paper_benchmarks.validate_joss_paper(bad_md, ok_bib)
-
-    # Inline code, fenced code, and emails must not be treated as citations
-    clean_md = tmp_path / "clean.md"
-    clean_md.write_text(
-        "---\ntitle: T\ntags: [a]\nauthors:\n  - name: X\naffiliations:\n  - name: Y\n    index: 1\n"
-        "date: 03 December 2026\nbibliography: paper.bib\n---\n"
-        "# Summary\nSee @Known2026, user@example.com, `@IgnoredInline`, and:\n```\n@IgnoredFence\n```\n"
-        "# Statement of Need\nBody.\n# References\n",
-        encoding="utf-8",
-    )
-    clean_info = reproduce_paper_benchmarks.validate_joss_paper(clean_md, ok_bib)
-    assert clean_info["cited_count"] == 1
 
     # 3. --verify-only fails when summary JSON is missing or failing
     missing_summary = tmp_path / "missing_summary.json"

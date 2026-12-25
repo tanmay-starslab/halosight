@@ -1,5 +1,4 @@
-//! Reproducible Scientific Verification & Performance Benchmarks for the
-//! HaloSight JOSS & ApJS Publication Package (GitHub Issue #222).
+//! Reproducible HaloSight verification and performance benchmarks (GitHub Issue #222).
 //!
 //! Run directly with:
 //!   cargo test -p cgs-core --test paper_benchmarks -- --nocapture
@@ -387,7 +386,7 @@ fn bench_04_bayesian_censored_likelihood_and_mcmc_recovery() {
         seed: 20_260_401,
         compute_evidence: false,
         n_live: 48,
-        system_name: Some("JOSS Synthetic PIE Benchmark".to_string()),
+        system_name: Some("Synthetic PIE Benchmark".to_string()),
     };
     let res = infer_absorber(&req).expect("Bayesian MCMC inference should succeed");
 

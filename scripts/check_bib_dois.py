@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BIB_PATHS = [ROOT / "paper" / "paper.bib", ROOT / "paper" / "ac_astro3dgs" / "references.bib"]
+BIB_PATHS = [ROOT / "paper" / "app_references.bib", ROOT / "paper" / "ac_astro3dgs" / "references.bib"]
 MANIFEST_PATH = ROOT / "paper" / "bib_doi_manifest.json"
 TITLE_MIN_RATIO = 0.85
 

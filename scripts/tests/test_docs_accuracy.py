@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted regression tests for README, GUIDE, API, and JOSS paper accuracy."""
+"""Targeted regression tests for README, GUIDE, API and citation accuracy."""
 
 from __future__ import annotations
 
@@ -147,55 +147,12 @@ def _find_broken_markdown_and_docs_site_links(root: Path) -> list[str]:
     return broken
 
 
-def _ui_audit_invariant_count() -> int:
-    audit_src = (ROOT / "scripts" / "audit_ui_invariants.py").read_text(encoding="utf-8")
-    tree = ast.parse(audit_src)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "main":
-            for stmt in node.body:
-                if isinstance(stmt, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "checks" for t in stmt.targets
-                ):
-                    if isinstance(stmt.value, ast.List):
-                        return len(stmt.value.elts)
-    raise AssertionError("checks list not found in scripts/audit_ui_invariants.py:main")
-
-
 class TestDocsAccuracy(unittest.TestCase):
-    def test_paper_module_modal_server_and_test_counts(self) -> None:
-        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
-
-        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
-        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
-        self.assertIn(f"{pub_mod_count} public scientific modules", paper)
-        self.assertIn(f"{pub_mod_count} public modules", paper)
-
-        main_ts = _strip_ts_comments((ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8"))
-        lazy_modal_count = len(re.findall(r"\bcreateLazyModal\s*\(", main_ts))
-        self.assertIn(f"{lazy_modal_count} registered interactive studio modals", paper)
-        self.assertIn(f"{lazy_modal_count} registered lazy modals", paper)
-
-        server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
-        self.assertIn(f"{server_rs_count}-file Tokio/Axum", paper)
-
-        tk_routes = _server_toolkit_routes()
-        self.assertIn(f"{len(tk_routes)} `/api/toolkits/*` dual-engine routes", paper)
-        self.assertIn(f"{len(tk_routes)} `/api/toolkits/<slug>/*` REST routes", paper)
-
-        cli_names = _cli_subcommands()
-        canonical = set(_canonical_toolkit_slugs())
-        dedicated_cli = sum(1 for c in cli_names if c in canonical)
-        core_cli = len(cli_names) - dedicated_cli
-        self.assertIn(
-            f"{len(cli_names)} scriptable subcommands ({core_cli} core/workflow commands plus {dedicated_cli} dedicated Dual-Engine toolkit subcommands)",
-            paper,
-        )
-
+    def test_suites_keep_their_size(self) -> None:
         rust_tests = 0
         for rs in (ROOT / "crates").rglob("*.rs"):
             rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
         self.assertGreaterEqual(rust_tests, 3800)
-        self.assertIn("`3,800+` Rust unit, physics, and full-observatory API contract tests", paper)
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
@@ -204,31 +161,15 @@ class TestDocsAccuracy(unittest.TestCase):
             cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
         self.assertGreaterEqual(ts_tests, 2500)
-        self.assertIn("`2,500+` TypeScript unit tests", paper)
-        ui_audit_count = _ui_audit_invariant_count()
-        self.assertIn(f"{ui_audit_count}-invariant static UI/README audits", paper)
 
-    def test_paper_table1_matches_benchmark_summary(self) -> None:
-        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
-        summary_json = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
-        by_id = {b["id"]: b["measured_value"] for b in summary_json["benchmarks"]}
-
-        voigt_batch, voigt_norm = [p.strip() for p in by_id["voigt_faddeeva"].split("/")]
-        self.assertIn(f"`{voigt_batch}` batch diff / `{voigt_norm}` norm err.", paper)
-
-        mcmc_nh, mcmc_z = [p.strip() for p in by_id["bayesian_mcmc_recovery"].split(",")]
-        self.assertIn(f"`{mcmc_nh}` $\\log n_{{\\mathrm{{H}}}}$, `{mcmc_z}` $\\log Z$", paper)
-
-        fft_p, fft_rt = [p.strip() for p in by_id["igm_fft_parseval"].split("/")]
-        self.assertIn(f"`{fft_p}` Parseval / `{fft_rt}` round-trip", paper)
-
-        chem_5, chem_cb = [p.strip() for p in by_id["chem_evo_conservation"].split("/")]
-        self.assertIn(f"`{chem_5}` 5-res. / `{chem_cb}` closed-box", paper)
-
-        culled, speedup = [p.strip() for p in by_id["spatial_morton_kdtree"].split("/")]
-        culled_pct = culled.split()[0]
-        speedup_x = speedup.split()[0]
-        self.assertIn(f"`{culled_pct}` culled / `{speedup_x}` NN speedup", paper)
+    def test_benchmark_table_matches_benchmark_summary(self) -> None:
+        table = (ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
+        summary = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+        self.assertIn(f"- **Git SHA:** `{summary['git_sha']}`", table)
+        for b in summary["benchmarks"]:
+            self.assertIn(
+                f"| {b['name']} | `{b['module']}` | `{b['measured_value']}` | `{b['tolerance']}` | {b['status']} |", table
+            )
 
     def test_guide_labs_hub_counts_and_46_toolkits(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
@@ -340,7 +281,6 @@ class TestDocsAccuracy(unittest.TestCase):
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
         deploy = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
         citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
-        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
         py_readme = (ROOT / "python" / "cgs_client" / "README.md").read_text(encoding="utf-8")
 
         # The README carries no Labs Hub or toolkit counts; a stale one must not come back.
@@ -351,11 +291,6 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"all {toolkit_count} Dual-Engine Astronomy Toolkits", deploy)
         self.assertIn(f"{toolkit_count} Dual-Engine Astronomy Toolkits", citation)
         self.assertIn(f"{total_tools} Labs Hub", citation)
-        self.assertIn(f"{total_tools} categorized Labs Hub tools including {toolkit_count} Dual-Engine Astronomy Toolkits", paper)
-        self.assertIn(f"across all {toolkit_count} toolkits", paper)
-        self.assertIn(f"inside its {total_tools}-tool Labs Hub", paper)
-        self.assertNotIn("115-tool Labs Hub", paper)
-        self.assertNotIn("47 Dual-Engine", paper)
         self.assertIn(f"**{toolkit_count} Dual-Engine Astronomy Toolkits:**", py_readme)
         self.assertIn(f"any of the {toolkit_count} Dual-Engine Toolkits", py_readme)
         self.assertIn(f"all {toolkit_count} canonical slugs", py_readme)
@@ -500,26 +435,6 @@ class TestDocsAccuracy(unittest.TestCase):
         citations_line = next(l for l in api_md.splitlines() if "`/api/vo/citations`" in l)
         self.assertIn("HaloSight", citations_line)
         self.assertNotIn("Cosmic Gas Studio", citations_line)
-
-    def test_paper_bib_and_benchmark_summary_citations(self) -> None:
-        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
-        bib = (ROOT / "paper" / "paper.bib").read_text(encoding="utf-8")
-        summary_md = (ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
-        summary_json = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
-
-        bib_keys = set(re.findall(r"@\w+\{([^,\s]+),", bib))
-        cited_keys = set(re.findall(r"@([A-Za-z0-9_:-]+)", paper)) & bib_keys
-        unused = bib_keys - cited_keys
-        self.assertEqual(unused, set(), f"Unused BibTeX entries found: {sorted(unused)}")
-        self.assertNotIn("Chatzikos2023", bib_keys)
-
-        n = len(cited_keys)
-        self.assertIn(f"JOSS Citations Resolved:** `{n} / {n}` (0 unresolved)", summary_md)
-        pv = summary_json["paper_validation"]
-        self.assertEqual(pv["cited_count"], n)
-        self.assertEqual(pv["bib_entries_count"], n)
-        self.assertEqual(pv["unresolved_citations"], [])
-        self.assertEqual(pv["unused_bib_entries"], [])
 
     def test_readme_media_all_present_and_used(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
