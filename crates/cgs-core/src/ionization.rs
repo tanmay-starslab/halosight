@@ -11,17 +11,20 @@
 //! Covers neutral, low, intermediate, high, and X-ray ions across ISM, CGM, ICM, and IGM:
 //! `HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII`.
 //!
-//! ## Redshift-interpolation accuracy
+//! ## Interpolation
 //!
-//! Both embedded LUTs tabulate 5 redshift nodes `REDSHIFT_GRID = [0.0, 0.5, 1.0, 2.0, 3.0]` and
-//! interpolate linearly in `z` between adjacent nodes. Because `log10 Gamma_HI(z)` of the FG20
-//! UVB (`fg20_spec_nu.dat`) is concave between nodes, linear interpolation in `z` underestimates
-//! `log10 Gamma_HI^FG20(z)` by up to `0.080 dex` at `z = 1.46` (`0.056 dex` at `z = 0.22`,
-//! `0.039 dex` at `z = 0.74`, `0.012 dex` at `z = 2.44`), with corresponding photoionization
-//! shifts for optically thin PIE-dominated ions at mid-interval redshifts.
+//! `log10 f` is cubic in `log10 nH` and `log10 T` and linear in `log10 Z` (`cubic_weights`).
+//! Between the five redshift nodes it is cubic in `ln(1 + z)` at constant ionisation parameter
+//! (`redshift_nodes`): `log10 Gamma_HI` rises by 0.8 dex from z = 0 to 0.5, and photoionised
+//! fractions follow `Gamma_HI / nH`. Against direct CLOUDY models at the cells that carry the
+//! columns of 16 ions, 95% of the values lie within 0.02 dex on a redshift node and 0.02 to 0.05 dex between
+//! (linear interpolation: 0.04 and 0.08 to 0.24 dex, biased low by 0.04 dex at z = 0.25);
+//! see `docs/IONS_AND_LINES.md` section 4 and `tests/ion_table_direct_cloudy.rs`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::str::FromStr;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Embedded CLOUDY c17.03 uint8 lookup table `(16, 5, 56, 6, 61)` = 1,639,680 bytes.
 static CLOUDY_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16.bin");
@@ -196,12 +199,12 @@ fn default_model_provenance() -> String {
     IonizationModel::Cloudy17Fg11.provenance().to_string()
 }
 
+/// Name of the interpolation rule of the ion tables, part of the keys of products kept on disk.
+/// Change it with the rule, or ion cubes and profiles of the old one are served again.
+pub const ION_INTERPOLATION_RULE: &str = "cubic-constant-u";
+
 pub const Z_RED_LEN: usize = 5;
 /// Tabulated redshift nodes of the embedded 4D ionization grids.
-///
-/// Linear interpolation between these nodes underestimates `log10 Gamma_HI^FG20(z)` by up to
-/// `0.080 dex` at `z = 1.46` (and up to `0.056 dex` in `[0, 0.5]`, `0.039 dex` in `[0.5, 1]`,
-/// and `0.012 dex` in `[2, 3]`) due to the concavity of the UVB evolution curve.
 pub const REDSHIFT_GRID: [f64; Z_RED_LEN] = [0.0, 0.5, 1.0, 2.0, 3.0];
 
 pub const NH_LEN: usize = 56;
@@ -716,17 +719,174 @@ fn decode_u8_logf(q: u8) -> f64 {
     DECODE_U8_LOGF_LUT[q as usize]
 }
 
-/// Precomputed 4D quadrilinear interpolation coordinates for `(z, log10 nH, log10 Z/Zsun, log10 T)`.
-#[derive(Debug, Clone, Copy)]
+/// The cubic of the ion tables: the parabola through the nodes `(i-1, i, i+1)` and the one through
+/// `(i, i+1, i+2)`, mixed in proportion to the distance `t` from node `i` (at an end of the axis
+/// the one parabola that exists). `h_lo`, `h_hi` are the neighbouring node distances in units of
+/// the cell, `0.0` where the axis ends. Returns the weights of the four nodes.
+#[inline]
+fn cubic_weights(t: f64, h_lo: f64, h_hi: f64) -> [f64; 4] {
+    let k = t * (1.0 - t);
+    let a = match (h_lo > 0.0, h_hi > 0.0) {
+        (true, true) => k * (1.0 - t),
+        (true, false) => k,
+        _ => 0.0,
+    };
+    let b = if h_hi > 0.0 { k - a } else { 0.0 };
+    let mut w = [0.0, 1.0 - t, t, 0.0];
+    if h_lo > 0.0 {
+        w[0] -= a / (h_lo * (h_lo + 1.0));
+        w[1] += a / h_lo;
+        w[2] -= a / (h_lo + 1.0);
+    }
+    if h_hi > 0.0 {
+        w[1] -= b / (h_hi + 1.0);
+        w[2] += b / h_hi;
+        w[3] -= b / (h_hi * (h_hi + 1.0));
+    }
+    w
+}
+
+/// [`cubic_weights`] for cell `i` of an evenly spaced axis of `len >= 4` nodes, as the first node
+/// and the weights of a window of four that never leaves the axis.
+#[inline]
+fn cubic_window(i: usize, t: f64, len: usize) -> (usize, [f64; 4]) {
+    if i == 0 {
+        let [_, a, b, c] = cubic_weights(t, 0.0, 1.0);
+        (0, [a, b, c, 0.0])
+    } else if i + 2 == len {
+        let [a, b, c, _] = cubic_weights(t, 1.0, 0.0);
+        (i - 2, [0.0, a, b, c])
+    } else {
+        (i - 1, cubic_weights(t, 1.0, 1.0))
+    }
+}
+
+/// `ln(1 + z)` of [`REDSHIFT_GRID`], the redshift coordinate of the interpolation.
+const LN_1P_REDSHIFT_GRID: [f64; Z_RED_LEN] = [
+    0.0,
+    0.405_465_108_108_164_4,
+    std::f64::consts::LN_2,
+    1.098_612_288_668_109_8,
+    1.386_294_361_119_890_6,
+];
+
+/// `log10 Gamma_HI [s^-1]` of the UV background of `model`, linear in the tabulated steps of
+/// 0.1 in redshift (within 0.005 dex of the spectra). `z` in `[0, 3]`.
+fn log_gamma_hi(model: IonizationModel, z: f64) -> f64 {
+    static TABLE: LazyLock<[Vec<f64>; 2]> = LazyLock::new(|| {
+        let column = |k: usize| {
+            include_str!("../data/uvb_gamma_hi.tsv")
+                .lines()
+                .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+                .map(|l| l.split('\t').nth(k).and_then(|v| v.parse().ok()).expect("uvb_gamma_hi.tsv"))
+                .collect()
+        };
+        [column(1), column(2)]
+    });
+    let t = &TABLE[match model {
+        IonizationModel::Cloudy17Fg11 => 0,
+        IonizationModel::Cloudy23Fg20 => 1,
+    }];
+    let x = z * 10.0;
+    let i = (x as usize).min(t.len() - 2);
+    t[i] + (t[i + 1] - t[i]) * (x - i as f64)
+}
+
+/// How a redshift is reached from the tabulated ones: `(node, weight, shift)`.
+///
+/// Between nodes the ion fractions are interpolated at constant ionisation parameter: node `k` is
+/// read at the density where its own background gives the ratio `Gamma_HI / n_H` of the gas,
+/// `log10 nH + shift` with `shift = log10 Gamma_HI(z_k) - log10 Gamma_HI(z)`. The background
+/// changes by up to 0.8 dex from node to node, and photoionised fractions follow that ratio; what
+/// is left to the cubic in `ln(1 + z)` is the change of the spectrum. Collisional fractions do not
+/// depend on density, so the shift does nothing to them. On a tabulated redshift: that node alone,
+/// unshifted. Unused entries have weight 0.
+fn redshift_nodes(redshift: f64, model: IonizationModel) -> [(usize, f64, f64); 4] {
+    let z = if redshift.is_finite() { redshift } else { REDSHIFT_GRID[0] };
+    let z = z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+    if let Some(k) = REDSHIFT_GRID.iter().position(|&node| node == z) {
+        return [(k, 1.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0)];
+    }
+    let i = REDSHIFT_GRID.partition_point(|&node| node < z) - 1;
+    let x = &LN_1P_REDSHIFT_GRID;
+    let h = x[i + 1] - x[i];
+    let lo = if i > 0 { (x[i] - x[i - 1]) / h } else { 0.0 };
+    let hi = if i + 2 < Z_RED_LEN { (x[i + 2] - x[i + 1]) / h } else { 0.0 };
+    let w = cubic_weights((z.ln_1p() - x[i]) / h, lo, hi);
+    let gamma = log_gamma_hi(model, z);
+    std::array::from_fn(|k| match w[k] {
+        0.0 => (0, 0.0, 0.0),
+        w => (i + k - 1, w, log_gamma_hi(model, REDSHIFT_GRID[i + k - 1]) - gamma),
+    })
+}
+
+/// Rows `(offset into one ion's table, weight)` that make up density node `j` at the redshift of
+/// `nodes`. A density shifted off the axis takes the value at its end.
+fn density_node_rows(nodes: &[(usize, f64, f64); 4], j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+    nodes.iter().filter(|n| n.1 != 0.0).flat_map(move |&(iz, w_z, shift)| {
+        let (first, w) = if shift == 0.0 {
+            let first = j.min(NH_LEN - 4);
+            (first, std::array::from_fn(|m| if first + m == j { 1.0 } else { 0.0 }))
+        } else {
+            let x = (j as f64 + shift * NH_INV_SPAN).clamp(0.0, (NH_LEN - 1) as f64);
+            let i = (x as usize).min(NH_LEN - 2);
+            cubic_window(i, x - i as f64, NH_LEN)
+        };
+        (0..4)
+            .filter(move |&m| w[m] != 0.0)
+            .map(move |m| (iz * LUT_Z_RED_STRIDE + (first + m) * LUT_NH_STRIDE, w_z * w[m]))
+    })
+}
+
+/// One point in `(z, log10 nH, log10 Z/Zsun, log10 T)`, ready to be read from any row of one
+/// model's tables: constant ionisation parameter in redshift ([`redshift_nodes`]), cubic in density
+/// and temperature ([`cubic_weights`]), linear in metallicity. It does the arithmetic of a
+/// [`RedshiftSlice`] for the 32 nodes it needs, so both give the same bits.
+#[derive(Debug, Clone)]
 pub(crate) struct InterpCoords4D {
-    iz_r0: usize,
-    fz_r: f64,
-    i_nh0: usize,
-    f_nh: f64,
-    i_z0: usize,
-    f_z: f64,
-    i_t0: usize,
-    f_t: f64,
+    runs: Runs,
+    /// The table rows behind the four density nodes of `runs`, and how many are used.
+    rows: [([(usize, f64); 16], usize); 4],
+}
+
+/// The 32 nodes around a point of a `(nH, Z, T)` grid as `(first of four nodes in T, weights)`,
+/// two metallicities for each of four densities.
+type Runs = [(usize, [f64; 4]); 8];
+
+#[inline]
+fn runs(log_nh: f64, log_z: f64, log_t: f64) -> Runs {
+    let (i_nh0, f_nh) = FixedRedshiftCloudyLut::nh_axis_coords(log_nh);
+    let (i_z0, f_z, i_t0, f_t) = FixedRedshiftCloudyLut::zt_axis_coords(log_z, log_t);
+    let (first, w_nh) = cubic_window(i_nh0, f_nh, NH_LEN);
+    let (i_t, w_t) = cubic_window(i_t0, f_t, T_LEN);
+    std::array::from_fn(|k| {
+        let w = w_nh[k / 2] * if k % 2 == 0 { 1.0 - f_z } else { f_z };
+        ((first + k / 2) * LUT_NH_STRIDE + (i_z0 + k % 2) * LUT_Z_STRIDE + i_t, w_t.map(|t| w * t))
+    })
+}
+
+#[inline]
+fn decode_sum(q: f64) -> f64 {
+    LOGF_MIN + (q / 255.0) * (LOGF_MAX - LOGF_MIN)
+}
+
+/// `(log10 nH, log10 Z/Zsun, log10 T)` on the axes of the tables; `None` for unphysical gas.
+#[inline]
+fn log_gas_state(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64) -> Option<(f64, f64, f64)> {
+    if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        return None;
+    }
+    let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+    let log_z = if z_pos > 0.0 {
+        z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
+    } else {
+        Z_MIN
+    };
+    Some((
+        n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX),
+        log_z,
+        temp_k.max(10.0).log10().clamp(T_MIN, T_MAX),
+    ))
 }
 
 #[inline]
@@ -761,69 +921,32 @@ fn embedded_axis(min: f64, max: f64, len: usize) -> Vec<f64> {
 
 impl InterpCoords4D {
     #[inline]
-    fn redshift_coords(redshift: f64) -> (usize, f64) {
-        let z_safe = if redshift.is_finite() {
-            redshift
-        } else {
-            REDSHIFT_GRID[0]
-        };
-        let z_clamped = z_safe.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
-        let mut iz_r0 = 0usize;
-        for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
-            if z_clamped >= zg {
-                iz_r0 = k;
+    pub(crate) fn from_physical(
+        n_h_cm3: f64,
+        temp_k: f64,
+        metallicity_zsun: f64,
+        redshift: f64,
+        model: IonizationModel,
+    ) -> Option<Self> {
+        let (log_nh, log_z, log_t) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun)?;
+        Some(Self::from_log(log_nh, log_z, log_t, redshift, model))
+    }
+
+    pub(crate) fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64, model: IonizationModel) -> Self {
+        let nodes = redshift_nodes(redshift, model);
+        let runs = runs(log_nh, log_z, log_t);
+        let rows = std::array::from_fn(|k| {
+            let (mut rows, mut n) = ([(0, 0.0); 16], 0);
+            for row in density_node_rows(&nodes, runs[2 * k].0 / LUT_NH_STRIDE) {
+                rows[n] = row;
+                n += 1;
             }
-        }
-        let z0 = REDSHIFT_GRID[iz_r0];
-        let z1 = REDSHIFT_GRID[iz_r0 + 1];
-        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
-        (iz_r0, fz_r)
+            (rows, n)
+        });
+        Self { runs, rows }
     }
 
-    #[inline]
-    pub(crate) fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Option<Self> {
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
-            return None;
-        }
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
-        };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
-        Some(Self::from_log(log_nh, log_z, log_t, redshift))
-    }
-
-    #[inline]
-    pub(crate) fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64) -> Self {
-        let (iz_r0, fz_r) = Self::redshift_coords(redshift);
-        let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
-        let log_z_safe = if log_z.is_finite() { log_z } else { Z_MIN };
-        let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
-
-        let x_nh = (log_nh_safe.clamp(NH_MIN, NH_MAX) - NH_MIN) * NH_INV_SPAN;
-        let x_z = (log_z_safe.clamp(Z_MIN, Z_MAX) - Z_MIN) * Z_INV_SPAN;
-        let x_t = (log_t_safe.clamp(T_MIN, T_MAX) - T_MIN) * T_INV_SPAN;
-
-        let i_nh0 = (x_nh.floor() as usize).min(NH_LEN - 2);
-        let i_z0 = (x_z.floor() as usize).min(Z_LEN - 2);
-        let i_t0 = (x_t.floor() as usize).min(T_LEN - 2);
-
-        Self {
-            iz_r0,
-            fz_r,
-            i_nh0,
-            f_nh: (x_nh - i_nh0 as f64).clamp(0.0, 1.0),
-            i_z0,
-            f_z: (x_z - i_z0 as f64).clamp(0.0, 1.0),
-            i_t0,
-            f_t: (x_t - i_t0 as f64).clamp(0.0, 1.0),
-        }
-    }
-
-    /// Evaluate exact 4D quadrilinear interpolation in `log10(f_ion)` for `ion_idx`.
+    /// Interpolate `log10(f_ion)` for `ion_idx`.
     /// Returns `None` when all active bounding corners or the interpolated value sit at the
     /// quantized zero floor (`<= LOGF_MIN + 1e-12`, matching [`Self::eval_fraction_in`]).
     #[inline]
@@ -834,118 +957,22 @@ impl InterpCoords4D {
     /// [`Self::eval_log10_fraction`] against an explicit embedded LUT (`IonizationModel::lut`).
     #[inline]
     pub(crate) fn eval_log10_fraction_in(&self, lut: &[u8], ion_idx: usize) -> Option<f64> {
-        let base0 = ion_idx * LUT_ION_STRIDE
-            + self.iz_r0 * LUT_Z_RED_STRIDE
-            + self.i_nh0 * LUT_NH_STRIDE
-            + self.i_z0 * LUT_Z_STRIDE
-            + self.i_t0;
-
-        let q0000 = lut[base0];
-        let q0001 = lut[base0 + 1];
-        let q0010 = lut[base0 + LUT_Z_STRIDE];
-        let q0011 = lut[base0 + LUT_Z_STRIDE + 1];
-        let b01 = base0 + LUT_NH_STRIDE;
-        let q0100 = lut[b01];
-        let q0101 = lut[b01 + 1];
-        let q0110 = lut[b01 + LUT_Z_STRIDE];
-        let q0111 = lut[b01 + LUT_Z_STRIDE + 1];
-        let mask0 = q0000 | q0001 | q0010 | q0011 | q0100 | q0101 | q0110 | q0111;
-
-        let ft = self.f_t;
-        let fz = self.f_z;
-        let fnh = self.f_nh;
-
-        // Exact redshift grid node fast path (e.g. z = 0, 0.5, 1, 2, 3): skip iz_r0 + 1 slice entirely.
-        if self.fz_r == 0.0 {
-            if mask0 == 0 {
-                return None;
+        let mut val = 0.0;
+        for (k, (at, w)) in self.runs.iter().enumerate() {
+            let (rows, n) = &self.rows[k / 2];
+            let mut q = [0.0; 4];
+            for &(row, w_row) in &rows[..*n] {
+                let first = ion_idx * LUT_ION_STRIDE + row + at % LUT_NH_STRIDE;
+                for (q, &stored) in q.iter_mut().zip(&lut[first..first + 4]) {
+                    *q += w_row * f64::from(stored);
+                }
             }
-            let m000 = decode_u8_logf(q0000);
-            let m00 = m000 + (decode_u8_logf(q0001) - m000) * ft;
-            let m010 = decode_u8_logf(q0010);
-            let m01 = m010 + (decode_u8_logf(q0011) - m010) * ft;
-            let nh00 = m00 + (m01 - m00) * fz;
-
-            let m100 = decode_u8_logf(q0100);
-            let m10 = m100 + (decode_u8_logf(q0101) - m100) * ft;
-            let m110 = decode_u8_logf(q0110);
-            let m11 = m110 + (decode_u8_logf(q0111) - m110) * ft;
-            let nh01 = m10 + (m11 - m10) * fz;
-            let val = (nh00 + (nh01 - nh00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-            return (val > LOGF_MIN + 1e-12).then_some(val);
-        }
-
-        let base1 = base0 + LUT_Z_RED_STRIDE;
-        let q1000 = lut[base1];
-        let q1001 = lut[base1 + 1];
-        let q1010 = lut[base1 + LUT_Z_STRIDE];
-        let q1011 = lut[base1 + LUT_Z_STRIDE + 1];
-        let b11 = base1 + LUT_NH_STRIDE;
-        let q1100 = lut[b11];
-        let q1101 = lut[b11 + 1];
-        let q1110 = lut[b11 + LUT_Z_STRIDE];
-        let q1111 = lut[b11 + LUT_Z_STRIDE + 1];
-        let mask1 = q1000 | q1001 | q1010 | q1011 | q1100 | q1101 | q1110 | q1111;
-
-        // Upper redshift grid node fast path (z >= REDSHIFT_GRID[last]): ignore inactive iz_r0
-        // slice so floor-only z = 3.0 cubes return None (-inf) consistently with fz_r == 0.0.
-        if self.fz_r == 1.0 {
-            if mask1 == 0 {
-                return None;
+            for (w, q) in w.iter().zip(q) {
+                val += w * decode_sum(q);
             }
-            let n000 = decode_u8_logf(q1000);
-            let n00 = n000 + (decode_u8_logf(q1001) - n000) * ft;
-            let n010 = decode_u8_logf(q1010);
-            let n01 = n010 + (decode_u8_logf(q1011) - n010) * ft;
-            let nh10 = n00 + (n01 - n00) * fz;
-
-            let n100 = decode_u8_logf(q1100);
-            let n10 = n100 + (decode_u8_logf(q1101) - n100) * ft;
-            let n110 = decode_u8_logf(q1110);
-            let n11 = n110 + (decode_u8_logf(q1111) - n110) * ft;
-            let nh11 = n10 + (n11 - n10) * fz;
-            let val = (nh10 + (nh11 - nh10) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-            return (val > LOGF_MIN + 1e-12).then_some(val);
         }
-
-        // Fast-path exit when all 16 corners are at the quantized zero floor (common outside ion peak).
-        if (mask0 | mask1) == 0 {
-            return None;
-        }
-
-        let m000 = decode_u8_logf(q0000);
-        let m00 = m000 + (decode_u8_logf(q0001) - m000) * ft;
-        let m010 = decode_u8_logf(q0010);
-        let m01 = m010 + (decode_u8_logf(q0011) - m010) * ft;
-        let nh00 = m00 + (m01 - m00) * fz;
-
-        let m100 = decode_u8_logf(q0100);
-        let m10 = m100 + (decode_u8_logf(q0101) - m100) * ft;
-        let m110 = decode_u8_logf(q0110);
-        let m11 = m110 + (decode_u8_logf(q0111) - m110) * ft;
-        let nh01 = m10 + (m11 - m10) * fz;
-        let z0 = nh00 + (nh01 - nh00) * fnh;
-
-        let n000 = decode_u8_logf(q1000);
-        let n00 = n000 + (decode_u8_logf(q1001) - n000) * ft;
-        let n010 = decode_u8_logf(q1010);
-        let n01 = n010 + (decode_u8_logf(q1011) - n010) * ft;
-        let nh10 = n00 + (n01 - n00) * fz;
-
-        let n100 = decode_u8_logf(q1100);
-        let n10 = n100 + (decode_u8_logf(q1101) - n100) * ft;
-        let n110 = decode_u8_logf(q1110);
-        let n11 = n110 + (decode_u8_logf(q1111) - n110) * ft;
-        let nh11 = n10 + (n11 - n10) * fz;
-        let z1 = nh10 + (nh11 - nh10) * fnh;
-
-        let val = (z0 + (z1 - z0) * self.fz_r).clamp(LOGF_MIN, LOGF_MAX);
+        let val = val.min(LOGF_MAX);
         (val > LOGF_MIN + 1e-12).then_some(val)
-    }
-
-    #[inline]
-    fn eval_fraction(&self, ion_idx: usize) -> f64 {
-        self.eval_fraction_in(IonizationModel::default().lut(), ion_idx)
     }
 
     #[inline]
@@ -969,8 +996,33 @@ fn eval_log10_fraction_model(
     redshift: f64,
     model: IonizationModel,
 ) -> Option<f64> {
-    InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift)
+    InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift, model)
         .eval_log10_fraction_in(model.lut(), ion.index())
+}
+
+/// Calls `f` with the shared slice once this thread has read `CALLS` fractions in a row at the
+/// same redshift and model (loops over the cells of a snapshot), before that with `None`: about
+/// then the direct reads have cost as much as the slice. Both ways give the same bits, so nothing
+/// depends on the switch. `fractions` is the number read by this call.
+#[inline]
+fn with_warm_slice<R>(redshift: f64, model: IonizationModel, fractions: u32, f: impl FnOnce(Option<&FixedRedshiftCloudyLut>) -> R) -> R {
+    const CALLS: u32 = 2048;
+    type Warm = (u64, IonizationModel, u32, Option<Arc<FixedRedshiftCloudyLut>>);
+    thread_local! {
+        static WARM: std::cell::RefCell<Warm> = const { std::cell::RefCell::new((0, IonizationModel::Cloudy23Fg20, 0, None)) };
+    }
+    WARM.with_borrow_mut(|warm| {
+        if warm.0 != redshift.to_bits() || warm.1 != model {
+            *warm = (redshift.to_bits(), model, 0, None);
+        }
+        if warm.3.is_none() {
+            warm.2 += fractions;
+            if warm.2 >= CALLS {
+                warm.3 = Some(FixedRedshiftCloudyLut::all_ions(redshift, model));
+            }
+        }
+        f(warm.3.as_deref())
+    })
 }
 
 #[cfg(test)]
@@ -990,7 +1042,7 @@ fn eval_fraction_model(
     }
 }
 
-/// 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` of the default model
+/// Interpolated ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` of the default model
 /// ([`IonizationModel::default`], CLOUDY c23.01 / FG20).
 /// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
@@ -1001,10 +1053,7 @@ pub fn ion_fraction_cloudy(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> f64 {
-    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
-        return 0.0;
-    };
-    coords.eval_fraction(ion.index())
+    ion_fraction_cloudy_with_model(ion, n_h_cm3, temp_k, metallicity_zsun, redshift, IonizationModel::default())
 }
 
 /// Ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` using the specified [`IonizationModel`].
@@ -1020,14 +1069,15 @@ pub fn ion_fraction_cloudy_with_model(
     redshift: f64,
     model: IonizationModel,
 ) -> f64 {
-    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
-        return 0.0;
-    };
-    coords.eval_fraction_in(model.lut(), ion.index())
+    with_warm_slice(redshift, model, 1, |slice| match slice {
+        Some(lut) => lut.slice.fraction(lut.column[ion.index()], n_h_cm3, temp_k, metallicity_zsun),
+        None => InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, model)
+            .map_or(0.0, |c| c.eval_fraction_in(model.lut(), ion.index())),
+    })
 }
 
 /// Exact CLOUDY c23.01 / FG20 `[f(O II), f(O III), f(N II)]` at `(n_H, T, Z, z)` from the
-/// embedded `cloudy_ions_extra_c23_fg20.bin`, with the same quadrilinear interpolation as
+/// embedded `cloudy_ions_extra_c23_fg20.bin`, with the same interpolation as
 /// [`ion_fraction_cloudy_with_model`]. These stages are not among the 16 [`IonId`] rows.
 /// Returns zeros for non-finite or non-positive `n_H` or `T`.
 pub fn oii_oiii_nii_fractions_c23(
@@ -1036,7 +1086,7 @@ pub fn oii_oiii_nii_fractions_c23(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> [f64; 3] {
-    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, IonizationModel::Cloudy23Fg20) else {
         return [0.0; 3];
     };
     [0, 1, 2].map(|row| coords.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, row))
@@ -1046,7 +1096,7 @@ pub fn oii_oiii_nii_fractions_c23(
 /// ill-conditioned in the u8 table: the 0.047 dex step rounds f(H I) >= 0.977 to 1, which
 /// zeroes H II and n_e in cool, mostly neutral gas (#2783).
 pub fn hii_fraction_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
-    InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+    InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, IonizationModel::Cloudy23Fg20)
         .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 3))
 }
 
@@ -1056,11 +1106,11 @@ pub fn hii_fraction_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshi
 /// cool dense gas (#2783).
 pub fn ne_over_nh_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
     NE_NORM_C23
-        * InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+        * InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, IonizationModel::Cloudy23Fg20)
             .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
 }
 
-/// 4D quadrilinear `log10(f_ion)` of the default model given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
+/// Interpolated `log10(f_ion)` of the default model given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
 /// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
 #[inline]
 pub fn log10_ion_fraction(
@@ -1070,131 +1120,129 @@ pub fn log10_ion_fraction(
     log_t: f64,
     redshift: f64,
 ) -> f64 {
-    let coords = InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift);
+    let coords = InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift, IonizationModel::default());
     coords
         .eval_log10_fraction(ion.index())
         .unwrap_or(f64::NEG_INFINITY)
 }
 
-/// Fixed-redshift 3D slice of the 4D CLOUDY ionization LUT for a subset of ions.
-///
-/// Pre-interpolates along the redshift axis once at construction so repeated MCMC / nested-sampling
-/// lookups at fixed absorber redshift perform 8-corner trilinear interpolation instead of
-/// 16-corner 4D quadrilinear interpolation and skip per-call redshift grid search.
+/// Rows of a table at one redshift: `log10 f` on the `(nH, Z, T)` nodes, with the rule of
+/// [`InterpCoords4D`] applied once along redshift. Stored `[i_nh][i_z][i_t][column]`: the rows of
+/// one node lie together, so a cell reads eight short runs whatever their number.
 #[derive(Debug, Clone)]
-pub struct FixedRedshiftCloudyLut {
-    /// Offset into `data` for each `IonId::index()` (`usize::MAX` if not sliced).
-    ion_offsets: [usize; 16],
-    /// Contiguous 3D slices `[ion_slot][i_nh][i_z][i_t]` of pre-decoded, z-interpolated `log10(f_ion)`.
+pub(crate) struct RedshiftSlice {
+    columns: usize,
     data: Vec<f64>,
 }
 
+impl RedshiftSlice {
+    const NODES_PER_NH: usize = Z_LEN * T_LEN;
+
+    /// Slice `rows` (indices into `lut`, a table of `model`), in the order of the columns.
+    pub(crate) fn new(lut: &[u8], rows: &[usize], redshift: f64, model: IonizationModel) -> Self {
+        let columns = rows.len();
+        let nodes = redshift_nodes(redshift, model);
+        let mut data = vec![0.0; NH_LEN * Self::NODES_PER_NH * columns];
+        for (j, out) in data.chunks_exact_mut(Self::NODES_PER_NH * columns).enumerate() {
+            for (column, row) in rows.iter().enumerate() {
+                let mut sum = [0.0; Self::NODES_PER_NH];
+                for (offset, w) in density_node_rows(&nodes, j) {
+                    let at = row * LUT_ION_STRIDE + offset;
+                    for (v, &q) in sum.iter_mut().zip(&lut[at..at + Self::NODES_PER_NH]) {
+                        *v += w * f64::from(q);
+                    }
+                }
+                for (v, q) in out[column..].iter_mut().step_by(columns).zip(sum) {
+                    *v = decode_sum(q);
+                }
+            }
+        }
+        Self { columns, data }
+    }
+
+    /// `log10 f` of one column; `LOGF_MIN` at the table floor.
+    #[inline]
+    fn log10_fraction(&self, column: usize, log_nh: f64, log_z: f64, log_t: f64) -> f64 {
+        let n = self.columns;
+        let mut val = 0.0;
+        for (at, w) in runs(log_nh, log_z, log_t) {
+            let run = &self.data[at * n..(at + 4) * n];
+            for (k, w) in w.iter().enumerate() {
+                val += w * run[k * n + column];
+            }
+        }
+        if val <= LOGF_MIN + 1e-12 {
+            LOGF_MIN
+        } else {
+            val.min(LOGF_MAX)
+        }
+    }
+
+    /// `log10 f` of every column, not clamped to the table range.
+    #[inline]
+    fn log10_fractions(&self, log_nh: f64, log_z: f64, log_t: f64) -> [f64; NUM_IONS] {
+        let n = self.columns;
+        let mut sum = [0.0; NUM_IONS];
+        for (at, w) in runs(log_nh, log_z, log_t) {
+            for (node, w) in self.data[at * n..(at + 4) * n].chunks_exact(n).zip(w) {
+                for (s, v) in sum[..n].iter_mut().zip(node) {
+                    *s += w * v;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Fraction in `[0, 1]` of one column; `0.0` for unphysical gas and at the table floor.
+    #[inline]
+    pub(crate) fn fraction(&self, column: usize, n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64) -> f64 {
+        log_gas_state(n_h_cm3, temp_k, metallicity_zsun)
+            .map(|(log_nh, log_z, log_t)| self.log10_fraction(column, log_nh, log_z, log_t))
+            .filter(|&log_f| log_f > LOGF_MIN)
+            .map_or(0.0, |log_f| (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0))
+    }
+}
+
+/// Fixed-redshift 3D slice of the 4D CLOUDY ionization LUT for a subset of ions.
+///
+/// Pre-interpolates along the redshift axis once at construction so repeated MCMC / nested-sampling
+/// lookups at fixed absorber redshift skip the redshift axis.
+#[derive(Debug, Clone)]
+pub struct FixedRedshiftCloudyLut {
+    /// Column of each `IonId::index()` in `slice` (`usize::MAX` if not sliced).
+    column: [usize; NUM_IONS],
+    slice: RedshiftSlice,
+}
+
 impl FixedRedshiftCloudyLut {
-    const SLICE_LEN: usize = NH_LEN * Z_LEN * T_LEN;
-    const NH_STRIDE: usize = Z_LEN * T_LEN;
-    const Z_STRIDE: usize = T_LEN;
+    /// The slice of all 16 ions, shared by everything that reads this redshift: building it costs
+    /// more than a short ray, so the last few are kept.
+    pub fn all_ions(redshift: f64, model: IonizationModel) -> Arc<Self> {
+        type Entry = (u64, IonizationModel, Arc<FixedRedshiftCloudyLut>);
+        static RECENT: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+        // Built under the lock: the threads of one map ask for the same redshift at the same time.
+        let mut recent = RECENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = recent.iter().find(|e| e.0 == redshift.to_bits() && e.1 == model) {
+            return Arc::clone(&hit.2);
+        }
+        let lut = Arc::new(Self::new(redshift, model, &ALL_IONS));
+        recent.truncate(3);
+        recent.push_front((redshift.to_bits(), model, Arc::clone(&lut)));
+        lut
+    }
 
     /// Build a fixed-redshift 3D LUT slice for the requested `ions` (plus `IonId::HI` automatically).
     pub fn new(redshift: f64, model: IonizationModel, ions: &[IonId]) -> Self {
-        let z_safe = if redshift.is_finite() {
-            redshift
-        } else {
-            REDSHIFT_GRID[0]
-        };
-        let z_clamped = z_safe.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
-        let mut iz_r0 = 0usize;
-        for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
-            if z_clamped >= zg {
-                iz_r0 = k;
+        let mut column = [usize::MAX; NUM_IONS];
+        let mut rows = Vec::with_capacity(NUM_IONS);
+        for ion in ALL_IONS {
+            if ion == IonId::HI || ions.contains(&ion) {
+                column[ion.index()] = rows.len();
+                rows.push(ion.index());
             }
         }
-        let z0 = REDSHIFT_GRID[iz_r0];
-        let z1 = REDSHIFT_GRID[iz_r0 + 1];
-        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
-
-        let mut needed = [false; 16];
-        needed[IonId::HI.index()] = true;
-        for &ion in ions {
-            needed[ion.index()] = true;
-        }
-        let n_slices = needed.iter().filter(|&&b| b).count();
-        let mut ion_offsets = [usize::MAX; 16];
-        let mut data = Vec::with_capacity(n_slices * Self::SLICE_LEN);
-
-        let lut = model.lut();
-        for (ion_idx, &need) in needed.iter().enumerate() {
-            if !need {
-                continue;
-            }
-            ion_offsets[ion_idx] = data.len();
-            let s0_start = ion_idx * LUT_ION_STRIDE + iz_r0 * LUT_Z_RED_STRIDE;
-            let slice0 = &lut[s0_start..s0_start + Self::SLICE_LEN];
-            if fz_r == 0.0 {
-                data.extend(slice0.iter().map(|&q0| decode_u8_logf(q0)));
-            } else {
-                let s1_start = s0_start + LUT_Z_RED_STRIDE;
-                let slice1 = &lut[s1_start..s1_start + Self::SLICE_LEN];
-                data.extend(slice0.iter().zip(slice1.iter()).map(|(&q0, &q1)| {
-                    let v0 = decode_u8_logf(q0);
-                    let v1 = decode_u8_logf(q1);
-                    v0 + (v1 - v0) * fz_r
-                }));
-            }
-        }
-
-        Self { ion_offsets, data }
-    }
-
-    /// Trilinear interpolation at a precomputed relative 3D index `base_rel = i_nh0 * NH_STRIDE + i_z0 * Z_STRIDE + i_t0`.
-    #[inline]
-    fn trilinear_at_rel(
-        &self,
-        offset: usize,
-        base_rel: usize,
-        f_nh: f64,
-        f_z: f64,
-        f_t: f64,
-    ) -> f64 {
-        let base = offset + base_rel;
-        let s = &self.data;
-
-        let c000 = s[base];
-        let c001 = s[base + 1];
-        let c010 = s[base + Self::Z_STRIDE];
-        let c011 = s[base + Self::Z_STRIDE + 1];
-
-        let base1 = base + Self::NH_STRIDE;
-        let c100 = s[base1];
-        let c101 = s[base1 + 1];
-        let c110 = s[base1 + Self::Z_STRIDE];
-        let c111 = s[base1 + Self::Z_STRIDE + 1];
-
-        let c00 = c000 + (c001 - c000) * f_t;
-        let c01 = c010 + (c011 - c010) * f_t;
-        let c10 = c100 + (c101 - c100) * f_t;
-        let c11 = c110 + (c111 - c110) * f_t;
-
-        let c0 = c00 + (c01 - c00) * f_z;
-        let c1 = c10 + (c11 - c10) * f_z;
-
-        (c0 + (c1 - c0) * f_nh).clamp(LOGF_MIN, LOGF_MAX)
-    }
-
-    /// Trilinear interpolation at precomputed `(i_nh0, f_nh, i_z0, f_z, i_t0, f_t)`.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn trilinear_at(
-        &self,
-        offset: usize,
-        i_nh0: usize,
-        f_nh: f64,
-        i_z0: usize,
-        f_z: f64,
-        i_t0: usize,
-        f_t: f64,
-    ) -> f64 {
-        let base_rel = i_nh0 * Self::NH_STRIDE + i_z0 * Self::Z_STRIDE + i_t0;
-        self.trilinear_at_rel(offset, base_rel, f_nh, f_z, f_t)
+        let slice = RedshiftSlice::new(model.lut(), &rows, redshift, model);
+        Self { column, slice }
     }
 
     #[inline]
@@ -1222,10 +1270,10 @@ impl FixedRedshiftCloudyLut {
     /// Return `true` if `ion` was included when this fixed-redshift LUT slice was constructed.
     #[inline]
     pub fn contains(&self, ion: IonId) -> bool {
-        self.ion_offsets[ion.index()] != usize::MAX
+        self.column[ion.index()] != usize::MAX
     }
 
-    /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` using 8-corner trilinear interpolation.
+    /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` with the rule of [`InterpCoords4D`].
     /// Returns `LOGF_MIN` if `ion` was not included in this pre-sliced LUT.
     #[inline]
     pub fn log10_ion_fraction_clamped(
@@ -1235,22 +1283,11 @@ impl FixedRedshiftCloudyLut {
         log_z_sun: f64,
         log_t: f64,
     ) -> f64 {
-        let offset = self.ion_offsets[ion.index()];
-        if offset == usize::MAX {
+        let column = self.column[ion.index()];
+        if column == usize::MAX {
             return LOGF_MIN;
         }
-
-        let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
-        let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
-
-        let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh_safe);
-        let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z_sun, log_t_safe);
-        let val = self.trilinear_at(offset, i_nh0, f_nh, i_z0, f_z, i_t0, f_t);
-        if val <= LOGF_MIN + 1e-12 {
-            LOGF_MIN
-        } else {
-            val
-        }
+        self.slice.log10_fraction(column, log_nh, log_z_sun, log_t)
     }
 
     /// Evaluate linear ionization fraction `f_ion` in `[0, 1]` using the pre-sliced 3D LUT.
@@ -1280,25 +1317,18 @@ impl FixedRedshiftCloudyLut {
         temp_k: f64,
         metallicity_zsun: f64,
     ) -> f64 {
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        let Some((log_nh, log_z, log_t)) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun) else {
             return 0.0;
-        }
+        };
         let spec = ion.spec();
         let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
-        };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
         let f_ion = self.ion_fraction_from_log(ion, log_nh, log_z, log_t);
         let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
         n_h_cm3 * spec.solar_abundance * z_factor * f_ion
     }
 
     /// Evaluate a fixed-size batch of `N` ion number densities `[cm^-3]` at identical `(n_H, T, Z)`,
-    /// computing `log10` and trilinear grid coordinates once per cell.
+    /// computing `log10` and the grid coordinates once per cell.
     /// Returns `0.0` for non-finite/non-positive `n_H` or `T`, or for any ion not included in the slice.
     #[inline]
     pub fn ion_number_densities<const N: usize>(
@@ -1309,28 +1339,17 @@ impl FixedRedshiftCloudyLut {
         metallicity_zsun: f64,
     ) -> [f64; N] {
         let mut out = [0.0_f64; N];
-        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        let Some((log_nh, log_z, log_t)) = log_gas_state(n_h_cm3, temp_k, metallicity_zsun) else {
             return out;
-        }
-        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
-        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = if z_pos > 0.0 {
-            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
-        } else {
-            Z_MIN
         };
-        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
-        let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z, log_t);
-        let zt_off = i_z0 * Self::Z_STRIDE + i_t0;
-
-        let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh);
-        let base_rel = i_nh0 * Self::NH_STRIDE + zt_off;
+        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+        let sum = self.slice.log10_fractions(log_nh, log_z, log_t);
         for (k, &ion) in ions.iter().enumerate() {
-            let offset = self.ion_offsets[ion.index()];
-            if offset == usize::MAX {
+            let column = self.column[ion.index()];
+            if column == usize::MAX {
                 continue;
             }
-            let log_f = self.trilinear_at_rel(offset, base_rel, f_nh, f_z, f_t);
+            let log_f = sum[column].min(LOGF_MAX);
             if log_f > LOGF_MIN + 1e-12 {
                 let spec = ion.spec();
                 let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
@@ -1442,8 +1461,8 @@ pub fn all_16_ion_densities(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> [f64; NUM_IONS] {
-    all_16_ion_densities_lut(
-        IonizationModel::default().lut(),
+    all_16_ion_densities_at(
+        IonizationModel::default(),
         n_h_cm3,
         temp_k,
         metallicity_zsun,
@@ -1452,20 +1471,26 @@ pub fn all_16_ion_densities(
 }
 
 #[inline]
-fn all_16_ion_densities_lut(
-    lut: &[u8],
+fn all_16_ion_densities_at(
+    model: IonizationModel,
     n_h_cm3: f64,
     temp_k: f64,
     metallicity_zsun: f64,
     redshift: f64,
 ) -> [f64; NUM_IONS] {
+    let warm = |slice: Option<&FixedRedshiftCloudyLut>| {
+        slice.map(|lut| lut.all_16_ion_densities(n_h_cm3, temp_k, metallicity_zsun))
+    };
+    if let Some(out) = with_warm_slice(redshift, model, NUM_IONS as u32, warm) {
+        return out;
+    }
     let mut out = [0.0_f64; NUM_IONS];
-    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift, model) else {
         return out;
     };
     let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
     for (idx, spec) in ION_SPECS.iter().enumerate() {
-        let f_ion = coords.eval_fraction_in(lut, idx);
+        let f_ion = coords.eval_fraction_in(model.lut(), idx);
         let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
         out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
     }
@@ -1618,7 +1643,7 @@ pub fn all_16_ion_densities_with_model(
     redshift: f64,
     model: IonizationModel,
 ) -> [f64; NUM_IONS] {
-    all_16_ion_densities_lut(model.lut(), n_h_cm3, temp_k, metallicity_zsun, redshift)
+    all_16_ion_densities_at(model, n_h_cm3, temp_k, metallicity_zsun, redshift)
 }
 
 /// Exact 2D `(log10 T, log10 nH)` CLOUDY ionization fraction slice at fixed redshift `z`.
@@ -1684,34 +1709,14 @@ pub fn ion_fraction_slice_with_model(
     let mut best_cie_f = 0.0_f64;
     let mut best_pie_f = 0.0_f64;
 
-    // Hoist redshift, metallicity (log_z = 0.0), and nH-axis invariants outside the 61x56 grid loop.
-    let ion_idx = ion.index();
-    let (iz_r0, fz_r) = InterpCoords4D::redshift_coords(z_eff);
-    let (i_z0, f_z, _, _) = FixedRedshiftCloudyLut::zt_axis_coords(0.0, T_MIN);
-    let lut = model.lut();
-    let mut nh_coords = [(0usize, 0.0_f64); NH_LEN];
-    for (i_nh, &log_nh) in log_nh_axis.iter().enumerate() {
-        nh_coords[i_nh] = FixedRedshiftCloudyLut::nh_axis_coords(log_nh);
-    }
+    let lut = FixedRedshiftCloudyLut::new(z_eff, model, &[ion]);
 
     for (i_t, &log_t) in log_t_axis.iter().enumerate() {
         let mut row = Vec::with_capacity(NH_LEN);
         let in_pie_t_band = (4.0 - 1e-9..=4.6 + 1e-9).contains(&log_t);
-        let (_, _, i_t0, f_t) = FixedRedshiftCloudyLut::zt_axis_coords(0.0, log_t);
 
         for (i_nh, &log_nh) in log_nh_axis.iter().enumerate() {
-            let (i_nh0, f_nh) = nh_coords[i_nh];
-            let coords = InterpCoords4D {
-                iz_r0,
-                fz_r,
-                i_nh0,
-                f_nh,
-                i_z0,
-                f_z,
-                i_t0,
-                f_t,
-            };
-            let f_val = coords.eval_fraction_in(lut, ion_idx);
+            let f_val = lut.ion_fraction_from_log(ion, log_nh, 0.0, log_t);
             row.push(f_val);
 
             if f_val > f_max {
@@ -1872,10 +1877,6 @@ pub fn compute_cloudy_ion_ratio_with_model(
     let clamped = !clamped_axes.is_empty();
 
     let log_nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
-    let mut nh_coords = [(0usize, 0.0_f64); NH_LEN];
-    for (i, &log_nh) in log_nh_axis.iter().enumerate() {
-        nh_coords[i] = FixedRedshiftCloudyLut::nh_axis_coords(log_nh);
-    }
     let log_t_axis = embedded_axis(T_MIN, T_MAX, T_LEN);
 
     let z_scale = 10.0_f64.powf(log_z_eff);
@@ -1889,12 +1890,7 @@ pub fn compute_cloudy_ion_ratio_with_model(
         coord: f64,
     }
 
-    // Hoist redshift and metallicity outside the 61x56 scan.
-    let num_idx = num_id.index();
-    let den_idx = den_id.index();
-    let (iz_r0, fz_r) = InterpCoords4D::redshift_coords(z_eff);
-    let (i_z0, f_z, _, _) = FixedRedshiftCloudyLut::zt_axis_coords(log_z_eff, T_MIN);
-    let lut = model.lut();
+    let lut = FixedRedshiftCloudyLut::new(z_eff, model, &[num_id, den_id]);
 
     let mut cie_cells = Vec::with_capacity(T_LEN * NH_LEN / 2);
     let mut pie_cells = Vec::with_capacity(T_LEN * NH_LEN / 4);
@@ -1905,30 +1901,14 @@ pub fn compute_cloudy_ion_ratio_with_model(
         if !in_cie_t && !in_pie_t {
             continue;
         }
-        let (_, _, i_t0, f_t) = FixedRedshiftCloudyLut::zt_axis_coords(log_z_eff, log_t);
-        for (i_nh, &log_nh) in log_nh_axis.iter().enumerate() {
+        for &log_nh in &log_nh_axis {
             let in_cie = in_cie_t && log_nh >= -2.5 - 1e-9;
             let in_pie = in_pie_t && log_nh <= -3.0 + 1e-9;
             if !in_cie && !in_pie {
                 continue;
             }
-            let (i_nh0, f_nh) = nh_coords[i_nh];
-            let coords = InterpCoords4D {
-                iz_r0,
-                fz_r,
-                i_nh0,
-                f_nh,
-                i_z0,
-                f_z,
-                i_t0,
-                f_t,
-            };
-            let f_num = coords.eval_fraction_in(lut, num_idx);
-            let f_den = if is_identity {
-                f_num
-            } else {
-                coords.eval_fraction_in(lut, den_idx)
-            };
+            let f_num = lut.ion_fraction_from_log(num_id, log_nh, log_z_eff, log_t);
+            let f_den = lut.ion_fraction_from_log(den_id, log_nh, log_z_eff, log_t);
             if in_cie {
                 cie_cells.push(RegimeCell {
                     f_num,
@@ -2127,7 +2107,7 @@ pub struct CloudyIonFractionsResponse {
 }
 
 /// Evaluate all 16 ionization fractions of the default model at `(log10 nH, log10 T, z)` (at
-/// solar metallicity `log10 Z/Z_sun = 0.0`) via exact quadrilinear interpolation.
+/// solar metallicity `log10 Z/Z_sun = 0.0`) from the interpolated table.
 ///
 /// Wrapper around [`evaluate_all_ion_fractions_with_model`] with [`IonizationModel::default`].
 pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
@@ -2135,7 +2115,7 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
 }
 
 /// Evaluate all 16 CLOUDY ionization fractions at `(log10 nH, log10 T, log10 Z/Z_sun, z)` under
-/// the specified [`IonizationModel`] via exact 4D quadrilinear interpolation.
+/// the specified [`IonizationModel`] from the interpolated table.
 ///
 /// Out-of-bounds coordinates are gracefully clamped to valid table limits
 /// (`log_nh in [-7, +4]`, `log_t in [3, 9]`, `log_z in [-3, +1]`, `z in [0, 3]`).
@@ -2189,7 +2169,7 @@ pub fn evaluate_all_ion_fractions_with_model(
     };
     let clamped = !clamped_axes.is_empty();
 
-    let coords = InterpCoords4D::from_log(log_nh_eff, log_z_eff, log_t_eff, z_eff);
+    let coords = InterpCoords4D::from_log(log_nh_eff, log_z_eff, log_t_eff, z_eff, model);
     let lut = model.lut();
     let mut fractions = Vec::with_capacity(NUM_IONS);
 
@@ -2277,7 +2257,7 @@ struct ExternalCloudyBinHeader {
 }
 
 /// Full-precision 4D CLOUDY ionization equilibrium table `(16 ions, z, log10 nH, log10 Z/Zsun, log10 T)`
-/// supporting arbitrary monotonic axes and zero-approximation quadrilinear interpolation.
+/// supporting arbitrary monotonic axes, with the interpolation rule of the embedded tables.
 #[derive(Debug, Clone)]
 pub struct ExternalCloudyGridTable {
     redshifts: Vec<f64>,
@@ -2325,6 +2305,9 @@ impl ExternalCloudyGridTable {
         provenance: CloudyGridProvenance,
     ) -> Result<Self, String> {
         Self::validate_axis("redshifts", &redshifts)?;
+        if redshifts[0] < 0.0 {
+            return Err(format!("CLOUDY grid axis 'redshifts' starts below 0 ({})", redshifts[0]));
+        }
         Self::validate_axis("log_nh", &log_nh)?;
         Self::validate_axis("log_z", &log_z)?;
         Self::validate_axis("log_t", &log_t)?;
@@ -2456,8 +2439,59 @@ impl ExternalCloudyGridTable {
         (lo, frac)
     }
 
-    /// Exact zero-approximation 4D quadrilinear interpolation of `log10(f_ion)` over arbitrary
-    /// monotonic `(z, log10 nH, log10 Z/Zsun, log10 T)` axes.
+    /// Offsets into one ion's grid and their weights: the rule of the embedded tables on arbitrary
+    /// axes. The shift to constant ionisation parameter ([`redshift_nodes`]) needs the background:
+    /// it is made for the FG11 and FG20 ones where their rates are tabulated (z <= 3), and any
+    /// other table is interpolated at constant density.
+    fn stencil(&self, log_nh: f64, log_z_sun: f64, log_t: f64, redshift: f64) -> Vec<(usize, f64)> {
+        let cubic = |axis: &[f64], value: f64, x: fn(f64) -> f64| {
+            let (i, _) = Self::axis_bracket(axis, value);
+            let v = if value.is_finite() { value } else { axis[0] };
+            let v = v.clamp(axis[0], axis[axis.len() - 1]);
+            let h = x(axis[i + 1]) - x(axis[i]);
+            let lo = if i > 0 { (x(axis[i]) - x(axis[i - 1])) / h } else { 0.0 };
+            let hi = axis.get(i + 2).map_or(0.0, |&n| (x(n) - x(axis[i + 1])) / h);
+            let w = cubic_weights(((x(v) - x(axis[i])) / h).clamp(0.0, 1.0), lo, hi);
+            (0..4).filter(|&k| w[k] != 0.0).map(|k| (i + k - 1, w[k])).collect::<Vec<_>>()
+        };
+        // The grid script labels its own file "FG20 (fg20_spec_nu.dat)".
+        let model = match self.provenance.uvb_model.get(..4) {
+            Some("FG11") => Some(IonizationModel::Cloudy17Fg11),
+            Some("FG20") => Some(IonizationModel::Cloudy23Fg20),
+            _ => None,
+        };
+        let z_nodes = cubic(&self.redshifts, redshift, f64::ln_1p);
+        let z = if redshift.is_finite() { redshift } else { self.redshifts[0] };
+        let z = z.clamp(self.redshifts[0], self.redshifts[self.redshifts.len() - 1]);
+        let z_max = REDSHIFT_GRID[Z_RED_LEN - 1];
+        let model = model.filter(|_| z_nodes.len() > 1 && z_nodes.iter().all(|n| self.redshifts[n.0] <= z_max));
+        let (i_met, f_met) = Self::axis_bracket(&self.log_z, log_z_sun);
+        let met = [(i_met, 1.0 - f_met), (i_met + 1, f_met)];
+        let (nh, t) = (cubic(&self.log_nh, log_nh, |x| x), cubic(&self.log_t, log_t, |x| x));
+        let [_, _, n_nh, n_met, n_t] = self.shape();
+        let mut out = Vec::with_capacity(512);
+        for (iz, wz) in z_nodes {
+            let shift = model.map_or(0.0, |m| log_gamma_hi(m, self.redshifts[iz]) - log_gamma_hi(m, z));
+            for &(j, wj) in &nh {
+                for (inh, wnh) in cubic(&self.log_nh, self.log_nh[j] + shift, |x| x) {
+                    for &(imet, wmet) in &met {
+                        let row = ((iz * n_nh + inh) * n_met + imet) * n_t;
+                        out.extend(t.iter().map(|&(it, wt)| (row + it, wz * wj * wnh * wmet * wt)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn eval_stencil(&self, ion_idx: usize, stencil: &[(usize, f64)]) -> f64 {
+        let grid = &self.log10_fractions[ion_idx * (self.log10_fractions.len() / NUM_IONS)..];
+        let val: f64 = stencil.iter().map(|&(at, w)| w * grid[at]).sum();
+        val.clamp(LOGF_MIN, LOGF_MAX)
+    }
+
+    /// `log10(f_ion)` over arbitrary monotonic `(z, log10 nH, log10 Z/Zsun, log10 T)` axes, with
+    /// the interpolation rule of the embedded tables.
     pub fn eval_log10_fraction(
         &self,
         ion: IonId,
@@ -2466,55 +2500,7 @@ impl ExternalCloudyGridTable {
         log_t: f64,
         redshift: f64,
     ) -> f64 {
-        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
-        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
-        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z_sun);
-        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
-
-        let nt = self.log_t.len();
-        let nmet = self.log_z.len();
-        let nnh = self.log_nh.len();
-        let nz = self.redshifts.len();
-
-        let met_stride = nt;
-        let nh_stride = nmet * met_stride;
-        let z_stride = nnh * nh_stride;
-        let ion_stride = nz * z_stride;
-
-        let base0 = ion.index() * ion_stride
-            + iz0 * z_stride
-            + inh0 * nh_stride
-            + imet0 * met_stride
-            + it0;
-        let base1 = base0 + z_stride;
-        let d = &self.log10_fractions;
-
-        let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-        let c001 = d[base0 + met_stride] + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-        let c00 = c000 + (c001 - c000) * fmet;
-
-        let b01 = base0 + nh_stride;
-        let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-        let c011 = d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-        let c01 = c010 + (c011 - c010) * fmet;
-        let z0 = c00 + (c01 - c00) * fnh;
-
-        if fz_r == 0.0 {
-            return z0.clamp(LOGF_MIN, LOGF_MAX);
-        }
-
-        let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
-        let c101 = d[base1 + met_stride] + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
-        let c10 = c100 + (c101 - c100) * fmet;
-
-        let b11 = base1 + nh_stride;
-        let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
-        let c111 = d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
-        let c11 = c110 + (c111 - c110) * fmet;
-        let z1 = c10 + (c11 - c10) * fnh;
-
-        let val = if fz_r == 1.0 { z1 } else { z0 + (z1 - z0) * fz_r };
-        val.clamp(LOGF_MIN, LOGF_MAX)
+        self.eval_stencil(ion.index(), &self.stencil(log_nh, log_z_sun, log_t, redshift))
     }
 
     /// Exact linear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
@@ -2572,78 +2558,13 @@ impl ExternalCloudyGridTable {
         };
         let log_t = temp_k.max(10.0).log10();
 
-        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
-        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
-        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z);
-        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
-
-        let nt = self.log_t.len();
-        let nmet = self.log_z.len();
-        let nnh = self.log_nh.len();
-        let nz = self.redshifts.len();
-
-        let met_stride = nt;
-        let nh_stride = nmet * met_stride;
-        let z_stride = nnh * nh_stride;
-        let ion_stride = nz * z_stride;
-        let base_rel = iz0 * z_stride + inh0 * nh_stride + imet0 * met_stride + it0;
-        let d = &self.log10_fractions;
-
-        if fz_r == 0.0 {
-            for (idx, spec) in ION_SPECS.iter().enumerate() {
-                let base0 = idx * ion_stride + base_rel;
-                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-                let c001 = d[base0 + met_stride]
-                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-                let c00 = c000 + (c001 - c000) * fmet;
-
-                let b01 = base0 + nh_stride;
-                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-                let c011 =
-                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-                let c01 = c010 + (c011 - c010) * fmet;
-                let log_f = (c00 + (c01 - c00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-
-                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
-                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
-                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
-                }
-            }
-        } else {
-            for (idx, spec) in ION_SPECS.iter().enumerate() {
-                let base0 = idx * ion_stride + base_rel;
-                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-                let c001 = d[base0 + met_stride]
-                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-                let c00 = c000 + (c001 - c000) * fmet;
-
-                let b01 = base0 + nh_stride;
-                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-                let c011 =
-                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-                let c01 = c010 + (c011 - c010) * fmet;
-                let z0 = c00 + (c01 - c00) * fnh;
-
-                let base1 = base0 + z_stride;
-                let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
-                let c101 = d[base1 + met_stride]
-                    + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
-                let c10 = c100 + (c101 - c100) * fmet;
-
-                let b11 = base1 + nh_stride;
-                let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
-                let c111 =
-                    d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
-                let c11 = c110 + (c111 - c110) * fmet;
-                let z1 = c10 + (c11 - c10) * fnh;
-
-                let log_f = (z0 + (z1 - z0) * fz_r).clamp(LOGF_MIN, LOGF_MAX);
-                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
-                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
-                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
-                }
+        let stencil = self.stencil(log_nh, log_z, log_t, redshift);
+        for (idx, spec) in ION_SPECS.iter().enumerate() {
+            let log_f = self.eval_stencil(idx, &stencil);
+            if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
+                let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
+                let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+                out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
             }
         }
         out
@@ -2867,7 +2788,7 @@ impl ExternalCloudyGridTable {
 /// file on disk.
 ///
 /// Loaded external tables carry explicit provenance `table_source: "external_cloudy_c23_fg20"`
-/// and support exact zero-approximation 4D quadrilinear interpolation across arbitrary monotonic
+/// and are interpolated with the rule of the embedded tables across arbitrary monotonic
 /// `(redshift, log10 nH, log10 Z/Zsun, log10 T)` grids.
 pub fn load_external_cloudy_grid_table(
     path: &std::path::Path,
@@ -4495,7 +4416,7 @@ mod tests {
                     z_red,
                     IonizationModel::Cloudy17Fg11,
                 );
-                let direct = InterpCoords4D::from_physical(nh, temp, z_met, z_red)
+                let direct = InterpCoords4D::from_physical(nh, temp, z_met, z_red, IonizationModel::Cloudy17Fg11)
                     .unwrap()
                     .eval_fraction_in(CLOUDY_ION_LUT, ion.index());
                 assert_eq!(f_c17.to_bits(), direct.to_bits(), "{ion:?}");
@@ -4911,36 +4832,18 @@ mod tests {
             );
         }
 
-        // 3. Off-node 4D interpolation between z=0.5 and z=1.0 lies strictly between endpoints.
-        let hi_z05 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            0.5,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let hi_z075 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            0.75,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let hi_z10 = log10_ion_fraction_with_model(
-            IonId::HI,
-            -4.7,
-            -0.9,
-            4.15,
-            1.0,
-            IonizationModel::Cloudy17Fg11,
-        );
-        let expected_mid = 0.5 * (hi_z05 + hi_z10);
-        assert!(
-            (hi_z075 - expected_mid).abs() < 1e-12,
-            "off-node z=0.75 interpolation must be linear midpoint: got={hi_z075:.6}, exp={expected_mid:.6}"
-        );
+        // 3. The same equilibrium between the nodes: there f_HI follows 1 / Gamma_HI(z), so the
+        //    table at constant ionisation parameter must give the background's own ratio.
+        let hi = |z: f64| {
+            log10_ion_fraction_with_model(IonId::HI, -4.7, -0.9, 4.15, z, IonizationModel::Cloudy17Fg11)
+        };
+        for (z, node) in [(0.1, 0.0), (0.25, 0.0), (0.25, 0.5), (0.75, 0.5), (0.75, 1.0), (1.5, 2.0), (2.5, 3.0)] {
+            let gamma = |z: f64| log_gamma_hi(IonizationModel::Cloudy17Fg11, z);
+            let want = gamma(node) - gamma(z);
+            let got = hi(z) - hi(node);
+            // 0.047 dex: one storage step.
+            assert!((got - want).abs() < 0.047, "z = {z} against {node}: {got:.3}, background {want:.3}");
+        }
     }
 
     #[test]
@@ -5100,6 +5003,84 @@ mod tests {
     }
 
     #[test]
+    fn cubic_weights_are_the_two_parabolas() {
+        // Halfway on an even axis: (-1, 9, 9, -1) / 16.
+        assert_eq!(cubic_weights(0.5, 1.0, 1.0), [-0.0625, 0.5625, 0.5625, -0.0625]);
+        // On a node: that node's value, so tabulated values come back as stored.
+        for (lo, hi) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.7, 1.4), (0.0, 0.0)] {
+            assert_eq!(cubic_weights(0.0, lo, hi), [0.0, 1.0, 0.0, 0.0]);
+            assert_eq!(cubic_weights(1.0, lo, hi), [0.0, 0.0, 1.0, 0.0]);
+        }
+        // Any parabola is exact, on uneven axes and with one neighbour missing.
+        let p = |x: f64| 2.0 - 0.7 * x + 0.3 * x * x;
+        for (lo, hi) in [(0.7, 1.4), (0.0, 1.4), (0.7, 0.0)] {
+            for t in [0.1, 0.5, 0.8] {
+                let w = cubic_weights(t, lo, hi);
+                let got = w[0] * p(-lo) + w[1] * p(0.0) + w[2] * p(1.0) + w[3] * p(1.0 + hi);
+                assert!((got - p(t)).abs() < 1e-14, "{lo} {hi} {t}");
+            }
+        }
+        // The window never leaves the axis.
+        for i in 0..T_LEN - 1 {
+            let (first, w) = cubic_window(i, 0.3, T_LEN);
+            assert!(first + 4 <= T_LEN && (w.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+            let x: f64 = (0..4).map(|k| w[k] * (first + k) as f64).sum();
+            assert!((x - (i as f64 + 0.3)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_tabulated_redshift_is_read_unchanged() {
+        for model in ALL_IONIZATION_MODELS {
+            for (iz, &z) in REDSHIFT_GRID.iter().enumerate() {
+                let slice = RedshiftSlice::new(model.lut(), &[IonId::CIV.index()], z, model);
+                let at = IonId::CIV.index() * LUT_ION_STRIDE + iz * LUT_Z_RED_STRIDE;
+                let stored = &model.lut()[at..at + LUT_Z_RED_STRIDE];
+                assert!(slice.data.iter().zip(stored).all(|(v, &q)| v.to_bits() == decode_u8_logf(q).to_bits()));
+            }
+            // 1e-9 away the redshift part is at work and changes next to nothing.
+            let (a, b) = (redshift_nodes(0.0, model), redshift_nodes(1e-9, model));
+            assert_eq!(a, [(0, 1.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0), (0, 0.0, 0.0)]);
+            assert!((b[1].1 - 1.0).abs() < 1e-8 && b[1].2.abs() < 1e-8 && b[2].1 != 0.0);
+        }
+    }
+
+    #[test]
+    fn a_loop_over_cells_gets_the_same_bits_before_and_after_it_switches_to_the_slice() {
+        // Each redshift and model is asked 5,000 times in a row; the switch comes after 2,048.
+        // The model changes at an unchanged redshift, so a switch that ignored it would show.
+        for z in [0.0, 0.1, 1.7] {
+            for model in ALL_IONIZATION_MODELS {
+                let slice = FixedRedshiftCloudyLut::new(z, model, &ALL_IONS);
+                for i in 0..5_000u32 {
+                    let u = f64::from(i) / 5_000.0;
+                    let (nh, t, met) = (10f64.powf(-7.5 + 12.0 * u), 10f64.powf(2.8 + 6.4 * (7.0 * u).fract()), 3.0 * (13.0 * u).fract());
+                    let ion = ALL_IONS[i as usize % 16];
+                    let one = ion_fraction_cloudy_with_model(ion, nh, t, met, z, model);
+                    let direct = InterpCoords4D::from_physical(nh, t, met, z, model).unwrap();
+                    assert_eq!(one.to_bits(), direct.eval_fraction_in(model.lut(), ion.index()).to_bits());
+                    if i % 7 == 0 {
+                        let all = all_16_ion_densities_with_model(nh, t, met, z, model);
+                        assert_eq!(all, slice.all_16_ion_densities(nh, t, met));
+                        assert_eq!(all[ion.index()].to_bits(), ion_number_density_with_model(ion, nh, t, met, z, model).to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_slice_is_the_one_asked_for() {
+        // More redshifts than the cache keeps, both models, twice.
+        for z in [0.0, 0.1, 0.2, 0.3, 0.4, 0.1, 0.0] {
+            for model in ALL_IONIZATION_MODELS {
+                let (shared, own) = (FixedRedshiftCloudyLut::all_ions(z, model), FixedRedshiftCloudyLut::new(z, model, &ALL_IONS));
+                assert_eq!(shared.slice.data, own.slice.data, "{model:?} {z}");
+            }
+        }
+    }
+
+    #[test]
     fn test_interp_coords_4d_from_log_guards_non_finite_inputs() {
         let bad_cases = [
             (f64::NAN, -1.0, 5.0, 0.5),
@@ -5109,15 +5090,14 @@ mod tests {
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY),
         ];
         for (lnh, lz, lt, z) in bad_cases {
-            let c = InterpCoords4D::from_log(lnh, lz, lt, z);
-            assert!(c.fz_r.is_finite() && (0.0..=1.0).contains(&c.fz_r));
-            assert!(c.f_nh.is_finite() && (0.0..=1.0).contains(&c.f_nh));
-            assert!(c.f_z.is_finite() && (0.0..=1.0).contains(&c.f_z));
-            assert!(c.f_t.is_finite() && (0.0..=1.0).contains(&c.f_t));
-            assert!(c.iz_r0 < Z_RED_LEN - 1);
-            assert!(c.i_nh0 < NH_LEN - 1);
-            assert!(c.i_z0 < Z_LEN - 1);
-            assert!(c.i_t0 < T_LEN - 1);
+            let c = InterpCoords4D::from_log(lnh, lz, lt, z, IonizationModel::default());
+            // Real rows of the table whose weights sum to one.
+            for (rows, n) in &c.rows {
+                assert!(*n >= 1 && rows[..*n].iter().all(|r| r.0 < LUT_ION_STRIDE && r.1.is_finite()));
+                assert!((rows[..*n].iter().map(|r| r.1).sum::<f64>() - 1.0).abs() < 1e-12);
+            }
+            assert!((c.runs.iter().flat_map(|r| r.1).sum::<f64>() - 1.0).abs() < 1e-12);
+            assert!(c.runs.iter().all(|r| r.0 + 4 <= NH_LEN * LUT_NH_STRIDE));
             if let Some(logf) = c.eval_log10_fraction(0) {
                 assert!(logf.is_finite());
             }
@@ -5545,17 +5525,19 @@ mod tests {
     }
 
     #[test]
-    fn test_wave87a_external_cloudy_grid_loader_and_quadrilinear_accuracy() {
-        // Build an exact analytical multilinear 4D grid on non-uniform monotonic axes.
+    fn test_wave87a_external_cloudy_grid_loader_and_interpolation_accuracy() {
+        // A field the rule reproduces exactly on non-uniform axes: a straight line in ln(1 + z), in
+        // nH / Gamma_HI, in Z and in T.
         let redshifts = vec![0.0, 0.4, 1.5, 3.0];
-        let log_nh = vec![-6.0, -3.5, -1.0, 2.0];
+        let log_nh = vec![-9.0, -6.0, -3.5, -1.0, 2.0, 4.0];
         let log_z = vec![-2.5, -0.5, 0.5];
         let log_t = vec![3.5, 5.0, 6.2, 8.0];
 
         let exact_fn = |ion_idx: usize, z: f64, lnh: f64, lz: f64, lt: f64| -> f64 {
             // Strictly inside [LOGF_MIN, LOGF_MAX] = [-12.0, 0.0] across the entire domain.
             let base = -5.5 - 0.12 * (ion_idx as f64);
-            (base - 0.25 * z + 0.15 * lnh + 0.20 * lz - 0.18 * (lt - 5.0)).clamp(LOGF_MIN, LOGF_MAX)
+            let log_u = log_gamma_hi(IonizationModel::Cloudy23Fg20, z) + 13.0 - lnh;
+            (base - 0.25 * z.ln_1p() - 0.15 * log_u + 0.20 * lz - 0.18 * (lt - 5.0)).clamp(LOGF_MIN, LOGF_MAX)
         };
 
         let mut payload = Vec::with_capacity(
@@ -5604,11 +5586,11 @@ mod tests {
         assert_eq!(loaded.provenance().cloudy_version, "c23.01");
         assert_eq!(loaded.provenance().uvb_model, "FG20");
 
-        // Verify exact quadrilinear interpolation at arbitrary off-grid interior points.
+        // Off-grid points whose density stays on the axis after the shift of every redshift node.
         let query_points = [
-            (0.2, -4.75, -1.5, 4.25),
+            (0.2, -3.1, -1.5, 4.25),
             (0.95, -2.1, 0.0, 5.6),
-            (2.25, 0.5, -0.25, 7.1),
+            (2.25, -1.4, -0.25, 7.1),
         ];
         for &(z, lnh, lz, lt) in &query_points {
             for ion in ALL_IONS {
@@ -5616,7 +5598,7 @@ mod tests {
                 let expected = exact_fn(ion.index(), z, lnh, lz, lt);
                 assert!(
                     (got - expected).abs() < 1e-12,
-                    "Quadrilinear mismatch for {ion:?} at ({z}, {lnh}, {lz}, {lt}): got {got} vs {expected}"
+                    "Interpolation mismatch for {ion:?} at ({z}, {lnh}, {lz}, {lt}): got {got} vs {expected}"
                 );
             }
         }
@@ -5667,7 +5649,8 @@ mod tests {
         assert_eq!(loaded_raw.provenance().cloudy_version, "c17.03");
         assert_eq!(loaded_raw.provenance().uvb_model, "FG11");
         assert!(loaded_raw.provenance().is_external);
-        let f_ref = ion_fraction_cloudy(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
+        let f_ref =
+            ion_fraction_cloudy_with_model(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5, IonizationModel::Cloudy17Fg11);
         let f_raw = loaded_raw.eval_fraction(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
         assert!(
             (f_raw - f_ref).abs() < 1e-12,
@@ -5977,7 +5960,7 @@ with h5py.File(out_path, "w") as hf:
     fn wave105a_ionization_golden_parity() {
         // Verify exact-redshift fast path (z = 0.0, 1.0, 2.0) and interpolated redshift (z = 0.37, 2.35)
         // across both Cloudy17Fg11 and Cloudy23Fg20, comparing FixedRedshiftCloudyLut batched & single
-        // lookups against direct 4D quadrilinear ion_number_density_with_model to <= 1e-12.
+        // lookups against the direct 4D ion_number_density_with_model to <= 1e-12.
         let sample_states = [
             (1e-4_f64, 1.5e4_f64, 0.3_f64),
             (3e-3, 1.8e5, 0.8),

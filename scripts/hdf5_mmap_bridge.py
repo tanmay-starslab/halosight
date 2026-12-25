@@ -79,6 +79,7 @@ CGS1_FLAG_FILE_BASIS = 1 << 11
 CGS1_FLAG_PERIODIC_ORIGIN = 1 << 12
 CGS1_FLAG_CROP_RADIUS = 1 << 13
 CGS1_FLAG_GAS_KERNEL = 1 << 14
+CGS1_FLAG_STAR_AGES_ASSUMED = 1 << 15
 
 EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
 CGS1_ELEMENT_KEYS = (
@@ -3419,6 +3420,7 @@ def _load_stars_multifile(
     age_chunks = []
     met_chunks = []
     has_star_kinematics = False
+    ages_assumed = False
     has_explicit_hsml = False
     retained_stars = 0
     # Budget thinning: each kept star stands for `w` stars. Weights grow at every thinning stage
@@ -3549,6 +3551,7 @@ def _load_stars_multifile(
                     ol_val = 0.6911 if omega_lambda is None else float(omega_lambda)
                     age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, om_val, ol_val)
                 else:
+                    ages_assumed = True
                     warn("Star formation times not found; age 5 Gyr assumed for every star")
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
                 met_raw = read_star_field(met_key)
@@ -3659,6 +3662,7 @@ def _load_stars_multifile(
         "lum_r": np.ascontiguousarray(lr_all, dtype="<f4"),
         "lum_i": np.ascontiguousarray(li_all, dtype="<f4"),
         "has_kinematics": bool(has_star_kinematics),
+        "ages_assumed": ages_assumed,
         "hsml_deferred": hsml_deferred,
     }
     kept = int(coords_rot.shape[0])
@@ -5984,6 +5988,8 @@ def write_cgs1(
     has_star_kin = bool(stars is not None and num_stars > 0 and stars.get("has_kinematics"))
     if has_star_kin:
         flags |= CGS1_FLAG_STAR_KINEMATICS
+        if stars.get("ages_assumed"):
+            flags |= CGS1_FLAG_STAR_AGES_ASSUMED
     num_bh = int(black_holes["x_kpc"].shape[0]) if black_holes is not None else 0
     if num_bh > 0:
         flags |= CGS1_FLAG_BLACK_HOLES

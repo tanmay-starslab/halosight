@@ -2919,6 +2919,9 @@ fn render_frame_summary(
         },
         "components": components_list(want_value, want_weight),
     });
+    if let Some(note) = field.sfr_estimate(snap) {
+        out["sfr_estimate"] = note.into();
+    }
 
     if include_data {
         if want_value {
@@ -2993,6 +2996,24 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tower::ServiceExt;
+
+    #[test]
+    fn a_live_frame_of_an_estimated_rate_says_so() {
+        let dir = crate::test_temp::unique_test_dir("cgs-live-sfr");
+        let state = AppState::new(&dir, &dir);
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
+        for estimated in [false, true] {
+            if estimated {
+                snap.sfr_msun_yr.clear();
+            }
+            let index = cgs_core::SpatialIndex::build(&snap);
+            let entry = crate::LoadedSnapshot { snapshot: snap.clone(), index, source: "a.hdf5".into(), version: 1 };
+            *state.loaded.write().unwrap() = Some(std::sync::Arc::new(entry));
+            let frame = |f| render_frame_summary(&state, &LiveSessionState::default(), f, 16, 16, true, false, false).unwrap();
+            assert_eq!(frame(VolumeField::Sfr)["sfr_estimate"].as_str(), estimated.then_some(cgs_core::SFR_ESTIMATE));
+            assert!(frame(VolumeField::NH).get("sfr_estimate").is_none());
+        }
+    }
 
     fn decode_base64(input: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len() * 3 / 4);

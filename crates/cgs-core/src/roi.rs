@@ -9,7 +9,7 @@
 //! - Optional snapshot-level `rayon`-parallel ROI cell extraction and `n×n` SALSA Voronoi
 //!   ray-bundle synthesis helpers for `cgs-server`.
 
-use crate::ionization::{FixedRedshiftCloudyLut, IonId, IonizationModel, ALL_IONS};
+use crate::ionization::{FixedRedshiftCloudyLut, IonId, IonizationModel};
 use crate::raycast::{RaySpec, SpatialIndex};
 use crate::snapshot::GasSnapshot;
 use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
@@ -917,7 +917,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
     let z_red = snapshot.meta.redshift;
     // The cast itself evaluates the default model.
     let other_lut = (model != IonizationModel::default())
-        .then(|| FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS));
+        .then(|| FixedRedshiftCloudyLut::all_ions(z_red, model));
     let per_ray: Vec<BundleRayData> = ray_coords_kpc
         .par_iter()
         .enumerate()
@@ -941,7 +941,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
             let mut cast = index.cast_ray(snapshot, &ray_spec);
             if other_lut.is_some() {
                 for s in &mut cast.samples {
-                    s.ion_densities = snapshot.cell_ion_densities(s.cell_index, z_red, other_lut.as_ref());
+                    s.ion_densities = snapshot.cell_ion_densities(s.cell_index, z_red, other_lut.as_deref());
                 }
             }
             let mut ray_cfg = cfg.clone();
@@ -1000,6 +1000,7 @@ pub fn cast_ion_bundle_from_snapshot_with_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ionization::ALL_IONS;
     use crate::snapshot::{SimFormat, SnapshotMeta};
 
     #[test]

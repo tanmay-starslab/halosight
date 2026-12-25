@@ -683,7 +683,8 @@ pub fn write_image_fits_2d_with_cards(
         .map(|s| sanitize_fits_ascii(s, 64))
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("fast"))
     {
-        cards.push(card_string("DEPOSIT", &dep, "SPH kernel deposition method"));
+        let what = if dep.starts_with("grid_cells") { "Grid cells drawn as boxes" } else { "SPH kernel deposition method" };
+        cards.push(card_string("DEPOSIT", &dep, what));
     }
     for (k, v) in extra {
         let sanitized = sanitize_fits_keyword(k);

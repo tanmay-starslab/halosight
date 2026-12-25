@@ -592,6 +592,7 @@ export function sceneMeta(viewer) {
   const z = Number.isFinite(+rawZ) ? +rawZ : 0;
   const species = v.species || snap.species || "nH";
   const mode = v.mode || snap.mode || "integral";
+  const estimate = (mode !== "emission" && v.manifest?.gas?.fields?.[species]?.sfr_estimate) || "";
   const rawR200c = [v.frame?.R200c, gixEntry?.R200c, g.R200c_kpc].find(x => Number.isFinite(+x) && +x > 0);
   const R200c = rawR200c !== undefined ? +rawR200c : 246.35;
   const rawMstar = gixEntry?.Mstar ?? g.Mstar_Msun ?? g.Mstar ?? null;
@@ -606,7 +607,7 @@ export function sceneMeta(viewer) {
   const ion = mode === "emission" ? "" : ["vlos", "vr", "vphi", "vmag", "sigmalos"].includes(species) ? (v.weightBound || v.weight || snap.weight) : species;
   const note = ionModelNote(ionCubeModel(v.manifest, ion)), ionNote = note && ` ${note}`;
   return {
-    prefix, sim: simRaw, isFire, snapshot, noun, nounLower, galId, z, species, mode,
+    prefix, sim: simRaw, isFire, snapshot, noun, nounLower, galId, z, species, mode, estimate,
     R200c, logMstar, logM200c, sfr, dustLaw, dustLawName, dustLawShort, ionNote, snap, app
   };
 }
@@ -629,9 +630,9 @@ export function formatGalaxyHeaderLines(m) {
 }
 
 export function buildFilename(viewer, W, H, ext) {
-  const {prefix, galId, species, mode} = sceneMeta(viewer);
+  const {prefix, galId, species, mode, estimate} = sceneMeta(viewer);
   const cleanGal = String(galId).replace(/[^a-zA-Z0-9_-]/g, "") || "galaxy";
-  const cleanSp = String(species).replace(/[^a-zA-Z0-9_-]/g, "") || "field";
+  const cleanSp = (String(species).replace(/[^a-zA-Z0-9_-]/g, "") || "field") + (estimate ? "_estimated_from_gas_density" : "");
   const cleanMd = String(mode).replace(/[^a-zA-Z0-9_-]/g, "") || "mode";
   const cleanExt = String(ext ?? "bin").replace(/[^a-zA-Z0-9]/g, "") || "bin";
   if (Number.isFinite(+W) && +W > 0 && Number.isFinite(+H) && +H > 0) {
@@ -715,7 +716,11 @@ function getCameraViewHeightKpc(cam, target, fallbackSnapCam) {
   return {d, fovH: 2 * d * Math.tan((fovDeg * Math.PI) / 360), isOrtho: false, fovDeg};
 }
 
-export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563") {
+export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563", estimate = "") {
+  if (estimate) {
+    const unitTex = "\\mathrm{M}_{\\odot}\\,\\mathrm{yr^{-1}\\,kpc^{-3}}";
+    return {math: `${escLatex(estimate)}, $\\log_{10}\\ [${unitTex}]$`, desc: escLatex(estimate), unitTex};
+  }
   const integ = mode === "integral", emis = mode === "emission";
   const wStr = String(weight ?? "nH");
   const wTex = wStr === "nH" ? "n_{\\mathrm{H}}" : `n_{\\mathrm{${hasOwn(ION_TEX, wStr) ? ION_TEX[wStr] : escLatex(wStr)}}}`;
@@ -805,7 +810,7 @@ export function buildLatexCaption(viewer) {
   const v = viewer && typeof viewer === "object" ? viewer : {};
   const m = sceneMeta(v);
   const info = getLegendInfo(v);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563");
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563", m.estimate);
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
   const {fovH} = v.camera
     ? getCameraViewHeightKpc(v.camera, v.controls?.target ?? cam.target, cam)
@@ -827,7 +832,7 @@ export function buildFigureVisualCaption(viewer) {
   const v = viewer && typeof viewer === "object" ? viewer : {};
   const m = sceneMeta(v);
   const info = getLegendInfo(v);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563");
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563", m.estimate);
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
   const {fovH} = v.camera
     ? getCameraViewHeightKpc(v.camera, v.controls?.target ?? cam.target, cam)
@@ -944,7 +949,7 @@ export function getLegendInfo(viewer) {
     }
   }
 
-  const fTex = getFieldTexInfo(species, mode, weight, v.emissionLine || snap.emissionLine || "Ha_6563");
+  const fTex = getFieldTexInfo(species, mode, weight, v.emissionLine || snap.emissionLine || "Ha_6563", sceneMeta(v).estimate);
   const titlePlain = domTitle || (isVel
     ? `${species} [km/s] (${mode})`
     : `log10 ${species} [${mode === "integral" ? "cm^-2" : "cm^-3"}]`);

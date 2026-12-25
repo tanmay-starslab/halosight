@@ -2,6 +2,7 @@
 //! and interactive Voronoi super-resolution / adaptive clipmap handlers.
 
 use crate::{
+    api_helpers::{insert_sfr_estimate, WithSfrEstimate},
     routes_hosted::try_fetch_remote_hf_bytes,
     routes_spectra::resolve_snapshot_for_request,
     AppState, CachedVoronoiIndex, LoadedSnapshot,
@@ -644,6 +645,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     };
     let hi_source = loaded.snapshot.hi_source();
     let cold_phase = loaded.snapshot.cold_phase();
+    let sfr_estimate = field.sfr_estimate(&loaded.snapshot);
     let counters = state.counters.clone();
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -735,10 +737,11 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
         insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
+        insert_sfr_estimate(&mut headers, sfr_estimate);
         if let Some(ref warn) = cube.uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
-        return (StatusCode::OK, headers, Json(cube)).into_response();
+        return (StatusCode::OK, headers, Json(WithSfrEstimate { reply: cube, sfr_estimate })).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -771,6 +774,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
     insert_ionization_headers(&mut headers, effective_model, hi_source, Some(&cold_phase));
+    insert_sfr_estimate(&mut headers, sfr_estimate);
     if let Some(ref warn) = cube.uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -1114,6 +1118,7 @@ pub(crate) async fn volume_compare_handler(
     let center_kpc = req.center_kpc;
     let redshift = req.redshift;
     let include_quantized = req.include_quantized;
+    let sfr_estimate = field_a.sfr_estimate(&loaded_a.snapshot).or_else(|| field_b.sfr_estimate(&loaded_b.snapshot));
     let compute_shift_2d = req.compute_shift_2d;
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -1234,6 +1239,7 @@ pub(crate) async fn volume_compare_handler(
         .map(|v| headers.insert("x-cgs-delta-max", v));
     let _ = HeaderValue::from_str(&format!("{sigma_mad:.6}"))
         .map(|v| headers.insert("x-cgs-sigma-mad", v));
+    insert_sfr_estimate(&mut headers, sfr_estimate);
 
     if encoding == "u8" {
         headers.insert(
@@ -1286,7 +1292,7 @@ pub(crate) async fn volume_compare_handler(
         quantized_b_b64,
         quantized_delta_b64,
     };
-    (StatusCode::OK, headers, Json(payload)).into_response()
+    (StatusCode::OK, headers, Json(WithSfrEstimate { reply: payload, sfr_estimate })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1460,6 +1466,7 @@ async fn execute_multilevel_volume_request(
     };
     let hi_source = loaded.snapshot.hi_source();
     let cold_phase = loaded.snapshot.cold_phase();
+    let sfr_estimate = field.sfr_estimate(&loaded.snapshot);
     let raw_effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
     let effective_z = if raw_effective_z.is_finite() && raw_effective_z >= 0.0 {
         raw_effective_z
@@ -1551,10 +1558,11 @@ async fn execute_multilevel_volume_request(
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
         insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
+        insert_sfr_estimate(&mut headers, sfr_estimate);
         if let Some(ref warn) = ml_uvb_warning {
             let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
         }
-        return (StatusCode::OK, headers, Json(mv)).into_response();
+        return (StatusCode::OK, headers, Json(WithSfrEstimate { reply: mv, sfr_estimate })).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -1595,6 +1603,7 @@ async fn execute_multilevel_volume_request(
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     insert_ionization_headers(&mut headers, effective_ml_model, hi_source, Some(&cold_phase));
+    insert_sfr_estimate(&mut headers, sfr_estimate);
     if let Some(ref warn) = ml_uvb_warning {
         let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
     }
@@ -2090,6 +2099,7 @@ pub(crate) async fn local_viz_superres_handler(
     let depth_end = req.depth_end_frac;
     let half_extent = req.half_extent_kpc;
 
+    let sfr_estimate = (voronoi_field == VoronoiField::Sfr).then(|| cgs_core::sfr_estimate(&loaded.snapshot)).flatten();
     let cam = VoronoiCamera {
         eye_kpc: req.eye_kpc,
         target_kpc: req.target_kpc,
@@ -2306,6 +2316,7 @@ pub(crate) async fn local_viz_superres_handler(
                 .map(|v| headers.insert("x-cgs-max", v));
             let _ = HeaderValue::from_str(&payload.seq.to_string())
                 .map(|v| headers.insert("x-cgs-seq", v));
+            insert_sfr_estimate(&mut headers, sfr_estimate);
             if want_binary {
                 let _ = HeaderValue::from_str(&payload.sigma_clip_vmin.to_string())
                     .map(|v| headers.insert("x-cgs-sigma-min", v));
@@ -2319,7 +2330,7 @@ pub(crate) async fn local_viz_superres_handler(
                 );
                 return (StatusCode::OK, headers, raw_bytes).into_response();
             }
-            (StatusCode::OK, headers, Json(payload)).into_response()
+            (StatusCode::OK, headers, Json(WithSfrEstimate { reply: payload, sfr_estimate })).into_response()
         }
         Ok(None) => (
             StatusCode::CONFLICT,
@@ -2510,6 +2521,7 @@ pub(crate) async fn local_viz_clipmap_handler(
     let redshift = req.redshift;
     let include_data = req.include_data;
     let field_label = field.canonical_name();
+    let sfr_estimate = field.sfr_estimate(&loaded.snapshot);
     let counters = state.counters.clone();
     let source = loaded.source.clone();
 
@@ -2580,6 +2592,7 @@ pub(crate) async fn local_viz_clipmap_handler(
                 .map(|v| headers.insert("x-cgs-voxel-size-pc", v));
             let _ = HeaderValue::from_str(&payload.cells_in_frustum.to_string())
                 .map(|v| headers.insert("x-cgs-cells-in-frustum", v));
+            insert_sfr_estimate(&mut headers, sfr_estimate);
             let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
                 .map(|v| headers.insert("x-cgs-elapsed-ms", v));
             if want_binary {
@@ -2610,7 +2623,7 @@ pub(crate) async fn local_viz_clipmap_handler(
                 );
                 return (StatusCode::OK, headers, raw_bytes).into_response();
             }
-            (StatusCode::OK, headers, Json(payload)).into_response()
+            (StatusCode::OK, headers, Json(WithSfrEstimate { reply: payload, sfr_estimate })).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -142,6 +142,7 @@ describe('2D maps temet options: request body', () => {
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'none' }), []);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'temet', hsml_fac: 1.25, cell_set_label: 'All hosted cells' }), ['temet smoothing', 'All hosted cells']);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'custom', hsml_fac: 2 }), ['Smoothing 2']);
+    assert.deepEqual(mapOptionTags({ smoothing_preset: 'halosight', deposition_reason: 'one grid cell in 8.000 was loaded, so the boxes leave gaps' }), ['Round kernels']);
     assert.deepEqual(mapOptionTags({ smoothing_preset: 'custom', hsml_fac: 'x', cell_set_label: 7 }), []);
   });
 });

@@ -32,7 +32,7 @@ Every dataset with hosted cells needs `sf_gas`: `model` (`SpringelHernquist03`, 
 A dataset with ion cubes needs `ion_cubes`: the model id of its `metals` and of its `h_i`, and the `source` of both. The cubes' `viz/manifest_v2.json` must name the same model in `ionization_model` (`c23-fg20`); a pack that names none is shown with a line that its ions use an older model.
 
 A dataset of SPH or meshless particles also needs `gas_kernel`: `code`, `kernel`, `radius` (`stored`, `from_volume` or `unknown`), `neighbour_number` and `source` with the reference.
-It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the kernel and the radius with `scripts/validate_sightline_estimator.py density <object id>`, which recomputes the stored densities; when the support radius cannot be recovered, write `unknown` and say why in `source`.
+It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the kernel and the radius with `scripts/validate_sightline_estimator.py density <object id>`, which recomputes the stored densities; when the support radius cannot be recovered, write `unknown` and say why in `source`. Cubic grid cells take `kernel: "cube"`, `radius: "cell_side"` and a `lattice` (`centred_box` when the cells fill the box): sightlines and 2D maps then use the box of every cell (`scripts/validate_grid_cells.py`, `scripts/validate_grid_maps.py`).
 
 A capability declared `yes` that fails is an error. A `no` that turns out to be present is a warning: update the record.
 `SKIP` (needs `--server`) is never counted as a pass.

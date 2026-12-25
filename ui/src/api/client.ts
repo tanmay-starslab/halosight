@@ -1512,6 +1512,8 @@ export interface HiH2AnalysisResponse {
   pixel_kpc: number;
   max_radius_kpc: number;
   has_explicit_sfr: boolean;
+  /** What to call the rates when the file records none and they come from gas density. */
+  sfr_estimate?: string;
   m_hi_msun: number;
   m_h2_msun: number;
   m_neutral_h_msun: number;

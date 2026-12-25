@@ -627,7 +627,7 @@ async function create(app, opts = {}) {
     SFR: "Star formation rate volume density SFR/V in Msun yr^-1 kpc^-3"};
   const fieldTip = (x, m, u) => { if (!x.available) return x.reason || "not available";
     if (x.group === "vel") return VEL_TIP[x.key] || x.long;
-    if (x.group === "mm" || x.group === "ism") { const base = MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
+    if (x.group === "mm" || x.group === "ism") { const base = x.estimate || MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
     if (x.group === "temet") {
       if (!u) return TEMET_TIP[x.key] || x.long;
       const nm = m === "integral" ? (TEMET_COL[x.key] || x.long) : m === "emission" ? `${x.spoken} surface brightness` : (TEMET_TIP[x.key] || x.long);
@@ -2128,10 +2128,10 @@ void main() {
     const units = emis ? "erg s^-1 cm^-2 arcsec^-2" : integ ? (weighted(species) ? f.units : (f.proj.units || "cm^-2")) : f.units;
     const esc = t => String(t).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"})[c]);
     const uStr = units ? ` [${esc(pretty(units))}]` : "";
-    const ln = emis ? cloudyLineMeta(emisLine) : null;
+    const ln = emis ? cloudyLineMeta(emisLine) : null, est = specOf(species)?.estimate, name = est ? `${esc(est)}, ` : "";
     L.querySelector(".ttl").innerHTML = emis ? `${esc(ln.label)} log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²] <span class="v3d-tag">CLOUDY c17.03</span>`
-      : integ ? `log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}`
-      : `log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume`;
+      : integ ? `${name}log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}`
+      : `${name}log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume`;
     L.querySelector(".bar").style.background = cssGradient(s.cmap);
     /* tf3d: in TF mode the bar is the transfer function itself (colour at its opacity over the stage) over the TF window */
     let lo = s.lo, hi = s.hi;

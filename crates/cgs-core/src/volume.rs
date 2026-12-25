@@ -197,6 +197,11 @@ impl VolumeField {
         }
     }
 
+    /// [`crate::hih2::SFR_ESTIMATE`] when this field of `snap` is a rate its file does not record.
+    pub fn sfr_estimate(&self, snap: &GasSnapshot) -> Option<&'static str> {
+        (*self == Self::Sfr).then(|| crate::hih2::sfr_estimate(snap)).flatten()
+    }
+
     pub fn units(&self) -> &'static str {
         match self {
             Self::NH => "log10(cm^-3)",

@@ -19,6 +19,8 @@ use crate::io::fits_writer::ImageFitsMeta;
 use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
+use crate::grid_deposit::{Frame, GridDeposit, Scratch};
+use crate::kernel_ray::CellBoxes;
 use crate::maps_support::{GasSupport, SupportRule};
 use crate::snapshot::GasSnapshot;
 use crate::maps_sky::{Projection, SkyGrid};
@@ -473,8 +475,12 @@ pub struct FieldMap {
     pub field: String,
     pub weight: String,
     pub method: String,
-    /// Kernel deposition used (`fast`, `exact_cubic` or `exact_wendland`).
+    /// Kernel deposition used (`fast`, `exact_cubic` or `exact_wendland`), or how grid cells were
+    /// drawn as their boxes (`grid_cells_exact`, `grid_cells_tilted` or `grid_cells_sky`).
     pub deposition: String,
+    /// Why data recorded as grid cells was drawn with round kernels; `None` for everything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deposition_reason: Option<String>,
     pub unit: String,
     pub log: bool,
     pub view: String,
@@ -511,6 +517,9 @@ pub struct FieldMap {
     pub hi_source: &'static str,
     /// The star-forming gas rule the cells follow (`GasSnapshot::cold_phase`).
     pub cold_phase: String,
+    /// [`crate::hih2::SFR_ESTIMATE`] when the field or the weight is a rate the file does not record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfr_estimate: Option<&'static str>,
     /// Explicit warning when an emission-line surface brightness map uses the embedded `z = 0`
     /// FG11 UVB CLOUDY emissivity table at `z > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -520,6 +529,11 @@ pub struct FieldMap {
     /// snapshot `x_HI` directly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
+}
+
+fn map_sfr_estimate(snap: &GasSnapshot, field: MapField, weight: MapWeight) -> Option<&'static str> {
+    let drawn = if let MapField::Cell(f) = field { f.sfr_estimate(snap) } else { None };
+    drawn.or_else(|| if let MapWeight::Field(f) = weight { f.sfr_estimate(snap) } else { None })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -550,6 +564,7 @@ struct Grids {
     levels: Vec<Option<Level>>,
     lut_acc: crate::diagnostics::LutOutOfRangeAcc,
     stencil: Vec<(usize, f64)>,
+    boxes: Scratch,
 }
 
 /// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside),
@@ -827,9 +842,17 @@ fn render_field_map_opts_impl(
         ));
     }
     let hsml_fac = opts.hsml_fac;
-    let gas_support = GasSupport::new(snap, opts.support);
-    let kernel_weight = gas_support.projected_weight();
     let nearest = matches!(req.method, MapMethod::Histo | MapMethod::HistoMaxIp | MapMethod::HistoMinIp);
+    // `a` holds the chosen cell's value and `c` its `kernel x mass x value`
+    let by_weight = matches!(req.method, MapMethod::TemetMaxIp | MapMethod::TemetMinIp);
+    let voronoi = req.method == MapMethod::VoronoiSlice;
+    // histo and Voronoi slices have no kernel, and temet's rule is defined by its own
+    let own_rule = nearest || by_weight || voronoi;
+    let mut gas_support = GasSupport::new(snap, opts.support);
+    if !own_rule {
+        gas_support = gas_support.with_boxes(hsml_fac);
+    }
+    let kernel_weight = gas_support.projected_weight();
     let field = column_field(req.field, req.method);
     let column = match req.method {
         MapMethod::Column => Some(field.column().ok_or_else(|| {
@@ -847,15 +870,12 @@ fn render_field_map_opts_impl(
         MapMethod::MinIp | MapMethod::HistoMinIp | MapMethod::TemetMinIp => Acc::Min,
         _ => Acc::Sum,
     };
-    // `a` holds the chosen cell's value and `c` its `kernel x mass x value`
-    let by_weight = matches!(req.method, MapMethod::TemetMaxIp | MapMethod::TemetMinIp);
     let beats = move |new: f64, old: f64| if acc == Acc::Max { new > old } else { new < old };
     let cells = match opts.cell_range {
         Some([a, b]) if a < b && b <= snap.len() => a..b,
         Some([a, b]) => return Err(format!("cell range [{a}, {b}) is empty or outside the {} loaded cells", snap.len())),
         None => 0..snap.len(),
     };
-    let voronoi = req.method == MapMethod::VoronoiSlice;
     let proj = opts.projection;
     let sky = proj.is_sky();
     if sky && !matches!(req.method, MapMethod::Column | MapMethod::Weighted) {
@@ -905,7 +925,7 @@ fn render_field_map_opts_impl(
     let is_column = column.is_some();
     let weighted = acc == Acc::Sum && !is_column;
     let exact = match req.deposition {
-        Deposition::Exact(k) if acc == Acc::Sum && !nearest && !sky => Some(k),
+        Deposition::Exact(k) if acc == Acc::Sum && !nearest && !sky && gas_support.boxes.is_none() => Some(k),
         _ => None,
     };
     let init_a = match acc {
@@ -913,16 +933,41 @@ fn render_field_map_opts_impl(
         Acc::Max => f64::NEG_INFINITY,
         Acc::Min => f64::INFINITY,
     };
+    let shift_vec = [0, 1, 2].map(|k| {
+        opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
+    });
+    let grid = gas_support.boxes.clone().map(|boxes| {
+        let frame = Frame {
+            camera: req.camera,
+            center: [0, 1, 2].map(|k| center[k] + shift_vec[k]),
+            period: snap.periodic_box_kpc(),
+            half_x: half,
+            half_y,
+            half_depth,
+            pix,
+            pix_y: pix,
+            gx,
+            gy,
+            with_blocks: true,
+        };
+        let mut grid = GridDeposit::new(boxes, frame, sky);
+        // a dispersion is not linear in the depth of a cell
+        grid.f.with_blocks = !sky && !(sigma && grid.has_slopes());
+        grid
+    });
+    // grid cells also use an accumulator per block of pixels, kept after the pixels
+    let n_acc = n_pix + grid.as_ref().map_or(0, |g| g.block_entries());
     let make = || Grids {
-        a: vec![init_a; n_pix],
-        b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
-        c: if sigma { vec![0.0; n_pix] } else if by_weight { vec![init_a; n_pix] } else { Vec::new() },
+        a: vec![init_a; n_acc],
+        b: if is_column { Vec::new() } else { vec![0.0; n_acc] },
+        c: if sigma { vec![0.0; n_acc] } else if by_weight { vec![init_a; n_acc] } else { Vec::new() },
         cells: 0,
         coarse_cells: 0,
         capped_cells: 0,
         levels: Vec::new(),
         lut_acc: crate::diagnostics::LutOutOfRangeAcc::new(),
         stencil: Vec::with_capacity(128),
+        boxes: Scratch::default(),
     };
     // Pre-slice 4D CLOUDY LUT once at snapshot redshift if field or weight queries a non-HI ion
     let (cloudy_lut, uses_cloudy_lut) = {
@@ -951,9 +996,6 @@ fn render_field_map_opts_impl(
     };
 
     // Cell displacement from the (shifted) view centre; `Vrad` keeps the unshifted one.
-    let shift_vec = [0, 1, 2].map(|k| {
-        opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
-    });
     // A periodic box wraps about the shifted view centre, not about the snapshot centre.
     let period = if opts.shift_kpc == [0.0; 3] { 0.0 } else { snap.periodic_box_kpc().unwrap_or(0.0) };
     let shifted = |d: [f64; 3]| crate::io::multifile::periodic_displacement(d, shift_vec, period);
@@ -1105,6 +1147,9 @@ fn render_field_map_opts_impl(
     }) };
 
     let (n_cells, stride) = (cells.len(), exact_stride(cells.len()));
+    const RUN: usize = 512;
+    let blocks = n_cells / RUN;
+    let block_stride = exact_stride(blocks) as usize;
     let g = if let Some(g) = voronoi_grid { g } else { (0..n_cells)
         .into_par_iter()
         .with_min_len(min_len)
@@ -1112,15 +1157,16 @@ fn render_field_map_opts_impl(
             // Exact: cells in snapshot order are spatially clustered, so a zoom puts every big-footprint
             // cell in a few chunks. A coprime stride spreads them over all chunks (work balance only;
             // sums are reordered, results agree to rounding).
-            let i = cells.start + if exact.is_some() { (k as u64 * stride % n_cells as u64) as usize } else { k };
-            let d0 = snap.delta_kpc(
-                [
-                    snap.x_kpc[i] as f64,
-                    snap.y_kpc[i] as f64,
-                    snap.z_kpc[i] as f64,
-                ],
-                center,
-            );
+            // Boxes: the same by blocks of cells, which keeps neighbours in the file together.
+            let i = cells.start
+                + if exact.is_some() {
+                    (k as u64 * stride % n_cells as u64) as usize
+                } else if grid.is_some() && k < blocks * RUN {
+                    (k / RUN) * block_stride % blocks * RUN + k % RUN
+                } else {
+                    k
+                };
+            let d0 = snap.delta_kpc(gas_support.centre_kpc(i), center);
             let [dx, dy, dz] = shifted(d0);
             let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
             let h_kpc = h_kpc * hsml_fac;
@@ -1155,7 +1201,7 @@ fn render_field_map_opts_impl(
                 None => r_max,
             };
             if sky {
-                if r3 <= 1e-9 {
+                if r3 <= 1e-9 && grid.is_none() {
                     return g;
                 }
             } else if u + r_cull < -half || u - r_cull > half || v + r_cull < -half_y || v - r_cull > half_y {
@@ -1185,6 +1231,38 @@ fn render_field_map_opts_impl(
                 0.0
             };
             if !val.is_finite() || (weighted && !(w.is_finite() && w > 0.0)) {
+                return g;
+            }
+            if let Some(grid) = &grid {
+                let dist = r3.max(1e-9);
+                let area = if sky { 1.0 / (dist * dist) } else { inv_area };
+                let (num, den) = if is_column { (val * vol * area, 0.0) } else { (w * val, w) };
+                let (a, b, c) = (&mut g.a, &mut g.b, &mut g.c);
+                let hit = grid.deposit(snap, i, dist, &mut g.boxes, |p0, shares| {
+                    let to = p0..p0 + shares.len();
+                    if is_column {
+                        a[to].iter_mut().zip(shares).for_each(|(a, f)| *a += num * f);
+                    } else if acc != Acc::Sum {
+                        for ((a, b), f) in a[to.clone()].iter_mut().zip(&mut b[to]).zip(shares) {
+                            let v = if *f > 0.0 { val } else { init_a };
+                            *a = if acc == Acc::Max { a.max(v) } else { a.min(v) };
+                            *b = if *f > 0.0 { 1.0 } else { *b };
+                        }
+                    } else if sigma {
+                        for (p, f) in to.zip(shares) {
+                            weighted_welford_push(&mut b[p], &mut a[p], &mut c[p], den * f, val);
+                        }
+                    } else {
+                        a[to.clone()].iter_mut().zip(shares).for_each(|(a, f)| *a += num * f);
+                        b[to].iter_mut().zip(shares).for_each(|(b, f)| *b += den * f);
+                    }
+                });
+                if hit {
+                    g.cells += 1;
+                    if uses_cloudy_lut {
+                        g.lut_acc.push(h_kpc, z, snap.nh_cm3[i] as f64, snap.temp_k[i] as f64, snap.metallicity_zsun[i] as f64);
+                    }
+                }
                 return g;
             }
             if is_capped
@@ -1444,7 +1522,7 @@ fn render_field_map_opts_impl(
         })
         .reduce_with(|mut x, y| {
             if sigma {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     weighted_welford_merge(
                         &mut x.b[p],
                         &mut x.a[p],
@@ -1455,7 +1533,7 @@ fn render_field_map_opts_impl(
                     );
                 }
             } else if is_column {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     x.a[p] += y.a[p];
                 }
             } else if by_weight {
@@ -1465,7 +1543,7 @@ fn render_field_map_opts_impl(
                     }
                 }
             } else {
-                for p in 0..n_pix {
+                for p in 0..n_acc {
                     x.a[p] = match acc {
                         Acc::Sum => x.a[p] + y.a[p],
                         Acc::Max => x.a[p].max(y.a[p]),
@@ -1508,6 +1586,25 @@ fn render_field_map_opts_impl(
         .unwrap_or_else(make) };
 
     let mut g = g;
+    if let Some(grid) = grid.as_ref().filter(|_| n_acc > n_pix) {
+        for (p, (y, x)) in (0..gy).flat_map(|y| (0..gx).map(move |x| (y, x))).enumerate() {
+            let Some((q, d)) = grid.f.block_of(x, y) else { continue };
+            if sigma {
+                let (w, m, m2) = (g.b[q], g.a[q], g.c[q]);
+                weighted_welford_merge(&mut g.b[p], &mut g.a[p], &mut g.c[p], w, m, m2);
+                continue;
+            }
+            g.a[p] = match acc {
+                Acc::Sum => g.a[p] + grid.block_share(&g.a, q, d),
+                Acc::Max => g.a[p].max(g.a[q]),
+                Acc::Min => g.a[p].min(g.a[q]),
+            };
+            if !is_column {
+                g.b[p] += if acc == Acc::Sum { grid.block_share(&g.b, q, d) } else { g.b[q] };
+            }
+        }
+        [&mut g.a, &mut g.b, &mut g.c].into_iter().for_each(|v| v.truncate(n_pix));
+    }
     for lv in std::mem::take(&mut g.levels).into_iter().flatten() {
         match acc {
             Acc::Sum => {
@@ -1616,11 +1713,14 @@ fn render_field_map_opts_impl(
         method: req.method.name().to_string(),
         deposition: if nearest {
             "nearest".to_string()
+        } else if let Some(grid) = &grid {
+            grid.name().to_string()
         } else {
             if exact.is_some() { req.deposition } else { Deposition::Fast }
                 .name()
                 .to_string()
         },
+        deposition_reason: if own_rule { None } else { gas_support.kernel_reason() },
         unit,
         log: is_log,
         view: req.camera.view_label.to_string(),
@@ -1646,6 +1746,7 @@ fn render_field_map_opts_impl(
         model_label: effective_model.label(),
         hi_source: snap.hi_source(),
         cold_phase: snap.cold_phase(),
+        sfr_estimate: map_sfr_estimate(snap, field, req.weight),
         uvb_warning: if is_sb {
             crate::emissivity::sb_line_warning(z, req.model)
         } else {
@@ -1690,7 +1791,9 @@ pub fn export_field_map_fits_with(map: &FieldMap, extra: &[(String, String)]) ->
         view: map.view.clone(),
         deposition: (map.deposition != "fast").then(|| map.deposition.clone()),
     };
-    crate::io::fits_writer::write_image_fits_2d_with_cards(&map.values, map.width, map.height, &meta, extra)
+    let mut cards = extra.to_vec();
+    cards.extend(map.sfr_estimate.map(|note| ("SFRNOTE".to_string(), note.to_string())));
+    crate::io::fits_writer::write_image_fits_2d_with_cards(&map.values, map.width, map.height, &meta, &cards)
 }
 
 /// Galactic `N_H / A_V` ratio at solar metallicity [cm^-2 mag^-1] (Bohlin+78; Güver & Özel 2009).
@@ -1936,31 +2039,36 @@ pub fn render_stellar_composite(
         let gas_min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let last = n as i32 - 1;
         let dust_scale = KPC_TO_CM * inv_area;
-        let gas_support = GasSupport::new(snap, SupportRule::Auto);
+        let gas_support = GasSupport::new(snap, SupportRule::Auto).with_boxes(1.0);
         let kernel_weight = gas_support.projected_weight();
+        let grid = gas_support.boxes.clone().map(|boxes| {
+            let period = snap.periodic_box_kpc();
+            GridDeposit::new(boxes, Frame { camera: req.camera, center, period, half_x: half, half_y: half, half_depth, pix, pix_y: pix, gx: n, gy: n, with_blocks: false }, false)
+        });
         let (nz_col, _) = (0..snap.len())
             .into_par_iter()
             .with_min_len(gas_min_len)
             .fold(
-                || (vec![0.0_f64; n_pix], Vec::<(usize, f64)>::with_capacity(128)),
-                |(mut col, mut stencil), i| {
+                || (vec![0.0_f64; n_pix], (Vec::<(usize, f64)>::with_capacity(128), Scratch::default())),
+                |(mut col, mut buf), i| {
+                    let stencil = &mut buf.0;
                     let nh = snap.nh_cm3[i] as f64;
                     let z_met = snap.metallicity_zsun[i] as f64;
                     if !(nh.is_finite() && nh > 0.0 && z_met.is_finite() && z_met > 0.0) {
-                        return (col, stencil);
+                        return (col, buf);
                     }
-                    let [dx, dy, dz] = snap.delta_kpc(
-                        [
-                            snap.x_kpc[i] as f64,
-                            snap.y_kpc[i] as f64,
-                            snap.z_kpc[i] as f64,
-                        ],
-                        center,
-                    );
+                    let [dx, dy, dz] = snap.delta_kpc(gas_support.centre_kpc(i), center);
                     let (vol, h_kpc) = gas_support.volume_and_h_kpc(i);
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                     if d_los.abs() - h_kpc > half_depth {
-                        return (col, stencil);
+                        return (col, buf);
+                    }
+                    if let Some(grid) = &grid {
+                        let contrib = nh * z_met * vol * dust_scale;
+                        grid.deposit(snap, i, 0.0, &mut buf.1, |p0, shares| {
+                            col[p0..p0 + shares.len()].iter_mut().zip(shares).for_each(|(c, f)| *c += contrib * f);
+                        });
+                        return (col, buf);
                     }
                     let u = dx * right[0] + dy * right[1] + dz * right[2];
                     let v = dx * up[0] + dy * up[1] + dz * up[2];
@@ -1972,7 +2080,7 @@ pub fn render_stellar_composite(
                         || v + r_max < -half
                         || v - r_max > half
                     {
-                        return (col, stencil);
+                        return (col, buf);
                     }
                     let px = (u + half) * inv_pix - 0.5;
                     let py = (v + half) * inv_pix - 0.5;
@@ -2010,13 +2118,13 @@ pub fn render_stellar_composite(
                         }
                     }
                     if w_sum <= 1e-18 {
-                        return (col, stencil);
+                        return (col, buf);
                     }
                     let contrib = nh * z_met * vol * dust_scale / w_sum;
-                    for &(p, k) in &stencil {
+                    for &(p, k) in stencil.iter() {
                         col[p] += contrib * k;
                     }
-                    (col, stencil)
+                    (col, buf)
                 },
             )
             .reduce_with(|(mut x, s), (y, _)| {
@@ -2025,7 +2133,7 @@ pub fn render_stellar_composite(
                 }
                 (x, s)
             })
-            .unwrap_or_else(|| (vec![0.0; n_pix], Vec::new()));
+            .unwrap_or_else(|| (vec![0.0; n_pix], Default::default()));
 
         for p in 0..n_pix {
             let c = nz_col[p];
@@ -2595,6 +2703,38 @@ pub fn render_panel_grid(
     let inv_pix = 1.0 / pix;
     let inv_area = inv_pix * inv_pix;
     let depth_kpc = req.depth_kpc.filter(|d| d.is_finite() && *d > 0.0);
+    if CellBoxes::of(snap).is_some() {
+        // The fused pass below shares one round kernel stencil; boxes need none, so draw panel by panel.
+        let panels = req.panels.iter().map(|panel| match *panel {
+            PanelKind::Field { method, .. } if !matches!(method, MapMethod::Column | MapMethod::Weighted | MapMethod::Slice { .. } | MapMethod::MaxIp | MapMethod::MinIp) => {
+                Err(format!("panel grids draw column, weighted, slice, maxip and minip maps, not '{}'", method.name()))
+            }
+            PanelKind::Field { field, weight, method } => render_field_map(
+                snap,
+                &MapRequest { field, weight, method, camera: req.camera, half_extent_kpc: half, box_rvir: None, depth_kpc, n_pix: n, deposition: req.deposition, model: req.model },
+            )
+            .map(PanelGridItem::Field),
+            PanelKind::StarsGri { dust_screen, asinh_q, stretch, minimum } => render_stellar_composite(
+                snap,
+                &StellarCompositeRequest { camera: req.camera, half_extent_kpc: half, box_rvir: None, depth_kpc, n_pix: n, dust_screen, asinh_q, stretch, minimum },
+            )
+            .map(PanelGridItem::StellarComposite),
+        });
+        return Ok(PanelGridResult {
+            panels: panels.collect::<Result<_, _>>()?,
+            snapshot_name: snap.meta.name.clone(),
+            view: req.camera.view_label.to_string(),
+            width: n,
+            height: n,
+            half_extent_kpc: half,
+            pixel_scale_kpc: pix,
+            depth_kpc,
+            redshift: snap.meta.redshift.max(0.0),
+            rvir_kpc: snap.meta.rvir_kpc,
+            box_rvir: req.box_rvir,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
     let default_half_depth = depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d);
     let z = snap.meta.redshift.max(0.0);
     let hi_source = snap.hi_source();
@@ -3697,6 +3837,7 @@ pub fn render_panel_grid(
                     }
                     .name()
                     .to_string(),
+                    deposition_reason: gas_support.kernel_reason(),
                     unit,
                     log: is_log,
                     view: req.camera.view_label.to_string(),
@@ -3730,6 +3871,7 @@ pub fn render_panel_grid(
                     },
                     hi_source,
                     cold_phase: cold_phase.clone(),
+                    sfr_estimate: map_sfr_estimate(snap, fp.field, fp.weight),
                     uvb_warning: if is_sb {
                         crate::emissivity::sb_line_warning(z, req.model)
                     } else {

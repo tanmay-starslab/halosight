@@ -437,7 +437,7 @@ def test_astro_projection_image_memory_and_runner_guards() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_salsa_json_and_quadrilinear_edge_cases() -> None:
+def test_salsa_json_and_ion_table_edge_cases() -> None:
     assert salsa._load_json_object('{"ok": 1}', "mem") == {"ok": 1}
     for bad in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1e309}', '[]', '"{oops'):
         with pytest.raises(ValueError):
@@ -449,11 +449,11 @@ def test_salsa_json_and_quadrilinear_edge_cases() -> None:
     bad_grid = grid.copy()
     bad_grid[0, 0, 0, 0] = math.nan
     with pytest.raises(ValueError, match="finite"):
-        salsa.quadrilinear_interp_uniform(bad_grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q, q, q, q)
+        salsa.interp_ion_table(bad_grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q, q, q, q)
     with pytest.raises(ValueError, match="shapes must match"):
-        salsa.quadrilinear_interp_uniform(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q, q[:1], q, q)
+        salsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q, q[:1], q, q)
     with pytest.raises(ValueError, match="Query arrays must contain only finite"):
-        salsa.quadrilinear_interp_uniform(
+        salsa.interp_ion_table(
             grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, np.array([math.nan, 0.0]), q, q, q
         )
 
