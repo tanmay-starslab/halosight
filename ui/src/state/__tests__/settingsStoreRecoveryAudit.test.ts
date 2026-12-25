@@ -408,7 +408,7 @@ describe('settings and other tabs', () => {
 });
 
 describe('move to CLOUDY c23.01 / FG20', () => {
-  // What 0.9.4 saved on every start, whether or not the user had touched the model ('hm12' before 0.9.3).
+  // What 0.9.4 saved on every start, whether or not the user had touched the model ('hm12' before 0.9.0).
   const old = (table: string) =>
     JSON.stringify({ schemaVersion: 2, schema: 'cgs.settings.v2', ...getDefaultSettings(), ionizationTable: table });
 
