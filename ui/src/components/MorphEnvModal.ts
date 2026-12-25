@@ -1082,8 +1082,7 @@ export class MorphEnvModal {
 
     if (m) {
       if (this.subtitleEl) {
-        const ages = m.photometry?.star_ages_note ? `, ${m.photometry.star_ages_note}` : '';
-        this.subtitleEl.textContent = `${String(m.source_label ?? '\u2014')}${ages}, ${String(m.population_source ?? '\u2014')}`;
+        this.subtitleEl.textContent = `${String(m.source_label ?? '\u2014')}, ${String(m.population_source ?? '\u2014')}`;
       }
       if (this.morphSourceEl) {
         this.morphSourceEl.textContent = `${String(m.image_source ?? '\u2014')} (${safeFixed(m.fov_kpc, 0)} kpc)`;
@@ -1117,6 +1116,8 @@ export class MorphEnvModal {
         this.uvjBadgeEl.className = `me-pill ${ph?.is_quiescent_uvj ? 'is-quiescent' : 'is-sf'}`;
       }
       this.syncUvjReadout();
+      const ages = ph?.star_ages_note;
+      this.uvjCanvasEl?.setAttribute('aria-label', `Rest-frame colours of the galaxy${ages ? `. ${ages}` : ''}`);
     }
 
     if (e) {

@@ -952,7 +952,7 @@ describe('star ages that the file does not record', () => {
         try {
           modal.open();
           await new Promise((r) => setTimeout(r, 60));
-          assert.equal(modal.el.querySelector('[data-slot="me-subtitle"]')!.textContent!.includes(AGES_NOTE), assumed);
+          assert.equal(modal.el.querySelector('[data-slot="me-uvj-canvas"]')!.getAttribute('aria-label')!.includes(AGES_NOTE), assumed);
         } finally {
           modal.destroy();
         }
