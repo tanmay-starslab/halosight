@@ -32,7 +32,7 @@ STATE_JS = """() => {
 }"""
 # A notebook or script: a plain client that signs nothing.
 DRIVE_JS = """(params) => new Promise((done, fail) => {
-  const ws = new WebSocket(`ws://${location.host}/ws/live`);
+  const ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws/live');
   ws.onerror = () => fail(new Error('no /ws/live'));
   ws.onopen = () => ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sync_ui_state', params }));
   ws.onmessage = (ev) => { if (JSON.parse(ev.data).id === 1) { ws.close(); done(true); } };
