@@ -240,6 +240,8 @@ fn install(
     hsml: &[f32],
 ) -> Result<(), String> {
     for _ in 0..50 {
+        // a kept map points at the snapshot, which stops the write in place, and may show the old lengths
+        state.kept_map.clear();
         let mut g = state.loaded.write().map_err(|_| "snapshot lock poisoned")?;
         let Some(cur) = g.as_mut() else { return Ok(()) };
         if !matches(cur, num_stars, hsml_ptr) {
@@ -428,6 +430,45 @@ mod tests {
             .iter()
             .map(|h| h.to_bits())
             .collect()
+    }
+
+    // The fill writes in place (no second copy of the snapshot), so a star map kept from before it is stale
+    // although the snapshot is still the same one.
+    #[tokio::test]
+    async fn a_fill_stays_in_place_and_drops_the_kept_map() {
+        let dir = crate::test_temp::unique_test_dir("star-hsml-kept");
+        let state = AppState::new(dir.join("ui"), dir.join("cache"));
+        let app = crate::build_router(state.clone());
+        let mut snap = GasSnapshot::generate_synthetic_cgm(500, 7);
+        let at = |k: f32| (0..N_STARS).map(|i| 20.0 * (k * i as f32).sin()).collect::<Vec<f32>>();
+        snap.stars = Some(cgs_core::snapshot::StarParticles {
+            x_kpc: at(1.0),
+            y_kpc: at(2.0),
+            z_kpc: at(3.0),
+            hsml_kpc: vec![DEFERRED_STAR_HSML_PLACEHOLDER_KPC; N_STARS],
+            mass_msun: vec![1e5; N_STARS],
+            ..Default::default()
+        });
+        state.load_snapshot_blocking(snap, "stars".into());
+        let loaded = || state.loaded.read().unwrap().clone().unwrap();
+        let (before, stars) = (Arc::as_ptr(&loaded()), star_hsml_ptr(&loaded()).unwrap());
+
+        let map = serde_json::json!({ "particle": "star", "field": "mass", "n_pix": 32, "half_extent_kpc": 30.0 });
+        let (st, b) = call(&app, "POST", "/api/maps/jobs", Some(map)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+        let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+        while state.kept_map.get(&id).is_none() {
+            let (_, b) = call(&app, "GET", &format!("/api/maps/jobs/{id}?result=false"), None).await;
+            let j: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert!(!matches!(j["state"].as_str(), Some("failed" | "cancelled")), "{j}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // the finished job is still listed: only the kept map may point at the snapshot
+        install(&state, N_STARS, stars, &vec![2.5; N_STARS]).unwrap();
+        assert!(state.kept_map.get(&id).is_none(), "the map shows the old smoothing lengths");
+        assert_eq!(Arc::as_ptr(&loaded()), before, "the snapshot was copied");
+        assert!(hsml_bits(&state).iter().all(|&b| b == 2.5f32.to_bits()));
     }
 
     #[tokio::test]

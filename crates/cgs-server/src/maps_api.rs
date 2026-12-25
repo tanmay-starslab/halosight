@@ -132,7 +132,7 @@ fn err_json(status: StatusCode, body: serde_json::Value) -> Box<Response> {
 /// Bytes reserved by field maps currently running, so concurrent big maps cannot exceed the budget.
 static MAP_BYTES_IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct MemReservation(&'static std::sync::atomic::AtomicU64, u64);
+pub(crate) struct MemReservation(&'static std::sync::atomic::AtomicU64, u64);
 
 impl Drop for MemReservation {
     fn drop(&mut self) {
@@ -158,7 +158,7 @@ fn reserve_bytes(
     }
 }
 
-fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservation> {
+pub(crate) fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservation> {
     reserve_bytes(&MAP_BYTES_IN_FLIGHT, bytes, budget)
 }
 
@@ -444,6 +444,21 @@ pub struct Rendered {
     pub provenance: Option<serde_json::Value>,
 }
 
+/// Everything a map depends on: the parsed snapshot, and the request with what the server added to it.
+pub(crate) struct MadeFrom {
+    /// Weak, so that a kept map neither holds a closed snapshot in memory nor blocks a recentre. Even so it
+    /// stops `Arc::get_mut` (`star_hsml::install`), so nothing but the one kept map may hold on to it.
+    pub snapshot: std::sync::Weak<LoadedSnapshot>,
+    /// `Debug` text: it covers every field, also ones added later, and tells -0 from 0.
+    inputs: String,
+}
+
+impl MadeFrom {
+    pub fn same(&self, other: &MadeFrom) -> bool {
+        self.snapshot.ptr_eq(&other.snapshot) && self.inputs == other.inputs
+    }
+}
+
 /// A map with its `provenance` next to the map keys (one flat JSON object, also in binary form).
 #[derive(serde::Serialize)]
 pub struct MapWithProvenance<'a> {
@@ -490,10 +505,10 @@ fn unprocessable(msg: String) -> Box<Response> {
     err_json(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "error": msg }))
 }
 
-async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box<Response>> {
-    match render_inner(state, req, RenderMode::Run).await? {
-        Outcome::Done(r) => Ok(*r),
-        Outcome::Planned { .. } => unreachable!("RenderMode::Run never plans"),
+async fn render(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Arc<Rendered>, Box<Response>> {
+    match render_inner(state, req, mode).await? {
+        Outcome::Done(r, _) => Ok(r),
+        Outcome::Planned { .. } => unreachable!("only RenderMode::Plan plans"),
     }
 }
 
@@ -501,6 +516,8 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box
 pub(crate) enum RenderMode {
     /// Render now; 503 when other big maps hold the budget (the `/render` behaviour).
     Run,
+    /// As `Run`, but answer with this kept map when the request would make the very same one now.
+    Save(Arc<crate::maps_jobs::KeptMap>),
     /// Validate and plan only; nothing is rendered or reserved.
     Plan,
     /// Render for a job: wait for the budget instead of answering 503, and give up when the flag is
@@ -516,7 +533,7 @@ pub(crate) struct HostedPlan {
 }
 
 pub(crate) enum Outcome {
-    Done(Box<Rendered>),
+    Done(Arc<Rendered>, MadeFrom),
     Planned { est_bytes: u64, mpix: f64, hosted: Option<HostedPlan> },
 }
 
@@ -553,7 +570,7 @@ fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Valu
     }))
 }
 
-pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
+pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mode: RenderMode) -> Result<Outcome, Box<Response>> {
     let t_req = std::time::Instant::now();
     let particle_name = req.particle.as_deref().unwrap_or("gas");
     let particle = ParticleType::from_name(particle_name).ok_or_else(|| {
@@ -637,7 +654,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                         None
                     }
                 },
-                (m @ (RenderMode::Plan | RenderMode::Run), None) => {
+                (m @ (RenderMode::Plan | RenderMode::Run | RenderMode::Save(_)), None) => {
                     let pf = match mh::preflight_info(state, sel).await {
                         Ok(pf) if pf.bytes > mh::max_inmem_bytes() => Err(mh::too_large_err(&sel.object_id, pf.bytes)),
                         other => other,
@@ -868,7 +885,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             voronoi_slice: matches!(method, MapMethod::VoronoiSlice),
         };
         let plan = crate::maps_hosted::bricked::plan(pr, &sel.object_id, &fp).map_err(hosted_err)?;
-        if matches!(mode, RenderMode::Run) && plan.1 > crate::maps_hosted::SYNC_MAX_DOWNLOAD_BYTES {
+        if matches!(mode, RenderMode::Run | RenderMode::Save(_)) && plan.1 > crate::maps_hosted::SYNC_MAX_DOWNLOAD_BYTES {
             return Err(hosted_err(crate::maps_hosted::use_jobs_err(&sel.object_id, plan.1)));
         }
         hosted_plan = Some(HostedPlan { download_bytes: plan.1, n_cells: pr.pack.meta.n_cells });
@@ -877,9 +894,30 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     if matches!(mode, RenderMode::Plan) {
         return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6, hosted: hosted_plan });
     }
+    // a map of a budget-thinned local snapshot says so (hosted bundles are never thinned here)
+    let load_sampling = if sel.is_some() { None } else { state.load_sampling_of(&loaded, particle == ParticleType::Star) };
+    // a bricked view gets its cells below, new ones for each map, so `snapshot` is dead by then and it is never kept
+    let made_from = MadeFrom {
+        snapshot: Arc::downgrade(&loaded),
+        inputs: format!(
+            "{:?}",
+            (&req, cell_range, &cell_set_label, &load_sampling, bundle.as_ref().map(|b| &b.info.sha256), max_pix, max_accumulators)
+        ),
+    };
+    if let RenderMode::Save(kept) = &mode {
+        if kept.made_from.same(&made_from) {
+            return Ok(Outcome::Done(kept.map.clone(), made_from));
+        }
+        // another map: let go of the kept one, its memory may be needed
+        mode = RenderMode::Run;
+    }
     let reservation = loop {
         if let Some(r) = reserve_map_bytes(est, budget) {
             break r;
+        }
+        // a map that is only kept gives way to one being made
+        if state.kept_map.clear() {
+            continue;
         }
         match &mode {
             RenderMode::Job(cancel, _) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
@@ -913,8 +951,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         st.begin(2);
     }
 
-    // a map of a budget-thinned local snapshot says so (hosted bundles are never thinned here)
-    let load_sampling = if hosted { None } else { state.load_sampling_of(&loaded, particle == ParticleType::Star) };
+    #[cfg(test)]
+    state.kept_map.renders.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let res = tokio::task::spawn_blocking(move || {
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {
@@ -1025,7 +1063,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
-            Ok(Outcome::Done(Box::new(Rendered { map, settings, provenance })))
+            Ok(Outcome::Done(Arc::new(Rendered { map, settings, provenance }), made_from))
         }
         Ok(Err((status, body))) => Err(err_json(status, body)),
         Err(e) => Err(Box::new(
@@ -1044,7 +1082,7 @@ pub async fn maps_render_handler(
     headers: HeaderMap,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
-    match render(&state, req).await {
+    match render(&state, req, RenderMode::Run).await {
         Ok(r) => crate::binary_payload::respond(&headers, r.view()),
         Err(resp) => *resp,
     }
@@ -1096,15 +1134,15 @@ pub async fn maps_fits_handler(
     State(state): State<AppState>,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
-    let r = match render(&state, req).await {
+    let r = match render(&state, req, RenderMode::Run).await {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let (map, settings) = (r.map, r.settings);
-    let bytes = export_field_map_fits_with(&map, &fits_cards_for(&settings));
+    let (map, settings) = (&r.map, &r.settings);
+    let bytes = export_field_map_fits_with(map, &fits_cards_for(settings));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/fits"));
-    if let Ok(val) = HeaderValue::from_str(&safe_name(&map, "fits")) {
+    if let Ok(val) = HeaderValue::from_str(&safe_name(map, "fits")) {
         headers.insert(header::CONTENT_DISPOSITION, val);
     }
     (StatusCode::OK, headers, bytes).into_response()
@@ -1133,6 +1171,10 @@ pub struct MapExportRequest {
     pub raster_height: Option<usize>,
     #[serde(default)]
     pub resample: Option<String>,
+    /// Id of the map job that made the map on screen: the file is then written from that map, without
+    /// rendering it again, while the server still keeps it and it is what a render would give now.
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 /// Escape to printable ASCII so the settings fit in an HTTP header.
@@ -1183,15 +1225,16 @@ pub async fn maps_export_handler(
         "bilinear" => true,
         other => return *bad_request(format!("Unsupported resample '{other}' (nearest, bilinear)")),
     };
-    let r = match render(&state, req.map).await {
+    let mode = req.job.as_deref().and_then(|id| state.kept_map.get(id)).map_or(RenderMode::Run, RenderMode::Save);
+    let r = match render(&state, req.map, mode).await {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let (map, settings) = (r.map, r.settings);
+    let (map, settings) = (&r.map, &r.settings);
     let (bytes, ctype, ext) = match format.as_str() {
         "fits" => {
-            let cards = fits_cards_for(&settings);
-            (export_field_map_fits_with(&map, &cards), "application/fits", "fits")
+            let cards = fits_cards_for(settings);
+            (export_field_map_fits_with(map, &cards), "application/fits", "fits")
         }
         "npy" => (
             cgs_core::maps_export::encode_npy_f32(&map.values, map.width, map.height),
@@ -1221,10 +1264,10 @@ pub async fn maps_export_handler(
     };
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
-    if let Ok(val) = HeaderValue::from_str(&safe_name(&map, ext)) {
+    if let Ok(val) = HeaderValue::from_str(&safe_name(map, ext)) {
         headers.insert(header::CONTENT_DISPOSITION, val);
     }
-    if let Ok(val) = HeaderValue::from_str(&ascii_json(&settings)) {
+    if let Ok(val) = HeaderValue::from_str(&ascii_json(settings)) {
         headers.insert("x-cgs-map-settings", val);
     }
     (StatusCode::OK, headers, bytes).into_response()
