@@ -241,6 +241,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             settle(m)
             check(state(m)["ion"] == "fg11", "after going back it stays", state(m))
             check("newer ionization model" not in toasts(m), "and nothing is said again", toasts(m))
+            m.keyboard.press("Control+s")
+            save = m.locator('[data-tooltip^="Download reproducible .cgs-session"]')
+            save.wait_for(state="attached")
+            with m.expect_download() as saved:
+                save.evaluate("(el) => el.click()")
+            named = json.loads(Path(saved.value.path()).read_text())["analysis"]["cloudyModel"]
+            check(named == "c17-fg11", "a saved session names the model in use", named)
         finally:
             browser.close()
     print("FAIL" if problems else "PASS")

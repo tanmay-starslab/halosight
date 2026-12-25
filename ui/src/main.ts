@@ -516,14 +516,13 @@ function readAnalysisSessionState(spectraEl: HTMLElement): Record<string, unknow
   const ionXSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-x-select"]');
   const threshSlider = spectraEl.querySelector<HTMLInputElement>('[data-slot="fc-thresh-slider"]');
   const phaseColorBtn = spectraEl.querySelector<HTMLButtonElement>('[data-phase-color].active');
-  const cloudyModelSel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
   return {
     mode: modeBtn?.dataset.analysisMode ?? 'radial-phase',
     ion: ionSel?.value ?? 'OVI',
     ionX: ionXSel?.value ?? 'CIV',
     fcThreshold: threshSlider ? Number(threshSlider.value) : null,
     phaseColor: phaseColorBtn?.dataset.phaseColor ?? 'metallicity',
-    cloudyModel: cloudyModelSel?.value ?? 'c23-fg20',
+    cloudyModel: store.get().cloudyModel,
   };
 }
 
@@ -565,13 +564,6 @@ function applyAnalysisSessionState(
       raw.phaseColor,
     );
     if (phaseBtn && !phaseBtn.classList.contains('active')) phaseBtn.click();
-  }
-  if (typeof raw.cloudyModel === 'string') {
-    const cloudySel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
-    if (cloudySel && Array.from(cloudySel.options).some((o) => o.value === raw.cloudyModel)) {
-      cloudySel.value = raw.cloudyModel;
-      cloudySel.dispatchEvent(new Event('change', { bubbles: true }));
-    }
   }
 }
 

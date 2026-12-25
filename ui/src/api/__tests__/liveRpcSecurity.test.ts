@@ -533,6 +533,7 @@ describe('live_token and OAuth code URL scrubbing', () => {
           { name: 'other', num_cells: 500 },
         ]) {
           globalThis.fetch = (async () => Response.json({ active_snapshot })) as typeof fetch;
+          push({ change: 'field', origin, state: own });
           sentPayloads.length = 0;
           sock.emit('open');
           assert.equal(sentPayloads.length, 0, 'nothing is announced before the file is checked');
