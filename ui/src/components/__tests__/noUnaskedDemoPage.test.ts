@@ -6,6 +6,7 @@ import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import { ArchiveCollectorModal } from '../ArchiveCollectorModal';
 import { DiskIsmModal } from '../DiskIsmModal';
+import { FitsWorkspace } from '../FitsWorkspace';
 import { LyaMcrtModal } from '../LyaMcrtModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
 
@@ -100,6 +101,21 @@ describe('the page asks for no demo the user did not choose', () => {
       assert.ok(text.includes(NO_STARS), 'the reason is shown');
       assert.ok(text.includes('gas_only') && text.includes('Pixels'), 'the gas half is shown');
       modal.destroy();
+    });
+  });
+
+  it('2D Maps asks for no demo map of an object the server has no gas for', async () => {
+    await withDom(async ({ document }) => {
+      localStorage.clear();
+      const calls = serve(() => reply({ error: 'x' }, 404));
+      store.patch({ activeObject: { ...origObject, id: 'no-gas-here', name: 'No Gas Here', hdf5Path: undefined } });
+      const maps = new FitsWorkspace();
+      document.body.appendChild(maps.el);
+      maps.setActive(true);
+      await new Promise((r) => setTimeout(r, 600));
+      assert.deepEqual(calls.filter((c) => /maps\/(render|jobs)/.test(c.url)), []);
+      assert.match(maps.el.textContent ?? '', /No .* map for No Gas Here/);
+      maps.destroy();
     });
   });
 

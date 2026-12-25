@@ -4286,8 +4286,9 @@ export class FitsWorkspace {
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
       if (!hostedBody && !isLocalSnapshot && !this.prefs.serverDemo) {
         // The server draws a catalogue object from its hosted cells or as the chosen demo, nothing else.
-        if (starMap && hasHostedVizPack(obj)) throw new MapHttpError(HOSTED_GAS_ONLY_LIMIT);
+        if (starMap && hasHostedVizPack(obj)) this.mapError = HOSTED_GAS_ONLY_LIMIT;
         this.showNoMap(obj, meta.label);
+        this.syncSettingsColumn();
         return;
       }
       const reqBody = hostedBody ?? applyMapOptions(
