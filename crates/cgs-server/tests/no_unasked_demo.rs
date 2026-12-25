@@ -120,6 +120,8 @@ fn requests_without_data() -> Vec<(&'static str, Value, StatusCode, &'static str
         let body = json!({ "object_id": "cgm-488530", "ray": ray(), "field": "nH", "axis": "z" });
         rows.push((uri, body, StatusCode::NOT_FOUND, "no_object_cells"));
     }
+    let named = json!({ "halo_meta": { "name": "TNG50 488530", "scale": "CGM", "m200c": 1.2e12 } });
+    rows.push(("POST /api/analysis/radial-profiles", named, StatusCode::NOT_FOUND, "no_object_cells"));
     rows.push(("GET /api/local-viz/manifest_v2.json?object_id=cgm-488530", Value::Null, StatusCode::NOT_FOUND, "no_object_cells"));
     rows
 }

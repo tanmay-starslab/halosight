@@ -2705,8 +2705,8 @@ impl GasSnapshot {
         Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS, &mut Vec::new())
     }
 
-    /// [`Self::load_npz_file`] plus one message per column that was missing and filled with a
-    /// placeholder value.
+    /// [`Self::load_npz_file`] plus one message per column that was missing and got a stated
+    /// assumption (velocity, metallicity). A file without density, temperature, size or mass is refused.
     pub fn load_npz_file_reporting(path: &Path) -> Result<(Self, Vec<String>), SnapshotError> {
         let mut defaulted = Vec::new();
         let snap =
@@ -2814,7 +2814,7 @@ impl GasSnapshot {
         let mut read_checked_col = |label: &str,
                                     names: &[&str],
                                     native: &[&str],
-                                    default_val: f32|
+                                    default_val: Option<f32>|
          -> Result<Vec<f32>, SnapshotError> {
             match read_npy(names)? {
                 Some(col) => {
@@ -2835,9 +2835,14 @@ impl GasSnapshot {
                             )));
                         }
                     }
+                    let Some(default_val) = default_val else {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ column '{label}' is missing. Add it to the file: gas values are not made up"
+                        )));
+                    };
                     if label != "x_hi" {
                         defaulted.push(format!(
-                            "NPZ column {label} not found; placeholder {default_val} for every cell"
+                            "NPZ column {label} not found; {default_val} assumed for every cell"
                         ));
                     }
                     Ok(vec![default_val; n])
@@ -2845,26 +2850,26 @@ impl GasSnapshot {
             }
         };
 
-        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], 1e-4)?;
-        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], 1e5)?;
+        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "nh"], &["Density"], None)?;
+        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], &[], None)?;
         let metallicity_zsun = read_checked_col(
             "metallicity_zsun",
             &["metallicity_zsun", "Z", "Z_Zsun"],
             &["Metallicity"],
-            0.3,
+            Some(0.3),
         )?;
         let hsml_kpc = read_checked_col(
             "hsml_kpc",
             &["hsml_kpc", "hsml"],
             &["SmoothingLength", "cell_radius_kpc"],
-            2.0,
+            None,
         )?;
-        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], 1e5)?;
+        let mass_msun = read_checked_col("mass_msun", &["mass_msun", "mass"], &["Masses"], None)?;
         let x_hi = read_checked_col(
             "x_hi",
             &["x_hi", "NeutralHydrogenAbundance", "xHI"],
             &[],
-            0.0,
+            Some(0.0),
         )?;
 
         let name = path
@@ -4793,7 +4798,7 @@ mod tests {
     }
 
     #[test]
-    fn test_npz_refuses_native_names_and_reports_placeholder_columns() {
+    fn test_npz_refuses_native_names_and_missing_gas_columns() {
         let col = |v: &[f32]| {
             let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
             build_npy_bytes("<f4", false, &format!("({},)", v.len()), &raw)
@@ -4825,12 +4830,24 @@ mod tests {
             ]
         };
 
-        // Only coordinates: every physical column is a placeholder, and each one is reported.
-        let p = write("bare", &xyz());
+        // A gas column that is missing is named, never filled in.
+        let gas = ["nh_cm3", "temp_k", "hsml_kpc", "mass_msun"];
+        for missing in gas {
+            let mut entries = xyz();
+            entries.extend(gas.iter().filter(|g| **g != missing).map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
+            let p = write("missing", &entries);
+            let err = GasSnapshot::load_npz_file(&p).unwrap_err().to_string();
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(&format!("'{missing}' is missing")), "{err}");
+        }
+        // Velocity and metallicity are assumed, and each assumption is reported.
+        let mut entries = xyz();
+        entries.extend(gas.iter().map(|g| (format!("{g}.npy"), col(&[1.0, 1.0]))));
+        let p = write("assumed", &entries);
         let (_snap, defaulted) = GasSnapshot::load_npz_file_reporting(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         let joined = defaulted.join("\n");
-        for label in ["velocities", "nh_cm3", "temp_k", "metallicity_zsun", "hsml_kpc", "mass_msun"] {
+        for label in ["velocities", "metallicity_zsun"] {
             assert!(joined.contains(label), "{label} missing from {defaulted:?}");
         }
 

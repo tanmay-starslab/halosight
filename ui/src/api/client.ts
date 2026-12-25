@@ -1693,12 +1693,13 @@ export async function fetchRadialProfiles(
     body: JSON.stringify(req),
     signal,
   });
+  if (res.status === 404 || res.status === 409) throw new NoGasCellsError();
   if (!res.ok) throw new Error(await readApiErrorMessage(res));
   const json = (await res.json()) as RadialProfilesResponse | null;
   if (!json || typeof json !== 'object' || !Array.isArray(json.bins) || !json.scorecard) {
     throw new Error('Malformed radial profile response');
   }
-  // Without gas cells the server answers with an analytic halo, which is not this object's gas.
+  // Servers up to 0.9.4 answer an object without gas cells with a model halo.
   if (/reference/i.test(json.source_kind ?? '')) throw new NoGasCellsError();
   return json;
 }

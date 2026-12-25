@@ -7774,7 +7774,7 @@ with h5py.File(path, "w") as f:
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
         let app = build_router(state);
 
-        // 1. Hosted Virial NFW+Beta Reference when no local snapshot is loaded
+        // 1. A hosted object without cells is an error, not a model halo
         let resp_ref = app
             .clone()
             .oneshot(
@@ -7800,16 +7800,13 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(resp_ref.status(), StatusCode::OK);
+        assert_eq!(resp_ref.status(), StatusCode::NOT_FOUND);
         let j_ref: serde_json::Value = serde_json::from_slice(
             &resp_ref.into_body().collect().await.unwrap().to_bytes(),
         )
         .unwrap();
-        assert_eq!(j_ref["source_kind"].as_str().unwrap(), "Virial NFW+Beta Reference");
-        assert_eq!(j_ref["bins"].as_array().unwrap().len(), 20);
-        assert!(j_ref["csv"].as_str().unwrap().starts_with("r_inner_kpc,"));
-        assert!(j_ref["latex"].as_str().unwrap().contains("\\begin{deluxetable}"));
-        assert!(j_ref["scorecard"]["min_tcool_tff"].as_f64().unwrap() > 0.0);
+        assert_eq!(j_ref["code"], "no_object_cells");
+        assert!(j_ref["error"].as_str().unwrap().contains("TNG-Cluster-001"), "{j_ref}");
 
         // 2. Open built-in demo-cgm snapshot and verify 3D Voronoi radial profiles + sector toggle
         let resp_open = app

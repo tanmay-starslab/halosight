@@ -73,7 +73,7 @@ pub struct StreamingLoadStats {
     pub cropped_by_radius: bool,
     pub strided_by_budget: bool,
     pub elapsed_ms: f64,
-    /// Bridge `unit_warnings`: every unit fallback and every placeholder value used for a missing
+    /// Bridge `unit_warnings`: every unit fallback and every assumed value used for a missing
     /// field, so the load status can show that the data are not all from the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unit_warnings: Vec<String>,

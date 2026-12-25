@@ -21,6 +21,8 @@ A route that has nothing real to answer with says so. It never answers with made
 
 `/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
 
+A snapshot file is held to the same rule. An `.npz` without `nh_cm3`, `temp_k`, `hsml_kpc` or `mass_msun`, or an HDF5 snapshot whose gas has no density, mass, or temperature and internal energy, is refused with the name of the missing field. Velocities (0 km/s), gas metallicity (0.3 solar), star ages (5 Gyr) and star metallicity (solar) may be assumed; each assumption is listed in `streaming_stats.unit_warnings` of the reply. Stars without a mass are left out.
+
 Demo data is returned only to a request that names it: `object_id: "demo-cgm"` (`demo-icm`, `demo-ism`, `demo-igm`, or `demo-<any id>` for gas generated from that id), `demo_scale`, `demo_preset`, `demo_bundle`, `demo_id`, a `source` or `preset` that starts with `demo`, `fallback_preset`, `use_demo_if_unloaded: true`, and `prefer_offline: true` on the archive routes. Such a reply says it is a demo (`synthetic: true`, `snapshot_source`, `source_mode: "demo"` or the name), file names start with `demo-` or contain `demo`, and CSV files start with `# Demo gas, not a simulation`.
 
 ---

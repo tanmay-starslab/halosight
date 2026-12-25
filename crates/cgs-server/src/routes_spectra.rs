@@ -31,7 +31,7 @@ use cgs_core::{
         ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
     profiles::{
-        compute_radial_profiles, compute_virial_reference_profile, CoolCoreScorecard,
+        compute_radial_profiles, CoolCoreScorecard,
         HaloReferenceMeta, RadialProfileRequest, RadialProfileSector, RadialShellBin,
         DEFAULT_PROFILE_BINS,
     },
@@ -1319,18 +1319,19 @@ pub(crate) async fn analysis_radial_profiles_handler(
 
     let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
     let demo_scale = req.demo_scale.clone();
-    let engine_mode = req.engine_mode.clone();
-    let halo_meta = req.halo_meta.clone();
     let names_demo = demo_scale.as_deref().is_some_and(|s| !s.trim().is_empty());
-    if loaded_opt.is_none() && halo_meta.is_none() && !names_demo {
-        return crate::NoData::Snapshot.into_response();
+    // `halo_meta` says which object is on screen: a hosted one has no cells here, whatever snapshot is open
+    let hosted = req.engine_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"));
+    if !names_demo && (loaded_opt.is_none() || hosted) {
+        if let Some(meta) = &req.halo_meta {
+            let name = meta.name.clone().unwrap_or_else(|| "this object".into());
+            return crate::NoData::Object(name).into_response();
+        }
+        if loaded_opt.is_none() {
+            return crate::NoData::Snapshot.into_response();
+        }
     }
     let derived_cache = Arc::clone(&state.derived_cache);
-
-    let prefer_hosted_ref = engine_mode
-        .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"))
-        && halo_meta.is_some();
 
     let cache_query = format!(
         "radial_profiles|bins={}|rmin={:?}|rmax={:?}|sector={:?}|r200={:?}|r500={:?}|m200={:?}|mstar={:?}",
@@ -1343,9 +1344,7 @@ pub(crate) async fn analysis_radial_profiles_handler(
         profile_req.m200c_msun,
         profile_req.mstar_msun,
     );
-    let derived_key = if demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && !prefer_hosted_ref
-    {
+    let derived_key = if !names_demo {
         loaded_opt
             .as_ref()
             .map(|l| AppState::derived_cache_key_for_snapshot(l, &cache_query))
@@ -1371,16 +1370,8 @@ pub(crate) async fn analysis_radial_profiles_handler(
                     )
                 })?;
                 compute_radial_profiles(&snap, &profile_req)
-            } else if !prefer_hosted_ref {
-                if let Some(loaded) = loaded_opt {
-                    compute_radial_profiles(&loaded.snapshot, &profile_req)
-                } else if let Some(meta) = halo_meta {
-                    compute_virial_reference_profile(&meta, &profile_req)
-                } else {
-                    return Err(crate::NoData::Snapshot.to_string());
-                }
-            } else if let Some(meta) = halo_meta {
-                compute_virial_reference_profile(&meta, &profile_req)
+            } else if let Some(loaded) = loaded_opt {
+                compute_radial_profiles(&loaded.snapshot, &profile_req)
             } else {
                 return Err(crate::NoData::Snapshot.to_string());
             };

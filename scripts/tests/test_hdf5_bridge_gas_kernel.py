@@ -36,7 +36,8 @@ def _snapshot(path: Path, *, fields: dict | None = None, header: dict | None = N
         )
         g = f.create_group("PartType0")
         for k, v in gas.items():
-            g[k] = v
+            if v is not None:
+                g[k] = v
         for name, attrs in (groups or {}).items():
             f.create_group(name).attrs.update(attrs)
     return str(path)
@@ -140,3 +141,20 @@ def test_yt_formats():
     assert "neighbour 32 computed by yt" in bridge._yt_gas_kernel_record(Ds("tipsy"))["source"]
     assert bridge._yt_gas_kernel_record(Ds("gadget_binary"))["radius"] == "stored"
     assert bridge._yt_gas_kernel_record(Ds("arepo_hdf5")) is None
+
+
+@pytest.mark.parametrize(("field", "words"), [("Density", "density"), ("Masses", "mass"), ("InternalEnergy", "temperature")])
+def test_gas_without_a_physical_field_is_refused_not_filled_in(tmp_path, field, words):
+    path = _snapshot(tmp_path / "s.hdf5", fields={field: None})
+    with pytest.raises(ValueError, match=f"has no {words}"):
+        _load(path)
+
+
+def test_stars_without_a_mass_are_left_out(tmp_path):
+    path = _snapshot(tmp_path / "s.hdf5")
+    with h5py.File(path, "a") as f:
+        f["PartType4/Coordinates"] = np.full((8, 3), 500.0)
+        f["PartType4/GFM_StellarFormationTime"] = np.full(8, 0.5)
+    _, _, stars, stats = _load(path)
+    assert stars is None or stars["x_kpc"].size == 0
+    assert any("stars are not loaded" in w for w in stats["unit_warnings"])

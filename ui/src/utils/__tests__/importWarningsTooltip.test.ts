@@ -15,12 +15,12 @@ describe('import warnings in the load-status tooltip', () => {
 
   it('keeps every word of real bridge warnings readable', () => {
     const warnings = [
-      'Gas Density not found; placeholder rho = 1e-27 g/cm^3 for every cell',
+      'Gas Metallicity not found; Z = 0.3 Zsun assumed for every cell',
       'SWIFT HydroScheme Kernel gamma not found; SmoothingLengths scaled to support radius assuming SWIFT\'s default Cubic spline (M4) kernel',
     ];
     for (const w of warnings) {
       const text = formatMathHtml(w).replace(/<[^>]+>/g, '');
-      for (const word of ['not found', 'placeholder', 'Kernel gamma'].filter((k) => w.includes(k))) {
+      for (const word of ['not found', 'assumed', 'Kernel gamma'].filter((k) => w.includes(k))) {
         assert.ok(text.includes(word), `${word} lost in ${text}`);
       }
     }
