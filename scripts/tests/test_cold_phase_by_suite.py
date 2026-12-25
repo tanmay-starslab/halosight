@@ -105,4 +105,4 @@ def test_runs_that_join_the_equation_of_state_below_the_cut_have_their_own_recor
     rest = max(w for k, w in warm.items() if k.split("/")[-1] not in low)
     doc = " ".join((ROOT / "docs/IONS_AND_LINES.md").read_text().split())
     assert min(warm[k] for k in warm if k.split("/")[-1] in low) == 100
-    assert f"100 percent of it is warmer than 10^4.3 K in these {len(low)}, and at most {rest} percent in the other {len(saved) - len(low)} hosted" in doc
+    assert f"100 percent of it is warmer than 10^4.3 K in these {len(low)}, and at most {rest} percent in the other {len(saved) - len(low)} hosted CGM objects" in doc
