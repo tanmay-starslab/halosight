@@ -93,7 +93,7 @@ describe('ion model of the hosted cubes, from their own records', () => {
     assert.ok(!buildOfflineVolumeHtml(cube).includes('older ionization model'));
   });
 
-  it('the 3D badge names the model of the manifest, and exported figures get the line from it', async () => {
+  it('the 3D badge names the model of the manifest, and exported figures get the line of the field the 3D page draws', async () => {
     await withDom(async ({ document }) => {
       const prevFetch = globalThis.fetch, prev = store.get();
       const manifest = { schema: 'tng50-viz/2', levels: {}, ...of('cgm-tng50-1') };
@@ -106,11 +106,19 @@ describe('ion model of the hosted cubes, from their own records', () => {
       document.body.appendChild(vp.el);
       const badge = () => vp.el.querySelector<HTMLElement>('[data-slot="cloudy-grid-badge"]');
       try {
-        for (let k = 0; k < 100 && !vp.shownIonNote(); k++) await new Promise((r) => setTimeout(r, 10));
-        assert.equal(vp.shownIonNote(), ION_CUBE_NOTE);
+        for (let k = 0; k < 100 && !/HM2012/.test(badge()?.textContent ?? ''); k++) await new Promise((r) => setTimeout(r, 10));
         assert.match(badge()?.textContent ?? '', /Trident HM2012/);
         assert.equal(badge()?.getAttribute('data-tooltip'), ION_CUBE_NOTE);
+        // The figure dialogs ask what the 3D page itself draws: here an ion picked inside it.
         store.patch({ activeField: 'nH' });
+        const line = document.createElement('p') as unknown as HTMLElement;
+        line.id = 'v3-ion-note';
+        line.textContent = ION_CUBE_NOTE;
+        const page = { getElementById: (id: string) => (id === line.id ? line : null) };
+        Object.defineProperty(vp.el.querySelector('iframe')!, 'contentDocument', { value: page, configurable: true });
+        portal.showIonNote(line, served, 'OVI');
+        assert.equal(vp.shownIonNote(), ION_CUBE_NOTE);
+        portal.showIonNote(line, served, 'nH');
         assert.equal(vp.shownIonNote(), '', 'gas density');
       } finally {
         vp.dispose();

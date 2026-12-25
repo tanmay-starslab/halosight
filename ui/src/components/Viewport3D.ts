@@ -2142,10 +2142,10 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
-  /** The line a picture of this view needs when its ion cube uses an older model, else ''. */
+  /** The ion model line the 3D page shows for what it draws now (its own field, which the app's may not follow), else ''. */
   shownIonNote(): string {
-    const badge = this.cloudyGridBadgeEl;
-    return badge && !badge.hidden ? ionModelNote(badge.getAttribute('data-cloudy-grid') ?? '') : '';
+    const line = this.iframe?.contentDocument?.getElementById('v3-ion-note');
+    return line && !line.hidden && line.style.visibility === 'visible' ? (line.textContent ?? '') : '';
   }
 
   /** Label hosted ion cubes with the model their manifest records and local cubes with the selected grid. */
