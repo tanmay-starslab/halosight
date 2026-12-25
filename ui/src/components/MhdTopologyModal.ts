@@ -405,9 +405,9 @@ export class MhdTopologyModal {
           </div>
           <div class="mhd-header-controls">
             <select class="mhd-select" data-mhd-source data-cursor="pointer" aria-label="MHD simulation source">
-              <option value="demo_turbulent_dynamo" selected>Turbulent Dynamo Disk</option>
-              <option value="demo_icm_cluster">Magnetized ICM Cluster</option>
-              <option value="demo_burn_slab">Faraday Burn Slab</option>
+              <option value="demo_turbulent_dynamo" selected>Demo Dynamo Disk</option>
+              <option value="demo_icm_cluster">Demo ICM Cluster</option>
+              <option value="demo_burn_slab">Demo Burn Slab</option>
               <option value="active">Active Snapshot</option>
             </select>
             <select class="mhd-select" data-mhd-band data-cursor="pointer" aria-label="Radio polarimetry band">

@@ -1045,8 +1045,8 @@ export class ShocksCavitiesModal {
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Shock preset">
             <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'active' ? 'true' : 'false'}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_icm_merger' ? 'true' : 'false'}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_cgm_outflow' ? 'true' : 'false'}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_icm_merger' ? 'true' : 'false'}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">Demo ICM Merger</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_cgm_outflow' ? 'true' : 'false'}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">Demo CGM Outflow</button>
           </div>
           <label class="sc-check-lbl">
             <input type="checkbox" data-shocks-cold ${this.excludeColdIsm ? 'checked' : ''} />
@@ -1171,7 +1171,7 @@ export class ShocksCavitiesModal {
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Cavity preset">
             <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'active' ? 'true' : 'false'}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'demo_cluster_cavities' ? 'true' : 'false'}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'demo_cluster_cavities' ? 'true' : 'false'}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Demo Cavities</button>
           </div>
           <label class="sc-slider-group">
             <span>Threshold</span>

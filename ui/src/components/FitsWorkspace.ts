@@ -4269,8 +4269,6 @@ export class FitsWorkspace {
     this.fetching = true;
     this.syncLoading();
 
-    // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
-    // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
@@ -4285,6 +4283,11 @@ export class FitsWorkspace {
     if (hostedOn || hadMapError) this.syncSettingsColumn();
 
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
+      if (!hostedBody && !isLocalSnapshot && !this.prefs.serverDemo) {
+        // The server draws a catalogue object from its hosted cells or as the chosen demo, nothing else.
+        this.showNoMap(obj, meta.label);
+        return;
+      }
       const reqBody = hostedBody ?? applyMapOptions(
         buildLive2DMapRequest(
           field,

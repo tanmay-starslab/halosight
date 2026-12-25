@@ -463,8 +463,8 @@ export class JwstAlmaModal {
 
           <div class="ja-header-controls">
             <select class="ja-select" data-slot="ja-source" data-cursor="pointer" aria-label="Target galaxy source">
-              <option value="demo_nebular_disk" selected>Spiral + AGN</option>
-              <option value="demo_starburst">Dusty ULIRG</option>
+              <option value="demo_nebular_disk" selected>Demo Spiral + AGN</option>
+              <option value="demo_starburst">Demo ULIRG</option>
               <option value="active">Active Snap</option>
             </select>
 

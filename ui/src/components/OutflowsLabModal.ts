@@ -570,9 +570,9 @@ export class OutflowsLabModal {
 
           <div class="of-header-controls">
             <select class="of-select" data-slot="of-source" aria-label="Target outflow preset or snapshot">
-              <option value="demo_starburst_wind" selected>Starburst Wind</option>
-              <option value="demo_milkyway_fountain">MW Fountain</option>
-              <option value="demo_dwarf_blowout">Dwarf Blowout</option>
+              <option value="demo_starburst_wind" selected>Demo Starburst Wind</option>
+              <option value="demo_milkyway_fountain">Demo MW Fountain</option>
+              <option value="demo_dwarf_blowout">Demo Dwarf Blowout</option>
               <option value="active">Active Snap</option>
             </select>
 
