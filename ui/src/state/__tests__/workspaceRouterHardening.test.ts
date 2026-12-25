@@ -283,6 +283,7 @@ describe('state/workspaceRouter hardening', () => {
     const router = new WorkspaceRouter({
       initialWorkspace: 'cgm',
       senderId: 'self-tab',
+      group: 'own',
       channelFactory: () => ch,
     });
 
@@ -303,7 +304,7 @@ describe('state/workspaceRouter hardening', () => {
     assert.deepEqual(payloads, []);
 
     // Valid state-sync works and updates peer count once
-    ch.receive({ senderId: 'peer-1', kind: 'state-sync', payload: { workspace: 'fits' } });
+    ch.receive({ senderId: 'peer-1', group: 'own', kind: 'state-sync', payload: { workspace: 'fits' } });
     assert.equal(router.getPeerCount(), 1);
     assert.deepEqual(peerCounts, [1]);
     assert.deepEqual(payloads, [{ workspace: 'fits' }]);

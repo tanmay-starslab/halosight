@@ -201,6 +201,10 @@ export async function handleImportSessionAction(
   if (Object.keys(safeSpectraControls).length > 0) {
     store.updateSpectraControls(safeSpectraControls);
   }
+  const model = isPlainRecord(session.analysis) ? session.analysis.cloudyModel : null;
+  if ((model === 'c17-fg11' || model === 'c23-fg20') && host.spectra.setSelectedCloudyModel(model)) {
+    void host.spectra.castRay();
+  }
   const safeLayers = sanitizeLayersImport(session.layers);
   if (Object.keys(safeLayers).length > 0) {
     requestLayerResync();
