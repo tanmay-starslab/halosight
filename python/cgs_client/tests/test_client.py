@@ -1449,6 +1449,8 @@ def test_r12_validation_and_codec_hardening(monkeypatch: pytest.MonkeyPatch) -> 
         c.load_trident_lightray("/tmp/ray.h5", v_min_kms=float("nan"))
     with pytest.raises(ValueError):
         c.load_trident_lightray("/tmp/ray.h5", noise_seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="requires 'path' or 'demo'"):
+        c.load_ifu()
     with pytest.raises(ValueError):
         c.load_ifu(sigma_clip=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):

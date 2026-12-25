@@ -2109,7 +2109,7 @@ class CgsClient:
         elif demo is not None:
             body["demo"] = demo
         else:
-            body["demo"] = "muse_halpha"
+            raise ValueError("load_ifu() requires 'path' or 'demo'")
         return self._request_json("POST", "/api/ifu/load", body)
 
     def ifu_moments(
