@@ -7254,6 +7254,13 @@ x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rounded_length_unit_is_read_as_exact() {
+        for (wrote, exact) in [(3.085678e21, KPC_CM), (3.086e21, KPC_CM), (3.08568e24, MPC_CM), (3.09e18, 3.09e18), (1.0, 1.0)] {
+            assert_eq!(exact_length_unit(wrote), exact, "{wrote}");
+        }
+    }
+
     fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
         let denom = expected.abs().max(1e-30);
         let rel = (got - expected).abs() / denom;

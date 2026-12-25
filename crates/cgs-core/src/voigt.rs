@@ -946,7 +946,7 @@ const MIN_STRETCH: f64 = 1e-6;
 /// `nu' = nu_0 (1 + v0/c) / (1 + v/c)`, so its argument is `(nu_0 - nu') / dnu_D = (v - v0) / (b (1 + v/c))`.
 /// That equals `(x(v) - x(v0)) (1 + v0/c) / b` with this function as `x`: [`line_in_frequency`] gives the last
 /// two terms, and a grid mapped once serves every line. Using `(v - v0) / b` instead is off by `2 v/c` of tau in
-/// a damping wing (0.025 of the continuum at log N(H I) = 22).
+/// a damping wing (0.008 of the continuum at log N(H I) = 21.5, 0.015 at 22).
 #[inline]
 pub(crate) fn frequency_offset(v_kms: f64) -> f64 {
     v_kms / (1.0 + v_kms / C_KMS).max(MIN_STRETCH)
