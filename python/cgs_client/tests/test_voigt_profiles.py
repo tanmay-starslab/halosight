@@ -168,19 +168,20 @@ class TestOpticalDepthAndFlux:
 
         for v in (5.0, 25.0, 100.0, 500.0):
             tau_pos = voigt_optical_depth(v, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
-            tau_neg = voigt_optical_depth(-v, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
-            assert tau_pos == tau_neg
+            # the pixel at the same distance in frequency on the other side
+            mirror = -v / (1.0 + 2.0 * v / C_KMS)
+            tau_neg = voigt_optical_depth(mirror, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
+            assert tau_pos == pytest.approx(tau_neg, rel=1e-11)
             assert 0.0 <= tau_pos < tau_center
 
     def test_flux_profile_bounds_symmetry_and_continuum(self) -> None:
-        grid = [-500.0, -50.0, -10.0, 0.0, 10.0, 50.0, 500.0]
+        red = [10.0, 50.0, 500.0]
+        # each blue pixel lies as far from the line in frequency as its red one
+        grid = [-v / (1.0 + 2.0 * v / C_KMS) for v in reversed(red)] + [0.0] + red
         flux = voigt_flux_profile(grid, 1.0e14, 20.0, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
         assert len(flux) == len(grid)
         assert all(0.0 <= f <= 1.0 for f in flux)
-        # Symmetry around v = 0
-        assert flux[0] == flux[-1]
-        assert flux[1] == flux[-2]
-        assert flux[2] == flux[-3]
+        assert flux == pytest.approx(flux[::-1], rel=1e-11)
         # Deepest absorption at line center, continuum in far wings
         assert flux[3] < flux[2] < flux[1] < flux[0]
         assert flux[0] > 0.999

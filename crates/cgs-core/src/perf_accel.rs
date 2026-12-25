@@ -45,7 +45,7 @@ pub fn rayon_thread_count() -> usize {
 }
 
 /// Most parts a parallel sum is cut into. A power of two; more parts balance better and cost one merge each.
-pub(crate) const FOLD_PARTS: usize = 32;
+pub(crate) const FOLD_PARTS: usize = 64;
 
 /// Fold `range` in `parts` equal pieces and merge neighbours pairwise. The order of every addition follows
 /// `range` and `parts` alone, so a sum of floats has the same bits on any number of threads; rayon's own
