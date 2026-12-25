@@ -13,17 +13,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cgs_http_common import validate_base_url  # noqa: E402
 
-FILES = [
-    ROOT / "toolkits/gizmo-fire/examples/demo_fire2_snap.hdf5",
-    ROOT / "toolkits/arepo-sublink/examples/demo_tng_subhalo.hdf5",
-]
 OBJECTS = '[data-slot="object-select"]'
 STATE_JS = """() => {
   const h = new URLSearchParams(location.hash.slice(1));
@@ -49,6 +45,22 @@ TOASTS_JS = """() => {
 }"""
 
 
+def write_files(folder: Path) -> list[Path]:
+    """Two small gas clouds. NPZ, because the server reads it without any Python package."""
+    import numpy as np
+
+    rng = np.random.default_rng(1)
+    paths = []
+    for name in ("first_cloud", "second_cloud"):
+        pos = rng.normal(0.0, 20.0, (500, 3))
+        ones = np.ones(500)
+        path = folder / f"{name}.npz"
+        np.savez(path, Coordinates=pos, Velocities=pos * 0.1, nh_cm3=ones * 1e-3, temp_k=ones * 1e5,
+                 metallicity_zsun=ones * 0.3, hsml_kpc=ones * 5.0, mass_msun=ones * 1e5)
+        paths.append(path)
+    return paths
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--url", default="http://127.0.0.1:8790")
@@ -69,7 +81,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not ok:
             problems.append(what)
 
-    with sync_playwright() as pw:
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+        files = write_files(Path(tmp))
         browser = pw.chromium.launch(headless=True)
 
         def context():
@@ -190,12 +203,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             for same_browser in (True, False):
                 where = "tab" if same_browser else "browser"
                 c = open_tab(ctx if same_browser else context())
-                open_file(a, FILES[0])
+                open_file(a, files[0])
                 first = state(a)["obj"]
                 a.wait_for_timeout(1000)
                 name = a.locator(f"{OBJECTS} option:checked").inner_text().split(" (")[0]
                 check(name[:8] in a.locator("header.top-header").inner_text(), f"the file's name is shown ({where})", name)
-                open_file(c, FILES[1])
+                open_file(c, files[1])
                 a.wait_for_function("(id) => !location.hash.includes(id)", arg=first)
                 check(not str(state(a)["obj"]).startswith("native-"), f"a file opened in another {where} takes the old name down", state(a))
                 check("was closed here" in toasts(a), f"with the reason ({where})", toasts(a))
