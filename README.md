@@ -166,7 +166,7 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 - A new sightline through an ISM volume, a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
 - The hosted cells of a halo or a cluster reach about 400 kpc from its center. In a large cluster that is the central part only. Farther out there are no cells for a sightline or a map.
 - An IGM box has no hosted cells, so it has no map from gas cells. In the web atlas a new sightline through it runs on a 3D grid.
-- Where no gas cells are hosted, a sightline cannot be moved in the app. The app says so and draws nothing in its place.
+- Where no gas cells are hosted, a sightline cannot be moved in the app. The app says so and draws nothing in its place. The web atlas marks any stand-in as not simulation data.
 - [data/dataset_registry.json](data/dataset_registry.json) records what each hosted dataset has and what it lacks. [docs/ADDING_A_DATASET.md](docs/ADDING_A_DATASET.md) explains the checks.
 - Simulation data keep their own terms. See [USEOFDATA.md](USEOFDATA.md).
 
