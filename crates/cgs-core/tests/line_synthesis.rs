@@ -787,7 +787,7 @@ fn the_default_model_is_c23_fg20_and_c17_fg11_stays_selectable() {
 /// the default model's too, or a long ray would carry c17-fg11 numbers under a c23-fg20 label.
 #[test]
 fn long_and_batched_rays_read_the_default_models_table() {
-    let (n, z, ovi) = (600, 0.3, IonId::OVI.index());
+    let (n, z, civ) = (600, 0.3, IonId::CIV.index());
     let mut snap = GasSnapshot::generate_synthetic_cgm(n, 3);
     for i in 0..n {
         (snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]) = (0.0, 0.0, i as f32);
@@ -811,8 +811,8 @@ fn long_and_batched_rays_read_the_default_models_table() {
                 .iter()
                 .map(|s| {
                     let n_ion = match model {
-                        None => s.ion_densities[ovi],
-                        Some(m) => all_16_ion_densities_with_model(s.nh_cm3, s.temp_k, s.z_zsun, z, m)[ovi],
+                        None => s.ion_densities[civ],
+                        Some(m) => all_16_ion_densities_with_model(s.nh_cm3, s.temp_k, s.z_zsun, z, m)[civ],
                     };
                     n_ion * s.dl_kpc
                 })

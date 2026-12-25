@@ -49,6 +49,10 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO / "scripts"))
+from ion_table_interp import cubic, interpolate_logf, linear, log_gamma_hi  # noqa: E402
+
 DATA = REPO / "crates" / "cgs-core" / "data"
 OUT = REPO / "benchmarks" / "results"
 STEM = "ions_lines_validation"
@@ -129,54 +133,46 @@ class StageTable:
         return m["logf_min"] + self.q[row] * ((m["logf_max"] - m["logf_min"]) / 255.0)
 
     def fraction(self, element: str, stage: int, nh, temp, zsun, redshift: float) -> np.ndarray:
-        """Stage fraction per cell: linear in log10 f along (z, log nH, log Z, log T)."""
+        """Stage fraction per cell, with the engine's interpolation (`ion_table_interp.py`)."""
         m, row = self.meta, self.rows[(element, stage)]
-        q, logf = self.q[row], self.logf(row)
-
-        def coord(x, lo, hi, n):
-            u = (np.clip(x, lo, hi) - lo) * ((n - 1) / (hi - lo))
-            i = np.minimum(np.floor(u).astype(int), n - 2)
-            return i, u - i
-
         nh, temp, zsun = (np.asarray(a, dtype=float) for a in (nh, temp, zsun))
         zpos = np.where(np.isfinite(zsun) & (zsun > 0), zsun, 0.0)
         log_z = np.where(zpos > 0, np.log10(np.maximum(zpos, 1e-6)), m["Z_min"])
-        i_n, f_n = coord(np.log10(np.maximum(nh, 1e-12)), m["nH_min"], m["nH_max"], m["nH_len"])
-        i_z, f_z = coord(log_z, m["Z_min"], m["Z_max"], m["Z_len"])
-        i_t, f_t = coord(np.log10(np.maximum(temp, 10.0)), m["T_min"], m["T_max"], m["T_len"])
-        zs = self.axes["redshift"]
-        zc = min(max(redshift, zs[0]), zs[-1])
-        k = min(int(np.searchsorted(zs, zc, side="right")) - 1, len(zs) - 2)
-        f_r = (zc - zs[k]) / (zs[k + 1] - zs[k])
-        val, live = np.zeros_like(nh), np.zeros(nh.shape, dtype=bool)
-        for dk, wk in ((0, 1.0 - f_r), (1, f_r)):
-            if wk == 0.0:
-                continue
-            for dn in (0, 1):
-                for dz in (0, 1):
-                    for dt in (0, 1):
-                        w = wk * np.where(dn, f_n, 1 - f_n) * np.where(dz, f_z, 1 - f_z) \
-                            * np.where(dt, f_t, 1 - f_t)
-                        idx = (k + dk, i_n + dn, i_z + dz, i_t + dt)
-                        val += w * logf[idx]
-                        live |= q[idx] > 0
-        ok = live & (val > m["logf_min"] + 1e-12) & (nh > 0) & (temp > 0)
+        val = interpolate_logf(
+            self.logf(row), "fg20", *self.axes.values(), np.full(nh.shape, float(redshift)),
+            np.log10(np.maximum(nh, 1e-12)), log_z, np.log10(np.maximum(temp, 10.0)))
+        ok = (val > m["logf_min"] + 1e-12) & (nh > 0) & (temp > 0)
         return np.where(ok, 10.0 ** np.minimum(val, m["logf_max"]), 0.0)
 
 
 def leave_one_out(values: np.ndarray, live: np.ndarray, coords: np.ndarray, axis: int,
-                  min_logf: float = -3.0) -> np.ndarray:
-    """Error [dex] of predicting each interior node from its two neighbours along `axis`.
+                  rule=cubic, min_logf: float = -3.0, read=None) -> np.ndarray:
+    """Error [dex] of predicting each interior node from the others along `axis` with `rule`.
+    `read(k, i)`: node k as it is read for a prediction at node i; the stored values if not given.
 
-    The neighbours are twice as far apart as the nodes the app interpolates between, and the
-    error of linear interpolation grows as the spacing squared, so on a uniform axis this is
-    about four times the worst error inside one shipped interval.
+    The nodes on both sides are twice as far apart as the ones the app interpolates between, so
+    this overstates the error inside one shipped interval.
     """
     a, ok = np.moveaxis(values, axis, 0), np.moveaxis(live, axis, 0)
-    w = ((coords[1:-1] - coords[:-2]) / (coords[2:] - coords[:-2])).reshape(-1, *[1] * (a.ndim - 1))
-    err = a[:-2] + w * (a[2:] - a[:-2]) - a[1:-1]
+    err = np.empty_like(a[1:-1])
+    for i in range(1, len(coords) - 1):
+        rest = np.delete(np.arange(len(coords)), i)
+        nodes, w = rule(coords[rest], coords[[i]])
+        err[i - 1] = sum(wk * (read(k, i) if read else a[k]) for k, wk in zip(rest[nodes[:, 0]], w[:, 0])) - a[i]
     keep = ok[:-2] & ok[1:-1] & ok[2:] & (a[1:-1] > min_logf)
     return err[keep]
+
+
+def at_constant_u(table: StageTable, row: int):
+    """Reads redshift node k at the densities where its background gives the Gamma_HI / nH of node i."""
+    logf, nh = table.logf(row), table.axes["log nH"]
+    gamma = log_gamma_hi("fg20", table.axes["redshift"])
+
+    def read(k, i):
+        nodes, w = cubic(nh, nh + gamma[k] - gamma[i])
+        return sum(wm[:, None, None] * logf[k, m] for m, wm in zip(nodes, w))
+
+    return read
 
 
 def grid_interpolation_error(table: StageTable) -> list[dict]:
@@ -184,8 +180,11 @@ def grid_interpolation_error(table: StageTable) -> list[dict]:
     rows = [i for (el, _), i in table.rows.items() if el != "H2"]
     out = []
     for axis, (name, coords) in enumerate(table.axes.items()):
-        err = np.abs(np.concatenate(
-            [leave_one_out(table.logf(r), table.q[r] > 0, coords, axis) for r in rows]))
+        rule = linear if name == "log Z" else cubic
+        err = np.abs(np.concatenate([
+            leave_one_out(table.logf(r), table.q[r] > 0, np.log1p(coords), axis, read=at_constant_u(table, r))
+            if name == "redshift" else
+            leave_one_out(table.logf(r), table.q[r] > 0, coords, axis, rule) for r in rows]))
         out.append({
             "axis": name, "nodes": len(coords), "values": int(err.size),
             "median_dex": float(np.median(err)), "p95_dex": float(np.percentile(err, 95)),
@@ -601,9 +600,9 @@ def write_outputs(report: dict, out: Path) -> None:
               f"{ray['logN_hi_halosight_table']:.2f} | {ray['logN_hi_trident_hm2012']:.2f} |"
               for ray in report["rays"]],
             "", "## Interpolation error of the shipped table", "",
-            "Each interior node predicted from its two neighbours along one axis, every atomic stage, "
-            "where the stage holds more than 0.1% of its element. The neighbours are two intervals "
-            "apart, so this bounds the error inside one shipped interval from above.", "",
+            "Each interior node predicted from the others along one axis with the engine's rule, every atomic stage, "
+            "where the stage holds more than 0.1% of its element. The nodes on both sides are two "
+            "intervals apart, so this overstates the error inside one shipped interval.", "",
             "| Axis | Nodes | Values | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |",
             "| :-- | --: | --: | --: | --: | --: | --: |",
             *[f"| {g['axis']} | {g['nodes']} | {g['values']} | {g['median_dex']:.3f} | "

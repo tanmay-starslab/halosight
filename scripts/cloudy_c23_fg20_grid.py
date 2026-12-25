@@ -28,10 +28,9 @@ is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
     offsets ``n_H,ssh`` by +0.06 dex at z = 0 and -0.20 to -0.07 dex at z = 0.5-3.
   - ``fg20-derived`` (opt-in): integrates Gamma_HI(z) and gray cross-section sigma_bar_HI(z)
     directly from ``fg20_spec_nu.dat`` using Verner et al. (1996) sigma_HI(nu).
-* Redshift-grid interpolation error: linear interpolation of the 4D LUT between the 5 redshift
-  nodes ``[0, 0.5, 1, 2, 3]`` underestimates ``log10 Gamma_HI^FG20(z)`` by up to 0.080 dex
-  (at z = 1.46; up to 0.056 dex at z = 0.22, 0.039 dex at z = 0.74, and 0.012 dex at z = 2.44)
-  because ``log10 Gamma_HI^FG20(z)`` is concave between nodes;
+* Between the 5 redshift nodes ``[0, 0.5, 1, 2, 3]`` the engine interpolates at constant Gamma_HI / n_H
+  (``docs/IONS_AND_LINES.md`` section 4), because ``log10 Gamma_HI^FG20(z)`` rises by 0.82 dex from
+  z = 0 to 0.5;
 * ``save last ionization means`` and ``save last lines, emissivity`` (4 pi j, erg s^-1 cm^-3).
   The HDF5 keeps both; ``pack`` embeds the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``) and
   O II, O III, N II and H II (``cloudy_ions_extra_c23_fg20.bin``), not the emissivities.

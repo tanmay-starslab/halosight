@@ -106,3 +106,15 @@ def test_runs_that_join_the_equation_of_state_below_the_cut_have_their_own_recor
     doc = " ".join((ROOT / "docs/IONS_AND_LINES.md").read_text().split())
     assert min(warm[k] for k in warm if k.split("/")[-1] in low) == 100
     assert f"100 percent of it is warmer than 10^4.3 K in these {len(low)}, and at most {rest} percent in the other {len(saved) - len(low)} hosted CGM objects" in doc
+
+
+def test_the_table_is_read_with_the_engine_rule():
+    """Against the values `ion_table_direct_cloudy.rs` pins the engine to, at z = 0."""
+    text = (ROOT / "crates/cgs-core/tests/data/ion_table_direct_cloudy.tsv").read_text()
+    rows = [r.split("\t") for r in text.splitlines() if r.startswith("c23-fg20\t") and r.split("\t")[2] == "0"]
+    assert len(rows) >= 100
+    table = _mod.Table()
+    for _, ion, _, *v in rows:
+        nh, met, temp, _, _, want = map(float, v)
+        got = np.log10(table.frac(ion, np.array([10**nh]), np.array([10**met]), np.array([10**temp])))
+        assert abs(got[0] - want) < 2e-5, (ion, nh, met, temp)

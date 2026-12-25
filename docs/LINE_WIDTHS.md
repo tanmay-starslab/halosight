@@ -255,23 +255,41 @@ used to choose the rule, set 3 was not. All sets together:
 | 20,000, 30 | 3 of 82, 2 of 78 | 1, 0 | 2 of 74, 2 of 82 | 0, 0 | 20, 8 of 280 |
 | 45,000, 30 | 1 of 87, 2 of 84 | 0, 0 | 3 of 84, 3 of 87 | 0, 0 | 17, 7 of 280 |
 
-**Cold interstellar gas.** In these rays the columns of cold gas (O I in a STARFORGE cloud) once came out 3 dex too low and passed as
-measured. The gas absorbs through its damping wings, and a broad thin line has the same profile at this resolution. In the three
-O I spectra at R = 5,000 the damped line describes the data better, by Δχ² = 17 to 30. The test for a damped line was added for
-them, so for these objects the last rows are not a blind test. 22 other objects (12 used while it was tuned, 10 not) gave, at
-R = 2,000 to 20,000, one column more than 1 dex off that a fit calls measured (Si II, R = 8,000, ray request only, 1.06 dex).
+**Cold interstellar gas.** In these rays O I in a STARFORGE cloud came out 3 dex too low and passed as measured. The gas absorbs through
+its damping wings, and a broad thin line has the same profile at this resolution; the damped line describes the data better, by
+Δχ² = 17 to 30. The test for a damped line was added because of them, so they are not a blind test of it. A review ran other rays and harder
+mock spectra (`benchmarks/results/fit_verdicts_review.json`; before → now, all R and S/N together):
 
-**What still passes.** Mock spectra made to be hard, S/N 8 to 60, 12 ions, columns called measured that are more than 0.3 dex off:
+| Objects | app: missed of measured | by > 1 dex | ray request: missed of measured | by > 1 dex | verdicts that differ now, per setting |
+|:--|--:|--:|--:|--:|--:|
+| 12 objects seen while the damped test was tuned | 126 of 920 → 13 of 698 | 50 → 0 | 88 of 702 → 21 of 721 | 29 → 0 | 0 to 32 of 734 |
+| 10 objects first run on an earlier version of it | 98 of 569 → 8 of 381 | 43 → 0 | 55 of 349 → 11 of 375 | 23 → 1 | 1 to 37 of 673 |
+| 3 STARFORGE snapshots, run once after the rule was final | 103 of 142 → 3 of 28 | 69 → 1 | 78 of 111 → 3 of 31 | 49 → 1 | 0 to 4 of 385 |
 
-| Mock spectra, Spectra pane | R < 7,500 | 8,000 to 15,000 | R ≥ 18,000 |
-|:--|--:|--:|--:|
-| one line | 0 of 40 | 1 of 199 | 0 of 495 |
-| 2 to 8 clouds of different column | 5 of 62 | 43 of 391 | 1 of 464 |
-| 3 to 7 narrow saturated lines side by side | 1 of 12 | 126 of 288 | 28 of 110 |
-| a cold cloud below 1,000 K inside a warm one | 4 of 4 | 43 of 59 | 138 of 185 |
+**What still passes.** Mock spectra made to be hard, 12 ions, S/N 8 to 60, missed of measured:
 
-**So a measured column assumes gas that is not hidden in unresolved narrow or cold lines.** Where that may not hold, as in
-cold interstellar gas or at R = 8,000 to 15,000, above the limit of the comb test, treat it as a lower limit.
+| Mock spectra | R | app before → now | ray request before → now | now by > 1 dex, app and ray request |
+|:--|:--|--:|--:|--:|
+| one line | R < 7,500 | 108 of 214 → 0 of 40 | 75 of 155 → 0 of 40 | 0, 0 |
+| one line | R 8,000 to 15,000 | 33 of 307 → 1 of 199 | 29 of 270 → 1 of 199 | 1, 1 |
+| one line | R ≥ 18,000 | 4 of 523 → 0 of 495 | 5 of 499 → 0 of 495 | 0, 0 |
+| 2 to 8 clouds of different column | R < 7,500 | 240 of 492 → 5 of 62 | 171 of 360 → 5 of 58 | 0, 0 |
+| 2 to 8 clouds of different column | R 8,000 to 15,000 | 76 of 472 → 43 of 391 | 81 of 445 → 67 of 438 | 2, 4 |
+| 2 to 8 clouds of different column | R ≥ 18,000 | 6 of 498 → 1 of 464 | 13 of 494 → 5 of 488 | 0, 0 |
+| 3 to 7 narrow saturated lines side by side | R < 7,500 | 259 of 344 → 1 of 12 | 164 of 223 → 1 of 12 | 0, 0 |
+| 3 to 7 narrow saturated lines side by side | R 8,000 to 15,000 | 149 of 316 → 126 of 288 | 92 of 209 → 138 of 301 | 21, 26 |
+| 3 to 7 narrow saturated lines side by side | R ≥ 18,000 | 32 of 118 → 28 of 110 | 19 of 91 → 28 of 115 | 0, 1 |
+| a cold cloud below 1,000 K inside a warm one | R < 7,500 | 99 of 100 → 4 of 4 | 79 of 81 → 4 of 4 | 0, 0 |
+| a cold cloud below 1,000 K inside a warm one | R 8,000 to 15,000 | 171 of 192 → 43 of 59 | 150 of 167 → 43 of 59 | 22, 22 |
+| a cold cloud below 1,000 K inside a warm one | R ≥ 18,000 | 223 of 271 → 138 of 185 | 222 of 269 → 140 of 187 | 72, 74 |
+| a damped metal line of cold gas, half of them inside a warm envelope (run once, after the rule was final) | R < 7,500 | 236 of 236 → 8 of 8 | 157 of 157 → 8 of 8 | 8, 8 |
+| a damped metal line of cold gas, half of them inside a warm envelope (run once, after the rule was final) | R 8,000 to 15,000 | 118 of 118 → 11 of 12 | 85 of 85 → 11 of 29 | 11, 11 |
+| a damped metal line of cold gas, half of them inside a warm envelope (run once, after the rule was final) | R ≥ 18,000 | 60 of 74 → 5 of 30 | 52 of 77 → 6 of 48 | 4, 4 |
+
+- **So a measured column assumes gas that is not hidden in unresolved narrow or cold lines.** Where it may be, as in cold
+  interstellar gas or at R = 8,000 to 15,000, above the limit of the comb test, treat it as a lower limit.
+- **Ray requests got worse for narrow saturated lines side by side** at R ≥ 8,000: more of these columns are called measured, and more
+  of them wrongly. They now prefer one broad line, as the app does, to several narrow ones that were flagged.
 
 ### Two fitters, one verdict
 
@@ -288,7 +306,8 @@ spectra they almost always reach the same verdict:
 | real rays, R = 5,000 | 180 of 1,393 | 14 |
 | real rays, R = 2,000 | 298 of 1,393 | 6 |
 
-The rest are blends in which the two find different components. H I differs in the app when a Lyman line is shown beside
+The rest are blends in which the two find different components, and those are more common in other gas: 131 of 6,000 mock blends, and
+up to 37 of 673 real lines at R = 20,000. H I differs in the app when a Lyman line is shown beside
 Lyman α: the app then tests the column with it, and a ray request does not, because the line list holds those lines as multiplet means.
 
 ## References
