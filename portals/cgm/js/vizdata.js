@@ -60,7 +60,8 @@ export function ismFieldList(manifest) {
   const F = manifest?.gas?.fields || {};
   return ISM_FIELDS
     .filter(x => !!F[x.key]?.cubes)
-    .map(x => ({...x, group: "ism", color: null, color_dark: null, available: true, reason: ""}));
+    .map(x => { const estimate = F[x.key].sfr_estimate;   // rates the file does not record go by the server's sentence
+      return {...x, ...(estimate ? {estimate, label: estimate, spoken: estimate, long: estimate} : {}), group: "ism", color: null, color_dark: null, available: true, reason: ""}; });
 }
 /* Fallback copy of the registry fields the 3D menu needs (tngsight/ions.json: key, ion, label, color, color_dark), used
    only when the page config carries no CFG.ions (a v2 page); tests/js/viz_decode.mjs checks it against ions.json */

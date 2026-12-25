@@ -704,10 +704,9 @@ pub async fn manifest_v2_handler(
         if let Some(w) = spec.proj_weight {
             proj["weight"] = serde_json::Value::String(w.to_string());
         }
-        gas_fields.insert(
-            spec.key.to_string(),
-            serde_json::json!({
-                "label": spec.label,
+        let sfr_estimate = VolumeField::from_name(spec.key).and_then(|f| f.sfr_estimate(&loaded.snapshot));
+        let mut entry = serde_json::json!({
+                "label": sfr_estimate.unwrap_or(spec.label),
                 "units": spec.units,
                 "kind": spec.kind,
                 "encoding": "log10-u8",
@@ -717,8 +716,11 @@ pub async fn manifest_v2_handler(
                 "proj": proj,
                 "vol_window": spec.vol_window,
                 "cubes": cubes
-            }),
-        );
+        });
+        if let Some(note) = sfr_estimate {
+            entry["sfr_estimate"] = note.into();
+        }
+        gas_fields.insert(spec.key.to_string(), entry);
     }
 
     // Data-driven linear velocity components vx, vy, vz and within-voxel velocity dispersions
@@ -1575,6 +1577,7 @@ pub async fn gas_cube_handler(
 
     let hi_source = loaded.snapshot.hi_source();
     let cold_phase = loaded.snapshot.cold_phase();
+    let sfr_estimate = field.sfr_estimate(&loaded.snapshot);
     let n = clamp_n(q.n);
     let requested_stretch = q
         .stretch
@@ -1625,6 +1628,7 @@ pub async fn gas_cube_handler(
     );
     headers.insert("x-cgs-hi-source", HeaderValue::from_static(hi_source));
     let _ = HeaderValue::from_str(&cold_phase).map(|v| headers.insert("x-cgs-cold-phase", v));
+    crate::api_helpers::insert_sfr_estimate(&mut headers, sfr_estimate);
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z1))
         .map(|v| headers.insert("x-cgs-z1", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z2))

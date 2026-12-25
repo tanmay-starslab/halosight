@@ -932,6 +932,34 @@ fn a_snapshot_must_be_named() {
     assert!(text(&out.stderr).contains("is demo gas, not a simulation"), "{}", text(&out.stderr));
 }
 
+/// Rates estimated from gas density are called that on the screen and in every file the command writes.
+#[test]
+fn an_estimated_star_formation_rate_is_named_in_the_output() {
+    let says = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(cgs_core::SFR_ESTIMATE);
+    for estimated in [false, true] {
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(500)).unwrap();
+        snap.meta.format = cgs_core::SimFormat::ArepoTng;
+        if estimated {
+            snap.sfr_msun_yr.clear();
+        }
+        let base = std::env::temp_dir().join(format!("cgs-sfr-{estimated}-{}", std::process::id()));
+        let path = base.with_extension("cgs-snap");
+        std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+        for (command, exts) in [("maps", &["csv", "fits", "json"][..]), ("voxelize", &["fits", "json"][..])] {
+            for ext in exts {
+                let file = base.with_extension(ext);
+                let size = if command == "maps" { "--n-pix" } else { "--resolution" };
+                let out = cgs(&[command, "--snapshot", path.to_str().unwrap(), "--field", "SFR", size, "16", "--out", file.to_str().unwrap()]);
+                assert_eq!(code(&out), 0, "{command} {ext}: {}", text(&out.stderr));
+                assert_eq!(says(&out.stdout), estimated, "{command} on the screen");
+                assert_eq!(says(&std::fs::read(&file).unwrap()), estimated, "{command} {ext}");
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// A cube of stars or of the magnetic field of a file that holds neither is an error, not a cube of gas.
 #[test]
 fn voxelize_refuses_what_the_file_does_not_hold() {

@@ -10,7 +10,7 @@
 //!   fallback bricks first, then fine leaf bricks) with sightline priority boost, strict
 //!   LRU VRAM budget accounting, Beer-Lambert step scales, and packed `(B + 2)^3` ghost-apron stats.
 
-use crate::api_helpers::{bad_request, internal_error, truncate_error_value};
+use crate::api_helpers::{bad_request, internal_error, truncate_error_value, WithSfrEstimate};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -790,7 +790,7 @@ pub async fn svo_manifest_handler(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
 
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 /// `POST /api/volume/svo-bricks` — Stream frustum-culled, priority-ordered ghost-apron bricks.
@@ -965,7 +965,7 @@ pub async fn svo_bricks_handler(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
 
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 /// Request payload for `POST /api/svo/benchmark` (Wave 62C).
@@ -1424,7 +1424,7 @@ pub async fn svo_zoom_plan_handler(
         steps,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
-    (StatusCode::OK, Json(resp)).into_response()
+    (StatusCode::OK, Json(WithSfrEstimate { reply: resp, sfr_estimate: field.sfr_estimate(&loaded.snapshot) })).into_response()
 }
 
 #[cfg(test)]

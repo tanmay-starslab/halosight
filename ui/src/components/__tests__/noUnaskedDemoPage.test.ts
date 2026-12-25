@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { setObservedRedshift } from '../../lib/observatories';
 import { sanitizeProjectBundle } from '../../lib/projectBundle';
@@ -7,7 +9,7 @@ import { withDom } from '../../test/domHarness';
 import { ArchiveCollectorModal } from '../ArchiveCollectorModal';
 import { ChemEvoModal } from '../ChemEvoModal';
 import { CosmicRaysModal } from '../CosmicRaysModal';
-import { DiskIsmModal } from '../DiskIsmModal';
+import { DiskIsmModal, buildDiskIsmCsvExports } from '../DiskIsmModal';
 import { DmHaloLabModal } from '../DmHaloLabModal';
 import { DustPolarizationModal } from '../DustPolarizationModal';
 import { FitsWorkspace } from '../FitsWorkspace';
@@ -20,6 +22,10 @@ import { OutflowsLabModal } from '../OutflowsLabModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
 import { RadioObservatoryModal } from '../RadioObservatoryModal';
 import { XrismSzModal } from '../XrismSzModal';
+// @ts-expect-error portal JS has no types
+import * as vizdata from '../../../../portals/cgm/js/vizdata.js';
+// @ts-expect-error portal JS has no types
+import { buildFilename, buildLatexCaption, getLegendInfo } from '../../../../portals/shared/js/export3d.js';
 
 type Call = { url: string; body: Record<string, unknown> };
 
@@ -195,6 +201,40 @@ describe('the page asks for no demo the user did not choose', () => {
         await new Promise((r) => setTimeout(r, 400));
         const pane = modal.el.querySelector<HTMLElement>('.lab-refused[data-refused]');
         assert.ok(pane?.dataset.refused?.includes('too few star particles'), `${name}: ${pane?.dataset.refused}`);
+        modal.close();
+      });
+    }
+  });
+
+  it('rates estimated from gas density are called that in the 3D view, its files and the disk lab', async () => {
+    const SENTENCE = 'Star formation rate estimated from gas density';
+    for (const note of [undefined, SENTENCE]) {
+      const raw = JSON.parse(readFileSync(resolve(process.cwd(), 'src/__tests__/fixtures/hosted_manifest_v2_1496.json'), 'utf8'));
+      const cubes = JSON.parse(JSON.stringify(raw.gas.fields.nH.cubes).replaceAll('/nH.', '/SFR.'));
+      raw.gas.fields.SFR = { ...raw.gas.fields.nH, cubes, label: note ?? 'SFR', ...(note ? { sfr_estimate: note } : {}) };
+      const manifest = await vizdata.loadManifestV2('http://offline.local/manifest_v2.json', { fetchText: async () => JSON.stringify(raw) });
+      const [sfr] = vizdata.ismFieldList(manifest);
+      assert.equal(sfr.spoken, note ?? 'star formation rate density');
+      const viewer = { manifest, species: 'SFR', mode: 'integral' };
+      const said = (text: string) => assert.equal(text.includes(SENTENCE), Boolean(note), text);
+      said(sfr.label);
+      said(getLegendInfo(viewer).titleMath);
+      said(buildLatexCaption(viewer));
+      assert.equal(buildFilename(viewer, 0, 0, 'png').includes('SFR_estimated_from_gas_density'), Boolean(note));
+      assert.ok(!buildFilename({ ...viewer, species: 'nH' }, 0, 0, 'png').includes('estimated'));
+
+      const [csv] = buildDiskIsmCsvExports(null, { csv: 'a\n1', sfr_estimate: note }, 'k13');
+      assert.equal(csv.filename, `galaxy_disk_hih2_k13${note ? '_SFR_estimated_from_gas_density' : ''}.csv`);
+      await withDom(async ({ document }) => {
+        const h2 = { snapshot_name: 'cutout_7', csv: 'a\n1', total_sfr_msun_yr: 1.5, m_hi_msun: 1e9, m_h2_msun: 1e9, f_h2: 0.5, radial_profile: [], ks_pixels: [], ks_reference_lines: [], sfr_estimate: note };
+        serve((url) => (url.includes('hih2') ? reply(h2) : reply({ error: NO_STARS, code: 'no_stars' }, 422)));
+        const modal = new DiskIsmModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await settle();
+        const pills = modal.el.querySelector('[data-slot="ks-pills"]')!.textContent!;
+        assert.ok(pills.includes('1.50'), pills);
+        said(pills);
         modal.close();
       });
     }

@@ -22,7 +22,7 @@ export interface DiskIsmCsvExportItem {
 
 export function buildDiskIsmCsvExports(
   kinematics: Pick<GalaxyKinematicsResponse, 'snapshot_name' | 'csv'> | null,
-  hih2: Pick<HiH2AnalysisResponse, 'csv'> | null,
+  hih2: Pick<HiH2AnalysisResponse, 'csv' | 'sfr_estimate'> | null,
   model: string,
 ): DiskIsmCsvExportItem[] {
   const snapRaw = typeof kinematics?.snapshot_name === 'string' ? kinematics.snapshot_name : 'galaxy';
@@ -51,12 +51,15 @@ export function buildDiskIsmCsvExports(
   if (hih2Csv) {
     items.push({
       kind: 'hih2',
-      filename: `${slug}_disk_hih2_${modelSlug}.csv`,
+      filename: `${slug}_disk_hih2_${modelSlug}${hih2?.sfr_estimate ? SFR_ESTIMATE_FILE : ''}.csv`,
       content: `${hih2Csv}\n`,
     });
   }
   return items;
 }
+
+/** Same words as the server puts in the names of its files. */
+const SFR_ESTIMATE_FILE = '_SFR_estimated_from_gas_density';
 
 export interface DiskIsmModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -1041,7 +1044,7 @@ export class DiskIsmModal {
       const hasTauDep = typeof h2.tau_dep_h2_gyr === 'number' && Number.isFinite(h2.tau_dep_h2_gyr);
       const ksLen = Array.isArray(h2.ks_pixels) ? h2.ks_pixels.length : 0;
       this.ksPillsEl.innerHTML = [
-        pill('SFR', `${formatNum(h2.total_sfr_msun_yr, 2)} M☉/yr`),
+        pill(h2.sfr_estimate || 'SFR', `${formatNum(h2.total_sfr_msun_yr, 2)} M☉/yr`),
         pill('τ_dep,H2', hasTauDep ? `${formatNum(h2.tau_dep_h2_gyr, 2)} Gyr` : 'N/A'),
         pill('Pixels', `${ksLen}`),
         pill('Pixel Size', `${formatNum(h2.pixel_kpc, 2)} kpc`),
@@ -1630,6 +1633,12 @@ export class DiskIsmModal {
       ctx.fill();
     }
     ctx.restore();
+    if (h2.sfr_estimate) {
+      ctx.fillStyle = c.text;
+      ctx.font = '500 10px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(h2.sfr_estimate, pad.l, pad.t - 5);
+    }
 
     // Vertical radius colorbar on right margin
     const cbX = pad.l + pw + 8;
@@ -1758,7 +1767,7 @@ export class DiskIsmModal {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_|_$/g, '');
-      downloadBlob(`${slug || 'galaxy'}_disk_ism_${modelSnap}.png`, blob);
+      downloadBlob(`${slug || 'galaxy'}_disk_ism_${modelSnap}${h2Snap.sfr_estimate ? SFR_ESTIMATE_FILE : ''}.png`, blob);
       this.opts?.onNotify?.('Exported 4-Panel PNG', `${modelSnap.toUpperCase()} publication figure`);
     }, 'image/png');
   }

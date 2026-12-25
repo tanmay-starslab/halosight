@@ -1071,6 +1071,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
+            if let Some(note) = map.sfr_estimate {
+                settings["sfr_estimate"] = note.into();
+            }
             Ok(Outcome::Done(Arc::new(Rendered { map, settings, provenance }), made_from))
         }
         Ok(Err((status, body))) => Err(err_json(status, body)),
@@ -1097,7 +1100,8 @@ pub async fn maps_render_handler(
 }
 
 fn safe_name(map: &FieldMap, ext: &str) -> String {
-    let stem: String = format!("cgs_map_{}_{}_{}", map.snapshot_name, map.field, map.method)
+    let estimate = map.sfr_estimate.map_or("", |_| cgs_core::SFR_ESTIMATE_FILE);
+    let stem: String = format!("cgs_map_{}_{}_{}{estimate}", map.snapshot_name, map.field, map.method)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
