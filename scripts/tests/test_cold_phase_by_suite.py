@@ -78,3 +78,16 @@ def test_on_eos_follows_the_engine_rule():
     assert not on_eos(c, "None")[0].any() and not on_eos(c, None)[0].any()
     c["sfr"] = np.array([1.0, 0.0, 1.0, 1.0, 0.0])
     assert on_eos(c, "SpringelHernquist03")[0].tolist() == [False, False, True, True, False]
+
+
+def test_server_temp_follows_the_suite_not_the_format_number(tmp_path):
+    path = tmp_path / "gas.cgs1"
+    cols = np.zeros((12, 3), "<f4")
+    cols[6], cols[7] = [0.01, 0.2, 0.2], [1e4, 2e4, 3e7]
+    head = b"CGS1" + (4).to_bytes(4, "little") + (3).to_bytes(8, "little") + bytes(56)
+    path.write_bytes(head + cols.tobytes())
+    cooled, stored = [1e4, 1e3, 3e7], [1e4, 2e4, 3e7]
+    assert _mod.server_temp(path).tolist() == cooled
+    assert _mod.server_temp(path, "488530").tolist() == cooled
+    assert _mod.server_temp(path, "agora_arepo_mw").tolist() == stored
+    assert _mod.server_temp(path, "camels_gz28_3").tolist() == stored

@@ -30,6 +30,7 @@ import json
 import math
 import os
 import struct
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -279,7 +280,7 @@ def decode_bin(raw):
 class Bundle:
     """CGS1 gas bundle read straight from disk (format: snapshot.rs write_cgs1)."""
 
-    def __init__(self, path):
+    def __init__(self, path, object_id=None):
         raw_path = str(path)
         if not raw_path or "\x00" in raw_path:
             raise ValueError(f"invalid CGS1 path: {path!r}")
@@ -327,6 +328,12 @@ class Bundle:
         self.nstar = nstar
         c = cols.astype(np.float64)
         self.x, self.y, self.z, self.vx, self.vy, self.vz, self.nh, self.T, self.Z, self.hsml, self.m, self.xhi = c
+        if object_id is not None:
+            # hosted maps give star-forming gas its suite's cold-phase temperature
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from cold_phase_by_suite import server_temp
+
+            self.T = server_temp(path, object_id)
         self.pos = c[:3].T.copy()
         # cell volume and support of the `halosight` smoothing preset (two cell radii), as maps_support.rs
         x_h = np.where(np.isfinite(x_h) & (x_h > 0.1) & (x_h <= 1.0), x_h, XH)
@@ -679,7 +686,7 @@ def cmd_run(a):
     path = find_bundle(a.cache, oid)
     if path is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(path)
+    B = Bundle(path, oid)
     with open(path, "rb") as fh:
         bundle_sha = hashlib.sha256(fh.read()).hexdigest()
     res["bundle"] = dict(
@@ -905,7 +912,7 @@ def cmd_extra(a):
     bpath = find_bundle(a.cache, oid)
     if bpath is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(bpath)
+    B = Bundle(bpath, oid)
     # zoom. (a) same pixel grid: 100 kpc at 2500 px and 20 kpc at 500 px both have 0.04 kpc pixels, so the 20 kpc map must
     # equal the central 500 x 500 crop of the 100 kpc map. (b) different pixels: 20 kpc at 4000 px block-averaged by 8
     # (0.039 kpc) against the same crop resampled by area overlap (conservative), the case a user sees when zooming.
@@ -1179,7 +1186,7 @@ def cmd_prov(a):
     bpath = find_bundle(a.cache, oid)
     if bpath is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(bpath)
+    B = Bundle(bpath, oid)
     res["checks"] = [c for c in res["checks"] if c["name"] != "provenance"]
     bad = 0
     for m in res["maps"]:
@@ -1227,7 +1234,7 @@ def cmd_cap(a):
     bpath = find_bundle(a.cache, oid)
     if bpath is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(bpath)
+    B = Bundle(bpath, oid)
     try:
         from temet.util.sphMap import sphMap
     except Exception:
@@ -1386,7 +1393,7 @@ def cmd_convx(a):
     bpath = find_bundle(a.cache, oid)
     if bpath is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(bpath)
+    B = Bundle(bpath, oid)
     for fov in (100.0, 40.0):
         for dep in ("fast", "exact_cubic"):
             lo = S.map(body(oid, "face", "nH", "column", 512, fov, deposition=dep))
@@ -1746,7 +1753,7 @@ def cmd_temet(a):
     bpath = find_bundle(a.cache, oid)
     if bpath is None:
         raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
-    B = Bundle(bpath)
+    B = Bundle(bpath, oid)
     for view in VIEWS:
         for fov in (a.fov,):
             half = fov / 2
