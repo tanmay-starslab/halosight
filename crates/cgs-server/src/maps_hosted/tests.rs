@@ -2043,7 +2043,11 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     assert_eq!(status, StatusCode::OK, "{got}");
 
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
-    let snaps = bytes.map(|b| GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap());
+    let snaps = bytes.map(|b| {
+        let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
+        snap.apply_eeos_cold_phase();
+        snap
+    });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));
     // through text, as the answer went
     let want = serde_json::to_string(&compare_two_snapshots(&snaps[0], ma, &snaps[1], mb, &r)).unwrap();
