@@ -135,23 +135,23 @@ from the recorded fraction (computed by the run at the effective temperature).
 | Suite | Rule, cold temperature | Cells (n_H in cm^-3) | Objects read | Cells cooled (%) | H I in them (%) | H I before / after | Mg II before / after |
 | :-- | :-- | :-- | --: | --: | --: | --: | --: |
 | CGM AGORA-AREPO | none | - | 1 | 0.000 | 0.0 | 1.003 | 1.000 |
-| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.926 | 24.9 | 0.787 | 0.670 |
-| CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.640 | 0.609 |
+| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.926 | 24.9 | 0.789 | 0.677 |
+| CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.645 | 0.624 |
 | CGM CAMELS-CROCODILE | none | - | 4 | 0.000 | 0.0 | 1.071 | 1.000 |
-| CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.968 | 1.000 |
-| CGM CAMELS-IllustrisTNG | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 0.435 | 6.4 | 0.949 | 0.889 |
-| CGM CAMELS-SIMBA | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 4 | 4.353 | 30.4 | 0.887 | 0.929 |
-| CGM CAMELS-Swift-EAGLE | `eagle_polytrope`, 1000 K | n_H >= 0.10 | 4 | 0.837 | 65.8 | 0.631 | 0.727 |
+| CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.972 | 1.000 |
+| CGM CAMELS-IllustrisTNG | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 0.435 | 6.4 | 0.949 | 0.893 |
+| CGM CAMELS-SIMBA | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 4 | 4.353 | 30.4 | 0.895 | 0.935 |
+| CGM CAMELS-Swift-EAGLE | `eagle_polytrope`, 1000 K | n_H >= 0.10 | 4 | 0.837 | 65.8 | 0.646 | 0.741 |
 | CGM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | 1.000 |
-| CGM Illustris-1 | `sh03_eeos`, 1000 K | n_H >= 0.13 | 3 | 17.549 | 30.9 | 0.707 | 0.465 |
-| CGM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 11.777 | 71.7 | 0.584 | 0.594 |
-| CGM SIMBA-25 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 9.097 | 76.1 | 0.518 | 0.612 |
-| CGM TNG100-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 4.783 | 18.6 | 0.869 | 0.790 |
-| CGM TNG50-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 5.255 | 41.3 | 0.667 | 0.554 |
-| ICM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 10 | 0.019 | 63.5 | 0.436 | 0.546 |
-| ICM TNG-Cluster | `sh03_eeos`, 1000 K | n_H >= 0.10 | 11 | 0.043 | 89.9 | 0.118 | 0.113 |
-| ICM TNG300-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 0.067 | 1.9 | 0.987 | 0.979 |
-| ISM CosmicGrainII-GADGET4-CG10 | `sh03_eeos`, 1000 K | SFR > 0 | 1 | 30.752 | 42.6 | 0.713 | 0.440 |
+| CGM Illustris-1 | `sh03_eeos`, 1000 K | n_H >= 0.13 | 3 | 17.549 | 30.9 | 0.708 | 0.471 |
+| CGM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 11.777 | 71.7 | 0.597 | 0.607 |
+| CGM SIMBA-25 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 9.097 | 76.1 | 0.531 | 0.624 |
+| CGM TNG100-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 4.783 | 18.6 | 0.871 | 0.798 |
+| CGM TNG50-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 5.255 | 41.3 | 0.671 | 0.566 |
+| ICM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 10 | 0.019 | 63.5 | 0.440 | 0.563 |
+| ICM TNG-Cluster | `sh03_eeos`, 1000 K | n_H >= 0.10 | 11 | 0.043 | 89.9 | 0.119 | 0.118 |
+| ICM TNG300-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 0.067 | 1.9 | 0.987 | 0.980 |
+| ISM CosmicGrainII-GADGET4-CG10 | `sh03_eeos`, 1000 K | SFR > 0 | 1 | 30.752 | 42.0 | 0.719 | 0.446 |
 | ISM Dhandha2024-AREPO-M57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
 | ISM Dhandha2024-AREPO-S57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
 | ISM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | - |
@@ -245,7 +245,9 @@ gives log f = -2.96 and CLOUDY gives -2.89.
   at log nH from -7 to -6 the 95% error there is 0.27 dex, as with the linear rule; above it the
   error is 0.04 to 0.10 dex instead of 0.27 to 0.32. Voids of the intergalactic medium reach this corner.
 - O I and Fe II at z = 0.1 and 0.25 keep a mean of +0.02 to +0.03 dex and 95% of 0.05 to 0.08 dex, H I 95% of 0.05 dex.
-- The electron density and the O II, O III, N II and H II rows use the same rule and were not compared between nodes.
+- The electron density and the O II, O III, N II and H II rows follow the same rule. Between nodes 95% lie within 0.02 to
+  0.04 dex, where the linear rule gave 0.05 to 0.22 dex (2,755 further models at 8 other redshifts, on TNG50-1 448830 and FIRE-2
+  m12f, run for the review of pull request #3319 and not pinned by a test).
 - The c17.03 / FG11 table was run with CLOUDY's default trimming and drops from log f of about -4 to
   the floor within one step where Ne VIII (log T = 5.55) and Fe XVII (6.15) set in. The cubic is up
   to 0.4 dex too high on that step, at fractions near 1e-3. The default table has no such step.
