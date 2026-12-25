@@ -112,11 +112,11 @@ impl BrickedPack {
             return Err(MapLoadError::BadFootprint("view center overflows finite range".into()));
         }
         // The packed bound holds `max(2 r_cell, hsml)` at the default hydrogen fraction; a cell's own
-        // fraction, at most 1, widens it by the cube root. A recorded kernel reaches further.
+        // fraction, at most 1, widens it by the cube root. A recorded kernel reaches further, a grid cell to its corners.
         let has_x_h = self.meta.columns.iter().any(|c| c == "h");
         let cell_fac = if has_x_h { (1.0 / crate::ionization::X_H_DEFAULT).cbrt() } else { 1.0 };
         let kernel_fac = match &self.meta.snapshot.gas_kernel {
-            Some(g) if fp.support == SupportRule::Auto && g.is_usable() => g.radius_per_hsml() * (1.0 + 1e-6),
+            Some(g) if fp.support == SupportRule::Auto => g.map_reach_per_hsml() * (1.0 + 1e-6),
             _ => 0.0,
         };
         let mut out = Vec::new();
@@ -414,6 +414,23 @@ mod tests {
             source: "test".into(),
         });
         footprint_equals_full(&snap, 64, "kernel");
+        // the same cells as boxes, which reach to their corners
+        let g = snap.meta.gas_kernel.as_mut().unwrap();
+        (g.kernel, g.radius, g.neighbour_number) = (crate::kernel_ray::SmoothingKernel::Cube, crate::kernel_ray::KernelRadius::CellSide, None);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h *= 3.0);
+        footprint_equals_full(&snap, 1, "boxes");
+        snap.hsml_kpc.iter_mut().for_each(|h| *h /= 3.0);
+        // stretched centres: a box lies up to half a side per axis from the centre its brick knows
+        let mut grid = snap.clone();
+        for i in 0..grid.len() {
+            let k = [i % 22, i / 22 % 22, i / 484 % 22].map(|k| (k as f64 / 21.0 - 0.5) * 100.0);
+            (grid.x_kpc[i], grid.y_kpc[i], grid.z_kpc[i]) = (k[0] as f32, k[1] as f32, k[2] as f32);
+            (grid.hsml_kpc[i], grid.mass_msun[i]) = ((100.0 / 22.0) as f32, 1e-6 * grid.mass_msun[i]);
+        }
+        (grid.meta.box_size_kpc, grid.meta.periodic) = (100.0, false);
+        let g = grid.meta.gas_kernel.as_mut().unwrap();
+        (g.radius, g.lattice) = (crate::kernel_ray::KernelRadius::Unknown, Some(crate::kernel_ray::CellLattice::CentresToFaces));
+        footprint_equals_full(&grid, 1, "stretched");
         snap.meta.gas_kernel = None;
         let zero = vec![0.0; snap.len()];
         snap.element_abundances = Some(crate::snapshot::ElementAbundances {

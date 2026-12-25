@@ -147,6 +147,7 @@
     "code": "The Well",
     "kernel": "cube",
     "radius": "unknown",
+    "lattice": "centres_to_faces",
     "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
    }
   },
@@ -326,6 +327,7 @@
     "code": "The Well",
     "kernel": "cube",
     "radius": "unknown",
+    "lattice": "centres_to_faces",
     "source": "the hosted cell centres are 1/63 of the box apart and the stored side is 1/64 of it"
    }
   },
@@ -1509,7 +1511,7 @@
      "caveats": [
       "run B6-1pc of SILCC data release 6: gas surface density 10 Msun/pc^2, initial field 6 microgauss, cells down to 1 pc",
       "250.0 pc cube of native FLASH leaf cells centred on (x, y, z) = (125, 0, 0) pc of the 500 x 500 x 500 pc box (3,989,504 of 13,992,448 leaf cells: 3,162,112 cells of 0.98 pc; 702,464 cells of 1.95 pc; 124,928 cells of 3.91 pc), never resampled",
-      "cells of three sizes meet in this object. HaloSight sightlines cross each cell's own box and agree with the exact sum over cells. Versions up to 0.9.4 assigned gas to the nearest cell centre, which shifts the boundary between cells of different size: 22 of 25 test rays agreed in N_H within 2.1 per cent and three rays read 14, 16 and 87 per cent high (local server). Maps are not affected",
+      "cells of three sizes meet in this object. HaloSight sightlines cross each cell's own box and agree with the exact sum over cells. Versions up to 0.9.4 assigned gas to the nearest cell centre, which shifts the boundary between cells of different size: 22 of 25 test rays agreed in N_H within 2.1 per cent and three rays read 14, 16 and 87 per cent high (local server). Maps up to 0.9.4 spread each cell over a round kernel; they now draw its own box",
       "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
       "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
       "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",

@@ -77,6 +77,7 @@ pub mod galpy_toolkit;
 pub mod gaussian_splat;
 pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;
+mod grid_deposit;
 pub mod grizli_toolkit;
 pub mod gw_smbh;
 pub mod habitability_ebm;
