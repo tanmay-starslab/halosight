@@ -102,15 +102,16 @@ def same_cells(s_a, dl_a, s_b, dl_b, side_b):
     return worst
 
 
-def with_record(src: Path, dst: Path) -> dict:
-    """Copy a hosted CGS1 bundle and append the record of its suite (flag bit 14, last trailer)."""
+def with_record(src: Path, dst: Path, maps: bool = False) -> dict:
+    """Copy a hosted CGS1 bundle and append the record of its suite (flag bit 14, last trailer). `maps`:
+    a record that only 2D maps can use will do."""
     raw_id = src.parent.name
     objects = json.loads((REPO / "ui/src/data/catalog_901.json").read_text())
     obj = next(o for o in objects if o["rawId"] == raw_id)
     registry = json.loads((REPO / "data/dataset_registry.json").read_text())["datasets"]
     data = next(d for d in registry if (d["scale"], d["suite"]) == (obj["scale"], obj["suite"]))
     record = data.get("object_overrides", {}).get(obj["id"], {}).get("gas_kernel") or data["gas_kernel"]
-    if record["radius"] == "unknown":
+    if record["radius"] == "unknown" and not (maps and "lattice" in record):
         raise SystemExit(f"{raw_id} uses the nearest cell: {record['source']}")
     shutil.copyfile(src, dst)
     head = struct.Struct("<4sIQddddddII")

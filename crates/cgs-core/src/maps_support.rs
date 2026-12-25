@@ -5,7 +5,7 @@
 //! view under the same overlap test as the exact-deposition work estimate in `maps.rs`: its
 //! support sphere meets the view box (width, height, and the depth window along the line of sight).
 
-use crate::kernel_ray::{GasKernel, SmoothingKernel};
+use crate::kernel_ray::{CellBoxes, GasKernel, SmoothingKernel};
 use crate::projections::ProjectionCamera;
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
@@ -14,7 +14,7 @@ use rayon::prelude::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SupportRule {
     /// The recorded kernel support radius of particle data, the one its sightlines use
-    /// ([`GasKernel`]); [`Self::Cell`] for everything else.
+    /// ([`GasKernel`]); recorded grid cells are drawn as their boxes; [`Self::Cell`] for everything else.
     #[default]
     Auto,
     /// Two cell radii, whatever the data. The stored `hsml` is used where it is larger, but not for
@@ -28,18 +28,51 @@ pub(crate) struct GasSupport<'a> {
     snap: &'a GasSnapshot,
     record: Option<&'a GasKernel>,
     rule: SupportRule,
+    /// Set when the elements are drawn as their own boxes ([`Self::with_boxes`]).
+    pub(crate) boxes: Option<CellBoxes>,
 }
 
 impl<'a> GasSupport<'a> {
     pub(crate) fn new(snap: &'a GasSnapshot, rule: SupportRule) -> Self {
         let record = snap.meta.gas_kernel.as_ref().filter(|g| g.is_usable());
-        Self { snap, record, rule }
+        Self { snap, record, rule, boxes: None }
     }
 
-    /// Volume [kpc^3] and support radius [kpc] of element `i`.
+    /// Draw recorded grid cells as their boxes. An `hsml_fac` other than 1 or a smoothing preset
+    /// asks for a kernel, and gets one.
+    pub(crate) fn with_boxes(mut self, hsml_fac: f64) -> Self {
+        self.boxes = (self.rule == SupportRule::Auto && hsml_fac == 1.0).then(|| CellBoxes::of(self.snap)).flatten();
+        self
+    }
+
+    /// Why recorded grid cells are drawn with round kernels, when they are.
+    pub(crate) fn kernel_reason(&self) -> Option<String> {
+        let g = self.snap.meta.gas_kernel.as_ref().filter(|g| g.kernel == SmoothingKernel::Cube)?;
+        Some(match () {
+            _ if self.boxes.is_some() => return None,
+            _ if g.has_map_boxes() => "a smoothing factor or preset was requested".to_string(),
+            _ if g.sampling_factor != 1.0 => format!("one grid cell in {:.3} was loaded, so the boxes leave gaps", g.sampling_factor),
+            _ => format!("the grid cells of this data are not known cubes: {}", g.source),
+        })
+    }
+
+    /// Centre [kpc] of element `i`, where the map draws it.
+    #[inline]
+    pub(crate) fn centre_kpc(&self, i: usize) -> [f64; 3] {
+        let s = self.snap;
+        match &self.boxes {
+            Some(b) => b.box_centre(s, i),
+            None => [s.x_kpc[i] as f64, s.y_kpc[i] as f64, s.z_kpc[i] as f64],
+        }
+    }
+
+    /// Volume [kpc^3] and support radius [kpc] of element `i` (half the diagonal of a box).
     #[inline]
     pub(crate) fn volume_and_h_kpc(&self, i: usize) -> (f64, f64) {
         let s = self.snap;
+        if let Some(side) = self.boxes.as_ref().and_then(|b| b.side(s, i)) {
+            return (side * side * side, 0.75_f64.sqrt() * side);
+        }
         match self.record.and_then(|g| g.radius_and_volume(s, i)) {
             Some((h, v)) if self.rule == SupportRule::Auto => (v, h),
             Some((_, v)) => (v, crate::clipmap::gas_kernel_kpc(v)),
@@ -137,11 +170,11 @@ pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option
     .into_iter()
     .min()
     .unwrap_or(0);
-    let support = GasSupport::new(snap, v.support);
+    let support = GasSupport::new(snap, v.support).with_boxes(v.hsml_fac);
     let mut h: Vec<f64> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
-            let pos = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+            let pos = support.centre_kpc(i);
             if !pos.iter().all(|c| c.is_finite()) {
                 return None;
             }

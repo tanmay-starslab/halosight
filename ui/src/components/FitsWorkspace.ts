@@ -640,6 +640,10 @@ interface BackendFieldMapResponse {
   smoothing_preset?: string;
   hsml_fac?: number;
   cell_set_label?: string;
+  /** `fast`, `exact_cubic`, `exact_wendland`, `nearest`, or `grid_cells_*` for grid cells drawn as their boxes. */
+  deposition?: string;
+  /** Why grid cells were drawn with round kernels all the same. */
+  deposition_reason?: string;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */
@@ -675,7 +679,7 @@ function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method:
     half > 0 ? `Width ${sig4(2 * half)} kpc` : `Projection ${r.projection}`,
     r.depth_kpc ? `Depth ${sig4(r.depth_kpc)} kpc` : 'Depth all loaded cells',
     `Pixels ${r.width} by ${r.height}`,
-    b.deposition ? `Kernel ${b.deposition.replace('_', ' ')}` : '',
+    r.deposition?.startsWith('grid_cells') ? 'Grid cells as boxes' : b.deposition ? `Kernel ${b.deposition.replace('_', ' ')}` : '',
     b.smooth_fwhm_kpc ? `Smoothed ${sig4(b.smooth_fwhm_kpc)} kpc FWHM` : '',
     b.inclination_deg || b.azimuth_deg ? `Tilt ${b.inclination_deg ?? 0} turn ${b.azimuth_deg ?? 0} deg` : '',
     b.center_shift_kpc ? `Centre moved ${b.center_shift_kpc.join(' ')} kpc` : '',

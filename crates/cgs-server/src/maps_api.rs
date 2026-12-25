@@ -1024,7 +1024,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
                 "center_shift_kpc": shift, "model": map.model, "cold_phase": map.cold_phase, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
-                "smoothing_preset": smoothing_preset(method, hsml_fac, kernel_support), "cell_set": cell_set,
+                "smoothing_preset": if map.deposition.starts_with("grid_cells") { "none" } else { smoothing_preset(method, hsml_fac, kernel_support) },
+                "cell_set": cell_set,
                 "cell_set_label": cell_set_label, "simcode": simcode,
             });
             let provenance = match (&sel, &bundle, support) {
@@ -1056,6 +1057,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
                     Some(p)
                 }
             };
+            if let Some(why) = &map.deposition_reason {
+                settings["deposition_reason"] = serde_json::json!(why);
+            }
             if let Some(p) = &provenance {
                 settings["provenance"] = p.clone();
             }
@@ -1112,6 +1116,9 @@ fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
     cards.extend(cgs_core::io::fits_writer::long_text_cards("SFGAS", settings["cold_phase"].as_str().unwrap_or("")));
     if let Some(code) = settings["simcode"].as_str().filter(|c| !c.is_empty()) {
         cards.push(("SIMCODE".into(), code.into()));
+    }
+    if let Some(why) = settings["deposition_reason"].as_str() {
+        cards.push(("DEPWHY".into(), why.into()));
     }
     cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
     let ls = &settings["provenance"]["load_sampling"];
@@ -1238,7 +1245,9 @@ pub async fn maps_export_handler(
         _ => {
             let (ow, oh) = (rw.unwrap_or(map.width), rh.unwrap_or(map.height));
             let vals = cgs_core::maps_export::resample(&map.values, map.width, map.height, ow, oh, bilinear);
-            let (vmin, vmax) = (req.vmin.unwrap_or(map.p5), req.vmax.unwrap_or(map.p99));
+            // a flat map (a zoom inside one grid cell) gets the range the app gives it
+            let p99 = if map.p99 > map.p5 { map.p99 } else { map.p5 + 1.0 };
+            let (vmin, vmax) = (req.vmin.unwrap_or(map.p5), req.vmax.unwrap_or(p99));
             if !(vmin.is_finite() && vmax.is_finite()) || vmin >= vmax {
                 return *unprocessable(format!("vmin must be below vmax (got {vmin}, {vmax})"));
             }
