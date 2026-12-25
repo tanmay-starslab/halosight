@@ -21,12 +21,12 @@ from cgs_client import CANONICAL_TOOLKIT_SLUGS, REAL_UPSTREAM_TOOLKIT_SLUGS, Cgs
 
 with CgsClient("http://127.0.0.1:8790") as cgs:
     print(cgs.health())
-    manifest = cgs.local_viz_manifest(n=64, model="c23-fg20")
+    # the server makes no gas up: open a file, or name a demo ("demo-cgm")
+    manifest = cgs.local_viz_manifest(n=64, model="c23-fg20", object_id="demo-cgm")
     assert manifest["schema"] == "tng50-viz/2"
 
     ray = cgs.cast_ray(
-        object_id="cgm-488530",
-        scale="CGM",
+        object_id="demo-cgm",  # leave out for the file you opened; hosted galaxies: hosted_raycast()
         origin_kpc=[-200.0, 45.0, 0.0],
         direction=[1.0, 0.0, 0.0],
         length_kpc=400.0,
@@ -110,7 +110,7 @@ client.embed(workspace="3d", object_id="cgm-488530", height=720)
 
 ## Error Handling
 
-- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses. `hosted_raycast(...)` raises the `CgsError` subclass `HostedRayCastUnavailableError` (exposing `object_id`, `fallback_reason`, `checked_urls`, and `oracle_note`) when no Option B gas bundle is available, unless `raise_on_unavailable=False` is passed.
+- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses. `CgsError.code` holds the server's reason: `no_snapshot`, `no_object_cells`, `no_ifu_cube`, `no_history`, `no_catalog`, `no_stars`, `no_black_holes` or `archive_unreachable` when it has no data to answer with. It answers with demo data only when you name a demo. `hosted_raycast(...)` raises the `CgsError` subclass `HostedRayCastUnavailableError` (exposing `object_id`, `fallback_reason`, `checked_urls`, and `oracle_note`) when no Option B gas bundle is available, unless `raise_on_unavailable=False` is passed.
 - **`/ws/live` JSON-RPC methods** (`ping_live`, `get_live_state`, `set_field`, `sync_ui_state`, `set_sightline`, `set_camera`, `set_projection_bounds`, `get_frame`) raise:
   - `LiveRpcError(code, message, data)` for JSON-RPC error replies from the server,
   - `PermissionError` when WebSocket authentication fails (HTTP 401/403),

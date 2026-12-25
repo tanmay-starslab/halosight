@@ -6,6 +6,23 @@ Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--ho
 
 Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`) or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not a loopback IP, `localhost`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard). On a non-loopback bind (`--host 0.0.0.0`), `is_cors_origin_allowed_for_bind` also rejects loopback `Origin`s (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`) on `POST`s and WebSockets with `403` unless `CGS_CORS_ALLOW_LOCALHOST=1` is set or the origin is explicitly listed in `CGS_CORS_ORIGINS`.
 
+### When the server has no data
+
+A route that has nothing real to answer with says so. It never answers with made-up gas, stars, spectra or rows in their place. The body is `{ "error": "<what is missing and what to do next>", "code": "<stable code>" }`:
+
+| `code` | Status | Meaning |
+| :--- | :---: | :--- |
+| `no_snapshot` | `409` (`412` on `/api/ray/cast`, `/api/raycast*`, `/api/spectrum`, `/api/export/fits-*`, `/api/roi/*`, `/api/volume*` and `/api/local-viz/superres`) | The route reads the opened snapshot and none is open. Open a file, or name a demo. |
+| `no_object_cells` | `404` | `object_id` names an object whose gas cells this server does not hold. Hosted galaxies: `/api/hosted/raycast`, `/api/maps/*` with `source: "hosted_cells"`. |
+| `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
+| `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
+| `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
+| `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
+
+`/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
+
+Demo data is returned only to a request that names it: `object_id: "demo-cgm"` (`demo-icm`, `demo-ism`, `demo-igm`, or `demo-<any id>` for gas generated from that id), `demo_scale`, `demo_preset`, `demo_bundle`, `demo_id`, a `source` or `preset` that starts with `demo`, `fallback_preset`, `use_demo_if_unloaded: true`, and `prefer_offline: true` on the archive routes. Such a reply says it is a demo (`synthetic: true`, `snapshot_source`, `source_mode: "demo"` or the name), file names start with `demo-` or contain `demo`, and CSV files start with `# Demo gas, not a simulation`.
+
 ---
 
 ## 1. Health, Telemetry & Cache Management

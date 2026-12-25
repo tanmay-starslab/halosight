@@ -188,11 +188,11 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 
 ## Real hosted cells (`source`)
 
-By default a map is drawn from the snapshot the server has loaded, or from a demo halo. With `source` the same endpoints draw the **real gas cells of a hosted object** instead (`/render`, `/export`, `/fits` and `/jobs` all take it). Everything is additive: a request without `source` behaves as before.
+By default a map is drawn from the snapshot the server has loaded. With none loaded the answer is 409 `no_snapshot`; a demo halo is drawn only for `demo_scale` (`cgm` or `icm`). With `source` the same endpoints draw the **real gas cells of a hosted object** instead (`/render`, `/export`, `/fits` and `/jobs` all take it). Everything is additive: a request without `source` behaves as before.
 
 | Field | Meaning | Default |
 |---|---|---|
-| `source` | `cube`: the loaded or demo snapshot (`object_id` is ignored). `hosted_cells`: the real cells of `object_id`. `auto`: `hosted_cells` when `object_id` is given, else `cube`. The server never switches source on its own: an object without a bundle answers 404 `bundle_not_found`, never the demo halo | `cube` |
+| `source` | `cube`: the loaded snapshot, or the demo named by `demo_scale` (`object_id` is ignored). `hosted_cells`: the real cells of `object_id`. `auto`: `hosted_cells` when `object_id` is given, else `cube`. The server never switches source on its own: an object without a bundle answers 404 `bundle_not_found`, never the demo halo | `cube` |
 | `object_id` | same ids as `/api/hosted/raycast` (`cgm-488530` or `488530`); needed for `hosted_cells` | none |
 | `particle_types` | the bundles hold gas only; any other entry, a `particle` other than `gas`, or a stellar or dark-matter field gives 422 `particle_type_unavailable` | `["gas"]` |
 
