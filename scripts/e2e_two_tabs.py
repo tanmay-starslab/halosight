@@ -24,6 +24,7 @@ FILES = [
     ROOT / "toolkits/gizmo-fire/examples/demo_fire2_snap.hdf5",
     ROOT / "toolkits/arepo-sublink/examples/demo_tng_subhalo.hdf5",
 ]
+OBJECTS = '[data-slot="object-select"]'
 STATE_JS = """() => {
   const h = new URLSearchParams(location.hash.slice(1));
   return { obj: h.get('obj'), layout: h.get('layout'), ion: document.documentElement.dataset.ionizationTable,
@@ -39,7 +40,11 @@ DRIVE_JS = """(params) => new Promise((done, fail) => {
 TOASTS_JS = """() => {
   window.__toasts = [];
   new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => {
-    if (n.classList?.contains('cgs-toast')) window.__toasts.push(n.textContent);
+    if (!n.classList?.contains('cgs-toast')) return;
+    window.__toasts.push(n.textContent);
+    // Measured on arrival: a slow software-rendered start can outlast the notice.
+    const t = n.querySelector('.cgs-toast-text');
+    if (n.classList.contains('is-notice')) window.__noticeCut = [t.scrollWidth - t.clientWidth, t.scrollHeight - t.clientHeight];
   }))).observe(document, { childList: true, subtree: true });
 }"""
 
@@ -68,27 +73,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         browser = pw.chromium.launch(headless=True)
 
         def context():
-            ctx = browser.new_context(viewport={"width": 1366, "height": 768}, reduced_motion="reduce")
+            # wait_for_function evaluates strings, which the page's own policy forbids.
+            ctx = browser.new_context(viewport={"width": 1366, "height": 768}, reduced_motion="reduce", bypass_csp=True)
             ctx.set_default_timeout(args.timeout_ms)
-            ctx.add_init_script(f"({TOASTS_JS})(); try {{ sessionStorage.setItem('tng50.gpuLite', '1'); }} catch {{}}")
+            # The 3D view is not under test, and software rendering would take most of the time.
+            ctx.route("**/portals/unified3d/**", lambda r: r.abort())
+            ctx.add_init_script(f"({TOASTS_JS})()")
             return ctx
+
+        def settle(page) -> None:
+            page.wait_for_function(f"document.querySelectorAll({(OBJECTS + ' option')!r}).length > 8")
+            page.wait_for_timeout(1500)
+
+        def nth_object(page, n: int) -> str:
+            return page.locator(f"{OBJECTS} option").nth(n).get_attribute("value")
 
         def open_tab(ctx, path: str = "/"):
             page = ctx.new_page()
             page.goto(url + path, wait_until="domcontentloaded")
-            page.locator(".object-item").first.wait_for(state="visible")
-            page.wait_for_timeout(1500)
+            settle(page)
             return page
 
         def pick(page, n: int) -> str:
-            row = page.locator(".object-item").nth(n)
-            obj = row.get_attribute("data-object-id")
-            row.click()
+            obj = nth_object(page, n)
+            page.locator(OBJECTS).select_option(obj)
             page.wait_for_function("(id) => new URLSearchParams(location.hash.slice(1)).get('obj') === id", arg=obj)
             return obj
 
         def state(page) -> dict:
             return page.evaluate(STATE_JS)
+
+        def comes_to(page, obj: str) -> bool:
+            for _ in range(20):
+                if state(page)["obj"] == obj:
+                    return True
+                page.wait_for_timeout(500)
+            return False
 
         def toasts(page) -> str:
             return " / ".join(page.evaluate("window.__toasts"))
@@ -145,12 +165,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             for reload in (False, True):
                 if reload:
                     a.reload(wait_until="domcontentloaded")
-                    a.locator(".object-item").first.wait_for(state="visible")
-                    a.wait_for_timeout(1500)
+                    settle(a)
                 obj_a = pick(a, 6 if reload else 5)
-                pop.wait_for_timeout(1500)
                 when = " after a reload of its window" if reload else ""
-                check(state(pop)["obj"] == obj_a, f"a pop-out follows its window{when}", state(pop))
+                check(comes_to(pop, obj_a), f"a pop-out follows its window{when}", state(pop))
                 check(state(b)["obj"] == obj_b, f"and no other tab does{when}", state(b))
             pop.close()
 
@@ -158,30 +176,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             script.goto(url + "/api/health")
             obj_b = pick(b, 7)
             b.wait_for_timeout(800)
-            driven = a.locator(".object-item").nth(1).get_attribute("data-object-id")
+            driven = nth_object(a, 1)
             script.evaluate(DRIVE_JS, {"object_id": driven})
-            b.wait_for_timeout(1500)
-            check(state(b)["obj"] == driven, "a script drives the tab used last", state(b))
+            check(comes_to(b, driven), "a script drives the tab used last", state(b))
             check("controlling this page" in toasts(b), "that tab says so", toasts(b))
             check(state(a)["obj"] == obj_a and "controlling" not in toasts(a), "the other tab is left alone", state(a))
             shot(b, "driven")
             b.close()
-            a.wait_for_timeout(1500)
+            a.wait_for_timeout(3000)
             script.evaluate(DRIVE_JS, {"object_id": driven})
-            a.wait_for_timeout(1500)
-            check(state(a)["obj"] == driven, "once it is closed, the script drives the one left", state(a))
+            check(comes_to(a, driven), "once it is closed, the script drives the one left", state(a))
 
             for same_browser in (True, False):
                 where = "tab" if same_browser else "browser"
                 c = open_tab(ctx if same_browser else context())
                 open_file(a, FILES[0])
                 first = state(a)["obj"]
+                a.wait_for_timeout(1000)
+                name = a.locator(f"{OBJECTS} option:checked").inner_text().split(" (")[0]
+                check(name[:8] in a.locator("header.top-header").inner_text(), f"the file's name is shown ({where})", name)
                 open_file(c, FILES[1])
                 a.wait_for_function("(id) => !location.hash.includes(id)", arg=first)
                 check(not str(state(a)["obj"]).startswith("native-"), f"a file opened in another {where} takes the old name down", state(a))
                 check("was closed here" in toasts(a), f"with the reason ({where})", toasts(a))
-                name = a.locator(".object-item.active .object-name").first.inner_text() if a.locator(".object-item.active").count() else ""
-                check(FILES[0].stem not in name, f"no row names it as open ({where})", name)
+                a.wait_for_timeout(1000)
+                header = a.locator("header.top-header").inner_text()
+                check(a.evaluate("window.__noticeCut?.every((px) => px <= 1)") is True, f"readable in full ({where})")
+                check(name not in header, f"and out of the header ({where})", header)
                 shot(a, f"file-replaced-{where}")
                 c.close()
 
@@ -191,19 +212,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed = user.new_page()
             seed.goto(url + "/api/health")
             seed.evaluate("(v) => localStorage.setItem('cgs_studio_settings_v1', v)", old)
-            m = open_tab(user)
+            m = user.new_page()
+            m.goto(url, wait_until="domcontentloaded")
+            m.locator(".cgs-toast.is-notice.visible").wait_for(state="visible")
+            m.wait_for_timeout(400)
+            shot(m, "ion-notice")
+            settle(m)
             check(state(m)["ion"] == "fg20", "a saved old ion model is moved", state(m))
             check("newer ionization model" in toasts(m), "with a notice", toasts(m))
-            box = m.evaluate(
-                "() => { const t = document.querySelector('.cgs-toast.is-notice .cgs-toast-text');"
-                " return t && [t.scrollWidth - t.clientWidth, t.scrollHeight - t.clientHeight]; }"
-            )
-            check(box is not None and max(box) <= 1, "the notice is readable in full", box)
-            shot(m, "ion-notice")
+            cut = m.evaluate("window.__noticeCut")
+            check(cut is not None and max(cut) <= 1, "the notice is readable in full", cut)
             choose(m, "ionizationTable", "fg11")
             m.reload(wait_until="domcontentloaded")
-            m.locator(".object-item").first.wait_for(state="visible")
-            m.wait_for_timeout(1500)
+            settle(m)
             check(state(m)["ion"] == "fg11", "after going back it stays", state(m))
             check("newer ionization model" not in toasts(m), "and nothing is said again", toasts(m))
         finally:

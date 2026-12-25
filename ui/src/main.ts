@@ -946,7 +946,7 @@ function bootstrap(): () => void {
   // An old link or Recent entry named a retired ISM preset: say so once, plainly.
   const flushRetiredPresetNote = () => {
     const note = takeRetiredPresetNote();
-    if (note) showToast(note);
+    if (note) showToast(note, undefined, { tone: 'notice' });
   };
   window.addEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote);
   disposers.push(() => window.removeEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote));
