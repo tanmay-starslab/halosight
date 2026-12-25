@@ -962,12 +962,17 @@ impl AppState {
     /// `mtime_ns` (across all shards of multi-file snapshots and `snapdir` directories) plus
     /// a deterministic fingerprint of the active subvolume/crop, orientation frame, and cell
     /// budget so different crops or modified shards never collide or serve stale results.
+    /// The interpolation rule of the ion tables is part of it: an update must not serve ion cubes
+    /// and profiles of the previous rule.
     pub fn derived_cache_key_for_snapshot(
         loaded: &LoadedSnapshot,
         query_params: &str,
     ) -> DerivedCacheKey {
         let snap_fp = snapshot_content_fingerprint(&loaded.snapshot);
-        let full_query = format!("{query_params}|snap_fp={snap_fp}");
+        let full_query = format!(
+            "{query_params}|snap_fp={snap_fp}|ion_rule={}",
+            cgs_core::ionization::ION_INTERPOLATION_RULE
+        );
         let src_path = std::path::Path::new(&loaded.source);
         if src_path.exists() {
             if let Ok(shard_set) = cgs_core::io::multifile::resolve_snapshot_shards(src_path) {

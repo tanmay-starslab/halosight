@@ -222,18 +222,19 @@ fn preset_ray(preset: &str) -> Vec<RayCellSample> {
 }
 
 /// What the new default changes on the CGM preset ray: `(ion, EW at 5 km/s, EW at 0)` in mA.
+/// The metals moved by -0.6 to +6.8% with the interpolation of the ion tables (Ne VIII 142.4 to 152.1).
 #[test]
 fn equivalent_widths_of_the_old_and_new_default() {
     let ray = preset_ray("cgm");
     for (ion, old, new) in [
         (IonId::HI, 4874.156, 4868.749),
-        (IonId::MgII, 1679.385, 1401.473),
-        (IonId::FeII, 1344.609, 862.866),
-        (IonId::SiII, 856.693, 769.314),
-        (IonId::SiIV, 371.337, 284.942),
-        (IonId::CIV, 486.983, 461.856),
-        (IonId::OVI, 780.557, 773.979),
-        (IonId::NeVIII, 142.414, 142.251),
+        (IonId::MgII, 1680.837, 1403.642),
+        (IonId::FeII, 1346.532, 866.001),
+        (IonId::SiII, 857.317, 770.651),
+        (IonId::SiIV, 369.076, 283.092),
+        (IonId::CIV, 486.467, 461.037),
+        (IonId::OVI, 788.888, 782.122),
+        (IonId::NeVIII, 152.102, 151.888),
     ] {
         for (b_turb_kms, want) in [(5.0, old), (DEFAULT_B_TURB_KMS, new)] {
             let cfg = SynthesisConfig { b_turb_kms, snr: None, ..SynthesisConfig::default() };

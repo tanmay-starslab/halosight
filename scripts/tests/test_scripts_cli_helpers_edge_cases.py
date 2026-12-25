@@ -130,45 +130,50 @@ def test_generate_icons_resolve_and_main_cli(tmp_path: Path, monkeypatch: pytest
 # ---------------------------------------------------------------------------
 
 
-def test_salsa_quadrilinear_interp_accuracy_and_guards() -> None:
+def test_salsa_ion_table_interp_accuracy_and_guards() -> None:
     bsa = _load("benchmark_salsa_accuracy")
     z_grid = np.array([0.0, 1.0, 3.0])
     nh_vals = np.linspace(-7.0, 4.0, 3)
     met_vals = np.linspace(-3.0, 1.0, 2)
     t_vals = np.linspace(3.0, 9.0, 4)
     zz, nnh, mm, tt = np.meshgrid(z_grid, nh_vals, met_vals, t_vals, indexing="ij")
-    grid = 2.0 * zz + 3.0 * nnh + 5.0 * mm + 7.0 * tt
+    # Parabolas in ln(1 + z) and log T and a line in log Z are reproduced exactly; so is one in
+    # log nH on a redshift node (between nodes the density follows the background). log f stays below 0.
+    grid = 2.0 * np.log1p(zz) ** 2 + 5.0 * mm + 0.7 * tt**2 - 100.0
 
     q_z = np.array([0.5, 2.0, -1.0, 10.0])
     q_nh = np.array([-1.5, 0.0, -9.0, 8.0])
     q_m = np.array([-1.0, 0.5, -5.0, 5.0])
     q_t = np.array([4.5, 7.5, 0.0, 12.0])
-    got = bsa.quadrilinear_interp_uniform(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+    got = bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     want = (
-        2.0 * np.clip(q_z, 0.0, 3.0)
-        + 3.0 * np.clip(q_nh, -7.0, 4.0)
+        2.0 * np.log1p(np.clip(q_z, 0.0, 3.0)) ** 2
         + 5.0 * np.clip(q_m, -3.0, 1.0)
-        + 7.0 * np.clip(q_t, 3.0, 9.0)
+        + 0.7 * np.clip(q_t, 3.0, 9.0) ** 2
+        - 100.0
     )
     np.testing.assert_allclose(got, want, atol=1e-12)
+    node = np.array([1.0, 0.0, 3.0, 3.0])
+    got = bsa.interp_ion_table(0.3 * nnh**2 - 100.0, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, node, q_nh, q_m, q_t)
+    np.testing.assert_allclose(got, 0.3 * np.clip(q_nh, -7.0, 4.0) ** 2 - 100.0, atol=1e-12)
 
     empty = np.array([], dtype=np.float64)
-    assert bsa.quadrilinear_interp_uniform(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, empty, empty, empty, empty).size == 0
+    assert bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, empty, empty, empty, empty).size == 0
 
     with pytest.raises(ValueError, match="4D grid"):
-        bsa.quadrilinear_interp_uniform(grid[0], z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid[0], z_grid, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="4D grid"):
-        bsa.quadrilinear_interp_uniform(np.zeros((1, 2, 2, 2)), np.array([0.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(np.zeros((1, 2, 2, 2)), np.array([0.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="z_grid must be 1D"):
-        bsa.quadrilinear_interp_uniform(grid, np.array([0.0, 1.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid, np.array([0.0, 1.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="strictly increasing"):
-        bsa.quadrilinear_interp_uniform(grid, np.array([0.0, 1.0, 1.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid, np.array([0.0, 1.0, 1.0]), -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="log_nH"):
-        bsa.quadrilinear_interp_uniform(grid, z_grid, 1.0, 1.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid, z_grid, 1.0, 1.0, -3.0, 1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="log_Z"):
-        bsa.quadrilinear_interp_uniform(grid, z_grid, -7.0, 4.0, 2.0, -1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, 2.0, -1.0, 3.0, 9.0, q_z, q_nh, q_m, q_t)
     with pytest.raises(ValueError, match="log_T"):
-        bsa.quadrilinear_interp_uniform(grid, z_grid, -7.0, 4.0, -3.0, 1.0, math.nan, 9.0, q_z, q_nh, q_m, q_t)
+        bsa.interp_ion_table(grid, z_grid, -7.0, 4.0, -3.0, 1.0, math.nan, 9.0, q_z, q_nh, q_m, q_t)
 
 
 def _write_synthetic_salsa_inputs(tmp_path: Path, *, n_cells: int = 16, n_los: list[float] | None = None, end_kpc: list[float] | None = None):

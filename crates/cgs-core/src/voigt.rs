@@ -1909,7 +1909,7 @@ pub fn line_number_densities(
             samples.iter().map(|s| s.ion_densities[idx]).collect()
         }
         LineDensitySource::StageTable(row) => {
-            let table = stage_table();
+            let slice = stage_table().at_redshift(row, redshift);
             let solar = solar_abundance_of(line.element).unwrap_or(0.0);
             samples
                 .iter()
@@ -1922,7 +1922,7 @@ pub fn line_number_densities(
                     } else {
                         0.0
                     };
-                    let f = table.fraction(row, s.nh_cm3, s.temp_k, s.z_zsun, redshift);
+                    let f = slice.fraction(0, s.nh_cm3, s.temp_k, s.z_zsun);
                     let mut n = s.nh_cm3 * solar * z * f;
                     if let (Some(ion), Some(snap)) = (element_ion, tracked_snapshot) {
                         if s.cell_index < snap.len() {
