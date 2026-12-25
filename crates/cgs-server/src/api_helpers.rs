@@ -47,6 +47,8 @@ pub enum NoData {
     Bfield,
     /// The opened snapshot has no star formation rates, or all are zero.
     Sfr,
+    /// The opened snapshot has no gas hot enough for X-rays.
+    HotGas,
     /// The opened file is a FITS cube: brightness, laid out as cells only to be drawn in 3D.
     NotGas,
 }
@@ -55,7 +57,7 @@ impl NoData {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Object(_) => StatusCode::NOT_FOUND,
-            Self::Stars | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Stars | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::HotGas | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::CONFLICT,
         }
     }
@@ -71,6 +73,7 @@ impl NoData {
             Self::BlackHoles => "no_black_holes",
             Self::Bfield => "no_bfield",
             Self::Sfr => "no_sfr",
+            Self::HotGas => "no_hot_gas",
             Self::NotGas => "not_gas",
         }
     }
@@ -96,6 +99,7 @@ impl std::fmt::Display for NoData {
             Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
             Self::Bfield => f.write_str("The open snapshot has no magnetic field. Open a file with one, or choose a demo by name."),
             Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, or choose a demo by name."),
+            Self::HotGas => f.write_str("The open snapshot has no gas above 5e5 K. Open a file with hot gas, or choose a model cluster."),
             Self::NotGas => f.write_str("The open FITS cube holds brightness, not gas cells. Open a simulation file for this."),
         }
     }
@@ -145,6 +149,15 @@ pub fn demo_csv_line(snap: &cgs_core::GasSnapshot) -> &'static str {
 /// The labs draw stand-in stars when a snapshot has fewer than `min`; only a demo may show those.
 pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData> {
     if is_demo(snap) || snap.stars.as_ref().is_some_and(|s| s.len() >= min.max(1)) {
+        Ok(())
+    } else {
+        Err(NoData::Stars)
+    }
+}
+
+/// Stars with the masses, ages and metallicities that the labs otherwise replace by a scaling relation.
+pub fn need_star_populations(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    if is_demo(snap) || snap.stars.as_ref().is_some_and(|s| !s.is_empty() && s.has_kinematics()) {
         Ok(())
     } else {
         Err(NoData::Stars)

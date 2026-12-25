@@ -101,7 +101,7 @@ fn validate_chem_evo_request(req: &ChemEvoRequest) -> Result<(), String> {
 fn active_with_stars(state: &AppState, wanted: bool) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, crate::NoData> {
     let active = state.active_if(wanted)?;
     if let Some(l) = &active {
-        crate::api_helpers::need_stars(&l.snapshot, 1)?;
+        crate::api_helpers::need_star_populations(&l.snapshot)?;
     }
     Ok(active)
 }

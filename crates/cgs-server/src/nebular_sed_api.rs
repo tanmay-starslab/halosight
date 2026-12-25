@@ -78,7 +78,11 @@ fn resolve_nebular_snapshot(
             "demo_nebular_disk".to_string(),
             Some(16.0),
         )),
-        "active" | "" => match state.active_snapshot() {
+        // the lines and the dust heating follow the star formation; recorded zeros are a result, no record is not
+        "active" | "" => match state.active_snapshot().and_then(|l| {
+            let recorded = l.snapshot.sfr_msun_yr.len() == l.snapshot.len();
+            if recorded || crate::api_helpers::is_demo(&l.snapshot) { Ok(l) } else { Err(crate::NoData::Sfr) }
+        }) {
             Ok(l) => Ok((l, "active".to_string(), None)),
             Err(e) => Err(e.into_response()),
         },
@@ -198,7 +202,7 @@ pub async fn nebular_sed_analyze_handler(
         Err(resp) => return resp,
     };
     // the starlight of the spectrum; line ratios alone need none
-    if let Err(e) = crate::api_helpers::need_stars(&loaded.snapshot, 1) {
+    if let Err(e) = crate::api_helpers::need_star_populations(&loaded.snapshot) {
         return e.into_response();
     }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {
@@ -273,7 +277,7 @@ pub async fn nebular_sed_only_handler(
         Err(resp) => return resp,
     };
     // the starlight of the spectrum; line ratios alone need none
-    if let Err(e) = crate::api_helpers::need_stars(&loaded.snapshot, 1) {
+    if let Err(e) = crate::api_helpers::need_star_populations(&loaded.snapshot) {
         return e.into_response();
     }
     let core_req = match build_core_request(&req, default_half_ext, loaded.snapshot.meta.redshift) {

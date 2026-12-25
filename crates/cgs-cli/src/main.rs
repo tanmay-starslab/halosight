@@ -6691,6 +6691,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 None => None,
             };
             let snap = load_snap(&snapshot, demo_cells)?;
+    cgs_server::api_helpers::need_field(&snap, vol_field).map_err(|e| CliError::Usage(e.to_string()))?;
             let idx = SpatialIndex::build(&snap);
             let center_kpc = explicit_center.unwrap_or_else(|| snap.effective_center_kpc());
             let vreq = VolumeRequest {

@@ -161,11 +161,20 @@ pub struct XrismExportApiResponse {
     pub content: String,
 }
 
+/// The cluster temperature, density and velocities come from gas above 5e5 K; without any they would be a preset's.
+fn with_hot_gas(state: &AppState, wanted: bool) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    let active = state.active_if(wanted)?;
+    match &active {
+        Some(l) if !l.snapshot.temp_k.iter().any(|&t| t >= 5.0e5) => Err(crate::NoData::HotGas),
+        _ => Ok(active),
+    }
+}
+
 fn active_snapshot_if_needed(
     state: &AppState,
     preset: XrismClusterPreset,
 ) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
-    state.active_if(preset == XrismClusterPreset::ActiveSnapshot)
+    with_hot_gas(state, preset == XrismClusterPreset::ActiveSnapshot)
 }
 
 /// `POST /api/xrism/spectrum`
@@ -313,11 +322,11 @@ pub async fn xrism_export_handler(
         }
     };
 
-    let loaded_spec = match state.active_if(include_spec && spec_req.preset == XrismClusterPreset::ActiveSnapshot) {
+    let loaded_spec = match with_hot_gas(&state, include_spec && spec_req.preset == XrismClusterPreset::ActiveSnapshot) {
         Ok(l) => l,
         Err(e) => return e.into_response(),
     };
-    let loaded_sz = match state.active_if(include_sz && sz_req.preset == XrismClusterPreset::ActiveSnapshot) {
+    let loaded_sz = match with_hot_gas(&state, include_sz && sz_req.preset == XrismClusterPreset::ActiveSnapshot) {
         Ok(l) => l,
         Err(e) => return e.into_response(),
     };

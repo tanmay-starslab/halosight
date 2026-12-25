@@ -18,9 +18,12 @@ A route that has nothing real to answer with says so. It never answers with made
 | `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
 | `no_bfield` | `422` | The opened snapshot has no magnetic field: maps and volumes of `Bmag` or `PlasmaBeta`, `/api/mhd/*`, `/api/radio/synchrotron`, `/api/radio/fits`, `/api/dust-pol/*` on the snapshot, and `/api/cr/*` on the snapshot without `b0_ug`. |
-| `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/*`, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
+| `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/*`, `/api/nebular*` when the file records no rates, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
+| `no_hot_gas` | `422` | The opened snapshot has no gas above 5e5 K, which `/api/xrism/*` on the snapshot needs. |
 | `not_gas` | `422` | The opened file is a FITS cube. It holds brightness, so it can be drawn in 3D but not computed with. |
 | `archive_unreachable` | `503` | A TAP service or spectrum archive did not answer, or the server is set to stay offline. |
+
+Fields that a file does not support are `null`: `stars` in the 3D manifest without star particles, `rm_abs_rad_m2` of `/api/frb/halo-profile` without a magnetic field, and `disperse` of `/api/analysis/environment` without a DisPerSE catalogue. An unknown preset name in the lensing, cosmic ray, blind finder, morphology and environment routes is a `400` that lists the valid names.
 
 `/ws/live` answers the same words as a JSON-RPC error with the code in `error.data.code`.
 
