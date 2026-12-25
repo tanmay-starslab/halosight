@@ -29,6 +29,8 @@ Also required per record: `hf_repos`, `object_count` (must equal the catalog), `
 
 Every dataset with hosted cells needs `sf_gas`: `model` (`SpringelHernquist03`, `EaglePolytrope`, `SimbaPressurizedIsm`, `None` for codes without an effective equation of state, or `null` when the suite has one but does not say which cells are on it), `source` with the reference, and `nh_threshold_cm3` when the suite states a threshold other than 0.10 cm^-3 and its files carry no star formation rate. It decides the cold-phase rule (`docs/IONS_AND_LINES.md`, section 3) for hosted rays, maps and packs; the format number inside a bundle does not say which code ran. A run that differs from its suite gets its own `sf_gas` under `object_overrides`; `scripts/cold_phase_by_suite.py --below-cut` finds runs whose gas joins the equation of state below the cut. A threshold below 0.10 cm^-3 has no effect: use `null`.
 
+A dataset with ion cubes needs `ion_cubes`: the model id of its `metals` and of its `h_i`, and the `source` of both. The cubes' `viz/manifest_v2.json` must name the same model in `ionization_model` (`c23-fg20`); a pack that names none is shown with a line that its ions use an older model.
+
 A dataset of SPH or meshless particles also needs `gas_kernel`: `code`, `kernel`, `radius` (`stored`, `from_volume` or `unknown`), `neighbour_number` and `source` with the reference.
 It decides how sightlines are integrated (`docs/SIGHTLINE_ESTIMATORS.md`). Check the kernel and the radius with `scripts/validate_sightline_estimator.py density <object id>`, which recomputes the stored densities; when the support radius cannot be recovered, write `unknown` and say why in `source`.
 

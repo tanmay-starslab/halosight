@@ -57,8 +57,21 @@ same cells (section 7).
 **What the choice changes.** On the validation rays (measured, section 7) the 35 metal columns of
 the 16 engine ions with log N above 11 differ from `c17-fg11` by a median of 0.04 dex and at most
 0.19 dex (O I at 150 kpc). More dilute gas moves more: one run of the IGM preset, recorded in pull
-request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed hosted products made
+request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed library spectra made
 with c17.03 / FG11 keep that label until they are regenerated.
+
+**Hosted 3D ion cubes are older.** They come from neither table. Their metals use Trident's
+`hm2012_ss_hr` table and a solar metal pattern scaled by the metallicity; their H I is the
+simulation's own neutral fraction, and in the DREAMS cubes the HM2012 one; none follows the rule for
+star-forming gas (section 3). Up to 0.9.4 the app and the server called them `c17-fg11`. For the same
+gas Mg II differs from the spectra by a factor of about 1.7 through the table alone and N V by more
+than 2 through the abundances. The 3D View and 2D maps drawn from cubes say so for each ion this
+touches; gas density, temperature, metallicity and velocity are not affected, nor are real-cell maps,
+sightlines and opened files. The rule reads the object's `viz/manifest_v2.json`
+(`ui/src/lib/ionCubeModel.ts`, `portals/shared/js/ion_cube_model.js`): a rebuilt pack names its model
+in `ionization_model`, for the pack or for one field, and the line goes away. `ion_cubes` in
+`data/dataset_registry.json` lists what each dataset holds. In FIRE-2, AGORA and CROCODILE no rule
+for star-forming gas applies, so their H I cubes carry no line.
 
 ## 3. Self-shielding
 

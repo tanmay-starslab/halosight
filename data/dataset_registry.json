@@ -2256,6 +2256,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2297,6 +2302,11 @@
    "sf_gas": {
     "model": "None",
     "source": "FIRE-2 follows cold gas explicitly; no effective equation of state (Hopkins et al. 2018)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2334,6 +2344,11 @@
    "sf_gas": {
     "model": "SimbaPressurizedIsm",
     "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2371,6 +2386,11 @@
    "sf_gas": {
     "model": "SimbaPressurizedIsm",
     "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2401,6 +2421,11 @@
    "sf_gas": {
     "model": "None",
     "source": "AGORA CosmoRun uses Grackle cooling with a non-thermal pressure floor and no effective equation of state (Roca-Fabrega et al. 2021, 2024, arXiv:2106.09738, arXiv:2402.06202)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2431,6 +2456,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2468,6 +2498,11 @@
    "sf_gas": {
     "model": "SimbaPressurizedIsm",
     "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2505,6 +2540,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "Springel & Hernquist (2003) multi-phase model (Bird et al. 2022, arXiv:2111.01160; Ni et al. 2023, arXiv:2304.02096); no density threshold is stated there, so the model's default is used"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2542,6 +2582,11 @@
    "sf_gas": {
     "model": "EaglePolytrope",
     "source": "EAGLE: temperature floor of 8000 K at n_H = 0.1 cm^-3 rising as n_H^(1/3) (Schaye et al. 2015, arXiv:1407.7040)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2579,6 +2624,11 @@
    "sf_gas": {
     "model": "None",
     "source": "GADGET4-OSAKA cools gas explicitly and adds a separate Jeans pressure floor, so the stored temperature is thermal (Oku & Nagamine 2024, arXiv:2401.06324)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2609,6 +2659,11 @@
    "sf_gas": {
     "model": null,
     "source": "each GZ28 zoom varies the star-formation timescale and the softness of the equation of state, which set its threshold (Lee et al. 2024, arXiv:2403.10609, on the parameters of Ni et al. 2023, arXiv:2304.02096), and the bundle records neither these nor a star formation rate"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2773,6 +2828,11 @@
       "source": "the stored cells of this run reach the effective equation of state near n_H = 0.005 cm^-3, far below the 0.13 cm^-3 the papers state for every Auriga run (arXiv:1610.01159, arXiv:2401.08750), and the bundle records no star formation rate"
      }
     }
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2803,6 +2863,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2833,6 +2898,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2864,6 +2934,11 @@
     "model": "SpringelHernquist03",
     "nh_threshold_cm3": 0.13,
     "source": "Springel & Hernquist (2003) with a threshold of 0.13 cm^-3 (Vogelsberger et al. 2013, arXiv:1305.2913)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -2891,7 +2966,12 @@
    "decisions": [
     "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team",
     "2026-12-22: hosted products are the 672 precomputed sightlines per galaxy and one 256^3 gas cube level (half-width 2 R200c, nearest grid point); no zoom levels, cell bundles or star cubes: the original snapshots were not kept after processing"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "trident-hm2012",
+    "source": "viz/manifest_v2.json names the table for every ion"
+   }
   },
   {
    "id": "cgm-dreams-wdm-sb4",
@@ -2918,7 +2998,12 @@
    "decisions": [
     "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team",
     "2026-12-22: hosted products are the 672 precomputed sightlines per galaxy and one 256^3 gas cube level (half-width 2 R200c, nearest grid point); no zoom levels, cell bundles or star cubes: the original snapshots were not kept after processing"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "trident-hm2012",
+    "source": "viz/manifest_v2.json names the table for every ion"
+   }
   },
   {
    "id": "icm-tng-cluster",
@@ -4012,6 +4097,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -4085,6 +4175,11 @@
    "sf_gas": {
     "model": "SimbaPressurizedIsm",
     "source": "SIMBA: gas above n_H = 0.13 cm^-3 is pressurised to resolve the Jeans mass (Dave et al. 2019, arXiv:1901.10203)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -4181,6 +4276,11 @@
    "sf_gas": {
     "model": "SpringelHernquist03",
     "source": "IllustrisTNG model: Springel & Hernquist (2003) with a threshold of n_H = 0.1 cm^-3 (Pillepich et al. 2018, arXiv:1703.02970)"
+   },
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
    }
   },
   {
@@ -4208,7 +4308,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   },
   {
    "id": "igm-camels-illustristng-l50n512",
@@ -4235,7 +4340,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   },
   {
    "id": "igm-tng50-1",
@@ -4262,7 +4372,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   },
   {
    "id": "igm-tng100-1",
@@ -4289,7 +4404,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   },
   {
    "id": "igm-tng300-1",
@@ -4316,7 +4436,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   },
   {
    "id": "igm-illustris-1",
@@ -4343,7 +4468,12 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+   ],
+   "ion_cubes": {
+    "metals": "trident-hm2012",
+    "h_i": "snapshot_x_HI, no star-forming rule",
+    "source": "viz/manifest_v2.json: yt fields of the tngsight builder, whose only ion table is Trident hm2012_ss_hr with a solar metal pattern"
+   }
   }
  ],
  "standalone_datasets": [],

@@ -44,8 +44,13 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
     assert.equal(formatIon2DProvenanceTag('HI', 'c23-fg20', 'cloudy_table', false), 'CLOUDY c23.01 FG20');
     assert.equal(formatIon2DProvenanceTag('OVI', 'c23-fg20', 'snapshot_x_HI', false), 'CLOUDY c23.01 FG20');
     assert.equal(formatIon2DProvenanceTag('OVI', 'c17-fg11', 'cloudy_table', false), 'CLOUDY c17.03 FG11');
-    assert.equal(formatIon2DProvenanceTag('OVI', 'c17-fg11', undefined, true), 'Hosted c17.03 FG11');
-    assert.equal(formatIon2DProvenanceTag('HI', undefined, undefined, true), 'Hosted c17.03 FG11');
+    assert.equal(formatIon2DProvenanceTag('OVI', 'trident-hm2012', undefined, true), 'Hosted Trident HM2012');
+    assert.equal(formatIon2DProvenanceTag('OVI', 'c23-fg20', undefined, true), 'Hosted c23.01 FG20');
+    assert.equal(
+      formatIon2DProvenanceTag('HI', 'snapshot_x_HI, no star-forming rule', undefined, true),
+      'Hosted snapshot x(H I), no star-forming rule',
+    );
+    assert.equal(formatIon2DProvenanceTag('HI', undefined, undefined, true), 'Hosted, ion model not recorded');
     assert.equal(formatIon2DProvenanceTag('nH', 'c23-fg20', 'cloudy_table', false), '');
   });
 
@@ -187,12 +192,12 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
     assert.match(fits, /formatIon2DProvenanceTag\(/);
 
     const hosted = uiSrc('lib/hostedVizCube.ts');
-    assert.match(hosted, /ionizationModel:\s*'c17-fg11'/);
+    assert.match(hosted, /ionizationModel:\s*ionCubeModel\(m, fieldKey\)/);
 
     const vp = uiSrc('components/Viewport3D.ts');
     assert.match(vp, /changed\.has\('cloudyModel'\)/);
     assert.match(vp, /model:\s*state\.cloudyModel/);
-    assert.match(vp, /\['Hosted cube', 'c17\.03 FG11'\]/);
+    assert.match(vp, /\['Hosted cube', ionModelLabel\(gridId\)\]/);
 
     const u3d = repoFile('portals/unified3d/index.html');
     assert.match(u3d, /for \(const k of \["n", "object_id", "scale", "suite", "box_size", "model"\]\)/);

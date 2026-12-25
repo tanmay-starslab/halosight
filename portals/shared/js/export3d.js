@@ -10,6 +10,7 @@
 import {lut} from "./colormaps.js";
 import {buildTF, TF_W, TF_H} from "./tf.js";
 import {CM_GLYPHS} from "./cm_font.js";
+import {ionCubeModel, ionModelNote} from "./ion_cube_model.js";
 
 const BG_HEX = "#05070b";
 const BG_RGB = [5, 7, 11];
@@ -601,9 +602,12 @@ export function sceneMeta(viewer) {
   const dustLaw = snap.layers?.dustLaw || "skirt";
   const dustLawName = hasOwn(DUST_LAW_NAMES, dustLaw) ? DUST_LAW_NAMES[dustLaw] : DUST_LAW_NAMES.skirt;
   const dustLawShort = hasOwn(DUST_LAW_SHORT, dustLaw) ? DUST_LAW_SHORT[dustLaw] : DUST_LAW_SHORT.skirt;
+  // The ion a view draws, or weights its velocities with.
+  const ion = mode === "emission" ? "" : ["vlos", "vr", "vphi", "vmag", "sigmalos"].includes(species) ? (v.weightBound || v.weight || snap.weight) : species;
+  const note = ionModelNote(ionCubeModel(v.manifest, ion)), ionNote = note && ` ${note}`;
   return {
     prefix, sim: simRaw, isFire, snapshot, noun, nounLower, galId, z, species, mode,
-    R200c, logMstar, logM200c, sfr, dustLaw, dustLawName, dustLawShort, snap, app
+    R200c, logMstar, logM200c, sfr, dustLaw, dustLawName, dustLawShort, ionNote, snap, app
   };
 }
 
@@ -816,7 +820,7 @@ export function buildLatexCaption(viewer) {
   const massTex = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `$\\log_{10}(M_*/\\mathrm{M_\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M_\\odot}) = ${(+m.logM200c).toFixed(2)}$, `
     : "";
-  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).}`;
+  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).${m.ionNote}}`;
 }
 
 export function buildFigureVisualCaption(viewer) {
@@ -837,7 +841,7 @@ export function buildFigureVisualCaption(viewer) {
   const massNote = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `, $\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`
     : "";
-  return `Figure: ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.`;
+  return `Figure: ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.${m.ionNote}`;
 }
 
 export function buildLatexFigureBlock(viewer, pdfFilename) {

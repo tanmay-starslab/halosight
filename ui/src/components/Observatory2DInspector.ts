@@ -192,6 +192,8 @@ export interface Map2DDescriptor {
   sliceIndex?: number;
   /** Optional honest provenance label (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`). */
   volumeProvenance?: string;
+  /** What the reader must know about the numbers, on its own line of the figure and in the FITS header. */
+  note?: string;
   /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), 'hosted-cube' (hosted viz pack), or 'none' (no velocity data). */
   pvSource?: 'ifu' | 'snapshot' | 'hosted-cube' | 'none';
   /** Shown instead of the FITS message when `pvSource === 'none'`. */
@@ -3941,7 +3943,7 @@ export class Observatory2DInspector {
           field: map.fieldName || map.label || this.opts.scopeId,
           object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
           simcode: map.simcode,
-          notes: map.settings,
+          notes: map.note ? [...(map.settings ?? []), map.note] : map.settings,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
           ...directFitsSkyFields(map),

@@ -1944,9 +1944,10 @@ export async function fetchLocalPackfileVolumeCube(params: {
     const latencyMs =
       Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
     const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
-    const ionizationModel = headerModel ?? 'c17-fg11';
-    const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
     const treatAsEmission = isEmission || matchedField.startsWith('SB_');
+    // The emission table is c17-fg11; an ion cube whose pack names no model has none to report.
+    const ionizationModel = headerModel ?? (treatAsEmission ? 'c17-fg11' : undefined);
+    const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
 
     if (treatAsEmission) {
       const resolvedSpec = resolvePackfileEmissionSpec(matchedField, lineSpec);

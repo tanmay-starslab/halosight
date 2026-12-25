@@ -170,6 +170,10 @@ pub struct VolumeQueryRequest {
     pub model: Option<String>,
 }
 
+/// Ion model of the hosted ion cubes: Trident's HM2012 table, a solar metal pattern and no rule for
+/// star-forming gas. Not an [`IonizationModel`]: the server cannot compute with it.
+const HOSTED_ION_CUBE_MODEL: &str = "trident-hm2012";
+
 /// `x-cgs-ionization-model` (CLOUDY grid id used for ion fields) and `x-cgs-hi-source`
 /// (`snapshot_x_HI` or `cloudy_table`) on every voxel response, with the star-forming gas rule
 /// in `x-cgs-cold-phase` when cells were voxelized here.
@@ -475,15 +479,14 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     };
 
     // Optional remote HF volume fetch when explicitly requested.
-    // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch,
-    // default full-box halo-centered geometry (center [0,0,0], default half_width/box_size/redshift),
-    // and CLOUDY c17.03 / FG11 for ion fields. Bypassing any of these parameters falls back to local voxelization.
-    // The hosted ion cube is c17-fg11 and its response says so (`x-cgs-ionization-model`), so a
-    // request that names no model still gets it; naming another model voxelizes cells instead.
+    // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch and
+    // default full-box halo-centered geometry (center [0,0,0], default half_width/box_size/redshift).
+    // Bypassing any of these parameters falls back to local voxelization.
+    // Hosted ion cubes hold Trident's HM2012 table, which no request can name: naming a model
+    // voxelizes cells, naming none still gets the hosted cube with its own model in the reply.
+    let is_ion = matches!(field, VolumeField::Ion(_));
     let model_named = req.model.as_deref().is_some_and(|m| !m.trim().is_empty());
-    let hosted_cube_matches_model = !matches!(field, VolumeField::Ion(_))
-        || !model_named
-        || model == IonizationModel::Cloudy17Fg11;
+    let hosted_cube_matches_model = !is_ion || !model_named;
     let is_default_geometry = req.center_kpc.iter().all(|v| v.abs() <= 1e-9)
         && req.half_width_kpc.is_none()
         && req.box_size.is_none()
@@ -566,7 +569,9 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                     headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
                     headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
                     headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table", None);
+                    if is_ion {
+                        headers.insert("x-cgs-ionization-model", HeaderValue::from_static(HOSTED_ION_CUBE_MODEL));
+                    }
                     let _ = HeaderValue::from_str(&requested_res.to_string())
                         .map(|v| headers.insert("x-cgs-resolution", v));
                     let _ = HeaderValue::from_str(&min_val.to_string())
@@ -3076,11 +3081,14 @@ mod tests {
         assert!(resp_hit.headers().get("x-cgs-min").is_some());
         assert!(resp_hit.headers().get("x-cgs-max").is_some());
         assert!(resp_hit.headers().get("x-cgs-box-size-kpc").is_some());
+        let resp_hit_model = resp_hit.headers().get("x-cgs-ionization-model").cloned();
         let hit_bytes = resp_hit.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(hit_bytes.as_ref(), raw_bytes.as_slice());
 
-        // 1b. An ion cube: the hosted cube is c17-fg11. With no model named it is still served,
-        // labeled c17-fg11; naming the default model (c23-fg20) voxelizes cells instead.
+        assert!(resp_hit_model.is_none(), "a gas cube has no ion model");
+
+        // 1b. An ion cube holds Trident's HM2012 table. With no model named it is still served under
+        // that name; naming any model the server computes (c17-fg11 too) voxelizes cells instead.
         let ion_path = cache_path.with_file_name("demo-cgm-488530_OVI.bin");
         std::fs::write(&ion_path, &raw_bytes).unwrap();
         let ion_request = |extra: serde_json::Value| {
@@ -3104,15 +3112,17 @@ mod tests {
         let hosted = app.clone().oneshot(ion_request(serde_json::json!({}))).await.unwrap();
         assert_eq!(hosted.status(), StatusCode::OK);
         assert_eq!(header_of(&hosted, "x-cgs-source").as_deref(), Some("hf-remote"));
-        assert_eq!(header_of(&hosted, "x-cgs-ionization-model").as_deref(), Some("c17-fg11"));
-        let named = app
-            .clone()
-            .oneshot(ion_request(serde_json::json!({ "model": "c23-fg20" })))
-            .await
-            .unwrap();
-        assert_eq!(named.status(), StatusCode::OK);
-        assert_ne!(header_of(&named, "x-cgs-source").as_deref(), Some("hf-remote"));
-        assert_eq!(header_of(&named, "x-cgs-ionization-model").as_deref(), Some("c23-fg20"));
+        assert_eq!(header_of(&hosted, "x-cgs-ionization-model").as_deref(), Some("trident-hm2012"));
+        for model in ["c23-fg20", "c17-fg11"] {
+            let named = app
+                .clone()
+                .oneshot(ion_request(serde_json::json!({ "model": model })))
+                .await
+                .unwrap();
+            assert_eq!(named.status(), StatusCode::OK);
+            assert_ne!(header_of(&named, "x-cgs-source").as_deref(), Some("hf-remote"));
+            assert_eq!(header_of(&named, "x-cgs-ionization-model").as_deref(), Some(model));
+        }
 
         // 2. encoding: "json" must NOT return raw binary bytes
         let resp_json = app
