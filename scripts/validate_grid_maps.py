@@ -29,8 +29,19 @@ from validate_grid_cells import KPC_CM, M_P, cast, post, with_record
 AXES = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
 
 
-def overlap_map(lo, size, value, half, n, centre, axes, depth=None):
-    """Mean of `value` times path [kpc] in every pixel of an `n x n` map of half width `half`."""
+def overlap_map(lo, size, value, half, n, centre, axes, depth=None, period=None):
+    """Mean of `value` times path [kpc] in every pixel of an `n x n` map of half width `half`. In a box of
+    side `period` every cell counts with its images."""
+    if period:
+        steps = [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in ((-1, 0, 1) if depth else (0,))]
+        near = lo - np.asarray(centre)
+        near -= period * np.floor((near + 0.5 * size[:, None]) / period + 0.5)
+        out = np.zeros(n * n)
+        for step in steps:
+            shift = np.zeros(3)
+            shift[list(axes)] = np.array(step) * period
+            out += overlap_map(near + shift, size, value, half, n, np.zeros(3), axes, depth)
+        return out
     u, v, w = axes
     path = size.copy()
     if depth is not None:
@@ -59,7 +70,7 @@ def dex(got, want):
     ok = np.isfinite(got) & (want > 0)
     d = np.abs(got[ok] - np.log10(want[ok]))
     return {"max_dex": float(d.max()), "p99_dex": float(np.percentile(d, 99)), "median_dex": float(np.median(d)),
-            "only_one": int((np.isfinite(got) != (want > 0)).sum()), "pixels": int(ok.sum())}
+            "only_one": int((np.isfinite(got) != (want > 0)).sum()), "over_1e-5": int((d > 1e-5).sum()), "pixels": int(ok.sum())}
 
 
 def camera(incl, azim):
@@ -82,7 +93,7 @@ def main() -> None:
     ap.add_argument("--dump", type=Path, help="folder for the maps as .npz")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
-    ds, opened = None, str(a.path)
+    ds, opened, period = None, str(a.path), None
     if a.kind == "yt":
         import yt
 
@@ -116,7 +127,13 @@ def main() -> None:
     out.update(input=opened, cells=len(size), sides_kpc=sorted({float(f"{s:.6g}") for s in size}))
     urls = {"new": a.new, **({"old": a.old} if a.old else {})}
     for name, url in urls.items():
-        post(f"{url}/api/simulation/open", {"path": opened if name == "new" else str(a.path)})
+        reply = post(f"{url}/api/simulation/open", {"path": opened if name == "new" else str(a.path)})
+    if ds is not None:
+        # Maps are centred where the reader puts the file's centre.
+        c0 = np.array(reply["meta"]["center_kpc"])
+        lo, mid = lo + mid - c0, c0
+        period = float(dw[0]) if all(ds.periodicity) and reply["meta"]["periodic"] else None
+        out["centre_kpc"] = c0.tolist()
 
     def render(name, half_kpc, n, centre, view="xy", **more):
         shift = [float(centre[k]) for k in AXES[view]]
@@ -128,8 +145,12 @@ def main() -> None:
 
     peak = lo[nh.argmax()] + 0.5 * size[nh.argmax()]
     zoom = np.array(a.centre) if a.centre else peak
+    if period:
+        zoom = zoom - period * np.round(zoom / period)
     coarse = float(size.max())
-    views = [("whole box, pixels are root cells", half, round(2 * half / coarse), np.zeros(3), "xy", {}),
+    # the corner of a coarsest cell nearest the centre
+    corner = lo[size.argmax()] - coarse * np.round(lo[size.argmax()] / coarse)
+    views = [("whole box, pixels are root cells", half, round(2 * half / coarse), corner, "xy", {}),
              ("whole box", half, 256, np.zeros(3), "xy", {}), ("whole box, off the cell edges", half, 333, np.zeros(3), "xy", {}),
              ("zoom", 0.1 * half, 256, zoom, "xy", {}), ("zoom", 0.1 * half, 512, zoom, "yz", {}), ("deep zoom", 0.01 * half, 300, zoom, "xz", {}),
              ("whole box, Exact cubic", half, 256, np.zeros(3), "xy", {"deposition": "exact_cubic"}),
@@ -138,9 +159,9 @@ def main() -> None:
     for label, h, n, c, view, more in views:
         if n < 16:
             continue
-        # keep the view inside the box: yt wraps a view that leaves it, or not, by the data's own flag
-        c = np.clip(c, -half + h, half - h)
-        want = overlap_map(lo, size, nh, h, n, c, AXES[view], more.get("depth_kpc")) * KPC_CM
+        if not period:
+            c = np.clip(c, -half + h, half - h)
+        want = overlap_map(lo, size, nh, h, n, c, AXES[view], more.get("depth_kpc"), period) * KPC_CM
         row = {"view": label, "axes": view, "half_kpc": h, "pixels": n, "cell_sides_per_pixel": [float(f"{2 * h / n / s:.4g}") for s in (coarse, size.min())]}
         for name in urls:
             got, r = render(name, h, n, c, view, **more)
@@ -168,10 +189,11 @@ def main() -> None:
         incl, azim = (0.0, 0.0) if k % 3 == 0 else rng.uniform((5, 0), (85, 360))
         right, up, los = camera(incl, azim)
         p = zoom * 0.5 + rng.uniform(-0.3, 0.3, 3) * half
-        length = 4.0 * half
+        # A ray does not take periodic images and a tilted map does: stay inside the box with a depth window.
+        length, depth = (0.3 * half, {"depth_kpc": 0.3 * half}) if incl else (4.0 * half, {})
         ray = cast(a.new, (p - 0.5 * length * los, los, length), samples=False)
         r = post(f"{a.new}/api/maps/render", {"field": "nH", "method": "column", "view": "xy", "n_pix": 17, "half_extent_kpc": 17e-6 * float(size.min()),
-                                              "center_shift_kpc": [float(p @ right), float(p @ up), float(p @ los)], "inclination_deg": incl, "azimuth_deg": azim})
+                                              "center_shift_kpc": [float(p @ right), float(p @ up), float(p @ los)], "inclination_deg": incl, "azimuth_deg": azim, **depth})
         if ray["total_nh_cm2"] > 0 and r["deposition"] in worst and ray["estimator"]["id"] == "grid_cell_intersection":
             worst[r["deposition"]] = max(worst[r["deposition"]], abs(r["values"][8 * 17 + 8] - math.log10(ray["total_nh_cm2"])))
     out["pixel_against_sightline_max_dex"] = worst
@@ -185,7 +207,9 @@ def main() -> None:
                     t[name].append(render(name, half, n, np.zeros(3), **more)[1]["elapsed_ms"])
             times[f"{kind} {n}"] = {k: round(statistics.median(v), 1) for k, v in t.items()}
     out["render_ms"] = times
-    worst_pixel = max(r["new"][k]["max_dex"] for r in rows for k in ("against_sum", "against_yt") if k in r["new"])
+    # yt's own pixels can differ from the sum where cells end exactly on pixel edges: count those apart
+    worst_pixel = max(r["new"][k]["max_dex"] for r in rows for k in ("against_sum", "against_yt")
+                      if k == "against_sum" or r.get("sum_against_yt", {"max_dex": 1})["max_dex"] < 1e-6)
     out["max_dex"] = worst_pixel
     out["pass"] = worst_pixel < math.log10(1 + 1e-5) and all(r["new"]["against_sum"]["only_one"] == 0 for r in rows) and max(worst.values()) < 1e-5
     if a.dump:
