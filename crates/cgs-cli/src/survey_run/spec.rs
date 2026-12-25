@@ -1058,6 +1058,12 @@ resolving_power = 20000
         let c = Spec::parse(&GOOD.replace("20000", "30000")).unwrap();
         assert_ne!(a.physics_hash("1"), c.physics_hash("1"));
         assert_ne!(a.physics_hash("1"), a.physics_hash("2"));
+        // the hash this spec had before hosted cells followed the cold-phase rule
+        let before = serde_json::json!({
+            "engine": "1", "observation": a.observation, "model": a.model, "fit": a.fit, "attribution": a.attribution,
+            "length_kpc": a.sightlines.length_kpc, "num_samples": a.sightlines.num_samples,
+        });
+        assert_ne!(a.physics_hash("1"), sha256_hex(before.to_string().as_bytes()));
     }
 
     /// A run started with an explicit or an older default turbulence never resumes with another: its
