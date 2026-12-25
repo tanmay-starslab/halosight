@@ -716,7 +716,76 @@ fn decode_u8_logf(q: u8) -> f64 {
     DECODE_U8_LOGF_LUT[q as usize]
 }
 
-/// Precomputed 4D quadrilinear interpolation coordinates for `(z, log10 nH, log10 Z/Zsun, log10 T)`.
+/// The one interpolation rule of the ion tables, along redshift, `log10 nH` and `log10 T`: the
+/// parabola through the nodes `(i-1, i, i+1)` and the one through `(i, i+1, i+2)`, mixed in
+/// proportion to the distance `t` from node `i` (a cubic with continuous slope; at an end of the
+/// axis the one parabola that exists). `h_lo`, `h_hi` are the neighbouring node distances in
+/// units of the cell, `0.0` where the axis ends. Returns the weights of the four nodes.
+///
+/// It is linear in the stored values, so slicing in redshift first gives the same number, and it
+/// returns a node's own value on that node.
+#[inline]
+fn cubic_weights(t: f64, h_lo: f64, h_hi: f64) -> [f64; 4] {
+    let k = t * (1.0 - t);
+    let a = match (h_lo > 0.0, h_hi > 0.0) {
+        (true, true) => k * (1.0 - t),
+        (true, false) => k,
+        _ => 0.0,
+    };
+    let b = if h_hi > 0.0 { k - a } else { 0.0 };
+    let mut w = [0.0, 1.0 - t, t, 0.0];
+    if h_lo > 0.0 {
+        w[0] -= a / (h_lo * (h_lo + 1.0));
+        w[1] += a / h_lo;
+        w[2] -= a / (h_lo + 1.0);
+    }
+    if h_hi > 0.0 {
+        w[1] -= b / (h_hi + 1.0);
+        w[2] += b / h_hi;
+        w[3] -= b / (h_hi * (h_hi + 1.0));
+    }
+    w
+}
+
+/// [`cubic_weights`] for cell `i` of an evenly spaced axis of `len >= 4` nodes, as the first node
+/// and the weights of a window of four that never leaves the axis.
+#[inline]
+fn cubic_window(i: usize, t: f64, len: usize) -> (usize, [f64; 4]) {
+    if i == 0 {
+        let [_, a, b, c] = cubic_weights(t, 0.0, 1.0);
+        (0, [a, b, c, 0.0])
+    } else if i + 2 == len {
+        let [a, b, c, _] = cubic_weights(t, 1.0, 0.0);
+        (i - 2, [0.0, a, b, c])
+    } else {
+        (i - 1, cubic_weights(t, 1.0, 1.0))
+    }
+}
+
+/// `ln(1 + z)` of [`REDSHIFT_GRID`], the redshift coordinate of the interpolation: the UV
+/// background is close to a power of `1 + z` at low redshift, not to an exponential of `z`.
+const LN_1P_REDSHIFT_GRID: [f64; Z_RED_LEN] = [
+    0.0,
+    0.405_465_108_108_164_4,
+    std::f64::consts::LN_2,
+    1.098_612_288_668_109_8,
+    1.386_294_361_119_890_6,
+];
+
+/// Cell and weights of the redshift nodes at `redshift` (clamped to the grid), without the nodes
+/// of zero weight: one node on a tabulated redshift, three or four between.
+#[inline]
+fn redshift_nodes(iz: usize, t: f64) -> impl Iterator<Item = (usize, f64)> {
+    let x = &LN_1P_REDSHIFT_GRID;
+    let h = x[iz + 1] - x[iz];
+    let lo = if iz > 0 { (x[iz] - x[iz - 1]) / h } else { 0.0 };
+    let hi = if iz + 2 < Z_RED_LEN { (x[iz + 2] - x[iz + 1]) / h } else { 0.0 };
+    let w = cubic_weights(t, lo, hi);
+    (0..4).filter(move |&k| w[k] != 0.0).map(move |k| (iz + k - 1, w[k]))
+}
+
+/// Interpolation coordinates for `(z, log10 nH, log10 Z/Zsun, log10 T)`: cell index and position
+/// in the cell. Cubic in redshift, density and temperature ([`cubic_weights`]), linear in metallicity.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InterpCoords4D {
     iz_r0: usize,
@@ -774,9 +843,15 @@ impl InterpCoords4D {
                 iz_r0 = k;
             }
         }
-        let z0 = REDSHIFT_GRID[iz_r0];
-        let z1 = REDSHIFT_GRID[iz_r0 + 1];
-        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
+        // Exactly 0 or 1 on a node, whatever ln_1p rounds to.
+        let fz_r = if z_clamped == REDSHIFT_GRID[iz_r0] {
+            0.0
+        } else if z_clamped == REDSHIFT_GRID[iz_r0 + 1] {
+            1.0
+        } else {
+            let (x0, x1) = (LN_1P_REDSHIFT_GRID[iz_r0], LN_1P_REDSHIFT_GRID[iz_r0 + 1]);
+            ((z_clamped.ln_1p() - x0) / (x1 - x0)).clamp(0.0, 1.0)
+        };
         (iz_r0, fz_r)
     }
 
@@ -823,7 +898,7 @@ impl InterpCoords4D {
         }
     }
 
-    /// Evaluate exact 4D quadrilinear interpolation in `log10(f_ion)` for `ion_idx`.
+    /// Interpolate `log10(f_ion)` for `ion_idx`.
     /// Returns `None` when all active bounding corners or the interpolated value sit at the
     /// quantized zero floor (`<= LOGF_MIN + 1e-12`, matching [`Self::eval_fraction_in`]).
     #[inline]
@@ -834,112 +909,23 @@ impl InterpCoords4D {
     /// [`Self::eval_log10_fraction`] against an explicit embedded LUT (`IonizationModel::lut`).
     #[inline]
     pub(crate) fn eval_log10_fraction_in(&self, lut: &[u8], ion_idx: usize) -> Option<f64> {
-        let base0 = ion_idx * LUT_ION_STRIDE
-            + self.iz_r0 * LUT_Z_RED_STRIDE
-            + self.i_nh0 * LUT_NH_STRIDE
-            + self.i_z0 * LUT_Z_STRIDE
-            + self.i_t0;
-
-        let q0000 = lut[base0];
-        let q0001 = lut[base0 + 1];
-        let q0010 = lut[base0 + LUT_Z_STRIDE];
-        let q0011 = lut[base0 + LUT_Z_STRIDE + 1];
-        let b01 = base0 + LUT_NH_STRIDE;
-        let q0100 = lut[b01];
-        let q0101 = lut[b01 + 1];
-        let q0110 = lut[b01 + LUT_Z_STRIDE];
-        let q0111 = lut[b01 + LUT_Z_STRIDE + 1];
-        let mask0 = q0000 | q0001 | q0010 | q0011 | q0100 | q0101 | q0110 | q0111;
-
-        let ft = self.f_t;
-        let fz = self.f_z;
-        let fnh = self.f_nh;
-
-        // Exact redshift grid node fast path (e.g. z = 0, 0.5, 1, 2, 3): skip iz_r0 + 1 slice entirely.
-        if self.fz_r == 0.0 {
-            if mask0 == 0 {
-                return None;
+        let (i_nh, w_nh) = cubic_window(self.i_nh0, self.f_nh, NH_LEN);
+        let (i_t, w_t) = cubic_window(self.i_t0, self.f_t, T_LEN);
+        let base = ion_idx * LUT_ION_STRIDE + i_nh * LUT_NH_STRIDE + self.i_z0 * LUT_Z_STRIDE + i_t;
+        let dot = |at: usize| -> f64 {
+            let q = &lut[at..at + 4];
+            (0..4).map(|k| w_t[k] * f64::from(q[k])).sum()
+        };
+        // The stored byte is linear in log10 f, so the bytes are summed and decoded once.
+        let mut q = 0.0;
+        for (iz, w_r) in redshift_nodes(self.iz_r0, self.fz_r) {
+            for (k, w) in w_nh.iter().enumerate() {
+                let row = base + iz * LUT_Z_RED_STRIDE + k * LUT_NH_STRIDE;
+                let (lo, hi) = (dot(row), dot(row + LUT_Z_STRIDE));
+                q += w_r * w * (lo + (hi - lo) * self.f_z);
             }
-            let m000 = decode_u8_logf(q0000);
-            let m00 = m000 + (decode_u8_logf(q0001) - m000) * ft;
-            let m010 = decode_u8_logf(q0010);
-            let m01 = m010 + (decode_u8_logf(q0011) - m010) * ft;
-            let nh00 = m00 + (m01 - m00) * fz;
-
-            let m100 = decode_u8_logf(q0100);
-            let m10 = m100 + (decode_u8_logf(q0101) - m100) * ft;
-            let m110 = decode_u8_logf(q0110);
-            let m11 = m110 + (decode_u8_logf(q0111) - m110) * ft;
-            let nh01 = m10 + (m11 - m10) * fz;
-            let val = (nh00 + (nh01 - nh00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-            return (val > LOGF_MIN + 1e-12).then_some(val);
         }
-
-        let base1 = base0 + LUT_Z_RED_STRIDE;
-        let q1000 = lut[base1];
-        let q1001 = lut[base1 + 1];
-        let q1010 = lut[base1 + LUT_Z_STRIDE];
-        let q1011 = lut[base1 + LUT_Z_STRIDE + 1];
-        let b11 = base1 + LUT_NH_STRIDE;
-        let q1100 = lut[b11];
-        let q1101 = lut[b11 + 1];
-        let q1110 = lut[b11 + LUT_Z_STRIDE];
-        let q1111 = lut[b11 + LUT_Z_STRIDE + 1];
-        let mask1 = q1000 | q1001 | q1010 | q1011 | q1100 | q1101 | q1110 | q1111;
-
-        // Upper redshift grid node fast path (z >= REDSHIFT_GRID[last]): ignore inactive iz_r0
-        // slice so floor-only z = 3.0 cubes return None (-inf) consistently with fz_r == 0.0.
-        if self.fz_r == 1.0 {
-            if mask1 == 0 {
-                return None;
-            }
-            let n000 = decode_u8_logf(q1000);
-            let n00 = n000 + (decode_u8_logf(q1001) - n000) * ft;
-            let n010 = decode_u8_logf(q1010);
-            let n01 = n010 + (decode_u8_logf(q1011) - n010) * ft;
-            let nh10 = n00 + (n01 - n00) * fz;
-
-            let n100 = decode_u8_logf(q1100);
-            let n10 = n100 + (decode_u8_logf(q1101) - n100) * ft;
-            let n110 = decode_u8_logf(q1110);
-            let n11 = n110 + (decode_u8_logf(q1111) - n110) * ft;
-            let nh11 = n10 + (n11 - n10) * fz;
-            let val = (nh10 + (nh11 - nh10) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-            return (val > LOGF_MIN + 1e-12).then_some(val);
-        }
-
-        // Fast-path exit when all 16 corners are at the quantized zero floor (common outside ion peak).
-        if (mask0 | mask1) == 0 {
-            return None;
-        }
-
-        let m000 = decode_u8_logf(q0000);
-        let m00 = m000 + (decode_u8_logf(q0001) - m000) * ft;
-        let m010 = decode_u8_logf(q0010);
-        let m01 = m010 + (decode_u8_logf(q0011) - m010) * ft;
-        let nh00 = m00 + (m01 - m00) * fz;
-
-        let m100 = decode_u8_logf(q0100);
-        let m10 = m100 + (decode_u8_logf(q0101) - m100) * ft;
-        let m110 = decode_u8_logf(q0110);
-        let m11 = m110 + (decode_u8_logf(q0111) - m110) * ft;
-        let nh01 = m10 + (m11 - m10) * fz;
-        let z0 = nh00 + (nh01 - nh00) * fnh;
-
-        let n000 = decode_u8_logf(q1000);
-        let n00 = n000 + (decode_u8_logf(q1001) - n000) * ft;
-        let n010 = decode_u8_logf(q1010);
-        let n01 = n010 + (decode_u8_logf(q1011) - n010) * ft;
-        let nh10 = n00 + (n01 - n00) * fz;
-
-        let n100 = decode_u8_logf(q1100);
-        let n10 = n100 + (decode_u8_logf(q1101) - n100) * ft;
-        let n110 = decode_u8_logf(q1110);
-        let n11 = n110 + (decode_u8_logf(q1111) - n110) * ft;
-        let nh11 = n10 + (n11 - n10) * fz;
-        let z1 = nh10 + (nh11 - nh10) * fnh;
-
-        let val = (z0 + (z1 - z0) * self.fz_r).clamp(LOGF_MIN, LOGF_MAX);
+        let val = (LOGF_MIN + (q / 255.0) * (LOGF_MAX - LOGF_MIN)).clamp(LOGF_MIN, LOGF_MAX);
         (val > LOGF_MIN + 1e-12).then_some(val)
     }
 
@@ -990,7 +976,7 @@ fn eval_fraction_model(
     }
 }
 
-/// 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` of the default model
+/// Interpolated ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` of the default model
 /// ([`IonizationModel::default`], CLOUDY c23.01 / FG20).
 /// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
@@ -1027,7 +1013,7 @@ pub fn ion_fraction_cloudy_with_model(
 }
 
 /// Exact CLOUDY c23.01 / FG20 `[f(O II), f(O III), f(N II)]` at `(n_H, T, Z, z)` from the
-/// embedded `cloudy_ions_extra_c23_fg20.bin`, with the same quadrilinear interpolation as
+/// embedded `cloudy_ions_extra_c23_fg20.bin`, with the same interpolation as
 /// [`ion_fraction_cloudy_with_model`]. These stages are not among the 16 [`IonId`] rows.
 /// Returns zeros for non-finite or non-positive `n_H` or `T`.
 pub fn oii_oiii_nii_fractions_c23(
@@ -1060,7 +1046,7 @@ pub fn ne_over_nh_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift
             .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
 }
 
-/// 4D quadrilinear `log10(f_ion)` of the default model given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
+/// Interpolated `log10(f_ion)` of the default model given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
 /// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
 #[inline]
 pub fn log10_ion_fraction(
@@ -1079,8 +1065,7 @@ pub fn log10_ion_fraction(
 /// Fixed-redshift 3D slice of the 4D CLOUDY ionization LUT for a subset of ions.
 ///
 /// Pre-interpolates along the redshift axis once at construction so repeated MCMC / nested-sampling
-/// lookups at fixed absorber redshift perform 8-corner trilinear interpolation instead of
-/// 16-corner 4D quadrilinear interpolation and skip per-call redshift grid search.
+/// lookups at fixed absorber redshift skip the redshift axis.
 #[derive(Debug, Clone)]
 pub struct FixedRedshiftCloudyLut {
     /// Offset into `data` for each `IonId::index()` (`usize::MAX` if not sliced).
@@ -1096,21 +1081,7 @@ impl FixedRedshiftCloudyLut {
 
     /// Build a fixed-redshift 3D LUT slice for the requested `ions` (plus `IonId::HI` automatically).
     pub fn new(redshift: f64, model: IonizationModel, ions: &[IonId]) -> Self {
-        let z_safe = if redshift.is_finite() {
-            redshift
-        } else {
-            REDSHIFT_GRID[0]
-        };
-        let z_clamped = z_safe.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
-        let mut iz_r0 = 0usize;
-        for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
-            if z_clamped >= zg {
-                iz_r0 = k;
-            }
-        }
-        let z0 = REDSHIFT_GRID[iz_r0];
-        let z1 = REDSHIFT_GRID[iz_r0 + 1];
-        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
+        let (iz_r0, fz_r) = InterpCoords4D::redshift_coords(redshift);
 
         let mut needed = [false; 16];
         needed[IonId::HI.index()] = true;
@@ -1127,74 +1098,35 @@ impl FixedRedshiftCloudyLut {
                 continue;
             }
             ion_offsets[ion_idx] = data.len();
-            let s0_start = ion_idx * LUT_ION_STRIDE + iz_r0 * LUT_Z_RED_STRIDE;
-            let slice0 = &lut[s0_start..s0_start + Self::SLICE_LEN];
-            if fz_r == 0.0 {
-                data.extend(slice0.iter().map(|&q0| decode_u8_logf(q0)));
-            } else {
-                let s1_start = s0_start + LUT_Z_RED_STRIDE;
-                let slice1 = &lut[s1_start..s1_start + Self::SLICE_LEN];
-                data.extend(slice0.iter().zip(slice1.iter()).map(|(&q0, &q1)| {
-                    let v0 = decode_u8_logf(q0);
-                    let v1 = decode_u8_logf(q1);
-                    v0 + (v1 - v0) * fz_r
-                }));
+            let start = data.len();
+            data.resize(start + Self::SLICE_LEN, 0.0);
+            for (iz, w) in redshift_nodes(iz_r0, fz_r) {
+                let at = ion_idx * LUT_ION_STRIDE + iz * LUT_Z_RED_STRIDE;
+                for (v, &q) in data[start..].iter_mut().zip(&lut[at..at + Self::SLICE_LEN]) {
+                    *v += w * decode_u8_logf(q);
+                }
             }
         }
 
         Self { ion_offsets, data }
     }
 
-    /// Trilinear interpolation at a precomputed relative 3D index `base_rel = i_nh0 * NH_STRIDE + i_z0 * Z_STRIDE + i_t0`.
+    /// `log10(f_ion)` of the slice at `offset`, with the rule of [`InterpCoords4D`]. `nh`, `t`:
+    /// windows from [`cubic_window`]; `z`: cell and position on the metallicity axis.
     #[inline]
-    fn trilinear_at_rel(
-        &self,
-        offset: usize,
-        base_rel: usize,
-        f_nh: f64,
-        f_z: f64,
-        f_t: f64,
-    ) -> f64 {
-        let base = offset + base_rel;
-        let s = &self.data;
-
-        let c000 = s[base];
-        let c001 = s[base + 1];
-        let c010 = s[base + Self::Z_STRIDE];
-        let c011 = s[base + Self::Z_STRIDE + 1];
-
-        let base1 = base + Self::NH_STRIDE;
-        let c100 = s[base1];
-        let c101 = s[base1 + 1];
-        let c110 = s[base1 + Self::Z_STRIDE];
-        let c111 = s[base1 + Self::Z_STRIDE + 1];
-
-        let c00 = c000 + (c001 - c000) * f_t;
-        let c01 = c010 + (c011 - c010) * f_t;
-        let c10 = c100 + (c101 - c100) * f_t;
-        let c11 = c110 + (c111 - c110) * f_t;
-
-        let c0 = c00 + (c01 - c00) * f_z;
-        let c1 = c10 + (c11 - c10) * f_z;
-
-        (c0 + (c1 - c0) * f_nh).clamp(LOGF_MIN, LOGF_MAX)
-    }
-
-    /// Trilinear interpolation at precomputed `(i_nh0, f_nh, i_z0, f_z, i_t0, f_t)`.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn trilinear_at(
-        &self,
-        offset: usize,
-        i_nh0: usize,
-        f_nh: f64,
-        i_z0: usize,
-        f_z: f64,
-        i_t0: usize,
-        f_t: f64,
-    ) -> f64 {
-        let base_rel = i_nh0 * Self::NH_STRIDE + i_z0 * Self::Z_STRIDE + i_t0;
-        self.trilinear_at_rel(offset, base_rel, f_nh, f_z, f_t)
+    fn eval_at(&self, offset: usize, nh: (usize, [f64; 4]), z: (usize, f64), t: (usize, [f64; 4])) -> f64 {
+        let base = offset + nh.0 * Self::NH_STRIDE + z.0 * Self::Z_STRIDE + t.0;
+        let dot = |at: usize| -> f64 {
+            let c = &self.data[at..at + 4];
+            t.1[0] * c[0] + t.1[1] * c[1] + t.1[2] * c[2] + t.1[3] * c[3]
+        };
+        let mut val = 0.0;
+        for (k, w) in nh.1.iter().enumerate() {
+            let row = base + k * Self::NH_STRIDE;
+            let (lo, hi) = (dot(row), dot(row + Self::Z_STRIDE));
+            val += w * (lo + (hi - lo) * z.1);
+        }
+        val.clamp(LOGF_MIN, LOGF_MAX)
     }
 
     #[inline]
@@ -1225,7 +1157,7 @@ impl FixedRedshiftCloudyLut {
         self.ion_offsets[ion.index()] != usize::MAX
     }
 
-    /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` using 8-corner trilinear interpolation.
+    /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` with the rule of [`InterpCoords4D`].
     /// Returns `LOGF_MIN` if `ion` was not included in this pre-sliced LUT.
     #[inline]
     pub fn log10_ion_fraction_clamped(
@@ -1245,7 +1177,12 @@ impl FixedRedshiftCloudyLut {
 
         let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh_safe);
         let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z_sun, log_t_safe);
-        let val = self.trilinear_at(offset, i_nh0, f_nh, i_z0, f_z, i_t0, f_t);
+        let val = self.eval_at(
+            offset,
+            cubic_window(i_nh0, f_nh, NH_LEN),
+            (i_z0, f_z),
+            cubic_window(i_t0, f_t, T_LEN),
+        );
         if val <= LOGF_MIN + 1e-12 {
             LOGF_MIN
         } else {
@@ -1298,7 +1235,7 @@ impl FixedRedshiftCloudyLut {
     }
 
     /// Evaluate a fixed-size batch of `N` ion number densities `[cm^-3]` at identical `(n_H, T, Z)`,
-    /// computing `log10` and trilinear grid coordinates once per cell.
+    /// computing `log10` and the grid coordinates once per cell.
     /// Returns `0.0` for non-finite/non-positive `n_H` or `T`, or for any ion not included in the slice.
     #[inline]
     pub fn ion_number_densities<const N: usize>(
@@ -1321,16 +1258,14 @@ impl FixedRedshiftCloudyLut {
         };
         let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
         let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z, log_t);
-        let zt_off = i_z0 * Self::Z_STRIDE + i_t0;
-
         let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh);
-        let base_rel = i_nh0 * Self::NH_STRIDE + zt_off;
+        let (nh, t) = (cubic_window(i_nh0, f_nh, NH_LEN), cubic_window(i_t0, f_t, T_LEN));
         for (k, &ion) in ions.iter().enumerate() {
             let offset = self.ion_offsets[ion.index()];
             if offset == usize::MAX {
                 continue;
             }
-            let log_f = self.trilinear_at_rel(offset, base_rel, f_nh, f_z, f_t);
+            let log_f = self.eval_at(offset, nh, (i_z0, f_z), t);
             if log_f > LOGF_MIN + 1e-12 {
                 let spec = ion.spec();
                 let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
@@ -2277,7 +2212,7 @@ struct ExternalCloudyBinHeader {
 }
 
 /// Full-precision 4D CLOUDY ionization equilibrium table `(16 ions, z, log10 nH, log10 Z/Zsun, log10 T)`
-/// supporting arbitrary monotonic axes and zero-approximation quadrilinear interpolation.
+/// supporting arbitrary monotonic axes, with the interpolation rule of the embedded tables.
 #[derive(Debug, Clone)]
 pub struct ExternalCloudyGridTable {
     redshifts: Vec<f64>,
@@ -2325,6 +2260,9 @@ impl ExternalCloudyGridTable {
         provenance: CloudyGridProvenance,
     ) -> Result<Self, String> {
         Self::validate_axis("redshifts", &redshifts)?;
+        if redshifts[0] < 0.0 {
+            return Err(format!("CLOUDY grid axis 'redshifts' starts below 0 ({})", redshifts[0]));
+        }
         Self::validate_axis("log_nh", &log_nh)?;
         Self::validate_axis("log_z", &log_z)?;
         Self::validate_axis("log_t", &log_t)?;
@@ -2456,8 +2394,43 @@ impl ExternalCloudyGridTable {
         (lo, frac)
     }
 
-    /// Exact zero-approximation 4D quadrilinear interpolation of `log10(f_ion)` over arbitrary
-    /// monotonic `(z, log10 nH, log10 Z/Zsun, log10 T)` axes.
+    /// Offsets into one ion's grid and their weights: the rule of the embedded tables
+    /// ([`cubic_weights`], redshift in `ln(1 + z)`, metallicity linear) on arbitrary axes.
+    fn stencil(&self, log_nh: f64, log_z_sun: f64, log_t: f64, redshift: f64) -> Vec<(usize, f64)> {
+        let cubic = |axis: &[f64], value: f64, x: fn(f64) -> f64| {
+            let (i, _) = Self::axis_bracket(axis, value);
+            let v = if value.is_finite() { value } else { axis[0] };
+            let v = v.clamp(axis[0], axis[axis.len() - 1]);
+            let h = x(axis[i + 1]) - x(axis[i]);
+            let lo = if i > 0 { (x(axis[i]) - x(axis[i - 1])) / h } else { 0.0 };
+            let hi = axis.get(i + 2).map_or(0.0, |&n| (x(n) - x(axis[i + 1])) / h);
+            let w = cubic_weights(((x(v) - x(axis[i])) / h).clamp(0.0, 1.0), lo, hi);
+            (0..4).filter(|&k| w[k] != 0.0).map(|k| (i + k - 1, w[k])).collect::<Vec<_>>()
+        };
+        let (i_met, f_met) = Self::axis_bracket(&self.log_z, log_z_sun);
+        let met = [(i_met, 1.0 - f_met), (i_met + 1, f_met)];
+        let (nh, t) = (cubic(&self.log_nh, log_nh, |x| x), cubic(&self.log_t, log_t, |x| x));
+        let [_, _, n_nh, n_met, n_t] = self.shape();
+        let mut out = Vec::with_capacity(128);
+        for (iz, wz) in cubic(&self.redshifts, redshift, f64::ln_1p) {
+            for &(inh, wnh) in &nh {
+                for &(imet, wmet) in &met {
+                    let row = ((iz * n_nh + inh) * n_met + imet) * n_t;
+                    out.extend(t.iter().map(|&(it, wt)| (row + it, wz * wnh * wmet * wt)));
+                }
+            }
+        }
+        out
+    }
+
+    fn eval_stencil(&self, ion_idx: usize, stencil: &[(usize, f64)]) -> f64 {
+        let grid = &self.log10_fractions[ion_idx * (self.log10_fractions.len() / NUM_IONS)..];
+        let val: f64 = stencil.iter().map(|&(at, w)| w * grid[at]).sum();
+        val.clamp(LOGF_MIN, LOGF_MAX)
+    }
+
+    /// `log10(f_ion)` over arbitrary monotonic `(z, log10 nH, log10 Z/Zsun, log10 T)` axes, with
+    /// the interpolation rule of the embedded tables.
     pub fn eval_log10_fraction(
         &self,
         ion: IonId,
@@ -2466,55 +2439,7 @@ impl ExternalCloudyGridTable {
         log_t: f64,
         redshift: f64,
     ) -> f64 {
-        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
-        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
-        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z_sun);
-        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
-
-        let nt = self.log_t.len();
-        let nmet = self.log_z.len();
-        let nnh = self.log_nh.len();
-        let nz = self.redshifts.len();
-
-        let met_stride = nt;
-        let nh_stride = nmet * met_stride;
-        let z_stride = nnh * nh_stride;
-        let ion_stride = nz * z_stride;
-
-        let base0 = ion.index() * ion_stride
-            + iz0 * z_stride
-            + inh0 * nh_stride
-            + imet0 * met_stride
-            + it0;
-        let base1 = base0 + z_stride;
-        let d = &self.log10_fractions;
-
-        let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-        let c001 = d[base0 + met_stride] + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-        let c00 = c000 + (c001 - c000) * fmet;
-
-        let b01 = base0 + nh_stride;
-        let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-        let c011 = d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-        let c01 = c010 + (c011 - c010) * fmet;
-        let z0 = c00 + (c01 - c00) * fnh;
-
-        if fz_r == 0.0 {
-            return z0.clamp(LOGF_MIN, LOGF_MAX);
-        }
-
-        let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
-        let c101 = d[base1 + met_stride] + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
-        let c10 = c100 + (c101 - c100) * fmet;
-
-        let b11 = base1 + nh_stride;
-        let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
-        let c111 = d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
-        let c11 = c110 + (c111 - c110) * fmet;
-        let z1 = c10 + (c11 - c10) * fnh;
-
-        let val = if fz_r == 1.0 { z1 } else { z0 + (z1 - z0) * fz_r };
-        val.clamp(LOGF_MIN, LOGF_MAX)
+        self.eval_stencil(ion.index(), &self.stencil(log_nh, log_z_sun, log_t, redshift))
     }
 
     /// Exact linear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
@@ -2572,78 +2497,13 @@ impl ExternalCloudyGridTable {
         };
         let log_t = temp_k.max(10.0).log10();
 
-        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
-        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
-        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z);
-        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
-
-        let nt = self.log_t.len();
-        let nmet = self.log_z.len();
-        let nnh = self.log_nh.len();
-        let nz = self.redshifts.len();
-
-        let met_stride = nt;
-        let nh_stride = nmet * met_stride;
-        let z_stride = nnh * nh_stride;
-        let ion_stride = nz * z_stride;
-        let base_rel = iz0 * z_stride + inh0 * nh_stride + imet0 * met_stride + it0;
-        let d = &self.log10_fractions;
-
-        if fz_r == 0.0 {
-            for (idx, spec) in ION_SPECS.iter().enumerate() {
-                let base0 = idx * ion_stride + base_rel;
-                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-                let c001 = d[base0 + met_stride]
-                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-                let c00 = c000 + (c001 - c000) * fmet;
-
-                let b01 = base0 + nh_stride;
-                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-                let c011 =
-                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-                let c01 = c010 + (c011 - c010) * fmet;
-                let log_f = (c00 + (c01 - c00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
-
-                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
-                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
-                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
-                }
-            }
-        } else {
-            for (idx, spec) in ION_SPECS.iter().enumerate() {
-                let base0 = idx * ion_stride + base_rel;
-                let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
-                let c001 = d[base0 + met_stride]
-                    + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
-                let c00 = c000 + (c001 - c000) * fmet;
-
-                let b01 = base0 + nh_stride;
-                let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
-                let c011 =
-                    d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
-                let c01 = c010 + (c011 - c010) * fmet;
-                let z0 = c00 + (c01 - c00) * fnh;
-
-                let base1 = base0 + z_stride;
-                let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
-                let c101 = d[base1 + met_stride]
-                    + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
-                let c10 = c100 + (c101 - c100) * fmet;
-
-                let b11 = base1 + nh_stride;
-                let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
-                let c111 =
-                    d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
-                let c11 = c110 + (c111 - c110) * fmet;
-                let z1 = c10 + (c11 - c10) * fnh;
-
-                let log_f = (z0 + (z1 - z0) * fz_r).clamp(LOGF_MIN, LOGF_MAX);
-                if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
-                    let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
-                    let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-                    out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
-                }
+        let stencil = self.stencil(log_nh, log_z, log_t, redshift);
+        for (idx, spec) in ION_SPECS.iter().enumerate() {
+            let log_f = self.eval_stencil(idx, &stencil);
+            if log_f.is_finite() && log_f > LOGF_MIN + 1e-12 {
+                let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
+                let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+                out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
             }
         }
         out
