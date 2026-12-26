@@ -623,7 +623,7 @@ describe('Issue #1748 — Portal dedup, ICM/IGM/ISM viewer3d parity & local3d St
     assert.equal(sent.find((m) => m.type === 'cgs:telemetry')?.renderer, 'MockGL');
     const capRes = sent.find((m) => m.type === 'cgs:capture-frame-result');
     assert.ok(capRes && capRes.dataUrl.startsWith('data:image/png;base64,'));
-    assert.deepEqual(capRes.fieldRange, [18.5, 21.5]);
+    assert.deepEqual(capRes.view, { heightKpc: null, flat: false, field: '', bar: null });
     const movRes = sent.find((m) => m.type === 'cgs:movie-frame-result' && m.requestId === 'req-mov');
     assert.ok(movRes && movRes.png instanceof ArrayBuffer && movRes.width === 64 && movRes.height === 64);
     const badMov = sent.find((m) => m.type === 'cgs:movie-frame-result' && m.requestId === 'req-bad');

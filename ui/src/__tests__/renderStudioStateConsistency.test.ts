@@ -235,11 +235,6 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
     assert.equal(studioDefaults.overlays.showVirialSphere, false, 'RenderStudio showVirialSphere must default to false');
     assert.equal(studioDefaults.overlays.showTriad, false, 'RenderStudio showTriad must default to false');
     assert.equal(studioDefaults.overlays.showImpactRings, false, 'RenderStudio showImpactRings must default to false');
-    assert.equal(
-      studioDefaults.overlays.showVelocityVectors,
-      false,
-      'RenderStudio showVelocityVectors must default to false',
-    );
     assert.equal(studioDefaults.camera.autoOrbit, false);
 
     const storeState = store.get();

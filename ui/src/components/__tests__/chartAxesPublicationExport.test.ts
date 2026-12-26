@@ -4,43 +4,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { formatSciUnicode, parseMathRuns } from '../../utils/mathFormat';
-import { resolveActiveFieldWindow } from '../../data/catalog';
-import {
-  getColormapGradientStops,
-  resolveFieldColorbarMeta,
-} from '../FigureComposerModal';
 
 const readComponent = (name: string): string =>
   readFileSync(resolve(process.cwd(), 'src', 'components', name), 'utf8');
 
 describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fidelity', () => {
-  it('Finding 1: FigureComposerModal uses themed plot captures, active colormap, and numeric colorbar ticks', () => {
-    const infernoStops = getColormapGradientStops('inferno', 5);
-    const viridisStops = getColormapGradientStops('viridis', 5);
-    const cividisStops = getColormapGradientStops('cividis', 5);
-    assert.equal(infernoStops.length, 5);
-    assert.equal(viridisStops.length, 5);
-    assert.notEqual(
-      infernoStops[2].color,
-      viridisStops[2].color,
-      'Viridis mid-stop must differ from Inferno',
-    );
-    assert.notEqual(
-      infernoStops[4].color,
-      cividisStops[4].color,
-      'Cividis high-stop must differ from Inferno',
-    );
-
-    const tempMeta = resolveFieldColorbarMeta('temperature');
-    assert.equal(tempMeta.minLabel, '4.0');
-    assert.equal(tempMeta.maxLabel, '7.0');
-    assert.ok(tempMeta.unitLabel.includes('K'));
-
-    const customMeta = resolveFieldColorbarMeta('density', [-4.5, 0.5], 'log n_H (cm^-3)');
-    assert.equal(customMeta.minLabel, '-4.5');
-    assert.equal(customMeta.maxLabel, '0.5');
-    assert.equal(customMeta.unitLabel, 'log n_H (cm^-3)');
-
+  it('Finding 1: FigureComposerModal uses themed plot captures', () => {
     const src = readComponent('FigureComposerModal.ts');
     assert.ok(
       src.includes('ctx.captureSpectraCanvas(this.figTheme)'),
@@ -53,10 +22,6 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
     assert.ok(
       src.includes('this.recaptureThemedPlotCanvases()'),
       'FigureComposerModal must re-capture themed canvases on theme toggle',
-    );
-    assert.ok(
-      src.includes('cgsActiveCmapGrad') && !src.includes('cgsInfernoGrad'),
-      'SVG colorbar must use active colormap gradient rather than hardcoded Inferno',
     );
   });
 
@@ -226,7 +191,7 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
     }
   });
 
-  it('Review fixes: preserves SpectraPane hit-test layouts, passes rendered field window/unit, and matches FITS colorbar to active stretch', () => {
+  it('Review fixes: preserves SpectraPane hit-test layouts, gives the composer only what was rendered, and matches FITS colorbar to active stretch', () => {
     // 1. SpectraPane.renderExportCanvas saves and restores lastStackLayout & lastDetectLayout
     const spectraSrc = readComponent('SpectraPane.ts');
     assert.ok(
@@ -237,44 +202,22 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
       'SpectraPane.renderExportCanvas must save and restore live hit-test layouts',
     );
 
-    // 2. Active field window & unit resolution matches live shader window, THOR/Nelson16 presets, and emission lines
-    const thorWin = resolveActiveFieldWindow({
-      renderMode: 'volume',
-      activeField: 'T',
-      transferPreset: 'thor',
-    });
-    assert.deepEqual(thorWin.fieldRange, [3.9, 6.3]);
-    assert.equal(thorWin.fieldUnit, 'log₁₀ T (K)');
-
-    const nelsonWin = resolveActiveFieldWindow({
-      renderMode: 'volume',
-      activeField: 'T',
-      transferPreset: 'nelson16',
-    });
-    assert.deepEqual(nelsonWin.fieldRange, [4.4, 6.3]);
-
-    const liveOverride = resolveActiveFieldWindow({
-      renderMode: 'volume',
-      activeField: 'T',
-      transferPreset: 'thor',
-      liveRange: [4.1, 5.9],
-    });
-    assert.deepEqual(liveOverride.fieldRange, [4.1, 5.9]);
-
-    const emisWin = resolveActiveFieldWindow({
-      renderMode: 'emission',
-      activeField: 'nH',
-      activeEmissionLine: 'Ha_6563',
-    });
-    assert.deepEqual(emisWin.fieldRange, [-21.5, -14.5]);
-    assert.ok(emisWin.fieldUnit.includes('SB'));
-
+    // 2. The figure composer gets a rendered plot or nothing: an on-screen canvas exists before any spectrum does
     const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+    const composerCtx = mainSrc.slice(mainSrc.indexOf('const getFigureComposerContext'), mainSrc.indexOf('const figureComposerModal'));
     assert.ok(
-      mainSrc.includes('fieldRange: activeFieldWin.fieldRange') &&
-        mainSrc.includes('fieldUnit: activeFieldWin.fieldUnit') &&
-        mainSrc.includes('viewport.getActiveColorbarRange()'),
-      'main.ts must pass active rendered fieldRange and fieldUnit into FigureComposerContext',
+      composerCtx.includes('spectra.renderExportCanvas(theme)') &&
+        composerCtx.includes('spectra.renderAnalysisExportCanvas(theme)') &&
+        !composerCtx.includes('querySelector'),
+      'main.ts must not fall back to a live canvas',
+    );
+    assert.ok(
+      composerCtx.includes('view3d: () => viewport.capturedView()') && !/r200c \?\? half/.test(composerCtx),
+      'scale and colour bar come from the captured frame, and half a box is no R200c',
+    );
+    assert.ok(
+      composerCtx.includes("redshift: obj.scale === 'ISM' || (isLocalObject(obj) && !obj.redshift) ? NaN : obj.redshift"),
+      'a redshift that was never given is not shown as 0',
     );
 
     // 3. FitsWorkspace export colorbar uses cached stretch bounds (e.g. zscale) rather than raw data extrema

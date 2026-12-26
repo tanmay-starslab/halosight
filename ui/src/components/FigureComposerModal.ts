@@ -1,10 +1,11 @@
 import { noteLines } from '../lib/ionCubeModel';
-import { lut } from '../engine/colormaps';
+import type { CapturedView } from '../lib/capturedView';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeLatex, sanitizeExportFilename, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { crc32 } from '../utils/binaryExport';
 import { uisfx } from '../utils/uisfx';
+import { formatLegendBound } from './explorerHudModel';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -23,87 +24,41 @@ export interface FigureComposerContext {
   scale: string;
   galaxyLabel: string;
   suite: string;
-  fieldLabel: string;
-  colormap?: string;
-  fieldRange?: [number, number];
-  fieldUnit?: string;
+  /** NaN in any number below means it is not known; the figure then leaves it out. */
   bKpc: number;
   rVirKpc: number;
   redshift: number;
-  resolvingPower: number;
+  /** R of the drawn spectra, per band when they differ; '' when there is no one value. */
+  resolvingPower: string;
   snr: number;
+  /** What the spectra panel shows, in the words of the caption. */
+  spectraShown: string;
   theme: 'dark' | 'light';
   topIons: Array<{ label: string; logN: number; ewMa?: number }>;
   capture3dDataUrl: () => Promise<string | null>;
   /** What the reader must know about the ions of the last 3D capture; '' for none. */
   note3d?: () => string;
+  /** Scale and colour bar of the last 3D capture. */
+  view3d?: () => CapturedView | null;
   captureSpectraCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
   captureAnalysisCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
 }
 
-export function getColormapGradientStops(
-  cmapName = 'inferno',
-  n = 7,
-): Array<{ offset: number; color: string }> {
-  const table = lut(cmapName || 'inferno');
-  const count = Math.max(2, n);
-  const stops: Array<{ offset: number; color: string }> = [];
-  for (let i = 0; i < count; i++) {
-    const t = i / (count - 1);
-    const idx = Math.min(255, Math.max(0, Math.round(t * 255))) * 4;
-    stops.push({
-      offset: t,
-      color: `rgb(${table[idx]},${table[idx + 1]},${table[idx + 2]})`,
-    });
-  }
-  return stops;
+/** The longest 1, 2 or 5 times a power of ten that fits in `maxPx`, as a bar for a picture at `pxPerKpc`. */
+export function roundScaleBar(pxPerKpc: number, maxPx: number): { px: number; label: string } {
+  const max = maxPx / pxPerKpc;
+  const p = 10 ** Math.floor(Math.log10(max));
+  const kpc = ([5, 2].find((m) => m * p <= max) ?? 1) * p;
+  const [div, unit] = kpc >= 1000 ? [1000, 'Mpc'] : kpc >= 1 ? [1, 'kpc'] : kpc >= 1e-5 ? [1e-3, 'pc'] : [1 / 206264806.247, 'AU'];
+  return { px: kpc * pxPerKpc, label: `${Number((kpc / div).toPrecision(3))} ${unit}` };
 }
 
-export function resolveFieldColorbarMeta(
-  fieldLabel: string,
-  range?: [number, number],
-  unit?: string,
-): { minLabel: string; maxLabel: string; unitLabel: string } {
-  const key = (fieldLabel || '').toLowerCase();
-  let lo = -5.0;
-  let hi = 0.0;
-  let defaultUnit = 'log₁₀ n_H (cm⁻³)';
-  if (key.includes('temp')) {
-    lo = 4.0;
-    hi = 7.0;
-    defaultUnit = 'log₁₀ T (K)';
-  } else if (key.includes('metal') || key.includes('z/z')) {
-    lo = -2.5;
-    hi = 0.5;
-    defaultUnit = 'log₁₀ (Z/Z☉)';
-  } else if (key.includes('vel')) {
-    lo = -300;
-    hi = 300;
-    defaultUnit = 'v (km s⁻¹)';
-  } else if (key.includes('sb_') || key.includes('emission')) {
-    lo = -20.0;
-    hi = -16.0;
-    defaultUnit = 'log₁₀ SB (erg s⁻¹ cm⁻² arcsec⁻²)';
-  } else if (key.includes('press')) {
-    lo = 1.0;
-    hi = 5.0;
-    defaultUnit = 'log₁₀ (P/k_B) (K cm⁻³)';
-  } else if (key.includes('entrop')) {
-    lo = 0.5;
-    hi = 3.0;
-    defaultUnit = 'log₁₀ K (keV cm²)';
-  }
-  if (range && Number.isFinite(range[0]) && Number.isFinite(range[1]) && range[1] > range[0]) {
-    lo = range[0];
-    hi = range[1];
-  }
-  const fmt = (v: number) => (Math.abs(v) >= 100 ? String(Math.round(v)) : v.toFixed(1));
-  return {
-    minLabel: fmt(lo),
-    maxLabel: fmt(hi),
-    unitLabel: unit && unit.trim() ? unit.trim() : defaultUnit,
-  };
-}
+/** What an empty panel says: what is missing, and what to do. */
+const EMPTY_PANEL: Record<Exclude<ComposerPanelKind, 'metadata-summary'>, string> = {
+  '3d-stage': 'No 3D view captured yet. Open 3D View and try again.',
+  'voigt-spectra': 'No spectrum made yet. Open Spectra and try again.',
+  'radial-analysis': 'No analysis plot made yet. Open Analysis and try again.',
+};
 
 export interface FigureComposerOptions {
   getContext: () => FigureComposerContext;
@@ -248,57 +203,23 @@ function sanitizeSlug(raw: string): string {
   return cleaned;
 }
 
-function safeFiniteNum(val: unknown, fallback = 0): number {
-  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+/** `text` of a number that is known, else nothing. Lengths, R and S/N are known only when positive. */
+function known(val: number, text: (v: number) => string, min = Number.MIN_VALUE): string {
+  return Number.isFinite(val) && val >= min ? text(val) : '';
 }
 
-function formatNum(val: number, digits = 1): string {
-  if (!Number.isFinite(val)) return '0';
-  return val.toFixed(digits);
-}
-
-function isCanvasVisuallyNonEmpty(c: HTMLCanvasElement | null): boolean {
-  if (!c || c.width <= 0 || c.height <= 0) return false;
-  try {
-    const probe = document.createElement('canvas');
-    probe.width = 24;
-    probe.height = 24;
-    const pctx = probe.getContext('2d');
-    if (!pctx) return true;
-    pctx.drawImage(c, 0, 0, 24, 24);
-    const px = pctx.getImageData(0, 0, 24, 24).data;
-    let painted = 0;
-    for (let i = 0; i < px.length; i += 4) {
-      if (px[i + 3] > 20 && px[i] + px[i + 1] + px[i + 2] > 18) {
-        painted += 1;
-      }
-    }
-    return painted >= 8;
-  } catch {
-    return false;
-  }
-}
-
-function isImageVisuallyNonEmpty(img: HTMLImageElement | null): boolean {
-  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return false;
-  try {
-    const probe = document.createElement('canvas');
-    probe.width = 24;
-    probe.height = 24;
-    const pctx = probe.getContext('2d');
-    if (!pctx) return true;
-    pctx.drawImage(img, 0, 0, 24, 24);
-    const px = pctx.getImageData(0, 0, 24, 24).data;
-    let brightPixels = 0;
-    for (let i = 0; i < px.length; i += 4) {
-      if (px[i] + px[i + 1] + px[i + 2] > 42 && px[i + 3] > 20) {
-        brightPixels += 1;
-      }
-    }
-    return brightPixels >= 24;
-  } catch {
-    return true;
-  }
+/**
+ * A lost or cleared WebGL buffer reads back fully transparent; the 3D view paints every pixel opaque, however dark.
+ * So only transparency means that nothing was captured.
+ */
+function isBlankReadback(img: HTMLImageElement): boolean {
+  const probe = document.createElement('canvas');
+  probe.width = 24;
+  probe.height = 24;
+  const g = probe.getContext('2d');
+  if (!g) return false;
+  g.drawImage(img, 0, 0, 24, 24);
+  return g.getImageData(0, 0, 24, 24).data.every((v, i) => i % 4 !== 3 || v === 0);
 }
 
 function loadImage(dataUrl: string | null): Promise<HTMLImageElement | null> {
@@ -587,12 +508,13 @@ export class FigureComposerModal {
   private figTheme: ComposerTheme = 'light';
   private panels: ComposerPanelSlot[] = [
     { kind: '3d-stage', title: '3D Volume Stage', tag: '(a)' },
-    { kind: 'voigt-spectra', title: '16-Ion Voigt Spectra', tag: '(b)' },
-    { kind: 'radial-analysis', title: 'Radial / Phase Profile', tag: '(c)' },
+    { kind: 'voigt-spectra', title: 'Voigt Spectra', tag: '(b)' },
+    { kind: 'radial-analysis', title: 'Analysis Plot', tag: '(c)' },
     { kind: 'metadata-summary', title: 'Observables & Caption', tag: '(d)' },
   ];
   private figureTitle = '';
   private figureCaption = '';
+  private autoCaption = '';
 
   private previewCanvas!: HTMLCanvasElement;
   private slotListEl!: HTMLElement;
@@ -604,6 +526,9 @@ export class FigureComposerModal {
 
   private cached3dDataUrl: string | null = null;
   private cached3dImg: HTMLImageElement | null = null;
+  /** Read together with the picture: a later capture elsewhere must not relabel it. */
+  private cached3dView: CapturedView | null = null;
+  private cached3dNote = '';
   private cachedSpectraCanvas: HTMLCanvasElement | null = null;
   private cachedAnalysisCanvas: HTMLCanvasElement | null = null;
   private lastCtx: FigureComposerContext | null = null;
@@ -881,24 +806,23 @@ export class FigureComposerModal {
       return;
     }
     this.lastCtx = ctx;
-    this.figureTitle = `${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale}, z = ${formatNum(ctx.redshift, 2)})`;
-    this.figureCaption =
-      `Multi-panel HaloSight synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
-      `R_200c = ${formatNum(ctx.rVirKpc, 0)} kpc) along sightline b = ${formatNum(ctx.bKpc, 1)} kpc ` +
-      `(R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}, S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}). ` +
-      `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.`;
-
+    this.figureTitle = `${ctx.galaxyLabel} (${[ctx.suite, ctx.scale, known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0)].filter(Boolean).join(', ')})`;
+    this.figureCaption = this.autoCaption = '';
     this.titleInputEl.value = this.figureTitle;
-    this.captionInputEl.value = this.figureCaption;
     this.statusEl.textContent = '';
-    this.cached3dDataUrl = null;
-    this.cached3dImg = null;
+    this.clear3d();
     this.previewCanvas.dataset.hasLive3d = 'pending';
 
     this.syncControlsUi();
     this.renderSlotsUi();
-    this.redrawAll();
     void this.captureSourcesAndRedraw();
+  }
+
+  private clear3d(): void {
+    this.cached3dDataUrl = null;
+    this.cached3dImg = null;
+    this.cached3dView = null;
+    this.cached3dNote = '';
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -1018,6 +942,7 @@ export class FigureComposerModal {
       return;
     }
     this.recaptureThemedPlotCanvases();
+    this.redrawAll();
 
     const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1025,11 +950,15 @@ export class FigureComposerModal {
       try {
         const dataUrl = sanitizeRasterDataUrl(await ctx.capture3dDataUrl());
         if (this.destroyed || gen !== this.captureGen || !this.openState) return;
+        const view = ctx.view3d?.() ?? null;
+        const note = ctx.note3d?.() ?? '';
         const img = await loadImage(dataUrl);
         if (this.destroyed || gen !== this.captureGen || !this.openState) return;
-        if (isImageVisuallyNonEmpty(img) && img && dataUrl) {
+        if (img && dataUrl && !isBlankReadback(img)) {
           this.cached3dDataUrl = dataUrl;
           this.cached3dImg = img;
+          this.cached3dView = view;
+          this.cached3dNote = note;
           this.recaptureThemedPlotCanvases();
           this.previewCanvas.dataset.hasLive3d = 'true';
           this.redrawAll();
@@ -1051,7 +980,7 @@ export class FigureComposerModal {
     }
 
     if (!this.destroyed && gen === this.captureGen && this.openState) {
-      this.previewCanvas.dataset.hasLive3d = String(isImageVisuallyNonEmpty(this.cached3dImg));
+      this.previewCanvas.dataset.hasLive3d = String(Boolean(this.cached3dImg));
       this.redrawAll();
     }
   }
@@ -1142,8 +1071,7 @@ export class FigureComposerModal {
 
     g.fillStyle = muted;
     g.font = `500 ${Math.round(11 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-    const subtitle = `${ctx.scale}\u2003${ctx.suite}\u2003b = ${formatNum(ctx.bKpc, 1)} kpc\u2003R200c = ${formatNum(ctx.rVirKpc, 0)} kpc\u2003z = ${formatNum(ctx.redshift, 2)}`;
-    g.fillText(subtitle, pad, pad + Math.round(21 * scale));
+    g.fillText(this.subtitle(ctx), pad, pad + Math.round(21 * scale));
 
     const rects = this.computePanelRects(w, h);
     const activeCount = LAYOUT_SPECS[this.layout].slotCount;
@@ -1192,6 +1120,69 @@ export class FigureComposerModal {
     );
   }
 
+  private subtitle(ctx: FigureComposerContext): string {
+    return [
+      ctx.scale,
+      ctx.suite,
+      known(ctx.bKpc, (b) => `b = ${b.toFixed(1)} kpc`, 0),
+      known(ctx.rVirKpc, (r) => `R200c = ${r.toFixed(0)} kpc`),
+      known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0),
+    ].filter(Boolean).join('\u2003');
+  }
+
+  /** The rows of the summary panel; a row whose number is not known is left out. */
+  private metaRows(ctx: FigureComposerContext): Array<[string, string]> {
+    const ratio = known(ctx.rVirKpc, (r) => ` (${(ctx.bKpc / r).toFixed(2)} R200c)`);
+    const rows: Array<[string, string]> = [
+      ['Target Halo', `${ctx.galaxyLabel} (${ctx.suite})`],
+      ['Cosmic Scale', [ctx.scale, known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0)].filter(Boolean).join('\u2003')],
+      ['Impact Param', known(ctx.bKpc, (b) => `b = ${b.toFixed(1)} kpc${ratio}`, 0)],
+      ['Virial Radius', known(ctx.rVirKpc, (r) => `R200c = ${r.toFixed(1)} kpc`)],
+      ['Spectrograph', [ctx.resolvingPower && `R = ${ctx.resolvingPower}`, known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean).join('\u2003')],
+      ['3D Field', this.cached3dView?.field ?? ''],
+    ];
+    return rows.filter(([, v]) => v);
+  }
+
+  /** The caption names only the panels in the figure that hold something. */
+  private buildCaption(ctx: FigureComposerContext): string {
+    const facts = [known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0), known(ctx.rVirKpc, (r) => `R_200c = ${r.toFixed(0)} kpc`)];
+    const instrument = [ctx.resolvingPower && `R = ${ctx.resolvingPower}`, known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean);
+    const shown = this.panels.slice(0, LAYOUT_SPECS[this.layout].slotCount).flatMap(({ kind }) =>
+      kind === '3d-stage' && this.cached3dImg ? ['the 3D view']
+        : kind === 'voigt-spectra' && this.cachedSpectraCanvas ? [ctx.spectraShown]
+          : kind === 'radial-analysis' && this.cachedAnalysisCanvas ? ['the analysis plot'] : []);
+    return (
+      `HaloSight figure of ${ctx.galaxyLabel} (${[ctx.suite, ...facts].filter(Boolean).join(', ')})` +
+      known(ctx.bKpc, (b) => ` along a sightline at b = ${b.toFixed(1)} kpc`, 0) +
+      (instrument.length ? ` (${instrument.join(', ')})` : '') +
+      '.' +
+      (shown.length ? ` Panels show ${shown.join(', ').replace(/, ([^,]*)$/, ' and $1')}.` : '')
+    );
+  }
+
+  /** Follow what the panels hold until the user writes a caption. */
+  private syncCaption(): void {
+    if (!this.lastCtx) return;
+    const next = this.buildCaption(this.lastCtx);
+    if (this.figureCaption === this.autoCaption) this.captionInputEl.value = this.figureCaption = next;
+    this.autoCaption = next;
+  }
+
+  /** Pixels per picture pixel when the captured frame fills panel `r`, cropped at its centre. */
+  private coverRatio(img: HTMLImageElement, r: PanelRect): number {
+    return Math.max(r.w / img.naturalWidth, r.h / img.naturalHeight);
+  }
+
+  /** Length bar for the frame in `r`, from the camera that made it; null when the frame did not say. */
+  private stageScaleBar(r: PanelRect): { px: number; label: string } | null {
+    const img = this.cached3dImg;
+    const view = this.cached3dView;
+    if (!img || !view?.heightKpc) return null;
+    const bar = roundScaleBar((this.coverRatio(img, r) * img.naturalHeight) / view.heightKpc, r.w * 0.25);
+    return view.flat ? bar : { ...bar, label: `${bar.label} at view centre` };
+  }
+
   private drawPanelContent(
     g: CanvasRenderingContext2D,
     slot: ComposerPanelSlot,
@@ -1204,116 +1195,74 @@ export class FigureComposerModal {
     const topClear = Math.round(32 * scale);
 
     if (slot.kind === '3d-stage') {
-      if (isImageVisuallyNonEmpty(this.cached3dImg) && this.cached3dImg) {
-        const iw = this.cached3dImg.naturalWidth;
-        const ih = this.cached3dImg.naturalHeight;
-        if (iw > 0 && ih > 0) {
-          // Center-cover crop so the glowing 3D galaxy fills Panel (a) cleanly without pillarbox bars
-          const ratio = Math.max(r.w / iw, r.h / ih);
-          const dw = iw * ratio;
-          const dh = ih * ratio;
-          g.save();
-          g.beginPath();
-          g.rect(r.x, r.y, r.w, r.h);
-          g.clip();
-          g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
-          g.restore();
-        }
-      } else {
-        // High-contrast astrophysical halo + virial ring + sightline fallback if WebGL readback is blank
-        const cx = r.x + r.w * 0.5;
-        const cy = r.y + r.h * 0.52;
-        const rad = Math.min(r.w, r.h) * 0.39;
-        const grad = g.createRadialGradient(cx, cy, rad * 0.04, cx, cy, rad);
-        grad.addColorStop(0, 'rgba(254, 236, 166, 0.96)');
-        grad.addColorStop(0.26, 'rgba(224, 108, 52, 0.78)');
-        grad.addColorStop(0.58, 'rgba(104, 34, 118, 0.48)');
-        grad.addColorStop(0.86, 'rgba(26, 16, 54, 0.22)');
-        grad.addColorStop(1, 'rgba(5, 7, 11, 0)');
-        g.fillStyle = grad;
-        g.fillRect(r.x, r.y, r.w, r.h);
-
-        // Virial R200c dashed circle + active sightline ray
-        g.save();
-        g.strokeStyle = 'rgba(217, 164, 65, 0.45)';
-        g.lineWidth = Math.max(1, scale);
-        g.setLineDash([4 * scale, 4 * scale]);
-        g.beginPath();
-        g.arc(cx, cy, rad * 0.78, 0, Math.PI * 2);
-        g.stroke();
-        g.setLineDash([]);
-        g.strokeStyle = 'rgba(255, 224, 130, 0.85)';
-        g.lineWidth = Math.max(1.2, 1.4 * scale);
-        g.beginPath();
-        g.moveTo(cx - rad * 0.85, cy + rad * 0.28);
-        g.lineTo(cx + rad * 0.85, cy - rad * 0.22);
-        g.stroke();
-        g.restore();
+      const img = this.cached3dImg;
+      if (!img) {
+        this.drawEmptyPanel(g, slot.kind, r, scale, '#9aa1b0');
+        return;
       }
+      // Centre-cover crop: the frame fills the panel without bars at the sides
+      const ratio = this.coverRatio(img, r);
+      const dw = img.naturalWidth * ratio;
+      const dh = img.naturalHeight * ratio;
+      g.save();
+      g.beginPath();
+      g.rect(r.x, r.y, r.w, r.h);
+      g.clip();
+      g.drawImage(img, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+      g.restore();
 
       // Scale bar (bottom-left)
-      const barW = Math.round(r.w * 0.22);
-      const barX = r.x + innerPad;
-      const barY = r.y + r.h - Math.round(18 * scale);
-      g.fillStyle = '#ffffff';
-      g.fillRect(barX, barY, barW, Math.max(2, Math.round(2.5 * scale)));
-      g.font = `600 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-      g.textBaseline = 'bottom';
-      const scaleLenKpc = Math.max(10, Math.round((safeFiniteNum(ctx.rVirKpc, 200) * 0.5) / 10) * 10);
-      g.fillText(`${scaleLenKpc} kpc`, barX, barY - Math.round(4 * scale));
-
-      // Colorbar (bottom-right) using active colormap with numeric min/max ticks and physical units
-      const cbW = Math.round(r.w * 0.30);
-      const cbH = Math.max(6, Math.round(8 * scale));
-      const cbX = r.x + r.w - innerPad - cbW;
-      const cbY = r.y + r.h - Math.round(28 * scale);
-      const cbStops = getColormapGradientStops(ctx.colormap || 'inferno', 7);
-      const cbMeta = resolveFieldColorbarMeta(ctx.fieldLabel, ctx.fieldRange, ctx.fieldUnit);
-      const cbGrad = g.createLinearGradient(cbX, cbY, cbX + cbW, cbY);
-      for (const s of cbStops) {
-        cbGrad.addColorStop(s.offset, s.color);
+      const sb = this.stageScaleBar(r);
+      if (sb) {
+        const barX = r.x + innerPad;
+        const barY = r.y + r.h - Math.round(18 * scale);
+        g.fillStyle = '#ffffff';
+        g.fillRect(barX, barY, sb.px, Math.max(2, Math.round(2.5 * scale)));
+        g.font = `600 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+        g.textBaseline = 'bottom';
+        g.fillText(sb.label, barX, barY - Math.round(4 * scale));
       }
-      g.fillStyle = cbGrad;
-      g.fillRect(cbX, cbY, cbW, cbH);
-      g.strokeStyle = 'rgba(255,255,255,0.5)';
-      g.lineWidth = Math.max(1, 0.8 * scale);
-      g.strokeRect(cbX, cbY, cbW, cbH);
 
+      // Colour bar (bottom-right): the one on screen when the frame was captured
+      const cb = this.cached3dView?.bar;
+      if (cb) {
+        const cbW = Math.round(r.w * 0.30);
+        const cbH = Math.max(6, Math.round(8 * scale));
+        const cbX = r.x + r.w - innerPad - cbW;
+        const cbY = r.y + r.h - Math.round(28 * scale);
+        const cbGrad = g.createLinearGradient(cbX, cbY, cbX + cbW, cbY);
+        for (const [at, color] of cb.stops) cbGrad.addColorStop(at, color);
+        g.fillStyle = cbGrad;
+        g.fillRect(cbX, cbY, cbW, cbH);
+        g.strokeStyle = 'rgba(255,255,255,0.5)';
+        g.lineWidth = Math.max(1, 0.8 * scale);
+        g.strokeRect(cbX, cbY, cbW, cbH);
+
+        g.fillStyle = '#e5e7eb';
+        g.font = `500 ${Math.round(8.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+        g.textBaseline = 'bottom';
+        g.textAlign = 'right';
+        g.fillText(this.cached3dView?.field ?? '', cbX + cbW, cbY - Math.round(3 * scale), r.w * 0.55);
+
+        g.font = `500 ${Math.round(8 * scale)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        g.textBaseline = 'top';
+        g.fillText(formatLegendBound(cb.hi, cb.isLog, cb.signed), cbX + cbW, cbY + cbH + Math.round(2 * scale));
+        g.textAlign = 'left';
+        g.fillText(formatLegendBound(cb.lo, cb.isLog, cb.signed), cbX, cbY + cbH + Math.round(2 * scale));
+      }
       g.fillStyle = '#e5e7eb';
-      g.font = `500 ${Math.round(8.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-      g.textBaseline = 'bottom';
-      g.textAlign = 'left';
-      g.fillText(`${ctx.fieldLabel} [${cbMeta.unitLabel}]`, cbX, cbY - Math.round(3 * scale));
-
       g.font = `500 ${Math.round(8 * scale)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       g.textBaseline = 'top';
-      g.textAlign = 'left';
-      g.fillText(cbMeta.minLabel, cbX, cbY + cbH + Math.round(2 * scale));
-      g.textAlign = 'right';
-      g.fillText(cbMeta.maxLabel, cbX + cbW, cbY + cbH + Math.round(2 * scale));
-      g.textAlign = 'left';
-      g.fillStyle = '#e5e7eb';
-      noteLines(ctx.note3d?.()).forEach((line, k) => {
+      noteLines(this.cached3dNote).forEach((line, k) => {
         g.fillText(line, r.x + innerPad, r.y + topClear + Math.round((2 + 12 * k) * scale), r.w - 2 * innerPad);
       });
       return;
     }
 
-    if (slot.kind === 'voigt-spectra') {
-      if (isCanvasVisuallyNonEmpty(this.cachedSpectraCanvas) && this.cachedSpectraCanvas) {
-        this.drawFitCanvas(g, this.cachedSpectraCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
-      } else {
-        this.drawSchematicSpectra(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
-      }
-      return;
-    }
-
-    if (slot.kind === 'radial-analysis') {
-      if (isCanvasVisuallyNonEmpty(this.cachedAnalysisCanvas) && this.cachedAnalysisCanvas) {
-        this.drawFitCanvas(g, this.cachedAnalysisCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
-      } else {
-        this.drawSchematicRadialProfile(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
-      }
+    if (slot.kind !== 'metadata-summary') {
+      const plot = slot.kind === 'voigt-spectra' ? this.cachedSpectraCanvas : this.cachedAnalysisCanvas;
+      if (plot) this.drawFitCanvas(g, plot, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
+      else this.drawEmptyPanel(g, slot.kind, r, scale, pal.muted);
       return;
     }
 
@@ -1321,22 +1270,14 @@ export class FigureComposerModal {
     const x0 = r.x + Math.round(14 * scale);
     let y = r.y + Math.round(38 * scale);
     const lineH = Math.round(18 * scale);
-    const rows: Array<[string, string]> = [
-      ['Target Halo', `${ctx.galaxyLabel} (${ctx.suite})`],
-      ['Cosmic Scale', `${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`],
-      ['Impact Param', `b = ${formatNum(ctx.bKpc, 1)} kpc (${formatNum(ctx.bKpc / Math.max(1, safeFiniteNum(ctx.rVirKpc, 1)), 2)} R200c)`],
-      ['Virial Radius', `R200c = ${formatNum(ctx.rVirKpc, 1)} kpc`],
-      ['Spectrograph', `R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}\u2003S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}`],
-      ['Active Field', ctx.fieldLabel],
-    ];
-    for (const [k, v] of rows) {
+    for (const [k, v] of this.metaRows(ctx)) {
       g.fillStyle = pal.muted;
       g.font = `600 ${Math.round(10.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
       g.textBaseline = 'top';
       g.fillText(k, x0, y);
       g.fillStyle = pal.ink;
       g.font = `500 ${Math.round(10.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-      g.fillText(v, x0 + Math.round(92 * scale), y);
+      g.fillText(v, x0 + Math.round(92 * scale), y, r.x + r.w - x0 - Math.round(100 * scale));
       y += lineH;
     }
 
@@ -1353,7 +1294,7 @@ export class FigureComposerModal {
         if (!ion) continue;
         g.fillStyle = pal.ink;
         g.font = `500 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-        g.fillText(`${ion.label}:  log N = ${formatNum(ion.logN, 2)}`, x0, y);
+        g.fillText(`${ion.label}:  log N = ${ion.logN.toFixed(2)}`, x0, y);
         y += Math.round(15 * scale);
       }
     }
@@ -1374,98 +1315,13 @@ export class FigureComposerModal {
     g.drawImage(src, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh);
   }
 
-  private drawSchematicSpectra(
-    g: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    ctx: FigureComposerContext,
-    scale: number,
-    pal: { ink: string; muted: string; border: string; accent: string },
-  ): void {
-    const srcIons = Array.isArray(ctx.topIons) ? ctx.topIons : [];
-    const ions = srcIons.length >= 3 ? srcIons.slice(0, 3) : [
-      { label: 'H I 1216', logN: 15.8 },
-      { label: 'C IV 1548', logN: 13.9 },
-      { label: 'O VI 1032', logN: 14.3 },
-    ];
-    const rowH = h / ions.length;
-    ions.forEach((ion, idx) => {
-      const ry = y + idx * rowH;
-      const baseLine = ry + rowH * 0.28;
-      const depth = rowH * 0.56;
-      g.strokeStyle = pal.border;
-      g.lineWidth = Math.max(1, 0.8 * scale);
-      g.beginPath();
-      g.moveTo(x, baseLine);
-      g.lineTo(x + w, baseLine);
-      g.stroke();
-
-      g.strokeStyle = idx === 0 ? pal.accent : idx === 1 ? '#3b82f6' : '#10b981';
-      g.lineWidth = Math.max(1.2, 1.5 * scale);
-      g.beginPath();
-      const nPts = 80;
-      const center = 0.45 + idx * 0.05;
-      for (let p = 0; p <= nPts; p++) {
-        const t = p / nPts;
-        const dv = (t - center) / 0.06;
-        const dip = Math.exp(-dv * dv) * (0.55 + 0.12 * idx);
-        const px = x + t * w;
-        const py = baseLine + dip * depth;
-        if (p === 0) g.moveTo(px, py);
-        else g.lineTo(px, py);
-      }
-      g.stroke();
-
-      g.fillStyle = pal.ink;
-      g.font = `600 ${Math.round(9.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-      g.textBaseline = 'top';
-      g.fillText(`${ion.label} (log N = ${formatNum(ion.logN, 2)})`, x + Math.round(4 * scale), ry + Math.round(4 * scale));
-    });
-  }
-
-  private drawSchematicRadialProfile(
-    g: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    ctx: FigureComposerContext,
-    scale: number,
-    pal: { ink: string; muted: string; border: string; accent: string },
-  ): void {
-    const axL = x + Math.round(32 * scale);
-    const axB = y + h - Math.round(22 * scale);
-    const axW = Math.max(20, w - Math.round(40 * scale));
-    const axH = Math.max(20, h - Math.round(32 * scale));
-
-    g.strokeStyle = pal.border;
-    g.lineWidth = Math.max(1, scale);
-    g.beginPath();
-    g.moveTo(axL, y + Math.round(6 * scale));
-    g.lineTo(axL, axB);
-    g.lineTo(axL + axW, axB);
-    g.stroke();
-
-    // Smooth radial density falloff curve
-    g.strokeStyle = pal.accent;
-    g.lineWidth = Math.max(1.5, 2 * scale);
-    g.beginPath();
-    for (let i = 0; i <= 40; i++) {
-      const t = i / 40;
-      const val = Math.pow(1 - t * 0.78, 1.35);
-      const px = axL + t * axW;
-      const py = axB - val * axH * 0.85 - axH * 0.08;
-      if (i === 0) g.moveTo(px, py);
-      else g.lineTo(px, py);
-    }
-    g.stroke();
-
-    g.fillStyle = pal.muted;
-    g.font = `500 ${Math.round(9.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-    g.textBaseline = 'top';
-    g.fillText(`r / R200c (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`, axL + axW * 0.25, axB + Math.round(5 * scale));
+  private drawEmptyPanel(g: CanvasRenderingContext2D, kind: keyof typeof EMPTY_PANEL, r: PanelRect, scale: number, color: string): void {
+    g.fillStyle = color;
+    g.font = `500 ${Math.round(10.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(EMPTY_PANEL[kind], r.x + r.w / 2, r.y + r.h / 2, r.w * 0.94);
+    g.textAlign = 'left';
   }
 
   buildLatexSnippet(): string {
@@ -1474,7 +1330,7 @@ export class FigureComposerModal {
     const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}`);
     const env = spec.latexEnv;
     const widthSpec = env === 'figure*' ? '\\textwidth' : '\\columnwidth';
-    const captionEsc = escapeLatexText([this.figureCaption.trim() || this.figureTitle, ctx.note3d?.()].filter(Boolean).join(' '));
+    const captionEsc = escapeLatexText([this.figureCaption.trim() || this.figureTitle, this.cached3dNote].filter(Boolean).join(' '));
 
     return [
       `\\begin{${env}}[htbp]`,
@@ -1488,7 +1344,10 @@ export class FigureComposerModal {
 
   buildVectorSvg(): string {
     const ctx = this.lastCtx ?? this.opts.getContext();
-    const { width: w, height: h } = this.getOutputDimensions(150);
+    // One layout for every width, scaled by the viewBox, so the text keeps its proportion to the panels
+    const out = this.getOutputDimensions(150);
+    const w = 1065;
+    const h = Math.round((out.height * w) / out.width);
     const isLight = this.figTheme === 'light';
     const bg = isLight ? '#ffffff' : '#090a0e';
     const panelBg = isLight ? '#f8f8f6' : '#11131a';
@@ -1505,15 +1364,15 @@ export class FigureComposerModal {
       const r = rects[i];
 
       let imgDataUrl: string | null = null;
-      if (slot.kind === '3d-stage' && this.cached3dDataUrl && isImageVisuallyNonEmpty(this.cached3dImg)) {
+      if (slot.kind === '3d-stage' && this.cached3dDataUrl && this.cached3dImg) {
         imgDataUrl = sanitizeRasterDataUrl(this.cached3dDataUrl);
-      } else if (slot.kind === 'voigt-spectra' && isCanvasVisuallyNonEmpty(this.cachedSpectraCanvas) && this.cachedSpectraCanvas) {
+      } else if (slot.kind === 'voigt-spectra' && this.cachedSpectraCanvas) {
         try {
           imgDataUrl = sanitizeRasterDataUrl(this.cachedSpectraCanvas.toDataURL('image/png'));
         } catch {
           imgDataUrl = null;
         }
-      } else if (slot.kind === 'radial-analysis' && isCanvasVisuallyNonEmpty(this.cachedAnalysisCanvas) && this.cachedAnalysisCanvas) {
+      } else if (slot.kind === 'radial-analysis' && this.cachedAnalysisCanvas) {
         try {
           imgDataUrl = sanitizeRasterDataUrl(this.cachedAnalysisCanvas.toDataURL('image/png'));
         } catch {
@@ -1524,55 +1383,37 @@ export class FigureComposerModal {
       const fill = slot.kind === '3d-stage' ? '#05070b' : panelBg;
       const parts: string[] = [];
       parts.push(`<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="${fill}" stroke="${border}" stroke-width="1.2" />`);
-      if (imgDataUrl) {
+      const text = (x: number, y: number, size: number, fillColor: string, line: string, extra = '') =>
+        parts.push(`<text x="${x}" y="${y}" fill="${fillColor}" font-size="${size}" font-family="-apple-system, Helvetica, Arial, sans-serif"${extra}>${escapeXml(line)}</text>`);
+      if (slot.kind === 'metadata-summary') {
+        this.metaRows(ctx).forEach(([k, v], idx) => text(r.x + 14, r.y + 52 + idx * 20, 11.5, ink, `${k}: ${v}`));
+      } else if (!imgDataUrl) {
+        text(r.x + r.w / 2, r.y + r.h / 2, 10.5, slot.kind === '3d-stage' ? '#9aa1b0' : muted, EMPTY_PANEL[slot.kind], ' text-anchor="middle"');
+      } else if (slot.kind === '3d-stage') {
+        parts.push(`<image x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" preserveAspectRatio="xMidYMid slice" href="${escapeXml(imgDataUrl)}" />`);
+        const sb = this.stageScaleBar(r);
+        if (sb) {
+          const barY = r.y + r.h - 18;
+          parts.push(`<rect x="${r.x + 12}" y="${barY}" width="${sb.px.toFixed(2)}" height="3" fill="#ffffff" />`);
+          text(r.x + 12, barY - 5, 10.5, '#ffffff', sb.label, ' font-weight="600"');
+        }
+        const cb = this.cached3dView?.bar;
+        if (cb) {
+          const cbW = Math.round(r.w * 0.30);
+          const cbX = r.x + r.w - 12 - cbW;
+          const cbY = r.y + r.h - 28;
+          const stops = cb.stops.map(([at, color]) => `<stop offset="${(at * 100).toFixed(1)}%" stop-color="${escapeXml(color)}"/>`).join('');
+          parts.push(`<defs><linearGradient id="cgsActiveCmapGrad">${stops}</linearGradient></defs>`);
+          parts.push(`<rect x="${cbX}" y="${cbY}" width="${cbW}" height="8" fill="url(#cgsActiveCmapGrad)" stroke="rgba(255,255,255,0.5)" stroke-width="0.8" />`);
+          text(cbX + cbW, cbY - 4, 9, '#e5e7eb', this.cached3dView?.field ?? '', ' text-anchor="end"');
+          text(cbX, cbY + 18, 8.5, '#e5e7eb', formatLegendBound(cb.lo, cb.isLog, cb.signed));
+          text(cbX + cbW, cbY + 18, 8.5, '#e5e7eb', formatLegendBound(cb.hi, cb.isLog, cb.signed), ' text-anchor="end"');
+        }
+        noteLines(this.cached3dNote).forEach((line, k) => text(r.x + 12, r.y + 42 + 12 * k, 8.5, '#e5e7eb', line));
+      } else {
         parts.push(
           `<image x="${r.x + 6}" y="${r.y + 28}" width="${Math.max(10, r.w - 12)}" height="${Math.max(10, r.h - 34)}" preserveAspectRatio="xMidYMid meet" href="${escapeXml(imgDataUrl)}" />`,
         );
-      } else if (slot.kind === 'metadata-summary') {
-        const metaLines = [
-          `Target: ${ctx.galaxyLabel} (${ctx.suite})`,
-          `Scale: ${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`,
-          `Impact: b = ${formatNum(ctx.bKpc, 1)} kpc (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`,
-          `Instrument: R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}\u2003S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}`,
-          `Field: ${ctx.fieldLabel}`,
-        ];
-        metaLines.forEach((line, idx) => {
-          parts.push(
-            `<text x="${r.x + 14}" y="${r.y + 52 + idx * 20}" fill="${ink}" font-size="11.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(line)}</text>`,
-          );
-        });
-      }
-
-      if (slot.kind === '3d-stage') {
-        const barW = Math.round(r.w * 0.22);
-        const barX = r.x + 12;
-        const barY = r.y + r.h - 18;
-        const scaleLenKpc = Math.max(10, Math.round((safeFiniteNum(ctx.rVirKpc, 200) * 0.5) / 10) * 10);
-        parts.push(`<rect x="${barX}" y="${barY}" width="${barW}" height="3" fill="#ffffff" />`);
-        parts.push(
-          `<text x="${barX}" y="${barY - 5}" fill="#ffffff" font-size="10.5" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${scaleLenKpc} kpc</text>`,
-        );
-        const cbW = Math.round(r.w * 0.30);
-        const cbX = r.x + r.w - 12 - cbW;
-        const cbY = r.y + r.h - 28;
-        const cbMeta = resolveFieldColorbarMeta(ctx.fieldLabel, ctx.fieldRange, ctx.fieldUnit);
-        parts.push(
-          `<rect x="${cbX}" y="${cbY}" width="${cbW}" height="8" fill="url(#cgsActiveCmapGrad)" stroke="rgba(255,255,255,0.5)" stroke-width="0.8" />`,
-        );
-        parts.push(
-          `<text x="${cbX}" y="${cbY - 4}" fill="#e5e7eb" font-size="9" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`${ctx.fieldLabel} [${cbMeta.unitLabel}]`)}</text>`,
-        );
-        parts.push(
-          `<text x="${cbX}" y="${cbY + 18}" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.minLabel)}</text>`,
-        );
-        parts.push(
-          `<text x="${cbX + cbW}" y="${cbY + 18}" text-anchor="end" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.maxLabel)}</text>`,
-        );
-        noteLines(ctx.note3d?.()).forEach((line, k) => {
-          parts.push(
-            `<text x="${r.x + 12}" y="${r.y + 42 + 12 * k}" fill="#e5e7eb" font-size="8.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(line)}</text>`,
-          );
-        });
       }
 
       const tagText = `${slot.tag} ${slot.title}`;
@@ -1586,18 +1427,12 @@ export class FigureComposerModal {
       panelSvgChunks.push(`<g data-panel="${escapeXml(slot.kind)}">${parts.join('')}</g>`);
     }
 
-    const subtitle = `${ctx.scale}\u2003${ctx.suite}\u2003b = ${formatNum(ctx.bKpc, 1)} kpc\u2003R200c = ${formatNum(ctx.rVirKpc, 0)} kpc\u2003z = ${formatNum(ctx.redshift, 2)}`;
-    const svgCmapStops = getColormapGradientStops(ctx.colormap || 'inferno', 7)
-      .map((s) => `<stop offset="${Math.round(s.offset * 100)}%" stop-color="${escapeXml(s.color)}"/>`)
-      .join('');
-
     return [
       `<?xml version="1.0" encoding="UTF-8"?>`,
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-      `<defs><linearGradient id="cgsActiveCmapGrad" x1="0%" y1="0%" x2="100%" y2="0%">${svgCmapStops}</linearGradient></defs>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${out.width}" height="${out.height}" viewBox="0 0 ${w} ${h}">`,
       `<rect width="${w}" height="${h}" fill="${bg}" />`,
       `<text x="${pad}" y="${pad + 16}" fill="${ink}" font-size="16" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.figureTitle || ctx.galaxyLabel)}</text>`,
-      `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(subtitle)}</text>`,
+      `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.subtitle(ctx))}</text>`,
       ...panelSvgChunks,
       `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`HaloSight\u2003${JOURNAL_SPECS[this.journal].label}\u2003Vector SVG`)}</text>`,
       `</svg>`,
@@ -1617,6 +1452,7 @@ export class FigureComposerModal {
   private redrawAll(): void {
     const previewDims = this.getOutputDimensions(150);
     const fullDims = this.getOutputDimensions(300);
+    this.syncCaption();
     this.renderFigureToCanvas(this.previewCanvas, previewDims.width, previewDims.height);
     this.updateLatexPreview();
     const spec = JOURNAL_SPECS[this.journal];
@@ -1707,8 +1543,7 @@ export class FigureComposerModal {
     this.shellAbort = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.cached3dDataUrl = null;
-    this.cached3dImg = null;
+    this.clear3d();
     this.cachedSpectraCanvas = null;
     this.cachedAnalysisCanvas = null;
     this.lastCtx = null;

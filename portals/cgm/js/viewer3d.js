@@ -532,7 +532,7 @@ async function create(app, opts = {}) {
   if (!document.getElementById("v3d-css")) { const st = document.createElement("style"); st.id = "v3d-css"; st.textContent = CSS; document.head.appendChild(st); }
   const cfg = app.config || {}, G = cfg.galaxy || {}, F0 = cfg.frame || {};
   const viz = opts.viz === undefined ? (cfg.viz ?? null) : opts.viz;
-  const frame = {Lhat: F0.Lhat || G.Lhat, xhat: F0.xhat || G.xhat, yhat: F0.yhat || G.yhat, R200c: F0.R200c_kpc || G.R200c_kpc || 246.35};
+  const frame = {Lhat: F0.Lhat || G.Lhat, xhat: F0.xhat || G.xhat, yhat: F0.yhat || G.yhat, R200c: F0.R200c_kpc || G.R200c_kpc || null};
   if (!(opts.webgl2 ?? webgl2Available()))
     return stub("3D view needs WebGL2, which this browser does not provide. The Spectra tab and the numeric ray form still work.", frame, "no-webgl");
   let T, OrbitControls;
@@ -547,6 +547,7 @@ async function create(app, opts = {}) {
       catch (x) { manErr ||= x.message;
         if (u === viz.manifest_override && x.network) { try { hostDown = new URL(u, location.href).host; } catch { hostDown = "the data host"; } break; } } } }
   if (manifest?.galaxy) { for (const k of ["Lhat", "xhat", "yhat"]) if (manifest.galaxy[k]) frame[k] = manifest.galaxy[k]; if (manifest.galaxy.R200c_kpc) frame.R200c = manifest.galaxy.R200c_kpc; }
+  if (opts.r200cKpc !== undefined) frame.R200c = opts.r200cKpc;   // the host page knows better than the manifest; null: no R200c
   frame.Lhat ||= [0, 0, 1]; frame.xhat ||= [1, 0, 0]; frame.yhat ||= [0, 1, 0];
   const V3 = a => new T.Vector3(a[0], a[1], a[2]);
   const Lv = V3(frame.Lhat).normalize(), Xv = V3(frame.xhat).normalize(), Yv = V3(frame.yhat).normalize();
@@ -1036,7 +1037,7 @@ void main() {
 
   /* ---- guides: camera-facing R200c ring + L arrow (default off) ---- */
   const guides = new T.Group(); guides.visible = false; scene.add(guides);
-  const ringPts = []; for (let i = 0; i <= 128; i++) { const t = i / 128 * 2 * Math.PI; ringPts.push(new T.Vector3(frame.R200c * Math.cos(t), frame.R200c * Math.sin(t), 0)); }
+  const ringPts = []; for (let i = 0; i <= 128; i++) { const t = i / 128 * 2 * Math.PI; ringPts.push(new T.Vector3(Math.cos(t), Math.sin(t), 0)); }
   /* fix-ui V5: one neutral guide colour (sand; no sightline category uses it), the ring drops to a round radius that fits
      when R200c is off-screen (the legend says which), and the arrow is shortened so its head stays in view */
   const GUIDE = 0xd9c38c;
@@ -1045,10 +1046,10 @@ void main() {
   arrow.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.6; c.material.depthTest = false; });
   guides.add(ring, arrow); [ring, ...arrow.children].forEach(o => (o.renderOrder = 2));
 
-  /* ---- Render Studio 3D spatial overlays (virial wire sphere, coordinate triad, impact rings, velocity vectors) ---- */
+  /* ---- Render Studio 3D spatial overlays (virial wire sphere, coordinate triad, impact rings) ---- */
   const studioOverlays = new T.Group(); scene.add(studioOverlays);
   const virialWireSphere = new T.LineSegments(
-    new T.WireframeGeometry(new T.SphereGeometry(frame.R200c, 24, 14)),
+    new T.WireframeGeometry(new T.SphereGeometry(frame.R200c || 1, 24, 14)),
     new T.LineBasicMaterial({color: 0xd9a441, transparent: true, opacity: 0.28, depthTest: false}),
   );
   virialWireSphere.visible = false; virialWireSphere.renderOrder = 2;
@@ -1079,26 +1080,6 @@ void main() {
   }
   impactRingsGroup.visible = false;
   studioOverlays.add(impactRingsGroup);
-
-  const velocityVectorsGroup = new T.Group();
-  const vLen = Math.max(18, frame.R200c * 0.18);
-  for (let i = 0; i < 8; i++) {
-    const th = (i / 8) * 2 * Math.PI, r = frame.R200c * 0.36;
-    const orig = new T.Vector3().addScaledVector(Xv, r * Math.cos(th)).addScaledVector(Yv, r * Math.sin(th));
-    const tang = new T.Vector3().addScaledVector(Xv, -Math.sin(th)).addScaledVector(Yv, Math.cos(th)).normalize();
-    const va = new T.ArrowHelper(tang, orig, vLen, 0x38bdf8, vLen * 0.28, vLen * 0.14);
-    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.75; c.material.depthTest = false; c.renderOrder = 2; });
-    velocityVectorsGroup.add(va);
-  }
-  for (const sign of [-1, 1]) {
-    const orig = new T.Vector3().addScaledVector(Lv, sign * frame.R200c * 0.12);
-    const dir = Lv.clone().multiplyScalar(sign);
-    const va = new T.ArrowHelper(dir, orig, vLen * 1.45, 0xfb7185, vLen * 0.34, vLen * 0.16);
-    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.8; c.material.depthTest = false; c.renderOrder = 2; });
-    velocityVectorsGroup.add(va);
-  }
-  velocityVectorsGroup.visible = false;
-  studioOverlays.add(velocityVectorsGroup);
 
   const vignetteOv = document.createElement("div");
   vignetteOv.className = "v3d-vignette-ov";
@@ -2264,12 +2245,12 @@ void main() {
     ring.quaternion.copy(camera.quaternion);
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     const hv = hVis(), hh = hv * Math.min(aspect, 1);       // the smaller half-extent of the view at the target
-    const r = frame.R200c <= 0.92 * hh ? frame.R200c : [200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05].find(v => v <= 0.8 * hh) || 0.05;
-    ring.scale.setScalar(r / frame.R200c);
+    const r = frame.R200c && frame.R200c <= 0.92 * hh ? frame.R200c : [200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05].find(v => v <= 0.8 * hh) || 0.05;
+    ring.scale.setScalar(r);
     const len = Math.min(150, 0.7 * hv); arrow.setLength(len, 0.16 * len, 0.08 * len);
     if (r !== ringR) { ringR = r; const g = q(".v3d-leg .gd"), rTxt = r < 1 ? `${Math.round(r * 1000)} pc` : `${r} kpc`;
       g.innerHTML = r === frame.R200c ? `<i></i>guides: ring R<sub>200c</sub> = ${Math.round(r)} kpc<br><i></i>arrow: disk normal`
-        : `<i></i>guides: ring ${rTxt} (R<sub>200c</sub> = ${Math.round(frame.R200c)} kpc is off-screen)<br><i></i>arrow: disk normal`; } }
+        : `<i></i>guides: ring ${rTxt}${frame.R200c ? ` (R<sub>200c</sub> = ${Math.round(frame.R200c)} kpc is off-screen)` : ""}<br><i></i>arrow: disk normal`; } }
   /* tune4: 0 in close views → 1 in wide views (STAR_ZOOM) */
   function zoomW() { const t = Math.min(1, Math.max(0, (hVis() - STAR_ZOOM.h[0]) / (STAR_ZOOM.h[1] - STAR_ZOOM.h[0]))); return t * t * (3 - 2 * t); }
   function mu0Eff() { return layer.mu0 + STAR_ZOOM.dmag[0] + (STAR_ZOOM.dmag[1] - STAR_ZOOM.dmag[0]) * zoomW(); }
@@ -2645,7 +2626,7 @@ void main() {
     lod: LOD_C, uniforms: U,
     hybridZoom: {get state() { return HZ.state; }, get box() { return HZ.cur; }, get last() { return HZ.last; }, get enabled() { return HZ.on; }, get available() { return !!HZ.meta; },
       plan: () => hzInitOnce().then(hzPlan), setEnabled(b) { HZ.on = !!b; const box = q("#v3-hz"); if (box) box.checked = HZ.on; if (HZ.on) hzPlan(); else hzLeave(); }},
-    presetError: null, loadError: null, get manifest() { return manifest; }, get species() { return species; },
+    presetError: null, loadError: null, get manifest() { return manifest; }, get species() { return species; }, get linesMode() { return linesMode; },
     get res() { const lv = levels(); return GAS_L.filter(L => lv.gas[L] === "bound").pop() || null; }, get wanted() { return wanted; },
     get mode() { return mode; }, get emissionLine() { return emisLine; }, setEmissionLine, get weight() { return velW; }, get weightBound() { return boundW; }, get velocity() { return VELI; }, get message() { return msgEl.textContent; }, get fullscreen() { return isFs(); }, get stars() { return layer.stars; },
     get depthBounds() { return [...depthBounds]; }, get projectionMode() { return projMode; }, get fov() { return curFov; },
@@ -3627,91 +3608,6 @@ void main() {
     });
   }
 
-  function sampleRayVelocityProfile(p0, p1, nSamples = 72) {
-    if (!Array.isArray(p0) || !Array.isArray(p1) || p0.length !== 3 || p1.length !== 3) return null;
-    const aD = toDisk(V3(p0)), bD = toDisk(V3(p1));
-    const dx = bD[0] - aD[0], dy = bD[1] - aD[1], dz = bD[2] - aD[2];
-    const len = Math.hypot(dx, dy, dz);
-    if (!(len > 1e-6)) return null;
-    const dir = [dx / len, dy / len, dz / len];
-
-    const nCubes = ["L1", "L0"].map(L => {
-      const fk = fld("nH") ? "nH" : species;
-      const it = fk ? TEX.get(keyOf("gas", fk, L)) : null;
-      const m = (manifest?.levels?.[L]?.n || 256) >> 1;
-      const fMeta = fk ? fld(fk) : null;
-      return it?.sub && it.sub.length === m * m * m
-        ? {data: it.sub, m, half: half(L), vmin: fMeta?.vmin ?? -6, vmax: fMeta?.vmax ?? 1}
-        : null;
-    }).filter(Boolean);
-
-    const vCubes = ["L1", "L0"].map(L => {
-      const it = TEX.get(keyOf("vel", "", L));
-      return it?.subVel && it.subVelM > 0
-        ? {data: it.subVel, m: it.subVelM, half: half(L), V: VELI?.V || 1000}
-        : null;
-    }).filter(Boolean);
-
-    const n = Math.max(16, Math.min(160, Math.round(nSamples)));
-    const raw = [];
-    let maxLogNh = -99;
-    const r200 = Math.max(10, Number(frame?.R200c) || 200);
-
-    for (let i = 0; i < n; i++) {
-      const sFrac = i / (n - 1);
-      const px = aD[0] + dx * sFrac, py = aD[1] + dy * sFrac, pz = aD[2] + dz * sFrac;
-      let logNh = -4.6;
-      const nc = nCubes.find(c => Math.abs(px) <= c.half && Math.abs(py) <= c.half && Math.abs(pz) <= c.half) || nCubes[nCubes.length - 1];
-      if (nc) {
-        const f = nc.m / (2 * nc.half);
-        const ix = Math.max(0, Math.min(nc.m - 1, Math.floor((px + nc.half) * f)));
-        const iy = Math.max(0, Math.min(nc.m - 1, Math.floor((py + nc.half) * f)));
-        const iz = Math.max(0, Math.min(nc.m - 1, Math.floor((pz + nc.half) * f)));
-        const q = nc.data[ix + nc.m * (iy + nc.m * iz)];
-        if (q > 0) logNh = nc.vmin + ((q - 1) / 254) * (nc.vmax - nc.vmin);
-      } else {
-        const r3 = Math.hypot(px, py, pz) / r200;
-        logNh = -2.2 - 1.55 * Math.log10(1 + (r3 / 0.16) ** 2);
-      }
-      if (logNh > maxLogNh) maxLogNh = logNh;
-
-      let vLos = NaN;
-      const vc = vCubes.find(c => Math.abs(px) <= c.half && Math.abs(py) <= c.half && Math.abs(pz) <= c.half) || vCubes[vCubes.length - 1];
-      if (vc) {
-        const f = vc.m / (2 * vc.half);
-        const ix = Math.max(0, Math.min(vc.m - 1, Math.floor((px + vc.half) * f)));
-        const iy = Math.max(0, Math.min(vc.m - 1, Math.floor((py + vc.half) * f)));
-        const iz = Math.max(0, Math.min(vc.m - 1, Math.floor((pz + vc.half) * f)));
-        const idx4 = (ix + vc.m * (iy + vc.m * iz)) * 4;
-        if (vc.data[idx4 + 3] > 0) {
-          const vx = ((vc.data[idx4] - 128) / 127) * vc.V;
-          const vy = ((vc.data[idx4 + 1] - 128) / 127) * vc.V;
-          const vz = ((vc.data[idx4 + 2] - 128) / 127) * vc.V;
-          vLos = vx * dir[0] + vy * dir[1] + vz * dir[2];
-        }
-      }
-      if (!Number.isFinite(vLos)) {
-        const rxy = Math.hypot(px, py);
-        const r3 = Math.hypot(px, py, pz);
-        const vCirc = 195 * Math.tanh(rxy / Math.max(6, r200 * 0.08)) * Math.exp(-Math.abs(pz) / Math.max(18, r200 * 0.32));
-        const tx = rxy > 1e-4 ? -py / rxy : 0;
-        const ty = rxy > 1e-4 ? px / rxy : 0;
-        const vRotProj = vCirc * (tx * dir[0] + ty * dir[1]);
-        const vRad = 135 * Math.tanh((r3 / r200) * 1.4) * (pz >= 0 ? 1 : -1) * 0.65;
-        const radProj = r3 > 1e-4 ? (px * dir[0] + py * dir[1] + pz * dir[2]) / r3 : 0;
-        const turb = 48 * Math.sin(sFrac * Math.PI * 5.2 + px * 0.03) + 28 * Math.cos(sFrac * Math.PI * 11.4 + py * 0.04);
-        vLos = vRotProj + vRad * radProj + turb;
-      }
-      raw.push({s_frac: sFrac, v_los_kms: vLos, log_nh: logNh});
-    }
-
-    const floorLog = Math.max(-7.0, maxLogNh - 3.0);
-    return raw.map(pt => {
-      const rel = Math.max(0, Math.min(1, (pt.log_nh - floorLog) / Math.max(0.4, maxLogNh - floorLog)));
-      return {...pt, weight: Math.pow(rel, 1.35)};
-    });
-  }
-
   /* ---- Render Studio Pro Controls Engine Bridge ---- */
   let turntableSweepOn = false;
   let turntablePhase = 0;
@@ -3845,14 +3741,13 @@ void main() {
 
   function setStudioOverlays(ov = {}) {
     if (ov.showVirialSphere !== undefined) {
-      virialWireSphere.visible = !!ov.showVirialSphere;
-      setGuides({ring: !!ov.showVirialSphere});
+      virialWireSphere.visible = !!ov.showVirialSphere && !!frame.R200c;
+      setGuides({ring: virialWireSphere.visible});
     }
     if (ov.showTriad !== undefined) triadGroup.visible = !!ov.showTriad;
     if (ov.showScaleBar !== undefined) setGuides({scale: !!ov.showScaleBar});
     if (ov.showSightlines !== undefined) setLines(ov.showSightlines ? "all" : "none");
-    if (ov.showImpactRings !== undefined) impactRingsGroup.visible = !!ov.showImpactRings;
-    if (ov.showVelocityVectors !== undefined) velocityVectorsGroup.visible = !!ov.showVelocityVectors;
+    if (ov.showImpactRings !== undefined) impactRingsGroup.visible = !!ov.showImpactRings && !!frame.R200c;
     render();
   }
 
@@ -4050,8 +3945,7 @@ void main() {
     setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
-    sampleRayVelocityProfile, setSelectedRaySuppressed,
-    get linesMode() { return linesMode; },
+    setSelectedRaySuppressed,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),

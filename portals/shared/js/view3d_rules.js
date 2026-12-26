@@ -106,8 +106,11 @@ export function view3dControlRules(f) {
 
   const vel = isVelocityView(state);
   const splat = engineMode === "astro-3dgs" || engineMode === "hybrid-volume-3dgs";
+  const noHalo = typeof scale === "string" && HALO_SCALES.includes(scale) ? null
+    : scale === "IGM" ? "No host halo in a cosmic-web box" : "No host halo in this box";
   const rules = {
-    halo: hasHostHalo(state) ? null : scale === "IGM" ? "No host halo in a cosmic-web box" : "No host halo in this box",
+    halo: noHalo,
+    r200c: hasHostHalo(state) ? null : noHalo || "No R200c for this object",
     smbh: typeof scale === "string" && HALO_SCALES.includes(scale) && blackHole ? null : "No black hole data for this object",
     fov: projection === "ortho" ? "Perspective only" : null,
     colorblindSafe: colorblindSafe ? COLORBLIND_CMAP_REASON : null,

@@ -486,7 +486,6 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       assert.equal(beforeState.overlays.showVirialSphere, false);
       assert.equal(beforeState.overlays.showTriad, false);
       assert.equal(beforeState.overlays.showImpactRings, false);
-      assert.equal(beforeState.overlays.showVelocityVectors, false);
       assert.equal(beforeState.volume.gamma, 0.52);
       assert.equal(beforeState.stars.dustStrength, 1.45);
 
@@ -510,11 +509,6 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       assert.equal(afterState.overlays.showVirialSphere, false, 'Switching render engine mode must never turn on virial sphere');
       assert.equal(afterState.overlays.showTriad, false, 'Switching render engine mode must never turn on L-vector/triad');
       assert.equal(afterState.overlays.showImpactRings, false, 'Switching render engine mode must never turn on impact rings');
-      assert.equal(
-        afterState.overlays.showVelocityVectors,
-        false,
-        'Switching render engine mode must never turn on velocity vectors',
-      );
       // User settings must remain untouched
       assert.equal(afterState.volume.gamma, 0.52);
       assert.equal(afterState.stars.dustStrength, 1.45);
