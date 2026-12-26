@@ -17,7 +17,7 @@ A route that has nothing real to answer with says so. It never answers with made
 | `no_ifu_cube` | `409` or `412` | No IFU cube is open. |
 | `no_history`, `no_catalog` | `409` | No merger tree is loaded, or no loaded catalogue has the columns. |
 | `no_stars`, `no_black_holes` | `422` | The opened snapshot lacks the particles this route needs. |
-| `no_star_ages` | `422` | The file records no ages for its stars: the spectrum of `/api/nebular/sed` and `/api/nebular-sed/analyze`, the metal budget of `/api/chem/*` on the snapshot, and the star age map of `/api/maps/*`. |
+| `no_star_ages` | `422` | The file records no ages for its stars: the spectrum of `/api/nebular/sed` and `/api/nebular-sed/analyze`, the metal budget of `/api/chem/*` on the snapshot, the star age map of `/api/maps/*`, and `/api/sps/mock-image` and `/api/sps/export` on a snapshot whose stars have no age column. |
 | `no_bfield` | `422` | The opened snapshot has no magnetic field: maps, volumes, FITS exports and brick trees of `Bmag` or `PlasmaBeta`, `/api/mhd/*`, `/api/radio/synchrotron`, `/api/radio/fits`, `/api/dust-pol/*` on the snapshot, and `/api/cr/*` on the snapshot without `b0_ug`. |
 | `no_sfr` | `422` | The opened snapshot has no star formation: `/api/outflows/analyze` and `/api/outflows/loading` without `sfr_override_msun_yr`, `/api/nebular*` when the file records no rates, and `/api/cr/*` on the snapshot without `sfr_msun_yr`. |
 | `no_hot_gas` | `422` | The opened snapshot has fewer than 128 cells, no hot gas at its centre, or gas cooler than 0.8 keV, the lowest temperature that `/api/xrism/*` models. |

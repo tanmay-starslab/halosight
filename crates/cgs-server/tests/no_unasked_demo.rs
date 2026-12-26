@@ -606,6 +606,29 @@ async fn an_assumed_star_age_is_refused_as_a_map_and_named_in_models() {
         open(&state, snap.clone(), "cutout.hdf5");
         star_ages_are_named(&state, assumed, "in memory").await;
     }
+    // a CGS1 file without the star velocity, mass and age columns
+    let mut old = snap.clone();
+    old.meta.sanitized_counts.clear();
+    let s = old.stars.as_mut().unwrap();
+    for column in [&mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms, &mut s.mass_msun, &mut s.age_gyr, &mut s.metallicity_zsun] {
+        column.clear();
+    }
+    let state = state("star-ages-no-column");
+    open(&state, old, "cutout.cgs1");
+    let sps = json!({ "preset": "active_snapshot", "image_size": 32 });
+    for (uri, body) in [
+        ("/api/maps/render", json!({ "particle": "star", "field": "age", "method": "weighted", "n_pix": 32 })),
+        ("/api/sps/mock-image", sps.clone()),
+        ("/api/sps/export", json!({ "format": "csv", "params": sps })),
+    ] {
+        let (status, _, bytes) = call(&state, Method::POST, uri, &body).await;
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!((status, &j["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_star_ages")), "{uri}");
+    }
+    let (status, _, bytes) = call(&state, Method::POST, "/api/analysis/morphology", &json!({})).await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((status, &j["photometry"]["star_ages_note"]), (StatusCode::OK, &json!(STAR_AGES_NOTE)));
+
     // a model asked for by name does not use the stars of the file
     let model = cgs_core::mock_sps::MockSpsRequest { image_size: 32, ..Default::default() };
     let r = cgs_core::mock_sps::synthesize_mock_sps(&model, Some(&snap));

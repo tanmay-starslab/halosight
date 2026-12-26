@@ -161,7 +161,7 @@ pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData
 
 /// True when the snapshot has stars and its file records no ages for them.
 pub fn no_star_ages(snap: &cgs_core::GasSnapshot) -> bool {
-    snap.star_ages_assumed() || snap.stars.as_ref().is_some_and(|s| !s.is_empty() && s.age_gyr.is_empty())
+    snap.star_ages_note().is_some()
 }
 
 /// Stars with the masses, ages and metallicities that the labs otherwise replace by a scaling relation.

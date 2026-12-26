@@ -1144,9 +1144,10 @@ impl GasSnapshot {
         n > 0 && self.meta.sanitized_counts.get("stars.age_gyr").is_some_and(|&c| c >= n)
     }
 
-    /// [`STAR_AGES_NOTE`] when [`Self::star_ages_assumed`]; what a model made from these ages has to say.
+    /// [`STAR_AGES_NOTE`] when the file records no star ages (filled in, or no age column); what a model made without them has to say.
     pub fn star_ages_note(&self) -> Option<String> {
-        self.star_ages_assumed().then(|| STAR_AGES_NOTE.to_string())
+        let no_column = self.stars.as_ref().is_some_and(|s| !s.is_empty() && s.age_gyr.is_empty());
+        (no_column || self.star_ages_assumed()).then(|| STAR_AGES_NOTE.to_string())
     }
 
     /// True if explicit star formation rate `sfr_msun_yr` is populated.
