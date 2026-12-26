@@ -115,7 +115,7 @@ async fn refusals_say_why_and_gas_is_unchanged() {
     assert!(e["error"].as_str().unwrap().contains("no dark matter particles"));
     let (s, e) = post(json!({ "particle": "star", "field": "age", "method": "weighted" })).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(e["error"].as_str().unwrap().contains("carry no age"), "{e}");
+    assert_eq!(e["code"], "no_star_ages", "{e}");
     // a gas field as weight would read the star's age as a temperature: refused, for every method
     for w in ["temperature", "O VI"] {
         let (s, e) = post(json!({ "particle": "star", "field": "mass", "method": "weighted", "weight": w })).await;

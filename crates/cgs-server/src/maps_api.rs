@@ -697,6 +697,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
     let invalid_fov = |m: String| -> Box<Response> {
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
+    if field == MapField::Particle(PartQty::Age) && crate::api_helpers::no_star_ages(&loaded.snapshot) {
+        return Err(Box::new(crate::NoData::StarAges.into_response()));
+    }
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
     let drawn = if let MapField::Cell(f) = field { Some(f) } else { None };
     let weighing = if let MapWeight::Field(f) = weight { Some(f) } else { None };
