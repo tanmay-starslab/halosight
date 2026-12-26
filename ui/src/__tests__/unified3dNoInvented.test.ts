@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../test/domHarness';
-import { Viewport3D } from '../components/Viewport3D';
+import { Viewport3D, type DopplerRayProfile } from '../components/Viewport3D';
+import { SpectraPane } from '../components/SpectraPane';
+import { store } from '../state/store';
 import { AnalysisView } from '../components/AnalysisView';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import { STUDIO_RULE_TARGETS } from '../components/RenderStudioPanel';
@@ -141,6 +143,46 @@ describe('the velocity ribbon of the 3D page', () => {
       r.profile({ parcels });
       assert.equal(r.group.visible, false, 'no ribbon without the ray it was cast on');
     }, '', { p0: [100, 5, 0], p1: [-100, 5, 0] }, frame);
+  });
+
+  it('puts a bead on the strongest gas wherever it lies, the ends of the ray included', async () => {
+    await withRibbon((r) => {
+      r.state.enabled = true;
+      const parcels = [1, 0.2, 0.1, 0.3, 0.2, 0.1, 0.9, 0.2].map((weight, i) => ({ s_frac: i / 8, v_los_kms: 10, log_nh: -4, weight }));
+      r.profile({ parcels, p0: [0, 0, -10], p1: [0, 0, 10] });
+      const z = Array.from(r.beads.geometry.attributes.position.array).filter((_, i) => i % 3 === 2);
+      assert.ok(z.includes(-10) && z.includes(5), `beads at ${z}`);
+      assert.ok(z.every((v) => v <= 7.5), 'none beyond the last sample');
+    });
+  });
+
+  it('the ray a profile was cast on goes with it from the Spectra pane to the 3D page', async () => {
+    await withDom(async ({ window }) => {
+      const pane = new SpectraPane({ deferInitialCast: true });
+      const view = new AnalysisView({} as never);
+      const sent: DopplerRayProfile[] = [];
+      window.addEventListener('cgs:los-profile-updated', (e) => sent.push((e as unknown as CustomEvent).detail));
+      const rayEndpoints = { p0: [4, 0, -20], p1: [4, 0, 20] };
+      const st = store.get();
+      const inner = pane as unknown as { syncAnalysisView(s: typeof st): void };
+      Object.assign(inner, {
+        analysisView: view,
+        spectra: [{ ionId: 'HI_1216', label: 'H I 1216' }],
+        lastSource: 'rust-local',
+        lastCastParams: { object: st.activeObject, ray: st.ray, controls: st.spectraControls, rayEndpoints },
+        lastLosProfile: [2, 6, 10].map((s) => ({ s_kpc: s, log_nh: -4, log_t: 5, log_z: -1, v_los_kms: s })),
+      });
+      try {
+        inner.syncAnalysisView(st);
+        assert.deepEqual(sent.at(-1)!.parcels.map((p) => p.s_frac), [0.55, 0.65, 0.75]);
+        const posted: Array<Record<string, unknown>> = [];
+        (Viewport3D.prototype as unknown as { postDopplerRayProfile(p: unknown): void }).postDopplerRayProfile.call({ post: (m: Record<string, unknown>) => posted.push(m) }, sent.at(-1));
+        assert.deepEqual([posted[0].p0, posted[0].p1], [rayEndpoints.p0, rayEndpoints.p1]);
+      } finally {
+        view.destroy();
+        pane.destroy();
+      }
+    });
   });
 
   it('has no velocity formula left, and the CGM viewer tells its live line mode', () => {

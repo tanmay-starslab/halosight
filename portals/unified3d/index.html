@@ -6740,44 +6740,19 @@ function dopplerVelocityRgb(vKms, vScale = 250, isLight = false) {
 
 function selectAbsorberCloudBeads(parcels, maxBeads = 6, minBeads = 4) {
   if (!Array.isArray(parcels) || parcels.length < 3) return [];
-  const scoreOf = (p) => {
-    const w = p.weight ?? 0;
-    const dCenter = (p.s_frac - 0.5) / 0.19;
-    const innerBias = 0.35 + 0.65 * Math.exp(-(dCenter * dCenter));
-    return w * innerBias;
-  };
-  const candidates = [];
-  for (let i = 1; i < parcels.length - 1; i++) {
-    const p = parcels[i];
-    if (p.s_frac < 0.22 || p.s_frac > 0.78) continue;
-    const prevW = parcels[i - 1].weight ?? 0;
-    const curW = p.weight ?? 0;
-    const nextW = parcels[i + 1].weight ?? 0;
-    if (curW >= prevW && curW >= nextW && curW > 0.10) {
-      candidates.push(p);
-    }
-  }
-  candidates.sort((a, b) => scoreOf(b) - scoreOf(a));
+  const weightAt = (i) => parcels[i]?.weight ?? 0;
+  const strongestFirst = parcels.slice().sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0));
+  const peaks = new Set(parcels.filter((_, i) => weightAt(i) > 0.10 && weightAt(i) >= weightAt(i - 1) && weightAt(i) >= weightAt(i + 1)));
   const picked = [];
   const minSep = 0.048;
-  for (const c of candidates) {
-    if (picked.length >= maxBeads) break;
-    if (picked.every((q) => Math.abs(q.s_frac - c.s_frac) >= minSep)) {
-      picked.push(c);
+  const pick = (from, max) => {
+    for (const c of from) {
+      if (picked.length >= max) break;
+      if (picked.every((q) => Math.abs(q.s_frac - c.s_frac) >= minSep)) picked.push(c);
     }
-  }
-  if (picked.length < minBeads) {
-    const ranked = parcels
-      .filter((p) => p.s_frac >= 0.26 && p.s_frac <= 0.74)
-      .slice()
-      .sort((a, b) => scoreOf(b) - scoreOf(a));
-    for (const c of ranked) {
-      if (picked.length >= minBeads) break;
-      if (picked.every((q) => Math.abs(q.s_frac - c.s_frac) >= minSep)) {
-        picked.push(c);
-      }
-    }
-  }
+  };
+  pick(strongestFirst.filter((p) => peaks.has(p)), maxBeads);
+  pick(strongestFirst, minBeads);
   picked.sort((a, b) => a.s_frac - b.s_frac);
   return picked;
 }
@@ -7031,7 +7006,7 @@ function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
     const bFocus = new Float32Array(bCount);
     for (let i = 0; i < bCount; i++) {
       const b = beads[i];
-      const s = clampNum(Number(b.s_frac) || 0.5, 0, 1);
+      const s = b.s_frac;
       bPos[i * 3] = p0[0] + (p1[0] - p0[0]) * s;
       bPos[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * s;
       bPos[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * s;
