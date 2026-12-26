@@ -86,7 +86,7 @@ const VIEW_PERSIST_DELAY_MS = 300;
 const DEFAULT_RAY_AZIMUTH_DEG = 38;
 const DEFAULT_RAY_INCLINATION_DEG = 64;
 
-const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+export const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 
 const defaultRay = (scale: ScaleId): StudioState['ray'] => ({
   impactB: SCALE_PHYSICS[scale].defaultImpactB,

@@ -149,7 +149,7 @@ import {
   isInteractiveSpaceTarget,
 } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
-import { parseWorkspaceHash, store } from './state/store';
+import { isLocalObject, parseWorkspaceHash, store } from './state/store';
 import {
   isEditableShortcutTarget,
   UndoHistoryStack,
@@ -3260,7 +3260,8 @@ function bootstrap(): () => void {
       bKpc: drawn ? spectra.getDrawnImpactKpc() ?? sliderB : NaN,
       // r200c is in kpc for every object; ISM and IGM entries keep half their box there
       rVirKpc: scaleHasMass(obj.scale) ? obj.r200c ?? NaN : NaN,
-      redshift: obj.redshift,
+      // ISM boxes have no redshift, and a local file without one is loaded with 0
+      redshift: obj.scale === 'ISM' || (isLocalObject(obj) && !obj.redshift) ? NaN : obj.redshift,
       resolvingPower: drawn ? st.spectraControls.rUV : NaN,
       snr: drawn ? st.spectraControls.snr : NaN,
       theme: st.theme,

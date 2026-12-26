@@ -215,6 +215,10 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
       composerCtx.includes('view3d: () => viewport.capturedView()') && !/r200c \?\? half/.test(composerCtx),
       'scale and colour bar come from the captured frame, and half a box is no R200c',
     );
+    assert.ok(
+      composerCtx.includes("redshift: obj.scale === 'ISM' || (isLocalObject(obj) && !obj.redshift) ? NaN : obj.redshift"),
+      'a redshift that was never given is not shown as 0',
+    );
 
     // 3. FitsWorkspace export colorbar uses cached stretch bounds (e.g. zscale) rather than raw data extrema
     const fitsSrc = readComponent('FitsWorkspace.ts');
