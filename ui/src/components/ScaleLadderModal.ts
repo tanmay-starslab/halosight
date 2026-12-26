@@ -1987,6 +1987,9 @@ export class ScaleLadderModal {
       14,
       28,
     );
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+    ctx.fillText('Schematic, not data', 14, 46);
 
     // Bottom physical scale bar
     const barW = Math.min(168, w * 0.34);

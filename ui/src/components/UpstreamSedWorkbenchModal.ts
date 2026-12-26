@@ -148,6 +148,8 @@ export interface UpstreamSedRunResponse {
   sampler_used: string;
   sampler_version: string | null;
   provenance_note: string;
+  /** Set by the page when the fitted points are one of the built-in examples. */
+  input_note?: string | null;
   fallback_reason?: string | null;
   env_group?: string | null;
   data_kind: UpstreamSedDataKind;
@@ -236,6 +238,7 @@ export interface UpstreamSedHandOffPayload {
   engine_version: string | null;
   env_group: string | null;
   data_kind: UpstreamSedDataKind;
+  input_note: string | null;
   best_fit: BestFitSummary;
   points: PhotometryPoint[];
   timestamp_iso: string;
@@ -254,6 +257,7 @@ export function serializeUpstreamSedProvenanceJson(res: UpstreamSedRunResponse):
       provenance_note: res.provenance_note,
       fallback_reason: res.fallback_reason ?? null,
       data_kind: res.data_kind,
+      input_note: res.input_note ?? null,
       n_points: res.n_points,
       n_samples: res.n_samples,
       chi2: res.chi2,
@@ -283,6 +287,7 @@ export function broadcastUpstreamSedHandOff(
     engine_version: res.engine_version,
     env_group: res.env_group ?? null,
     data_kind: res.data_kind,
+    input_note: res.input_note ?? null,
     best_fit: res.best_fit,
     points,
     timestamp_iso: new Date().toISOString(),
@@ -318,8 +323,29 @@ export function defaultUpstreamSedRequest(): UpstreamSedRunRequest {
   };
 }
 
+type UpstreamSedPresetId = 'jades_z7' | 'ceers_prism' | 'dusty_z2';
+
+/** Points made up for this window: no object, survey or instrument stands behind them. */
+const UPSTREAM_SED_EXAMPLES: Record<UpstreamSedPresetId, { label: string; tooltip: string; note: string }> = {
+  jades_z7: {
+    label: 'Example: 10 bands',
+    tooltip: 'Load ten made-up photometry points, not observed',
+    note: 'Example photometry, not observed',
+  },
+  ceers_prism: {
+    label: 'Computed example: spectrum',
+    tooltip: 'Load a spectrum of 42 channels computed from a formula, not observed',
+    note: 'Computed example spectrum, not observed',
+  },
+  dusty_z2: {
+    label: 'Example: 8 bands',
+    tooltip: 'Load eight made-up photometry points of a red SED, not observed',
+    note: 'Example photometry, not observed',
+  },
+};
+
 export function buildUpstreamSedPresetPoints(
-  presetId: 'jades_z7' | 'ceers_prism' | 'dusty_z2',
+  presetId: UpstreamSedPresetId,
 ): PhotometryPoint[] {
   if (presetId === 'ceers_prism') {
     const pts: PhotometryPoint[] = [];
@@ -353,7 +379,6 @@ export function buildUpstreamSedPresetPoints(
     ];
   }
 
-  // Default: JADES z ~ 7.3 NIRCam + MIRI photometry
   return [
     { label: 'F090W', wave_um: 0.902, flux_ujy: 0.012, err_ujy: 0.011, snr: 1.1 },
     { label: 'F115W', wave_um: 1.154, flux_ujy: 0.148, err_ujy: 0.016, snr: 9.3 },
@@ -366,6 +391,13 @@ export function buildUpstreamSedPresetPoints(
     { label: 'F444W', wave_um: 4.421, flux_ujy: 0.375, err_ujy: 0.030, snr: 12.5 },
     { label: 'F770W', wave_um: 7.700, flux_ujy: 0.310, err_ujy: 0.048, snr: 6.5 },
   ];
+}
+
+/** The run's script with the note on its input after the shebang line. */
+export function withScriptNote(res: UpstreamSedRunResponse): string {
+  return res.input_note
+    ? res.reproducible_script.replace(/^(#!.*\n)?/, (m) => `${m}# ${res.input_note}\n`)
+    : res.reproducible_script;
 }
 
 function escapeCsvField(raw: string): string {
@@ -416,6 +448,7 @@ export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
   const lines = [
     '# HaloSight Phase B5 Upstream JWST / SED Workbench Posterior & Residual Export',
     `# engine=${res.engine} engine_mode=${res.engine_mode} sampler=${res.sampler_used} chi2=${res.chi2} reduced_chi2=${res.reduced_chi2}`,
+    ...(res.input_note ? [`# ${res.input_note}`] : []),
     'section,name,wave_um,obs_ujy,err_ujy,model_ujy,residual_sigma,p16,p50,p84',
   ];
   for (const q of res.posterior_summary) {
@@ -444,7 +477,7 @@ export function serializeUpstreamSedLatex(res: UpstreamSedRunResponse): string {
     '\\startdata',
     ...rows,
     '\\enddata',
-    `\\tablecomments{Sampler: ${escapeLatexText(res.sampler_used)}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$${res.log_evidence === null ? '' : `; $\\ln Z = ${res.log_evidence.toFixed(2)}$`}.}`,
+    `\\tablecomments{Sampler: ${escapeLatexText(res.sampler_used)}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$${res.log_evidence === null ? '' : `; $\\ln Z = ${res.log_evidence.toFixed(2)}$`}.${res.input_note ? ` ${escapeLatexText(res.input_note)}.` : ''}}`,
     '\\end{deluxetable}',
   ].join('\n');
 }
@@ -478,7 +511,10 @@ export class UpstreamSedWorkbenchModal {
   private req: UpstreamSedRunRequest = defaultUpstreamSedRequest();
   private status: UpstreamSedStatusResponse | null = null;
   private result: UpstreamSedRunResponse | null = null;
-  private loadedFileNote = 'Using built-in JWST JADES z=7.3 photometry preset (10 bands)';
+  /** The points `result` was fitted to; `req.points` may already be the next ones. */
+  private fittedPoints: PhotometryPoint[] = [];
+  private exampleNote: string | null = UPSTREAM_SED_EXAMPLES.jades_z7.note;
+  private loadedFileNote = `${UPSTREAM_SED_EXAMPLES.jades_z7.note} (10 points)`;
   private filePathInputValue = '';
   private loadingStatus = false;
   private loadingFile = false;
@@ -564,6 +600,7 @@ export class UpstreamSedWorkbenchModal {
     if (opts?.points && opts.points.length >= 2) {
       this.req.points = opts.points;
       this.req.data_kind = opts.dataKind ?? 'photometry';
+      this.exampleNote = null;
       this.loadedFileNote =
         opts.labelNote ?? `Handed off ${opts.points.length} ${this.req.data_kind} points to ${engine}`;
     }
@@ -713,6 +750,7 @@ export class UpstreamSedWorkbenchModal {
       }
       this.req.points = data.points;
       this.req.data_kind = data.data_kind;
+      this.exampleNote = null;
       this.loadedFileNote = data.summary;
       uisfx.play('click');
       this.opts.onNotify?.('Photometry Loaded', data.summary);
@@ -738,6 +776,8 @@ export class UpstreamSedWorkbenchModal {
     this.fitAbortController?.abort();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     this.fitAbortController = controller;
+    const inputNote = this.exampleNote;
+    const points = this.req.points;
     this.runningFit = true;
     this.errorMessage = null;
     this.renderBody();
@@ -754,7 +794,8 @@ export class UpstreamSedWorkbenchModal {
       if (!resp.ok) {
         throw new Error(data.error || `SED run failed (${resp.status})`);
       }
-      this.result = data;
+      this.result = { ...data, input_note: inputNote };
+      this.fittedPoints = points;
       uisfx.play('click');
     } catch (err) {
       if (!this.isOpen || seq !== this.fitReqSeq) return;
@@ -917,9 +958,7 @@ export class UpstreamSedWorkbenchModal {
               <input id="used-upload-file" type="file" accept=".csv,.tsv,.txt,.dat" style="display:none;" />
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
-              <button type="button" class="used-preset-btn" data-preset="jades_z7" data-tooltip="Load JWST JADES z=7.3 NIRCam + MIRI photometry preset" style="padding:4px 8px;border-radius:7px;border:1px solid var(--border-subtle,rgba(148,163,184,0.25));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11px;cursor:pointer;">JADES z=7.3 Phot</button>
-              <button type="button" class="used-preset-btn" data-preset="ceers_prism" data-tooltip="Load JWST NIRSpec PRISM 1D spectrum preset" style="padding:4px 8px;border-radius:7px;border:1px solid var(--border-subtle,rgba(148,163,184,0.25));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11px;cursor:pointer;">NIRSpec PRISM 1D</button>
-              <button type="button" class="used-preset-btn" data-preset="dusty_z2" data-tooltip="Load dusty z=2.4 star-forming galaxy SED preset" style="padding:4px 8px;border-radius:7px;border:1px solid var(--border-subtle,rgba(148,163,184,0.25));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11px;cursor:pointer;">Dusty z=2.4 SED</button>
+              ${Object.entries(UPSTREAM_SED_EXAMPLES).map(([id, ex]) => `<button type="button" class="used-preset-btn" data-preset="${id}" data-tooltip="${ex.tooltip}" style="padding:4px 8px;border-radius:7px;border:1px solid var(--border-subtle,rgba(148,163,184,0.25));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11px;cursor:pointer;">${ex.label}</button>`).join('')}
             </div>
             <div style="font-size:11.5px;color:var(--text-secondary,#94a3b8);">${escapeHtml(this.loadedFileNote)}</div>
           </section>
@@ -1127,6 +1166,7 @@ export class UpstreamSedWorkbenchModal {
         this.errorMessage = null;
         this.req.points = parsed;
         this.req.data_kind = parsed.length >= 25 ? 'spectrum_1d' : 'photometry';
+        this.exampleNote = null;
         this.loadedFileNote = `Uploaded ${file.name} (${parsed.length} ${this.req.data_kind === 'spectrum_1d' ? 'channels' : 'bands'})`;
         this.renderBody();
       });
@@ -1134,16 +1174,12 @@ export class UpstreamSedWorkbenchModal {
 
     card.querySelectorAll<HTMLButtonElement>('.used-preset-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const preset = btn.dataset.preset as 'jades_z7' | 'ceers_prism' | 'dusty_z2' | undefined;
+        const preset = btn.dataset.preset as UpstreamSedPresetId | undefined;
         if (!preset) return;
         this.req.points = buildUpstreamSedPresetPoints(preset);
         this.req.data_kind = preset === 'ceers_prism' ? 'spectrum_1d' : 'photometry';
-        this.loadedFileNote =
-          preset === 'ceers_prism'
-            ? 'Loaded JWST NIRSpec PRISM 1D spectrum preset (42 channels)'
-            : preset === 'dusty_z2'
-              ? 'Loaded Dusty z=2.4 star-forming galaxy SED preset (8 bands)'
-              : 'Loaded JWST JADES z=7.3 NIRCam + MIRI photometry preset (10 bands)';
+        this.exampleNote = UPSTREAM_SED_EXAMPLES[preset].note;
+        this.loadedFileNote = `${this.exampleNote} (${this.req.points.length} points)`;
         uisfx.play('click');
         this.renderBody();
       });
@@ -1213,7 +1249,7 @@ export class UpstreamSedWorkbenchModal {
     card.querySelector('#used-export-py')?.addEventListener('click', () => {
       if (!this.result) return;
       triggerBlobDownload(
-        new Blob([this.result.reproducible_script], { type: 'text/x-python;charset=utf-8' }),
+        new Blob([withScriptNote(this.result)], { type: 'text/x-python;charset=utf-8' }),
         `halosight_${this.result.engine}_sed.py`,
       );
     });
@@ -1228,7 +1264,7 @@ export class UpstreamSedWorkbenchModal {
     });
     card.querySelector('#used-handoff-btn')?.addEventListener('click', () => {
       if (!this.result) return;
-      const payload = broadcastUpstreamSedHandOff(this.result, this.req.points);
+      const payload = broadcastUpstreamSedHandOff(this.result, this.fittedPoints);
       this.opts.onHandOffToLab?.(payload);
       this.opts.onNotify?.(
         'SED Fit Handed Off',
@@ -1315,6 +1351,12 @@ export class UpstreamSedWorkbenchModal {
     ctx.strokeStyle = 'rgba(148,163,184,0.18)';
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, sedH);
+    if (res.input_note) {
+      ctx.font = `11px ${UI_SANS}`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'left';
+      ctx.fillText(res.input_note, padL + 6, padT + 14);
+    }
 
     // Numeric Y-axis ticks on SED panel
     const nYTicks = 4;
