@@ -225,7 +225,7 @@ make dev     # serve on http://127.0.0.1:8790
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
-- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.063 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
+- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.049 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
 
 <details>
 <summary>Architecture and benchmarks</summary>
