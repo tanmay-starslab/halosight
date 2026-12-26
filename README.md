@@ -96,7 +96,7 @@ Draw a circle, an annulus, a box or a polygon on a map and read its aperture sta
 
 HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
 
-HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that can only be thinned in blocks is not rescaled, and the map says so.
+HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused, with the number of cells that fits. A file that can only be thinned in blocks is not rescaled, and the map says so.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -166,7 +166,7 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 - A new sightline through an ISM volume, a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
 - The hosted cells of a halo or a cluster reach about 400 kpc from its center. In a large cluster that is the central part only. Farther out there are no cells for a sightline or a map.
 - An IGM box has no hosted cells, so it has no map from gas cells. In the web atlas a new sightline through it runs on a 3D grid.
-- Where a new sightline has no cells to run on, the app shows a stand-in model and marks it as not simulation data.
+- Where no gas cells are hosted, a sightline cannot be moved in the app. The app says so and draws nothing in its place. The web atlas marks any stand-in as not simulation data.
 - [data/dataset_registry.json](data/dataset_registry.json) records what each hosted dataset has and what it lacks. [docs/ADDING_A_DATASET.md](docs/ADDING_A_DATASET.md) explains the checks.
 - Simulation data keep their own terms. See [USEOFDATA.md](USEOFDATA.md).
 
@@ -217,13 +217,15 @@ make dev     # serve on http://127.0.0.1:8790
 ## Physics and limits
 
 - Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
-- Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
-- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In moving-mesh and grid data each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
+- Dense star-forming gas is treated as cold gas where the simulation gives it a pressure instead of a real temperature. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
+- 3D ion views, and some precomputed sightlines, use older ion models without that correction. Use new sightlines and maps from gas cells for numbers. See [docs/IONS_AND_LINES.md](docs/IONS_AND_LINES.md).
+- Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied. Light from star-forming regions is not modeled.
+- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In grid data (RAMSES, Enzo, FLASH, Athena++, TIGRESS, SILCC) they follow each cell's own box. In moving-mesh data each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
 - Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [docs/LINE_WIDTHS.md](docs/LINE_WIDTHS.md).
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
-- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.063 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
+- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.049 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
 
 <details>
 <summary>Architecture and benchmarks</summary>
