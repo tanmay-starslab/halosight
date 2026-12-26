@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0 # the scan needs the PR base commit
           persist-credentials: false
       - name: OpenQodex scan
-        uses: openqodex/openqodex@beec7519c2cc1c03bcb10d1657a06e98c3dff3f8 # v0 (0.29.3)
+        uses: openqodex/openqodex@237f71c1ea04f5206f82d6f3fd16187547b97ff5 # v0 (0.29.3)
         with:
           review: "off"
           # Fork PRs get a read-only token, so the SARIF upload would fail there.
