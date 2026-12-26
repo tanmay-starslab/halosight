@@ -147,7 +147,7 @@ export function nameSpsExampleExport(
   const label = SPS_EXAMPLES[presetId];
   if (!label) return { filename, content };
   const note = exampleNote(label);
-  const named = filename.replace(presetId, label.toLowerCase().replace(/\W+/g, '_'));
+  const named = filename.replace(new RegExp(`${presetId}|active`), label.toLowerCase().replace(/\W+/g, '_'));
   if (format === 'csv') return { filename: named, content: `# ${note}\n${content}` };
   const text = content.replace(/(\\tablecomments\{)Model: .*?(, \$z=)/, (_m, a: string, b: string) => a + note + b);
   return { filename: named, content: format === 'latex' ? `% ${note}\n${text}` : content };
@@ -1177,6 +1177,8 @@ export class MockSpsModal {
         throw new Error('Invalid SPS response payload');
       }
       const result = raw as unknown as MockSpsResult;
+      // An opened demo has no stars, and the server then draws the spiral example.
+      if (result.preset_id === 'active' && result.used_active_snapshot === false) result.preset_id = 'fire2_spiral';
       result.preset_label = SPS_EXAMPLES[result.preset_id] ?? result.preset_label;
       this.data = result;
       setLabRefusal(this.el, '.sps-main', null);
@@ -1264,6 +1266,7 @@ export class MockSpsModal {
     const ctrl = new AbortController();
     this.exportAbortCtrl = ctrl;
     const params = this.currentMockPayload();
+    const shownId = this.data?.preset_id;
     try {
       const resp = await fetch(`${API_BASE}/api/sps/export`, {
         method: 'POST',
@@ -1292,7 +1295,7 @@ export class MockSpsModal {
       }
       const mime =
         format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
-      const file = nameSpsExampleExport(String(params.preset), format, payload.filename, payload.content);
+      const file = nameSpsExampleExport(String(params.preset === 'active' ? shownId : params.preset), format, payload.filename, payload.content);
       downloadTextFile(file.content, file.filename, mime);
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${file.filename}`, `Wave 56C Mock SPS (${format.toUpperCase()})`);

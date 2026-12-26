@@ -100,6 +100,32 @@ describe('examples are named as examples', () => {
     });
   });
 
+  it('mock image window: the spiral the server draws for a demo without stars is not called PartType4 stars', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      let own = false;
+      globalThis.fetch = (async (url: unknown) =>
+        new Response(JSON.stringify(String(url).includes('/mock-image')
+          ? { preset_id: 'active', preset_label: 'Active Snapshot PartType4 Stars', used_active_snapshot: own, radial_bins: [], spaxels: [] }
+          : {}))) as typeof fetch;
+      try {
+        const modal = new MockSpsModal({});
+        const shown = () => (modal as unknown as { data: { preset_id: string; preset_label: string } }).data;
+        await (modal as unknown as { refreshMockImage: () => Promise<void> }).refreshMockImage();
+        assert.equal(shown().preset_label, 'Computed example: spiral disk');
+        const tex = nameSpsExampleExport(shown().preset_id, 'latex', 'cgs_mock_sps_active_jwst_nircam.tex', '\\tablecomments{Model: Active Snapshot PartType4 Stars, $z=0.050$}\n');
+        assert.equal(tex.filename, 'cgs_mock_sps_computed_example_spiral_disk_jwst_nircam.tex');
+        assert.doesNotMatch(tex.content, /PartType4/);
+        own = true;
+        await (modal as unknown as { refreshMockImage: () => Promise<void> }).refreshMockImage();
+        assert.equal(shown().preset_label, 'Active Snapshot PartType4 Stars', 'the stars of a file keep their name');
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
   it('computed merger trees carry no simulation name and no catalogue id', async () => {
     const named = nameExampleTree(tree, 'mw_starforming');
     const csv = buildMergerHistoryMpbCsv(named) + buildMergerHistoryMergersCsv(named);
