@@ -1,5 +1,6 @@
 import { DEFAULT_B_TURB_KMS } from '../data/catalog';
 import { API_BASE, unitToKpcFactor } from '../api/client';
+import { objectR200cKpc } from '../lib/objectFilter';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
@@ -1800,7 +1801,7 @@ export class VoInteropModal {
     const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
     const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
     const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
-    const r200cKpc = Math.max(0, finiteOr(obj?.r200c ?? boxSize * 0.5, 0) * toKpc);
+    const r200cKpc = objectR200cKpc(obj);
     const ctx = this.opts.getContext();
     const maybeRaw = ctx.serializeSession();
     const rawSess = isPlainRecord(maybeRaw) ? maybeRaw : {};
@@ -1812,7 +1813,7 @@ export class VoInteropModal {
       suite: obj.suite,
       snapshot_source: obj.hdf5Path || `atlas:${obj.id}`,
       redshift: finiteOr(obj.redshift, 0),
-      r200c_kpc: Number(r200cKpc.toFixed(2)),
+      r200c_kpc: Number.isFinite(r200cKpc) ? Number(r200cKpc.toFixed(2)) : null,
       active_field: st.activeField,
       render_mode: st.renderMode,
       active_emission_line: st.activeEmissionLine,

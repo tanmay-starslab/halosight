@@ -31,6 +31,12 @@ export function scaleHasMass(scale: ScaleId): boolean {
   return scale === 'CGM' || scale === 'ICM';
 }
 
+/** R_200c [kpc, whatever `unit` says] of a halo; NaN when not known: an ISM or IGM box carries half its side there. */
+export function objectR200cKpc(obj: Pick<CosmicObject, 'scale' | 'r200c'>): number {
+  const r = obj.r200c ?? NaN;
+  return scaleHasMass(obj.scale) && r > 0 ? r : NaN;
+}
+
 /**
  * Canonical mass metric used for sorting and mass-band filtering.
  * ICM clusters sort/filter by M_200c; galaxies by M_* (falling back to M_200c).
