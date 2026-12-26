@@ -155,6 +155,36 @@ export function buildMergerHistoryMergersCsv(h: AssemblyHistory): string {
   }
   return `${lines.join('\n')}\n`;
 }
+/** The server computes these trees from formulas but gives them ids of real TNG subhalos. */
+const EXAMPLE_TREES: Record<HistoryDemoPreset, string> = {
+  mw_starforming: 'Computed example: star-forming disk',
+  quenched_elliptical: 'Computed example: quenched elliptical',
+  cluster_bcg: 'Computed example: cluster central galaxy',
+};
+
+/** A computed tree under its own name and without catalogue ids (NaN: not known); any other tree unchanged. */
+export function nameExampleTree(h: AssemblyHistory, preset: HistoryDemoPreset | 'custom'): AssemblyHistory {
+  if (h.meta.source_kind !== 'demo_sublink') return h;
+  return {
+    ...h,
+    meta: { ...h.meta, sim_name: preset === 'custom' ? 'Computed example' : EXAMPLE_TREES[preset], subhalo_id: NaN },
+    mpb: h.mpb.map((p) => ({ ...p, subfind_id: NaN })),
+    dag_nodes: h.dag_nodes.map((n) => ({ ...n, subfind_id: NaN })),
+    mergers: h.mergers.map((m) => ({ ...m, progenitor_subfind_id: NaN })),
+  };
+}
+
+/** Name of the tree, with the SubfindID when it has one. */
+function treeTitle(meta: AssemblyHistory['meta'], sep = ', '): string {
+  return Number.isFinite(meta.subhalo_id) ? `${meta.sim_name}${sep}SubfindID ${safeIntText(meta.subhalo_id)}` : meta.sim_name;
+}
+
+/** File name part of the tree. */
+function treeSlug(meta: AssemblyHistory['meta']): string {
+  const sim = sanitizeMergerHistoryFilenamePart(meta.sim_name, 'sim');
+  return Number.isFinite(meta.subhalo_id) ? `${sim}_sub${safeIntText(meta.subhalo_id, '0')}` : sim;
+}
+
 export interface MergerHistoryModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -763,9 +793,9 @@ export class MergerHistoryModal {
           </div>
           <div class="mh-header-controls">
             <div class="mh-preset-group" role="group" aria-label="Assembly history presets">
-              <button type="button" class="mh-preset-btn active" data-mh-preset="mw_starforming" aria-pressed="true" data-tooltip="TNG50-1 Subhalo 488530 Milky Way-like star-forming disk">MW Disk (488530)</button>
-              <button type="button" class="mh-preset-btn" data-mh-preset="quenched_elliptical" aria-pressed="false" data-tooltip="TNG50-1 Subhalo 342447 SMBH kinetic-mode quenched elliptical">Elliptical (342447)</button>
-              <button type="button" class="mh-preset-btn" data-mh-preset="cluster_bcg" aria-pressed="false" data-tooltip="TNG-Cluster BCG rich multi-merger hierarchical DAG">Cluster BCG</button>
+              <button type="button" class="mh-preset-btn active" data-mh-preset="mw_starforming" aria-pressed="true" data-tooltip="Computed example of a star-forming disk, not from a simulation">Example: disk</button>
+              <button type="button" class="mh-preset-btn" data-mh-preset="quenched_elliptical" aria-pressed="false" data-tooltip="Computed example of a quenched elliptical, not from a simulation">Example: elliptical</button>
+              <button type="button" class="mh-preset-btn" data-mh-preset="cluster_bcg" aria-pressed="false" data-tooltip="Computed example of a cluster central galaxy with many mergers, not from a simulation">Example: cluster</button>
             </div>
             <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" aria-controls="mh-loader-drawer" data-tooltip="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
               ${iconSvg('folder', 12)}<span>Load HDF5</span>
@@ -1138,7 +1168,7 @@ export class MergerHistoryModal {
 
   private applyHistory(hist: AssemblyHistory, preset: HistoryDemoPreset | 'custom'): void {
     const rawMeta = hist?.meta;
-    const normalized: AssemblyHistory = {
+    const normalized = nameExampleTree({
       meta: {
         source_kind: typeof rawMeta?.source_kind === 'string' ? rawMeta.source_kind : '',
         sim_name: typeof rawMeta?.sim_name === 'string' && rawMeta.sim_name ? rawMeta.sim_name : 'Unknown',
@@ -1160,7 +1190,7 @@ export class MergerHistoryModal {
       dag_nodes: Array.isArray(hist?.dag_nodes) ? hist.dag_nodes : [],
       dag_edges: Array.isArray(hist?.dag_edges) ? hist.dag_edges : [],
       mergers: Array.isArray(hist?.mergers) ? hist.mergers : [],
-    };
+    }, preset);
     this.history = normalized;
     this.setPresetButtons(preset);
     this.hoverLookbackGyr = null;
@@ -1175,7 +1205,7 @@ export class MergerHistoryModal {
     this.selectedMergerId = major?.merger_id ?? normalized.mergers[0]?.merger_id ?? null;
 
     if (this.subtitleEl) {
-      this.subtitleEl.textContent = `${normalized.meta.sim_name}, SubfindID ${safeIntText(normalized.meta.subhalo_id)}, ${safeIntText(normalized.meta.n_snaps)} snaps, ${normalized.dag_nodes.length} DAG nodes`;
+      this.subtitleEl.textContent = `${treeTitle(normalized.meta)}, ${safeIntText(normalized.meta.n_snaps)} snaps, ${normalized.dag_nodes.length} DAG nodes`;
     }
     if (this.dagReadoutEl) {
       this.dagReadoutEl.innerHTML = formatMathHtml(`${normalized.dag_nodes.length} nodes, ${safeIntText(normalized.meta.n_mergers_total)} mergers, Color: f_gas`);
@@ -1280,7 +1310,7 @@ export class MergerHistoryModal {
           <div class="mh-event-grid mono">
             <span>${formatMathHtml('z')} = <strong>${safeFixed(dn.redshift, 2)}</strong></span>
             <span>${formatMathHtml('t_lb')} = <strong>${safeFixed(dn.lookback_gyr, 2)} Gyr</strong></span>
-            <span>SubfindID <strong>${escapeHtml(String(dn.subfind_id ?? '—'))}</strong></span>
+            <span>SubfindID <strong>${escapeHtml(safeIntText(dn.subfind_id, '—'))}</strong></span>
             <span>${formatMathHtml('M_*')} <strong>${formatMathHtml(formatMassLog(dn.mstar_msun))}</strong></span>
             <span>${formatMathHtml('f_gas')} <strong>${gasFrac !== null ? `${(gasFrac * 100).toFixed(0)}%` : '—'}</strong></span>
             <span>Type <strong>${gasFrac === null ? '—' : gasFrac > 0.2 ? 'Gas-Rich' : 'Gas-Poor'}</strong></span>
@@ -1323,7 +1353,7 @@ export class MergerHistoryModal {
 
     this.eventCardEl.innerHTML = `
       <div class="mh-event-head">
-        <span>Merger #${escapeHtml(String(ev.merger_id ?? '—'))} (SubfindID ${escapeHtml(String(ev.progenitor_subfind_id ?? '—'))})</span>
+        <span>Merger #${escapeHtml(String(ev.merger_id ?? '—'))} (SubfindID ${escapeHtml(safeIntText(ev.progenitor_subfind_id, '—'))})</span>
         <span class="mh-event-tag ${clsClass}">${clsText}, ${ev.is_wet ? 'Wet' : 'Dry'}</span>
       </div>
       <div class="mh-event-grid mono">
@@ -2338,7 +2368,7 @@ export class MergerHistoryModal {
     ctx.textAlign = 'left';
     ctx.fillText('High-z Progenitors', padL + 4, 16);
     ctx.textAlign = 'right';
-    ctx.fillText(`Root SubfindID ${h.meta.subhalo_id}`, w - padR, 16);
+    ctx.fillText(Number.isFinite(h.meta.subhalo_id) ? `Root SubfindID ${h.meta.subhalo_id}` : 'Computed example', w - padR, 16);
 
     // Compact f_gas colorbar at bottom of DAG canvas
     const barW = Math.min(160, plotW * 0.56);
@@ -2365,10 +2395,8 @@ export class MergerHistoryModal {
     const h = this.history;
     if (!h) return;
 
-    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
-    const subId = safeIntText(h.meta.subhalo_id, '0');
     const filename = sanitizeExportFilename(
-      `halosight_history_${simSlug}_sub${subId}_mpb.csv`,
+      `halosight_history_${treeSlug(h.meta)}_mpb.csv`,
       'halosight_history_mpb.csv',
     );
 
@@ -2383,10 +2411,8 @@ export class MergerHistoryModal {
     const h = this.history;
     if (!h || h.mergers.length === 0) return;
 
-    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
-    const subId = safeIntText(h.meta.subhalo_id, '0');
     const filename = sanitizeExportFilename(
-      `halosight_history_${simSlug}_sub${subId}_mergers.csv`,
+      `halosight_history_${treeSlug(h.meta)}_mergers.csv`,
       'halosight_history_mergers.csv',
     );
 
@@ -2414,10 +2440,8 @@ export class MergerHistoryModal {
     ctx.fillStyle = c.bg;
     ctx.fillRect(0, 0, outW, outH);
 
-    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
-    const subId = safeIntText(h.meta.subhalo_id, '0');
     const filename = sanitizeExportFilename(
-      `halosight_merger_tree_${simSlug}_sub${subId}.png`,
+      `halosight_merger_tree_${treeSlug(h.meta)}.png`,
       'halosight_merger_tree.png',
     );
 
@@ -2426,7 +2450,7 @@ export class MergerHistoryModal {
     ctx.font = '600 16px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Cosmic Assembly History & Merger Tree, ${h.meta.sim_name} SubfindID ${subId}`,
+      `Cosmic Assembly History & Merger Tree, ${treeTitle(h.meta, ' ')}`,
       18,
       28,
     );
