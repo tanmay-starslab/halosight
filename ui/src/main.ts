@@ -61,12 +61,12 @@ import {
 } from './components/Viewport3D';
 import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
+import { scaleHasMass } from './lib/objectFilter';
 import {
   DEFAULT_B_TURB_KMS,
   CATALOG_OBJECTS,
   RETIRED_PRESET_EVENT,
   ensureFullCatalogLoaded,
-  resolveActiveFieldWindow,
   resolveRetiredPreset,
   takeRetiredPresetNote,
 } from './data/catalog';
@@ -3241,10 +3241,9 @@ function bootstrap(): () => void {
   const getFigureComposerContext = (): FigureComposerContext => {
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const halfBoxPhys = obj.boxSize * 0.5;
-    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
-    const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+    // b, R and S/N describe the drawn spectra; without spectra there is no sightline to describe
+    const drawn = spectra.getActiveSpectra().length > 0;
+    const sliderB = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
     const topIons = spectra
       .getActiveSpectra()
       .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
@@ -3254,42 +3253,23 @@ function bootstrap(): () => void {
         label: s.label || s.ionId,
         logN: s.logNTotal,
       }));
-    const activeFieldWin = resolveActiveFieldWindow({
-      renderMode: st.renderMode,
-      activeField: st.activeField,
-      activeEmissionLine: st.activeEmissionLine,
-      transferPreset: st.transfer.preset,
-      liveRange: viewport.getActiveColorbarRange(),
-    });
     return {
       scale: st.activeScale,
       galaxyLabel: obj.name,
       suite: obj.suite,
-      fieldLabel: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      colormap: st.colorblindSafe ? 'cividis' : st.transfer.colormap || 'inferno',
-      fieldRange: activeFieldWin.fieldRange,
-      fieldUnit: activeFieldWin.fieldUnit,
-      bKpc,
-      rVirKpc,
+      bKpc: drawn ? spectra.getDrawnImpactKpc() ?? sliderB : NaN,
+      // r200c is in kpc for every object; ISM and IGM entries keep half their box there
+      rVirKpc: scaleHasMass(obj.scale) ? obj.r200c ?? NaN : NaN,
       redshift: obj.redshift,
-      resolvingPower: st.spectraControls.rUV,
-      snr: st.spectraControls.snr,
+      resolvingPower: drawn ? st.spectraControls.rUV : NaN,
+      snr: drawn ? st.spectraControls.snr : NaN,
       theme: st.theme,
       topIons,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
       note3d: () => viewport.capturedIonNote(),
-      captureSpectraCanvas: (themeOverride?: 'dark' | 'light') => {
-        const rendered = spectra.renderExportCanvas(themeOverride);
-        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
-        const c = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
-        return c && c.width > 0 && c.height > 0 ? c : null;
-      },
-      captureAnalysisCanvas: (themeOverride?: 'dark' | 'light') => {
-        const rendered = spectra.renderAnalysisExportCanvas(themeOverride);
-        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
-        const canvases = Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas'));
-        return canvases.find((c) => !c.hidden && c.width > 0 && c.height > 0) ?? canvases.find((c) => c.width > 0 && c.height > 0) ?? null;
-      },
+      view3d: () => viewport.capturedView(),
+      captureSpectraCanvas: (theme) => spectra.renderExportCanvas(theme),
+      captureAnalysisCanvas: (theme) => spectra.renderAnalysisExportCanvas(theme),
     };
   };
 

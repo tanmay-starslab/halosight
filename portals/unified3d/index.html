@@ -2546,6 +2546,8 @@ import { createAstroSplatStageController } from "/portals/shared/js/astroSplatSt
 import {
   createTelemetryTracker,
   compositeStageOverlays,
+  frameView,
+  liveViewerCanvas,
   renderUnified3dEmptyState,
   applyUnified3dEmptyState,
 } from "/portals/shared/js/studioHostBridge.js";
@@ -9133,7 +9135,7 @@ function capture3dFrameToParent(requestId) {
   if (cancelled) return;
   const runCapture = () => {
     if (cancelled) return;
-    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    const canvas = liveViewerCanvas(viewer);
     if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
       postToParent({
         type: "cgs:capture-frame-result",
@@ -9160,18 +9162,13 @@ function capture3dFrameToParent(requestId) {
         includeVoronoi: currentRenderMode !== "clipmap",
       });
       const dataUrl = capCanvas.toDataURL("image/png");
-      const uWin = viewer?.uniforms?.uWin?.value;
-      const fieldRange =
-        uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
-          ? [Number(uWin.x), Number(uWin.y)]
-          : undefined;
       postToParent({
         type: "cgs:capture-frame-result",
         requestId,
         dataUrl,
         width: canvas.width,
         height: canvas.height,
-        fieldRange,
+        view: frameView(viewer, capCanvas !== baked),
         ionNote: shownIonNote(document.getElementById("v3-ion-note")),
       });
     } catch (err) {

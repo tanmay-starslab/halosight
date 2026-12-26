@@ -492,6 +492,9 @@ describe('R31 render.export.png fixes & behavioral coverage', () => {
     const unifiedHtml = readRepo('portals/unified3d/index.html');
     assert.match(unifiedHtml, /import\s*\{[^}]*compositeStageOverlays[^}]*\}\s*from\s*"\/portals\/shared\/js\/studioHostBridge\.js"/);
     assert.match(unifiedHtml, /capture3dFrameToParent[\s\S]*?compositeStageOverlays\(/);
+    const captureFn = unifiedHtml.slice(unifiedHtml.indexOf('function capture3dFrameToParent'), unifiedHtml.indexOf('function bindViewerObservers'));
+    assert.match(captureFn, /const canvas = liveViewerCanvas\(viewer\);/, 'only the viewer\'s own live canvas is the 3D view');
+    assert.match(captureFn, /view: frameView\(viewer, capCanvas !== baked\)/, 'the frame says what it shows');
     assert.match(unifiedHtml, /msg\.type === "cgs-export-png"[\s\S]*?compositeStageOverlays\(/);
 
     const oldDoc = (globalThis as { document?: unknown }).document;

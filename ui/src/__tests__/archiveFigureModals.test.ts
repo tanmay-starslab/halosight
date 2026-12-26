@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { ION_CUBE_NOTE, noteLines } from '../lib/ionCubeModel';
 import { withDom } from '../test/domHarness';
 import {
   ArchiveCollectorModal,
@@ -28,10 +27,6 @@ function makeComposerContext(
     scale: 'CGM',
     galaxyLabel: 'TNG50-1',
     suite: 'TNG50',
-    fieldLabel: 'density',
-    colormap: 'viridis',
-    fieldRange: [-5, 0],
-    fieldUnit: 'log10 n_H',
     bKpc: 42.5,
     rVirKpc: 210,
     redshift: 0.25,
@@ -521,23 +516,6 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
     });
   });
 
-  it('says under the 3D view that its ions use an older model, only when they do', async () => {
-    await withDom(async ({ document }) => {
-      for (const note3d of [ION_CUBE_NOTE, '', undefined]) {
-        const modal = new FigureComposerModal({ getContext: () => makeComposerContext({ note3d: note3d === undefined ? undefined : () => note3d }) });
-        document.body.appendChild(modal.el);
-        try {
-          modal.open();
-          assert.equal(modal.buildLatexSnippet().includes(ION_CUBE_NOTE), Boolean(note3d), 'caption');
-          const svg = modal.buildVectorSvg();
-          for (const line of noteLines(ION_CUBE_NOTE)) assert.equal(svg.includes(`>${line}</text>`), Boolean(note3d), line);
-        } finally {
-          modal.destroy();
-        }
-      }
-    });
-  });
-
   it('escapes SVG XML and LaTeX payloads, strips traversal/reserved slugs, and blocks SVG data URLs', async () => {
     await withDom(async ({ document }) => {
       const xssLabel = `../../CON & ${SCRIPT_TAG}x${SCRIPT_END} _#$%{}^~\\`;
@@ -545,7 +523,6 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
         getContext: () =>
           makeComposerContext({
             galaxyLabel: xssLabel,
-            fieldLabel: `temp ${SCRIPT_TAG}`,
             rVirKpc: Number.NaN,
             resolvingPower: Number.POSITIVE_INFINITY,
             snr: Number.NaN,
@@ -559,7 +536,6 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
         const svg = modal.buildVectorSvg();
         assert.ok(!svg.includes(SCRIPT_TAG), 'SVG output must escape script tag');
         assert.ok(!svg.includes('image/svg+xml'), 'SVG output must reject non-raster data URL');
-        assert.ok(svg.includes('id="cgsActiveCmapGrad"'));
         assert.ok(svg.includes('&lt;script&gt;'));
 
         const tex = modal.buildLatexSnippet();

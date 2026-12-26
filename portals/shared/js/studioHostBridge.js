@@ -276,6 +276,36 @@ export function createTelemetryTracker(opts = {}) {
   };
 }
 
+/** The viewer's own canvas while it can draw. null without a viewer, without WebGL, or once the GPU context is lost: such a
+    canvas reads back blank, and a stage overlay's canvas is not the 3D view. */
+export const liveViewerCanvas = (viewer) =>
+  viewer?.canvas && !viewer.renderer?.getContext?.()?.isContextLost?.() ? viewer.canvas : null;
+
+const NEUTRAL_FX = { exposure: 1, contrast: 1, saturation: 1, toneMapping: "linear", bloomStrength: 0, vignette: 0 };
+
+/**
+ * What the frame just drawn shows, sent with its picture. `heightKpc` is the height of the whole frame in the plane through
+ * the orbit centre, which is what the viewer's own scale bar uses; it holds at every depth only when `flat`. `field` and `bar`
+ * are the legend on screen. `bar` is null when no single bar gives the colours of the picture: a 2D transfer function,
+ * changed tones, or another layer drawn over the gas (`overlaid`).
+ */
+export function frameView(viewer, overlaid = false) {
+  const h = 2 * Number(viewer?.hVis?.());
+  const view = { heightKpc: h > 0 ? h : null, flat: viewer?.projectionMode === "ortho", field: "", bar: null };
+  const leg = viewer?.el?.querySelector?.(".v3d-leg");
+  const barEl = leg?.querySelector(".bar");
+  const f = viewer?.getFieldLegend?.();
+  if (!f || !barEl || leg.hidden || barEl.hidden) return view;
+  view.field = (leg.querySelector(".ttl")?.textContent || "").replace(/\s+/g, " ").trim();
+  const fx = viewer.getPostFxState?.() || {};
+  const recoloured = Object.entries(NEUTRAL_FX).some(([k, v]) => (fx[k] ?? v) !== v);
+  if (overlaid || recoloured || viewer.getSceneSnapshot?.()?.transferFunction2dPreset) return view;
+  const stops = [...barEl.style.background.matchAll(/rgb\((\d+), ?(\d+), ?(\d+)\) ([\d.]+)%/g)]
+    .map(([, r, g, b, pct]) => [pct / 100, `rgb(${r},${g},${b})`]);
+  view.bar = { lo: f.lo, hi: f.hi, isLog: Boolean(f.isLog), signed: Boolean(f.signed), stops };
+  return view;
+}
+
 export function createStudioHostBridge(opts = {}) {
   const safeOpts = opts && typeof opts === "object" ? opts : {};
   const {
@@ -631,7 +661,7 @@ export function createStudioHostBridge(opts = {}) {
       if (isCancelled()) return;
       const viewer = getViewer();
       const stageEl = getStageEl();
-      const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
+      const canvas = liveViewerCanvas(viewer);
       const cw = Number(canvas?.width);
       const ch = Number(canvas?.height);
       if (!canvas || !Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
@@ -665,18 +695,13 @@ export function createStudioHostBridge(opts = {}) {
           const override = beforeCapture(capCanvas, dataUrl);
           if (typeof override === "string" && override.startsWith("data:image/")) dataUrl = override;
         }
-        const uWin = viewer?.uniforms?.uWin?.value;
-        const fieldRange =
-          uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
-            ? [Number(uWin.x), Number(uWin.y)]
-            : undefined;
         safePost({
           type: "cgs:capture-frame-result",
           requestId: reqId,
           dataUrl,
           width: cw,
           height: ch,
-          fieldRange,
+          view: frameView(viewer, capCanvas !== baked),
         });
       } catch (err) {
         console.warn("[studioHostBridge] cgs:capture-frame failed:", err);
