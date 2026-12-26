@@ -1371,21 +1371,19 @@ export class BayesianAbsorberModal {
     this.renderPresetBar();
   }
 
+  /** Name sent with a run: a preset's own name holds only while its column densities are unchanged. */
+  private requestName(): string {
+    const p = this.presets.find((x) => x.id === this.activePresetId);
+    return p && JSON.stringify(sanitizeObservations(p.observations)) !== JSON.stringify(sanitizeObservations(this.observations))
+      ? `Edited constraints, started from ${p.short_label}`
+      : this.systemName;
+  }
+
   private importFromActiveSightline(): void {
     const specs = this.opts.getActiveSpectra?.() ?? [];
     const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
     const objName = typeof obj?.name === 'string' && obj.name.trim() ? obj.name : 'Target';
     const objZ = obj?.redshift;
-    this.activePresetId = 'active_sightline';
-    this.systemName = `${objName} Active Sightline`;
-    this.redshift = typeof objZ === 'number' && Number.isFinite(objZ) ? clampNumber(objZ, 0, 3) : 0.2;
-    this.modelKind = 'single_phase_pie';
-    this.comparison = null;
-    this.hoverCell = null;
-    if (this.hoverReadoutEl) {
-      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
-    }
-
     const imported: IonConstraintRow[] = [];
     for (const s of specs) {
       if (!s || typeof s.ionId !== 'string') continue;
@@ -1412,6 +1410,15 @@ export class BayesianAbsorberModal {
     }
 
     if (imported.length >= 3) {
+      this.activePresetId = 'active_sightline';
+      this.systemName = `${objName} Active Sightline`;
+      this.redshift = typeof objZ === 'number' && Number.isFinite(objZ) ? clampNumber(objZ, 0, 3) : 0.2;
+      this.modelKind = 'single_phase_pie';
+      this.comparison = null;
+      this.hoverCell = null;
+      if (this.hoverReadoutEl) {
+        this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+      }
       this.observations = imported.slice(0, 10);
       this.opts.onNotify?.(
         'Imported Active Sightline',
@@ -1629,7 +1636,7 @@ export class BayesianAbsorberModal {
         seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
         compute_evidence: true,
         n_live: 100,
-        system_name: this.systemName,
+        system_name: this.requestName(),
       };
       const resp = await fetch(`${API_BASE}/api/bayesian/infer`, {
         method: 'POST',
@@ -1721,7 +1728,7 @@ export class BayesianAbsorberModal {
           fit_c_alpha: this.fitCAlpha,
           n_live: 120,
           seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
-          system_name: this.systemName,
+          system_name: this.requestName(),
         }),
         signal: controller.signal,
       });

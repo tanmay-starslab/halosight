@@ -1353,7 +1353,7 @@ export class MergerHistoryModal {
 
     this.eventCardEl.innerHTML = `
       <div class="mh-event-head">
-        <span>Merger #${escapeHtml(String(ev.merger_id ?? '—'))} (SubfindID ${escapeHtml(safeIntText(ev.progenitor_subfind_id, '—'))})</span>
+        <span>Merger #${escapeHtml(String(ev.merger_id ?? '—'))} ${isFiniteNum(ev.progenitor_subfind_id) ? `(SubfindID ${safeIntText(ev.progenitor_subfind_id)})` : ''}</span>
         <span class="mh-event-tag ${clsClass}">${clsText}, ${ev.is_wet ? 'Wet' : 'Dry'}</span>
       </div>
       <div class="mh-event-grid mono">

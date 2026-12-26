@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { nameExampleAbsorber, type AbsorberPreset } from '../components/BayesianAbsorberModal';
+import { BayesianAbsorberModal, nameExampleAbsorber, type AbsorberPreset } from '../components/BayesianAbsorberModal';
 import { buildReproducibleScriptsForContext, instrumentText, r200cText } from '../components/ExportModal';
 import {
   buildMergerHistoryMergersCsv,
@@ -130,7 +130,7 @@ describe('examples are named as examples', () => {
     assert.doesNotMatch(buildPipelineLatex(own, {}) + buildCombinedPythonScript(own, {}), /computed example/);
   });
 
-  it('absorber presets that no survey measured', () => {
+  it('absorber presets that no survey measured', async () => {
     for (const id of ['cos_halos_lls', 'cos_halos_ovi_multiphase', 'ccc_metal_poor_plls', 'highz_kodiaq_metal']) {
       const p = nameExampleAbsorber({ id, name: 'COS-Halos Cool LLS', short_label: 'COS-Halos LLS', description: 'Cool.', literature_ref: 'Prochaska et al.', redshift: 0.22 } as AbsorberPreset);
       assert.match(p.name, /^Example: .* \(z = 0\.22\), not observed$/);
@@ -138,6 +138,17 @@ describe('examples are named as examples', () => {
     }
     const other = { id: 'mine', name: 'Mine' } as AbsorberPreset;
     assert.equal(nameExampleAbsorber(other), other);
+    await withDom(() => {
+      const modal = new BayesianAbsorberModal({ getActiveSpectra: () => [] });
+      const inner = modal as unknown as {
+        requestName: () => string; importFromActiveSightline: () => void; observations: { log_n: number }[];
+      };
+      inner.importFromActiveSightline();
+      assert.equal(inner.requestName(), 'Example: Cool LLS (z = 0.22), not observed', 'an empty sightline does not lend its name to the example');
+      inner.observations[0].log_n = 16;
+      assert.equal(inner.requestName(), 'Edited constraints, started from Example: Cool LLS');
+      modal.destroy();
+    });
   });
 
   it('the scale ladder drawing says Schematic', async () => {
