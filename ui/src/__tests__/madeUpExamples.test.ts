@@ -247,6 +247,12 @@ describe('exports state R200c and R only when they are known', () => {
       assert.match(buildReproducibleScriptsForContext(off, 'http://localhost').python, /resolving_power=None/);
       settingsStore.update({ lsfMode: 'instrument' });
 
+      // A loaded spectrum over a stored ray: the ray's b is still known, the R and S/N of the sliders are not the spectrum's.
+      Object.assign(host.spectra, { getCastEnds: () => null, getDrawnImpactKpc: () => 47 });
+      assert.equal(instrumentText(context(imported({}))), '');
+      spectra[0].bTurbKms = 0;
+      assert.equal(instrumentText(context(imported({}))), '\u2003R (X-ray) = 1,200\u2003S/N = 25', 'a stored ray without end points');
+
       spectra.length = 0;
       assert.equal(instrumentText(context(imported({}))), '');
     });

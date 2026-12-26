@@ -745,8 +745,12 @@ function drawnResolution(
   const c = store.get().spectraControls;
   const { lsfMode } = settingsStore.get();
   const { presetId, zObs } = getObservatoryState();
-  const cast = host.spectra.getCastEnds?.() || host.spectra.getDrawnImpactKpc?.() != null;
-  const all = cast ? (host.spectra.getActiveSpectra?.() ?? []) : [];
+  const active = host.spectra.getActiveSpectra?.() ?? [];
+  // The stored ray stays set when a spectrum is loaded over it, but a loaded one records no turbulence.
+  const cast =
+    host.spectra.getCastEnds?.() ||
+    (host.spectra.getDrawnImpactKpc?.() != null && active.some((s) => s.bTurbKms !== undefined));
+  const all = cast ? active : [];
   const picked = activeTab === 'detectability' ? all : filterBySelection(all, c.selectedLineIds, SPECTRA_LINE_CATALOG);
   const band = activeTab === 'detectability' ? 'ALL' : effectiveBandFilter(c.bandFilter, picked, picked.length < all.length);
   const shown = band === 'ALL' ? picked : picked.filter((s) => s.band === band);
