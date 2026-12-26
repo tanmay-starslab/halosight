@@ -96,8 +96,9 @@ interface SpsSpectrumPoint {
 interface SpsRadialBin {
   r_kpc: number;
   r_over_re: number;
-  mass_weighted_age_gyr: number;
-  light_weighted_age_gyr: number;
+  /** Absent, like every age of the reply, when the file records no star ages. */
+  mass_weighted_age_gyr?: number;
+  light_weighted_age_gyr?: number;
   fe_h: number;
   dn4000: number;
   hdelta_a: number;
@@ -129,6 +130,8 @@ interface SpsSfhBin {
 interface MockSpsResult {
   preset_id: string;
   preset_label: string;
+  /** The server's sentence when the file records no star ages. */
+  star_ages_note?: string;
   used_active_snapshot: boolean;
   telescope: TelescopeSpec;
   redshift: number;
@@ -147,8 +150,9 @@ interface MockSpsResult {
   total_mstar_msun: number;
   log10_mstar_msun: number;
   sfr_100myr_msun_yr: number;
-  mass_weighted_age_gyr: number;
-  light_weighted_age_gyr: number;
+  /** Absent, like every age of the reply, when the file records no star ages. */
+  mass_weighted_age_gyr?: number;
+  light_weighted_age_gyr?: number;
   mean_fe_h: number;
   t50_gyr: number;
   t90_gyr: number;
@@ -294,7 +298,7 @@ function fmtErrorMessage(err: unknown): string {
   return clean.length > MAX_ERROR_LEN ? `${clean.slice(0, MAX_ERROR_LEN)}...` : clean;
 }
 
-function fmtAge(gyr: number): string {
+function fmtAge(gyr: number | undefined): string {
   if (typeof gyr !== 'number' || !Number.isFinite(gyr) || gyr < 0) return '--';
   if (gyr < 0.1) return `${(gyr * 1000).toFixed(0)} Myr`;
   return `${gyr.toFixed(2)} Gyr`;
@@ -1335,7 +1339,7 @@ export class MockSpsModal {
         <div class="sps-kpi-sub">${c.sub}</div>
       </div>`,
       )
-      .join('');
+      .join('') + (d.star_ages_note ? `<div class="sps-ages-note">${escapeHtml(d.star_ages_note)}</div>` : '');
 
     const intrBadge = this.el.querySelector('[data-slot="intr-badge"]');
     const obsBadge = this.el.querySelector('[data-slot="obs-badge"]');
@@ -1628,6 +1632,11 @@ export class MockSpsModal {
     ctx.fillText(`G:${String(bands[1] ?? '--')}`, badgeX + 64, badgeY + 14.5);
     ctx.fillStyle = '#f87171';
     ctx.fillText(`R:${String(bands[2] ?? '--')}`, badgeX + 121, badgeY + 14.5);
+
+    if (d.star_ages_note) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(d.star_ages_note, badgeX, badgeY + 37, side - 20);
+    }
 
     // Bottom-right astronomical scalebar (25% of FOV)
     if (fovKpc !== null) {
@@ -2218,8 +2227,9 @@ export class MockSpsModal {
     for (const b of d.radial_bins) {
       if (!b) continue;
       if (Number.isFinite(b.r_over_re)) xMax = Math.max(xMax, b.r_over_re * 1.05);
-      if (Number.isFinite(b.mass_weighted_age_gyr)) ageMax = Math.max(ageMax, b.mass_weighted_age_gyr * 1.15);
-      if (Number.isFinite(b.light_weighted_age_gyr)) ageMax = Math.max(ageMax, b.light_weighted_age_gyr * 1.15);
+      for (const age of [b.mass_weighted_age_gyr, b.light_weighted_age_gyr]) {
+        if (typeof age === 'number' && Number.isFinite(age)) ageMax = Math.max(ageMax, age * 1.15);
+      }
     }
     const fehMin = -1.6;
     const fehMax = 0.5;
@@ -2247,7 +2257,7 @@ export class MockSpsModal {
     }
 
     const drawSeries = (
-      getVal: (b: SpsRadialBin) => number,
+      getVal: (b: SpsRadialBin) => number | undefined,
       toY: (v: number) => number,
       color: string,
       dash: number[] = [],
@@ -2265,7 +2275,7 @@ export class MockSpsModal {
           continue;
         }
         const rawY = getVal(b);
-        if (!Number.isFinite(rawY)) {
+        if (typeof rawY !== 'number' || !Number.isFinite(rawY)) {
           started = false;
           continue;
         }
@@ -2307,7 +2317,7 @@ export class MockSpsModal {
       ctx.fillText(r.toFixed(1), toX(r), pad.t + ph + 14);
     }
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
+    for (let i = 0; i <= 4 && !d.star_ages_note; i++) {
       const aVal = ageMax * (1 - i / 4);
       ctx.fillStyle = th.cyan;
       ctx.fillText(aVal.toFixed(1), pad.l - 7, pad.t + (ph * i) / 4 + 3.5);
@@ -2326,7 +2336,7 @@ export class MockSpsModal {
     ctx.save();
     ctx.translate(14, pad.t + ph * 0.65);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Stellar Age (Gyr)', 0, 0, {
+    if (!d.star_ages_note) drawMathText(ctx, 'Stellar Age (Gyr)', 0, 0, {
       color: th.cyan,
       font: `600 11px ${UI_SANS}`,
     });
@@ -2344,14 +2354,20 @@ export class MockSpsModal {
     const lx = pad.l + 8;
     const ly = pad.t + 8;
     ctx.fillStyle = th.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
-    ctx.fillRect(lx, ly, 166, 54);
+    const boxW = d.star_ages_note ? 260 : 166;
+    ctx.fillRect(lx, ly, boxW, 54);
     ctx.strokeStyle = th.border;
-    ctx.strokeRect(lx, ly, 166, 54);
+    ctx.strokeRect(lx, ly, boxW, 54);
     ctx.font = `500 10px ${UI_SANS}`;
-    ctx.fillStyle = th.cyan;
-    ctx.fillText('— Light-Weighted Age', lx + 7, ly + 15);
-    ctx.fillStyle = th.accent;
-    ctx.fillText('-- Mass-Weighted Age', lx + 7, ly + 31);
+    if (d.star_ages_note) {
+      ctx.fillStyle = th.text;
+      ctx.fillText(d.star_ages_note, lx + 7, ly + 23, boxW - 14);
+    } else {
+      ctx.fillStyle = th.cyan;
+      ctx.fillText('— Light-Weighted Age', lx + 7, ly + 15);
+      ctx.fillStyle = th.accent;
+      ctx.fillText('-- Mass-Weighted Age', lx + 7, ly + 31);
+    }
     ctx.fillStyle = th.emerald;
     ctx.fillText('— [Fe/H] (right axis)', lx + 7, ly + 47);
   }

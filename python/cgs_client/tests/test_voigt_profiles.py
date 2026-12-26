@@ -168,19 +168,20 @@ class TestOpticalDepthAndFlux:
 
         for v in (5.0, 25.0, 100.0, 500.0):
             tau_pos = voigt_optical_depth(v, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
-            tau_neg = voigt_optical_depth(-v, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
-            assert tau_pos == tau_neg
+            # the pixel at the same distance in frequency on the other side
+            mirror = -v / (1.0 + 2.0 * v / C_KMS)
+            tau_neg = voigt_optical_depth(mirror, n_cm2, b_kms, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
+            assert tau_pos == pytest.approx(tau_neg, rel=1e-11)
             assert 0.0 <= tau_pos < tau_center
 
     def test_flux_profile_bounds_symmetry_and_continuum(self) -> None:
-        grid = [-500.0, -50.0, -10.0, 0.0, 10.0, 50.0, 500.0]
+        red = [10.0, 50.0, 500.0]
+        # each blue pixel lies as far from the line in frequency as its red one
+        grid = [-v / (1.0 + 2.0 * v / C_KMS) for v in reversed(red)] + [0.0] + red
         flux = voigt_flux_profile(grid, 1.0e14, 20.0, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S)
         assert len(flux) == len(grid)
         assert all(0.0 <= f <= 1.0 for f in flux)
-        # Symmetry around v = 0
-        assert flux[0] == flux[-1]
-        assert flux[1] == flux[-2]
-        assert flux[2] == flux[-3]
+        assert flux == pytest.approx(flux[::-1], rel=1e-11)
         # Deepest absorption at line center, continuum in far wings
         assert flux[3] < flux[2] < flux[1] < flux[0]
         assert flux[0] > 0.999
@@ -310,15 +311,16 @@ class TestDataclasses:
             gamma_s=LYA_GAMMA_S,
             v_center_kms=-15.0,
         )
-        grid = (-65.0, -15.0, 35.0)
+        q = 50.0 / (1.0 + 35.0 / C_KMS)  # the first pixel lies as far from the line in frequency as the last
+        grid = ((-15.0 - q) / (1.0 + q / C_KMS), -15.0, 35.0)
         res = synthesize_voigt_profile(grid, comp)
         assert isinstance(res, VoigtProfileResult)
         assert res.vel_kms == grid
         # Minimum flux / maximum tau occurs at v = v_center_kms = -15 km/s
         assert res.tau[1] > res.tau[0]
-        assert res.tau[0] == pytest.approx(res.tau[2], rel=1e-14)
+        assert res.tau[0] == pytest.approx(res.tau[2], rel=1e-11)
         assert res.flux[1] < res.flux[0]
-        assert res.flux[0] == pytest.approx(res.flux[2], rel=1e-14)
+        assert res.flux[0] == pytest.approx(res.flux[2], rel=1e-11)
         assert res.damping_a == comp.damping_a
         assert res.tau0 == comp.tau0
         assert res.equivalent_width_angstrom == comp.equivalent_width_angstrom()
@@ -380,3 +382,21 @@ class TestInputValidation:
             VoigtComponent(1e14, 20.0, LYA_LAMBDA_A, LYA_F_OSC, LYA_GAMMA_S, float("inf"))
         with pytest.raises(ValueError):
             synthesize_voigt_profile([0.0], "not-a-component")  # type: ignore[arg-type]
+
+
+def test_damping_wing_follows_frequency_as_in_trident() -> None:
+    """Flux of a line with log N(H I) = 21.5, b = 20 km/s from Trident 1.4.2; the form H(a, v/b) is off by 0.008."""
+    v = [-6000.0, -4000.0, -3000.0, 3000.0, 4000.0, 6000.0]
+    trident = [0.8036025, 0.6073229, 0.4095899, 0.3949264, 0.5909429, 0.7890882]
+    got = voigt_flux_profile(v, 10**21.5, 20.0, 1215.6701, 0.4164, 6.265e8)
+    assert max(abs(a - b) for a, b in zip(got, trident)) < 1e-5
+    one = voigt_optical_depth(4000.0, 10**21.5, 20.0, 1215.6701, 0.4164, 6.265e8)
+    assert abs(math.exp(-one) - trident[4]) < 1e-5
+
+
+def test_a_moving_component_is_wider_by_its_doppler_shift() -> None:
+    """C IV 1548 at +500 km/s, log N = 14, b = 10 km/s, integrated in frequency with scipy's wofz; H(a, (v - v0)/b) is off by 0.002."""
+    v = [480.0, 485.0, 490.0, 495.0, 500.0, 505.0, 510.0, 515.0, 520.0]
+    want = [0.9212708, 0.6263522, 0.1969256, 0.0323735, 0.0122688, 0.0323717, 0.1968831, 0.626221, 0.9211907]
+    got = synthesize_voigt_profile(v, VoigtComponent(1e14, 10.0, 1548.204, 0.1899, 2.643e8, 500.0)).flux
+    assert max(abs(a - b) for a, b in zip(got, want)) < 1e-5

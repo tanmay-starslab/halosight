@@ -936,6 +936,29 @@ fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize 
     subsample_factor(dv, b_min, n_pix, MAX_FINE_PIXELS)
 }
 
+/// Smallest `1 + v/c` used: a pixel at or beyond `v = -c` has no wavelength and absorbs nothing.
+const MIN_STRETCH: f64 = 1e-6;
+
+/// Distance of the pixel at `v` from the rest frequency, as a velocity: `c (1 - nu/nu_0)` [km/s].
+///
+/// The velocity axis is linear in wavelength, `lambda = lambda_0 (1 + v/c)`, and gas moving at `v0` absorbs at
+/// `lambda_0 (1 + v0/c)`. The Voigt profile is symmetric in the frequency the gas sees,
+/// `nu' = nu_0 (1 + v0/c) / (1 + v/c)`, so its argument is `(nu_0 - nu') / dnu_D = (v - v0) / (b (1 + v/c))`.
+/// That equals `(x(v) - x(v0)) (1 + v0/c) / b` with this function as `x`: [`line_in_frequency`] gives the last
+/// two terms, and a grid mapped once serves every line. Using `(v - v0) / b` instead is off by `2 v/c` of tau in
+/// a damping wing (0.008 of the continuum at log N(H I) = 21.5, 0.015 at 22).
+#[inline]
+pub(crate) fn frequency_offset(v_kms: f64) -> f64 {
+    v_kms / (1.0 + v_kms / C_KMS).max(MIN_STRETCH)
+}
+
+/// Centre and inverse Doppler width [km/s] of a line at `v0_kms` on the axis of [`frequency_offset`].
+#[inline]
+pub(crate) fn line_in_frequency(v0_kms: f64, b_kms: f64) -> (f64, f64) {
+    let stretch = (1.0 + v0_kms / C_KMS).max(MIN_STRETCH);
+    (v0_kms / stretch, stretch / b_kms)
+}
+
 /// Where one line is evaluated.
 enum LineSpan {
     /// Fine points `lo..=hi`.
@@ -1009,7 +1032,7 @@ pub(crate) struct CellTauEvaluator {
     pub(crate) pix: Vec<usize>,
     fine_win_lo: usize,
     fine_win_hi: usize,
-    velocity_f_win: Vec<f64>,
+    offset_f_win: Vec<f64>,
     u_buf: Vec<f64>,
     h_buf: Vec<f64>,
 }
@@ -1083,19 +1106,19 @@ impl CellTauEvaluator {
         let n_fine = (n_pix - 1) * k + 1;
         let dv_f = dv / k as f64;
 
-        let (fine_win_lo, fine_win_hi, velocity_f_win) = if let (Some(&p_first), Some(&p_last)) =
+        let (fine_win_lo, fine_win_hi, offset_f_win) = if let (Some(&p_first), Some(&p_last)) =
             (pix.first(), pix.last())
         {
             let lo = (p_first * k).saturating_sub(half_k);
             let hi = (p_last * k + half_k).min(n_fine - 1);
             let vf: Vec<f64> = (lo..=hi)
-                .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
+                .map(|j| frequency_offset(cfg.v_min_kms + (j as f64) * dv_f))
                 .collect();
             (lo, hi, vf)
         } else {
             (1, 0, Vec::new())
         };
-        let win_len = velocity_f_win.len();
+        let win_len = offset_f_win.len();
 
         Self {
             ion_idx: ion.index(),
@@ -1109,7 +1132,7 @@ impl CellTauEvaluator {
             pix,
             fine_win_lo,
             fine_win_hi,
-            velocity_f_win,
+            offset_f_win,
             u_buf: vec![0.0_f64; win_len],
             h_buf: vec![0.0_f64; win_len],
         }
@@ -1151,12 +1174,12 @@ impl CellTauEvaluator {
 
         let v0 = cell.v_los_kms;
         let b_kms = b_cms * 1e-5;
-        let inv_b_kms = 1.0 / b_kms;
+        let (x0, inv_b) = line_in_frequency(v0, b_kms);
         let (p_start, p_end) = match self.fine.span(v0, b_kms, a_damp, tau_0) {
             None => return false,
             Some(LineSpan::Fine(lo, hi)) => (lo, hi),
             Some(LineSpan::Split { core }) => {
-                self.eval_split_into(v0, inv_b_kms, a_damp, tau_0, core, out_tau);
+                self.eval_split_into(x0, inv_b, a_damp, tau_0, core, out_tau);
                 return true;
             }
         };
@@ -1169,11 +1192,11 @@ impl CellTauEvaluator {
 
         let span = eval_end - eval_start + 1;
         let vf_off = eval_start - self.fine_win_lo;
-        let v_slice = &self.velocity_f_win[vf_off..vf_off + span];
+        let x_slice = &self.offset_f_win[vf_off..vf_off + span];
         let u_slice = &mut self.u_buf[..span];
         let h_slice = &mut self.h_buf[..span];
         for j in 0..span {
-            u_slice[j] = (v_slice[j] - v0) * inv_b_kms;
+            u_slice[j] = (x_slice[j] - x0) * inv_b;
         }
         voigt_profile_slice(u_slice, a_damp, h_slice);
 
@@ -1216,8 +1239,8 @@ impl CellTauEvaluator {
     /// [`LineSpan::Split`] for [`Self::eval_cell_into`].
     fn eval_split_into(
         &mut self,
-        v0: f64,
-        inv_b_kms: f64,
+        x0: f64,
+        inv_b: f64,
         a_damp: f64,
         tau_0: f64,
         core: std::ops::Range<usize>,
@@ -1227,15 +1250,15 @@ impl CellTauEvaluator {
             if core.contains(&p) {
                 let (lo, hi) = self.fine.fine_of(p);
                 let n = hi - lo + 1;
-                let v = &self.velocity_f_win[lo - self.fine_win_lo..=hi - self.fine_win_lo];
-                for (u, &v) in self.u_buf.iter_mut().zip(v) {
-                    *u = (v - v0) * inv_b_kms;
+                let x = &self.offset_f_win[lo - self.fine_win_lo..=hi - self.fine_win_lo];
+                for (u, &x) in self.u_buf.iter_mut().zip(x) {
+                    *u = (x - x0) * inv_b;
                 }
                 voigt_profile_slice(&self.u_buf[..n], a_damp, &mut self.h_buf[..n]);
                 *out = tau_0 * self.h_buf[..n].iter().sum::<f64>() / n as f64;
             } else {
                 let mut h = [0.0];
-                voigt_profile_slice(&[(self.grid[p] - v0) * inv_b_kms], a_damp, &mut h);
+                voigt_profile_slice(&[(frequency_offset(self.grid[p]) - x0) * inv_b], a_damp, &mut h);
                 *out = tau_0 * h[0];
             }
         }
@@ -1409,32 +1432,33 @@ fn synthesize_from_lines(
     let half_k = (k - 1) / 2;
     let n_fine = (n_pix - 1) * k + 1;
     let dv_f = dv / k as f64;
-    let velocity_f_owned: Option<Vec<f64>> = if k == 1 || lines.is_empty() {
+    let offset_kms: Vec<f64> = velocity_kms.iter().map(|&v| frequency_offset(v)).collect();
+    let offset_f_owned: Option<Vec<f64>> = if k == 1 || lines.is_empty() {
         None
     } else {
-        Some((0..n_fine).map(|j| cfg.v_min_kms + (j as f64) * dv_f).collect())
+        Some((0..n_fine).map(|j| frequency_offset(cfg.v_min_kms + (j as f64) * dv_f)).collect())
     };
-    let velocity_f: &[f64] = velocity_f_owned.as_deref().unwrap_or(&velocity_kms);
+    let offset_f: &[f64] = offset_f_owned.as_deref().unwrap_or(&offset_kms);
 
     let grid = FineGrid { v_min: cfg.v_min_kms, dv, n_pix, k };
 
     // Add one line's tau to the fine points and, for a split line, its wing to `wing` (one value per
-    // pixel). `add` evaluates the profile at the given velocities.
+    // pixel). `add` evaluates the profile at the given frequency offsets.
     let add_line = |&(v0, b_kms, a_damp, tau_0): &(f64, f64, f64, f64),
                     tau_acc: &mut [f64],
                     wing: &mut [f64],
                     add: &mut dyn FnMut(&[f64], &mut [f64])| {
         match grid.span(v0, b_kms, a_damp, tau_0) {
             None => {}
-            Some(LineSpan::Fine(lo, hi)) => add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]),
+            Some(LineSpan::Fine(lo, hi)) => add(&offset_f[lo..=hi], &mut tau_acc[lo..=hi]),
             Some(LineSpan::Split { core }) => {
                 if !core.is_empty() {
                     let (lo, hi) = (grid.fine_of(core.start).0, grid.fine_of(core.end - 1).1);
-                    add(&velocity_f[lo..=hi], &mut tau_acc[lo..=hi]);
+                    add(&offset_f[lo..=hi], &mut tau_acc[lo..=hi]);
                 }
                 for side in [0..core.start, core.end..n_pix] {
                     if !side.is_empty() {
-                        add(&velocity_kms[side.clone()], &mut wing[side]);
+                        add(&offset_kms[side.clone()], &mut wing[side]);
                     }
                 }
             }
@@ -1450,11 +1474,11 @@ fn synthesize_from_lines(
          h_buf: &mut [f64]| {
             for line in chunk {
                 let &(v0, b_kms, a_damp, tau_0) = line;
-                let inv_b_kms = 1.0 / b_kms;
-                add_line(line, tau_acc, wing, &mut |v, acc| {
-                    let (u, h) = (&mut u_buf[..v.len()], &mut h_buf[..v.len()]);
-                    for (u, &v) in u.iter_mut().zip(v) {
-                        *u = (v - v0) * inv_b_kms;
+                let (x0, inv_b) = line_in_frequency(v0, b_kms);
+                add_line(line, tau_acc, wing, &mut |x, acc| {
+                    let (u, h) = (&mut u_buf[..x.len()], &mut h_buf[..x.len()]);
+                    for (u, &x) in u.iter_mut().zip(x) {
+                        *u = (x - x0) * inv_b;
                     }
                     voigt_profile_slice(u, a_damp, h);
                     for (t, &h) in acc.iter_mut().zip(h.iter()) {
@@ -1476,8 +1500,8 @@ fn synthesize_from_lines(
             // Deterministic chunked parallel reduction: adopt the first chunk's optical-depth
             // buffer directly and accumulate remaining chunks in fixed order (avoids allocating
             // and summing into an extra `vec![0.0; n_fine]`).
-            let n_threads = rayon::current_num_threads().max(1);
-            let chunk_size = lines.len().div_ceil(n_threads).max(16);
+            // The chunk size ignores the thread count: the partial sums, and so the bits, are the same on any pool.
+            let chunk_size = lines.len().div_ceil(crate::perf_accel::FOLD_PARTS).max(16);
             let partials: Vec<Vec<f64>> = lines
                 .par_chunks(chunk_size)
                 .map(|chunk| {
@@ -1507,10 +1531,10 @@ fn synthesize_from_lines(
         let mut acc = vec![0.0_f64; n_fine];
         for line in &lines {
             let &(v0, b_kms, a_damp, tau_0) = line;
-            let inv_b_kms = 1.0 / b_kms;
-            add_line(line, &mut acc, &mut tau_wing, &mut |v, acc| {
-                for (t, &v) in acc.iter_mut().zip(v) {
-                    *t += tau_0 * faddeeva_voigt_h(a_damp, (v - v0) * inv_b_kms);
+            let (x0, inv_b) = line_in_frequency(v0, b_kms);
+            add_line(line, &mut acc, &mut tau_wing, &mut |x, acc| {
+                for (t, &x) in acc.iter_mut().zip(x) {
+                    *t += tau_0 * faddeeva_voigt_h(a_damp, (x - x0) * inv_b);
                 }
             });
         }
@@ -2585,12 +2609,12 @@ fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
     (v_cen, (v95 - v05).abs())
 }
 
-/// Evaluate a single Voigt component's optical depth profile into `out_tau` using reusable scratch buffers.
+/// Evaluate a single Voigt component's optical depth into `out_tau` at the [`frequency_offset`]s `offset_kms`.
 #[inline]
 fn eval_component_tau_into(
     a_prefactor: f64,
     coeff_tau: f64,
-    v_grid: &[f64],
+    offset_kms: &[f64],
     comp: &VoigtComponent,
     u_buf: &mut [f64],
     h_buf: &mut [f64],
@@ -2602,12 +2626,12 @@ fn eval_component_tau_into(
     }
     let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, crate::voigt_fit::LOG_N_MAX));
     let b_kms = comp.b_kms.clamp(crate::voigt_fit::B_KMS_MIN, 300.0);
-    let inv_b_kms = 1.0 / b_kms;
-    let inv_b_cms = inv_b_kms * 1e-5;
+    let (x0, inv_b) = line_in_frequency(comp.v_center_kms, b_kms);
+    let inv_b_cms = 1e-5 / b_kms;
     let a_damp = a_prefactor * inv_b_cms;
     let tau_0 = coeff_tau * n_col * inv_b_cms;
-    for (u, &v) in u_buf.iter_mut().zip(v_grid.iter()) {
-        *u = (v - comp.v_center_kms) * inv_b_kms;
+    for (u, &x) in u_buf.iter_mut().zip(offset_kms) {
+        *u = (x - x0) * inv_b;
     }
     voigt_profile_slice(u_buf, a_damp, h_buf);
     for (t, &h) in out_tau.iter_mut().zip(h_buf.iter()) {
@@ -2639,6 +2663,7 @@ fn eval_voigt_model(
     } else {
         (LsfPlan::None, v_grid.to_vec())
     };
+    let offset_kms: Vec<f64> = v_model.iter().map(|&v| frequency_offset(v)).collect();
     let n_m = v_model.len();
     let mut tau = vec![0.0_f64; n_m];
     let mut u_buf = vec![0.0_f64; n_m];
@@ -2649,7 +2674,7 @@ fn eval_voigt_model(
         eval_component_tau_into(
             a_prefactor,
             coeff_tau,
-            &v_model,
+            &offset_kms,
             comp,
             &mut u_buf,
             &mut h_buf,
@@ -3073,6 +3098,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
         0
     };
     let v_model = build_padded_vel_grid(v_eval, dv, pad);
+    let offset_kms: Vec<f64> = v_model.iter().map(|&v| frequency_offset(v)).collect();
     let n_model = v_model.len();
 
     // Pre-allocate reusable scratch buffers and per-component optical depth cache so the
@@ -3094,7 +3120,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
             eval_component_tau_into(
                 a_prefactor,
                 coeff_tau,
-                &v_model,
+                &offset_kms,
                 comp,
                 &mut u_buf,
                 &mut h_buf,
@@ -3208,7 +3234,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    &v_model,
+                    &offset_kms,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,
@@ -3258,7 +3284,7 @@ pub fn fit_voigt_components_with_lsf_at_z(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    &v_model,
+                    &offset_kms,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,

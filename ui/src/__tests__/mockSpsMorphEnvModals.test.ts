@@ -886,6 +886,82 @@ describe('MockSpsModal hardening', () => {
   });
 });
 
+const AGES_NOTE = 'Star ages not recorded, 5 billion years assumed';
+
+/** Every text drawn on any canvas while `run` works. */
+async function drawnText(run: (dom: { window: unknown; document: Document; texts: string[] }) => Promise<void>): Promise<string> {
+  const texts: string[] = [];
+  await withDom(async ({ window, document }) => {
+    const unpatch = patchCanvasInDom(window);
+    const proto = (window as { HTMLCanvasElement: { prototype: { getContext: (id: string) => unknown } } }).HTMLCanvasElement.prototype;
+    const ctx = { ...makeMockCanvas2d(), fillText: (t: string) => void texts.push(t) };
+    proto.getContext = () => ctx;
+    const origFetch = globalThis.fetch;
+    try {
+      await run({ window, document, texts });
+    } finally {
+      globalThis.fetch = origFetch;
+      unpatch();
+    }
+  });
+  return texts.join('\n');
+}
+
+describe('star ages that the file does not record', () => {
+  for (const assumed of [true, false]) {
+    it(`mock image ${assumed ? 'names the assumed age and shows no age' : 'is unchanged when ages are recorded'}`, async () => {
+      const text = await drawnText(async ({ document, texts }) => {
+        const result = makeSpsResult(assumed ? { star_ages_note: AGES_NOTE } : {}) as unknown as Record<string, unknown> & { radial_bins: Record<string, unknown>[] };
+        if (assumed) for (const part of [result, ...result.radial_bins]) {
+          delete part.mass_weighted_age_gyr;
+          delete part.light_weighted_age_gyr;
+        }
+        globalThis.fetch = (async (input: RequestInfo | URL) =>
+          makeJsonResponse(String(input).includes('mock-image') ? result : String(input).includes('benchmarks') ? makeSpsBenchmarks() : makeSspResult())) as typeof fetch;
+        const modal = new MockSpsModal();
+        document.body.appendChild(modal.el);
+        try {
+          modal.open();
+          await new Promise((r) => setTimeout(r, 60));
+          const strip = modal.el.querySelector('.sps-kpi-strip')!.textContent!;
+          assert.equal(strip.includes(AGES_NOTE), assumed);
+          assert.equal(strip.includes('4.20 Gyr'), !assumed);
+          assert.equal(strip.includes('-- / --'), assumed);
+          assert.equal(texts.includes(AGES_NOTE), assumed, 'the image');
+          texts.length = 0;
+          modal.el.querySelector<HTMLButtonElement>('[data-tab="gradients"]')!.click();
+          await new Promise((r) => setTimeout(r, 60));
+        } finally {
+          modal.destroy();
+        }
+      });
+      assert.equal(text.includes(AGES_NOTE), assumed, 'the legend of the radial plot');
+      assert.equal(text.includes('Light-Weighted Age'), !assumed);
+      assert.equal(text.includes('[Fe/H] (right axis)'), true);
+    });
+
+    it(`morphology colours ${assumed ? 'name the assumed age' : 'are unchanged when ages are recorded'}`, async () => {
+      const base = makeMorphPayload();
+      const m = assumed ? makeMorphPayload({ photometry: { ...base.photometry, star_ages_note: AGES_NOTE } }) : base;
+      assert.equal(buildMorphEnvCsv(m, null).includes(AGES_NOTE), assumed);
+      const text = await drawnText(async ({ document }) => {
+        globalThis.fetch = (async (input: RequestInfo | URL) =>
+          makeJsonResponse(String(input).includes('morphology') ? m : makeEnvPayload())) as typeof fetch;
+        const modal = new MorphEnvModal();
+        document.body.appendChild(modal.el);
+        try {
+          modal.open();
+          await new Promise((r) => setTimeout(r, 60));
+          assert.equal(modal.el.querySelector('[data-slot="me-uvj-canvas"]')!.getAttribute('aria-label')!.includes(AGES_NOTE), assumed);
+        } finally {
+          modal.destroy();
+        }
+      });
+      assert.equal(text.includes(AGES_NOTE), assumed);
+    });
+  }
+});
+
 describe('MorphEnvModal hardening', () => {
   it('buildMorphEnvCsv handles partial/null sub-objects and non-finite numbers safely', () => {
     const csv = buildMorphEnvCsv(

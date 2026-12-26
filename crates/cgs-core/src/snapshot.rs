@@ -59,6 +59,8 @@ pub const CGS1_FLAG_CROP_RADIUS: u32 = 1 << 13;
 pub const CGS1_FLAG_GAS_KERNEL: u32 = 1 << 14;
 /// CGS1 v4 bitmask without a block of its own: the file records no star ages, the age column holds one assumed value.
 pub const CGS1_FLAG_STAR_AGES_ASSUMED: u32 = 1 << 15;
+/// Words of every model that uses the age the reader fills in when a file records none.
+pub const STAR_AGES_NOTE: &str = "Star ages not recorded, 5 billion years assumed";
 /// Largest accepted kernel record [bytes].
 const MAX_GAS_KERNEL_JSON: u32 = 16 * 1024;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
@@ -917,7 +919,6 @@ impl GasSnapshot {
     /// mass-weighted mean gas velocity inside `r_vir` (or across all gas cells if none fall inside
     /// `r_vir`), using minimum-image distances on periodic boxes.
     pub fn bulk_velocity_kms(&self) -> [f64; 3] {
-        use rayon::prelude::*;
         if let Some(v) = self.meta.vsys_kms {
             if v.iter().all(|x| x.is_finite()) {
                 return v;
@@ -967,14 +968,9 @@ impl GasSnapshot {
                 }
                 a
             };
-            if n >= 16_384 {
-                (0..n).into_par_iter().fold(|| [0.0_f64; 4], accum).reduce(
-                    || [0.0_f64; 4],
-                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-                )
-            } else {
-                (0..n).fold([0.0_f64; 4], accum)
-            }
+            crate::perf_accel::fold_in_order(0..n, crate::perf_accel::fold_parts(n, 8192), &|| [0.0_f64; 4], &accum, &|a, b| {
+                std::array::from_fn(|k| a[k] + b[k])
+            })
         };
         let mut s = sum(r2_max);
         if s[3] == 0.0 && r2_max.is_finite() {
@@ -1140,6 +1136,12 @@ impl GasSnapshot {
     pub fn star_ages_assumed(&self) -> bool {
         let n = self.stars.as_ref().map_or(0, StarParticles::len);
         n > 0 && self.meta.sanitized_counts.get("stars.age_gyr").is_some_and(|&c| c >= n)
+    }
+
+    /// [`STAR_AGES_NOTE`] when the file records no star ages (filled in, or no age column); what a model made without them has to say.
+    pub fn star_ages_note(&self) -> Option<String> {
+        let no_column = self.stars.as_ref().is_some_and(|s| !s.is_empty() && s.age_gyr.is_empty());
+        (no_column || self.star_ages_assumed()).then(|| STAR_AGES_NOTE.to_string())
     }
 
     /// True if explicit star formation rate `sfr_msun_yr` is populated.

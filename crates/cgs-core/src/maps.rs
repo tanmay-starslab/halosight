@@ -16,6 +16,7 @@
 
 use crate::emissivity::surface_brightness_cgs;
 use crate::io::fits_writer::ImageFitsMeta;
+use crate::perf_accel::{fold_in_order, fold_parts, FOLD_PARTS};
 use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
@@ -294,7 +295,7 @@ pub struct MapOpts {
     pub support: SupportRule,
     /// Gaussian post-smoothing FWHM [kpc] (temet `smoothFWHM`); 0 = off. Sum-type maps only.
     pub smooth_fwhm_kpc: f64,
-    /// Upper bound on live per-task accumulators, to cap peak memory; `None` = rayon default.
+    /// Upper bound on the parts of the sum, each with its accumulators, to cap peak memory; `None` = `FOLD_PARTS`.
     pub max_accumulators: Option<usize>,
     /// Output height in pixels; `None` = square. Pixels stay square: the field of view in `y`
     /// is `half_extent * n_pix_y / n_pix`.
@@ -400,10 +401,9 @@ pub fn plan_map_memory(
     n: usize,
     method: MapMethod,
     sigma: bool,
-    threads: usize,
     budget: u64,
 ) -> Option<(u64, usize)> {
-    plan_map_memory_px((n as u64) * (n as u64), method, sigma, threads, budget)
+    plan_map_memory_px((n as u64) * (n as u64), method, sigma, budget)
 }
 
 /// [`plan_map_memory`] for a grid of `n2` pixels (rectangular maps, sky grids).
@@ -411,7 +411,6 @@ pub fn plan_map_memory_px(
     n2: u64,
     method: MapMethod,
     sigma: bool,
-    threads: usize,
     budget: u64,
 ) -> Option<(u64, usize)> {
     let per = 8 * n2 * grids_per_accumulator(method, sigma);
@@ -420,7 +419,8 @@ pub fn plan_map_memory_px(
     if k == 0 {
         return None;
     }
-    let k = k.min(2 * threads.max(1));
+    // The parts of the sum, not the threads: a map must have the same bits on any pool.
+    let k = k.min(FOLD_PARTS);
     Some((fixed + per * k as u64, k))
 }
 
@@ -1063,18 +1063,14 @@ fn render_field_map_opts_impl(
     };
 
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
-    let max_acc = opts
-        .max_accumulators
-        .unwrap_or(2 * rayon::current_num_threads().max(1))
-        .max(1);
-    let min_len = (snap.len() / max_acc).max(4096);
+    let parts = fold_parts(snap.len(), 4096).min(opts.max_accumulators.unwrap_or(FOLD_PARTS)).max(1);
 
     // temet's rule weighs every pixel a cell covers, with no coarse levels: same work limit as Exact
     if exact.is_some() || by_weight {
         let evals: u64 = cells
             .clone()
             .into_par_iter()
-            .with_min_len(min_len)
+            .with_min_len(4096)
             .map(|i| {
                 let [dx, dy, dz] = shifted(snap.delta_kpc(
                     [
@@ -1150,10 +1146,8 @@ fn render_field_map_opts_impl(
     const RUN: usize = 512;
     let blocks = n_cells / RUN;
     let block_stride = exact_stride(blocks) as usize;
-    let g = if let Some(g) = voronoi_grid { g } else { (0..n_cells)
-        .into_par_iter()
-        .with_min_len(min_len)
-        .fold(make, |mut g, k| {
+    let g = if let Some(g) = voronoi_grid { g } else { fold_in_order(0..n_cells, parts, &make,
+        &|mut g, k| {
             // Exact: cells in snapshot order are spatially clustered, so a zoom puts every big-footprint
             // cell in a few chunks. A coprime stride spreads them over all chunks (work balance only;
             // sums are reordered, results agree to rounding).
@@ -1519,8 +1513,8 @@ fn render_field_map_opts_impl(
                 }
             }
             g
-        })
-        .reduce_with(|mut x, y| {
+        },
+        &|mut x, y| {
             if sigma {
                 for p in 0..n_acc {
                     weighted_welford_merge(
@@ -1582,8 +1576,7 @@ fn render_field_map_opts_impl(
                 x.lut_acc.merge(y.lut_acc);
             }
             x
-        })
-        .unwrap_or_else(make) };
+        }) };
 
     let mut g = g;
     if let Some(grid) = grid.as_ref().filter(|_| n_acc > n_pix) {
@@ -1919,7 +1912,6 @@ pub fn render_stellar_composite(
 
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
-    let min_len = (stars.len() / (2 * rayon::current_num_threads().max(1))).max(2048);
 
     struct StarAcc {
         i: Vec<f64>,
@@ -1936,10 +1928,8 @@ pub fn render_stellar_composite(
         stencil: Vec::with_capacity(128),
     };
 
-    let mut acc = (0..stars.len())
-        .into_par_iter()
-        .with_min_len(min_len)
-        .fold(make_star_acc, |mut a, j| {
+    let mut acc = fold_in_order(0..stars.len(), fold_parts(stars.len(), 2048), &make_star_acc,
+        &|mut a, j| {
             let [dx, dy, dz] = snap.delta_kpc(
                 [
                     stars.x_kpc[j] as f64,
@@ -2021,8 +2011,8 @@ pub fn render_stellar_composite(
                 a.g[p] += lg_n * k;
             }
             a
-        })
-        .reduce_with(|mut x, y| {
+        },
+        &|mut x, y| {
             for p in 0..n_pix {
                 x.i[p] += y.i[p];
                 x.r[p] += y.r[p];
@@ -2030,13 +2020,11 @@ pub fn render_stellar_composite(
             }
             x.used += y.used;
             x
-        })
-        .unwrap_or_else(make_star_acc);
+        });
 
     // Optional symmetric half-column slab dust screen approximation:
     // A_V = (0.5 * N_H,tot * Z / Z_sun) / 1.87e21 (Bohlin+78 / Güver & Özel 2009).
     if req.dust_screen && !snap.is_empty() {
-        let gas_min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let last = n as i32 - 1;
         let dust_scale = KPC_TO_CM * inv_area;
         let gas_support = GasSupport::new(snap, SupportRule::Auto).with_boxes(1.0);
@@ -2045,12 +2033,11 @@ pub fn render_stellar_composite(
             let period = snap.periodic_box_kpc();
             GridDeposit::new(boxes, Frame { camera: req.camera, center, period, half_x: half, half_y: half, half_depth, pix, pix_y: pix, gx: n, gy: n, with_blocks: false }, false)
         });
-        let (nz_col, _) = (0..snap.len())
-            .into_par_iter()
-            .with_min_len(gas_min_len)
-            .fold(
-                || (vec![0.0_f64; n_pix], (Vec::<(usize, f64)>::with_capacity(128), Scratch::default())),
-                |(mut col, mut buf), i| {
+        let (nz_col, _) = fold_in_order(
+                0..snap.len(),
+                fold_parts(snap.len(), 4096),
+                &|| (vec![0.0_f64; n_pix], (Vec::<(usize, f64)>::with_capacity(128), Scratch::default())),
+                &|(mut col, mut buf), i| {
                     let stencil = &mut buf.0;
                     let nh = snap.nh_cm3[i] as f64;
                     let z_met = snap.metallicity_zsun[i] as f64;
@@ -2126,14 +2113,13 @@ pub fn render_stellar_composite(
                     }
                     (col, buf)
                 },
-            )
-            .reduce_with(|(mut x, s), (y, _)| {
-                for p in 0..n_pix {
-                    x[p] += y[p];
-                }
-                (x, s)
-            })
-            .unwrap_or_else(|| (vec![0.0; n_pix], Default::default()));
+                &|(mut x, s), (y, _)| {
+                    for p in 0..n_pix {
+                        x[p] += y[p];
+                    }
+                    (x, s)
+                },
+            );
 
         for p in 0..n_pix {
             let c = nz_col[p];
@@ -2974,7 +2960,6 @@ pub fn render_panel_grid(
             }
         };
 
-        let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let exact = match req.deposition {
             Deposition::Exact(k) if n_sum_slots > 0 || n_sigma > 0 => Some(k),
             _ => None,
@@ -2983,7 +2968,7 @@ pub fn render_panel_grid(
         if exact.is_some() {
             let evals: u64 = (0..snap.len())
                 .into_par_iter()
-                .with_min_len(min_len)
+                .with_min_len(4096)
                 .map(|i| {
                     let [dx, dy, dz] = snap.delta_kpc(
                         [
@@ -3018,10 +3003,8 @@ pub fn render_panel_grid(
             crate::sph_deposit::check_exact_2d_time_budget(evals)?;
         }
 
-        (0..snap.len())
-            .into_par_iter()
-            .with_min_len(min_len)
-            .fold(make_gas_acc, |mut g, i| {
+        fold_in_order(0..snap.len(), fold_parts(snap.len(), 4096), &make_gas_acc,
+            &|mut g, i| {
                 let [dx, dy, dz] = snap.delta_kpc(
                     [
                         snap.x_kpc[i] as f64,
@@ -3493,8 +3476,8 @@ pub fn render_panel_grid(
                 }
 
                 g
-            })
-            .reduce_with(|mut x, y| {
+            },
+            &|mut x, y| {
                 for (a, &b) in x.sum_grids.iter_mut().zip(&y.sum_grids) {
                     *a += b;
                 }
@@ -3582,7 +3565,6 @@ pub fn render_panel_grid(
                 }
                 x
             })
-            .unwrap_or_else(make_gas_acc)
     } else {
         FusedGasAcc {
             sum_grids: Vec::new(),
@@ -3639,7 +3621,6 @@ pub fn render_panel_grid(
     let shared_stars: Option<SharedStarAcc> = if has_stars_panel && has_stars {
         let stars = snap.stars.as_ref().unwrap();
         let last = n as i32 - 1;
-        let star_min_len = (stars.len() / (2 * rayon::current_num_threads().max(1))).max(2048);
         let make_star_acc = || SharedStarAcc {
             i: vec![0.0; n_pix],
             r: vec![0.0; n_pix],
@@ -3647,10 +3628,8 @@ pub fn render_panel_grid(
             used: 0,
             stencil: Vec::with_capacity(256),
         };
-        let acc = (0..stars.len())
-            .into_par_iter()
-            .with_min_len(star_min_len)
-            .fold(make_star_acc, |mut a, j| {
+        let acc = fold_in_order(0..stars.len(), fold_parts(stars.len(), 2048), &make_star_acc,
+            &|mut a, j| {
                 let [dx, dy, dz] = snap.delta_kpc(
                     [
                         stars.x_kpc[j] as f64,
@@ -3738,8 +3717,8 @@ pub fn render_panel_grid(
                     a.g[p] += lg_n * k;
                 }
                 a
-            })
-            .reduce_with(|mut x, y| {
+            },
+            &|mut x, y| {
                 for p in 0..n_pix {
                     x.i[p] += y.i[p];
                     x.r[p] += y.r[p];
@@ -3747,8 +3726,7 @@ pub fn render_panel_grid(
                 }
                 x.used += y.used;
                 x
-            })
-            .unwrap_or_else(make_star_acc);
+            });
         Some(acc)
     } else {
         None
@@ -6199,12 +6177,12 @@ mod pixel_opts_tests {
     #[test]
     fn memory_plan_limits() {
         let gb2 = 2048u64 << 20;
-        assert!(plan_map_memory(2048, MapMethod::Column, false, 32, gb2).is_some());
-        assert!(plan_map_memory(4096, MapMethod::Column, false, 32, gb2).is_some_and(|(_, k)| k < 64));
-        assert!(plan_map_memory(16384, MapMethod::Weighted, false, 32, gb2).is_none());
-        assert!(plan_map_memory(16, MapMethod::Weighted, true, 1, 0).is_none());
-        let (bytes, k) = plan_map_memory(1024, MapMethod::Weighted, false, 4, gb2).unwrap();
-        assert_eq!(k, 8);
+        assert!(plan_map_memory(2048, MapMethod::Column, false, gb2).is_some());
+        assert!(plan_map_memory(4096, MapMethod::Column, false, gb2).is_some_and(|(_, k)| k < FOLD_PARTS));
+        assert!(plan_map_memory(16384, MapMethod::Weighted, false, gb2).is_none());
+        assert!(plan_map_memory(16, MapMethod::Weighted, true, 0).is_none());
+        let (bytes, k) = plan_map_memory(1024, MapMethod::Weighted, false, gb2).unwrap();
+        assert_eq!(k, FOLD_PARTS);
         assert!(bytes <= gb2);
     }
 }

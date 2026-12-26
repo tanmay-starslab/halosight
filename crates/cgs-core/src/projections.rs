@@ -23,6 +23,7 @@
 
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
 use crate::ionization::{IonId, IonizationModel};
+use crate::perf_accel::{fold_in_order, fold_parts};
 use crate::snapshot::GasSnapshot;
 use crate::volume::VolumeField;
 use crate::xray::{
@@ -681,13 +682,11 @@ pub fn project_multi_messenger_maps_with(
         }
     };
 
-    // Bound the number of fold accumulators (each holds n_slots * n_pix f64 values).
-    let min_len = (snapshot.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
-
-    let acc = (0..snapshot.len())
-        .into_par_iter()
-        .with_min_len(min_len)
-        .fold(make_acc, |mut a, i| {
+    let acc = fold_in_order(
+        0..snapshot.len(),
+        fold_parts(snapshot.len(), 4096),
+        &make_acc,
+        &|mut a, i| {
             let [dx, dy, dz] = snapshot.delta_kpc(
                 [
                     snapshot.x_kpc[i] as f64,
@@ -1038,8 +1037,8 @@ pub fn project_multi_messenger_maps_with(
             }
 
             a
-        })
-        .reduce_with(|mut a, b| {
+        },
+        &|mut a, b| {
             for (x, &y) in a.grids.iter_mut().zip(&b.grids) {
                 *x += y;
             }
@@ -1052,8 +1051,8 @@ pub fn project_multi_messenger_maps_with(
                 a.lut_acc.merge(b.lut_acc);
             }
             a
-        })
-        .unwrap_or_else(make_acc);
+        },
+    );
 
     let mut out_maps = Vec::with_capacity(n_maps);
     let mut finite_buf = Vec::with_capacity(n_pix);
