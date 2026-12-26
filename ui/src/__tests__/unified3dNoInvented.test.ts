@@ -100,7 +100,7 @@ describe('the velocity ribbon of the 3D page', () => {
     await withRibbon((r) => {
       r.state.enabled = true;
       r.rebuild();
-      assert.equal(r.el('v3-doppler-note').textContent, 'No velocity profile is loaded for this object. Its gas cells are not published. Open a local file to cast a ray.');
+      assert.equal(r.el('v3-doppler-note').textContent, 'No velocity profile is loaded for this object. Open a local file to cast a ray.');
     }, 'gas_cells=0');
     assert.deepEqual([params({}, 'IGM').gas_cells, params({}, 'CGM').gas_cells], [0, null]);
     assert.match(page, /"half_box_kpc", "gas_cells"/);
