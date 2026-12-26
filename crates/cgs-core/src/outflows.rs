@@ -11,7 +11,7 @@ use crate::ionization::{ion_number_density, IonId};
 use crate::profiles::{nfw_concentration_c200, nfw_enclosed_fraction};
 use crate::projections::MIN_KERNEL_SUPPORT_RCELL;
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta, SplitMix64};
-use crate::voigt::faddeeva_voigt_h;
+use crate::voigt::{faddeeva_voigt_h, frequency_offset, line_in_frequency};
 use crate::xray::cell_volume_kpc3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ pub const M_PROTON_CGS: f64 = 1.672_621_923_69e-24;
 /// Unified atomic mass unit $u$ [g] (CODATA 2018, matching `voigt::AMU_G`).
 pub const AMU_G: f64 = 1.660_539_066_60e-24;
 /// Solar mass [g].
-pub const M_SUN_G: f64 = 1.988_47e33;
+pub const M_SUN_G: f64 = crate::cosmology::MSUN_G;
 /// Julian year [s].
 pub const SEC_PER_YR: f64 = 3.155_76e7;
 /// Centimeters per kiloparsec.
@@ -2308,8 +2308,9 @@ fn synthesize_down_the_barrel_with_meta(
                 .clamp(0, (N_VEL - 1) as isize) as usize;
 
             let hit_slice = &hits[..n_hits];
+            let (x0, inv_width) = line_in_frequency(p.v_los, p.b_kms);
             for k in v_lo_idx..=v_hi_idx {
-                let u_voigt = (velocity_kms[k] - p.v_los) * inv_b;
+                let u_voigt = (frequency_offset(velocity_kms[k]) - x0) * inv_width;
                 let h_b = faddeeva_voigt_h(a_b, u_voigt) * scale_b;
                 for &(r_idx, dn_col) in hit_slice {
                     acc.tau_b[r_idx][k] += dn_col * h_b;
@@ -4196,6 +4197,31 @@ mod tests {
         assert_eq!(Z_SOLAR_MASS_FRAC, crate::universal_import::DEFAULT_SOLAR_Z);
         assert!((Z_SOLAR_MASS_FRAC - 0.0127).abs() < 1e-12);
         assert!((AMU_G - crate::voigt::AMU_G).abs() / crate::voigt::AMU_G < 1e-12);
+    }
+
+    #[test]
+    fn an_outflowing_line_has_the_width_of_its_doppler_shift() {
+        // Centroid and variance of a thin line; the resolution adds the same variance at any speed.
+        let line = |v_out: f64| {
+            let snap = build_uniform_foreground_slab(1e-4, 1.0e4, 0.1, v_out, 5.0, 3.0, 2.0, 8, 4, 0.7);
+            let req = OutflowAnalysisRequest {
+                dtb_ion: Some("Mg II".into()), inclination_deg: Some(0.0), dtb_b_turb_kms: Some(50.0), ..Default::default()
+            };
+            let r = synthesize_down_the_barrel(&snap, &req);
+            let tau: Vec<f64> = r.flux_abs_blue.iter().map(|f| -f.ln()).collect();
+            let m = |k: i32, c: f64| r.velocity_kms.iter().zip(&tau).map(|(v, t)| t * (v - c).powi(k)).sum::<f64>();
+            let mean = m(1, 0.0) / m(0, 0.0);
+            (mean, m(2, mean) / m(0, 0.0))
+        };
+        let ((v1, w1), (v2, w2)) = (line(70.0), line(600.0));
+        let stretch = |v: f64| (1.0 + v / C_LIGHT_KMS).powi(2);
+        let want = 1250.0 * (stretch(v2) - stretch(v1));
+        assert!(v2 < -400.0 && (w2 - w1 - want).abs() < 0.2 * want.abs(), "{v1} {w1}, {v2} {w2}, want {want}");
+    }
+
+    #[test]
+    fn energies_use_the_solar_mass_of_the_readers() {
+        assert!((MSUN_YR_KMS2_TO_ERG_S * SEC_PER_YR / 1.988_409_870_698_051e43 - 1.0).abs() < 1e-12);
     }
 
     #[test]

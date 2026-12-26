@@ -28,7 +28,7 @@ const K_B_ERG: f64 = 1.380_649e-16;
 /// Gravitational constant [cm^3 g^-1 s^-2].
 const G_CGS: f64 = 6.674_30e-8;
 /// Solar mass [g].
-const MSUN_G: f64 = 1.988_47e33;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
 /// Parsec [cm].
 const PC_CM: f64 = 3.085_677_581_491_367e18;
 /// Kiloparsec [cm].

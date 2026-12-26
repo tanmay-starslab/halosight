@@ -917,7 +917,6 @@ impl GasSnapshot {
     /// mass-weighted mean gas velocity inside `r_vir` (or across all gas cells if none fall inside
     /// `r_vir`), using minimum-image distances on periodic boxes.
     pub fn bulk_velocity_kms(&self) -> [f64; 3] {
-        use rayon::prelude::*;
         if let Some(v) = self.meta.vsys_kms {
             if v.iter().all(|x| x.is_finite()) {
                 return v;
@@ -967,14 +966,9 @@ impl GasSnapshot {
                 }
                 a
             };
-            if n >= 16_384 {
-                (0..n).into_par_iter().fold(|| [0.0_f64; 4], accum).reduce(
-                    || [0.0_f64; 4],
-                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-                )
-            } else {
-                (0..n).fold([0.0_f64; 4], accum)
-            }
+            crate::perf_accel::fold_in_order(0..n, crate::perf_accel::fold_parts(n, 8192), &|| [0.0_f64; 4], &accum, &|a, b| {
+                std::array::from_fn(|k| a[k] + b[k])
+            })
         };
         let mut s = sum(r2_max);
         if s[3] == 0.0 && r2_max.is_finite() {

@@ -320,6 +320,11 @@ def line_center_optical_depth(
     return SQRT_PI_E2_OVER_MEC * n * f * (lam * _ANGSTROM_OVER_KM / b)
 
 
+def _doppler_offset(v: float, b_kms: float, v0: float = 0.0) -> float:
+    """Voigt argument ``u`` at pixel ``v`` of a line at ``v0``. The axis is ``lambda = lambda_0 (1 + v/c)`` and the profile is symmetric in frequency."""
+    return (v - v0) / (b_kms * max(1.0 + v / C_KMS, 1e-6))
+
+
 def voigt_optical_depth(
     vel_kms: float,
     n_cm2: float,
@@ -328,7 +333,7 @@ def voigt_optical_depth(
     f_osc: float,
     gamma_s: float,
 ) -> float:
-    """Evaluate the Voigt optical depth :math:`\\tau(v) = \\tau_0 H(a, v/b)`.
+    """Evaluate the Voigt optical depth :math:`\\tau(v) = \\tau_0 H(a, v/(b(1 + v/c)))`.
 
     Parameters
     ----------
@@ -353,7 +358,7 @@ def voigt_optical_depth(
     v = _validate_finite(vel_kms, "vel_kms")
     tau0 = line_center_optical_depth(n_cm2, lambda0_angstrom, f_osc, b_kms)
     a = voigt_damping_parameter(lambda0_angstrom, gamma_s, b_kms)
-    return tau0 * _hjerting_h_unchecked(a, v / b_kms)
+    return tau0 * _hjerting_h_unchecked(a, _doppler_offset(v, b_kms))
 
 
 def voigt_flux_profile(
@@ -389,8 +394,7 @@ def voigt_flux_profile(
     velocities = _validate_velocity_grid(vel_kms_grid)
     tau0 = line_center_optical_depth(n_cm2, lambda0_angstrom, f_osc, b_kms)
     a = voigt_damping_parameter(lambda0_angstrom, gamma_s, b_kms)
-    inv_b = 1.0 / b_kms
-    return [math.exp(-(tau0 * _hjerting_h_unchecked(a, v * inv_b))) for v in velocities]
+    return [math.exp(-(tau0 * _hjerting_h_unchecked(a, _doppler_offset(v, b_kms)))) for v in velocities]
 
 
 def voigt_equivalent_width_angstrom(
@@ -601,10 +605,9 @@ def synthesize_voigt_profile(
     velocities = _validate_velocity_grid(vel_kms_grid)
     a = component.damping_a
     tau0 = component.tau0
-    inv_b = 1.0 / component.b_kms
-    v0 = component.v_center_kms
+    b, v0 = component.b_kms, component.v_center_kms
 
-    taus = tuple(tau0 * _hjerting_h_unchecked(a, (v - v0) * inv_b) for v in velocities)
+    taus = tuple(tau0 * _hjerting_h_unchecked(a, _doppler_offset(v, b, v0)) for v in velocities)
     fluxes = tuple(math.exp(-t) for t in taus)
     ew_a = component.equivalent_width_angstrom()
 

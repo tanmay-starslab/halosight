@@ -3,6 +3,7 @@
 //! edge-on, closest-approach and survey code all see the galaxy frame.
 
 use crate::io::multifile::{periodic_delta, periodic_displacement};
+use crate::perf_accel::{fold_in_order, fold_parts};
 use crate::snapshot::GasSnapshot;
 use crate::survey::build_orthonormal_frame;
 use rayon::prelude::*;
@@ -157,40 +158,54 @@ fn dist2_3_periodic(p: [f64; 3], c: [f64; 3], period: Option<f64>) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
+fn add_3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Add mass `m` and `m` times `x()` when the mass counts and `v` is finite.
+#[inline]
+fn add_weighted(w: f64, mut s: [f64; 3], m: f64, v: [f64; 3], x: impl Fn() -> [f64; 3]) -> (f64, [f64; 3]) {
+    let m = finite_mass(m);
+    if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+        let x = x();
+        s[0] += m * x[0];
+        s[1] += m * x[1];
+        s[2] += m * x[2];
+        return (w + m, s);
+    }
+    (w, s)
+}
+
+/// [`fold_in_order`] over `0..n`, serial below [`PAR_THRESHOLD`].
+fn sum_in_order<A: Send>(
+    n: usize,
+    make: &(impl Fn() -> A + Sync),
+    fold: &(impl Fn(A, usize) -> A + Sync),
+    merge: &(impl Fn(A, A) -> A + Sync),
+) -> A {
+    fold_in_order(0..n, fold_parts(n, PAR_THRESHOLD / 2), make, fold, merge)
+}
+
 /// Mass-weighted circular (phase) mean of `pos` on a `[0, l_box)^3` periodic torus.
 fn circular_weighted_mean_all(pos: &[[f64; 3]], mass: &[f64], l_box: f64) -> Option<[f64; 3]> {
     let k_scale = std::f64::consts::TAU / l_box;
-    let accum = |mut a: (f64, [f64; 3], [f64; 3]), (&p, &m_raw): (&[f64; 3], &f64)| {
-        let m = finite_mass(m_raw);
-        if m > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-            a.0 += m;
-            for k in 0..3 {
-                let (s, c) = (p[k] * k_scale).sin_cos();
-                a.1[k] += m * c;
-                a.2[k] += m * s;
+    let (w, cos_s, sin_s) = sum_in_order(
+        pos.len(),
+        &|| (0.0_f64, [0.0_f64; 3], [0.0_f64; 3]),
+        &|mut a, i| {
+            let (p, m) = (pos[i], finite_mass(mass[i]));
+            if m > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                a.0 += m;
+                for k in 0..3 {
+                    let (s, c) = (p[k] * k_scale).sin_cos();
+                    a.1[k] += m * c;
+                    a.2[k] += m * s;
+                }
             }
-        }
-        a
-    };
-    let (w, cos_s, sin_s) = if pos.len() >= PAR_THRESHOLD {
-        pos.par_iter()
-            .zip(mass.par_iter())
-            .fold(|| (0.0_f64, [0.0_f64; 3], [0.0_f64; 3]), accum)
-            .reduce(
-                || (0.0_f64, [0.0_f64; 3], [0.0_f64; 3]),
-                |a, b| {
-                    (
-                        a.0 + b.0,
-                        [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
-                        [a.2[0] + b.2[0], a.2[1] + b.2[1], a.2[2] + b.2[2]],
-                    )
-                },
-            )
-    } else {
-        pos.iter()
-            .zip(mass.iter())
-            .fold((0.0_f64, [0.0_f64; 3], [0.0_f64; 3]), accum)
-    };
+            a
+        },
+        &|a, b| (a.0 + b.0, add_3(a.1, b.1), add_3(a.2, b.2)),
+    );
     (w.is_finite() && w > 0.0 && cos_s.iter().all(|v| v.is_finite()) && sin_s.iter().all(|v| v.is_finite())).then(|| {
         let inv_k = l_box / std::f64::consts::TAU;
         std::array::from_fn(|k| {
@@ -202,40 +217,12 @@ fn circular_weighted_mean_all(pos: &[[f64; 3]], mass: &[f64], l_box: f64) -> Opt
 
 /// Mass-weighted mean of all `vals`; `None` when total mass is zero.
 fn weighted_mean_all(vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
-    let (w, s) = if vals.len() >= PAR_THRESHOLD {
-        vals.par_iter()
-            .zip(mass.par_iter())
-            .fold(
-                || (0.0_f64, [0.0_f64; 3]),
-                |(mut w, mut s), (&v, &m_raw)| {
-                    let m = finite_mass(m_raw);
-                    if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                        w += m;
-                        s[0] += m * v[0];
-                        s[1] += m * v[1];
-                        s[2] += m * v[2];
-                    }
-                    (w, s)
-                },
-            )
-            .reduce(
-                || (0.0_f64, [0.0_f64; 3]),
-                |a, b| (a.0 + b.0, [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]]),
-            )
-    } else {
-        let mut w = 0.0_f64;
-        let mut s = [0.0_f64; 3];
-        for (&v, &m_raw) in vals.iter().zip(mass.iter()) {
-            let m = finite_mass(m_raw);
-            if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                w += m;
-                s[0] += m * v[0];
-                s[1] += m * v[1];
-                s[2] += m * v[2];
-            }
-        }
-        (w, s)
-    };
+    let (w, s) = sum_in_order(
+        vals.len(),
+        &|| (0.0_f64, [0.0_f64; 3]),
+        &|(w, s), i| add_weighted(w, s, mass[i], vals[i], || vals[i]),
+        &|a, b| (a.0 + b.0, add_3(a.1, b.1)),
+    );
     if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
         let out = [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w];
@@ -254,43 +241,12 @@ fn weighted_mean_periodic(
     c: [f64; 3],
     period: Option<f64>,
 ) -> Option<[f64; 3]> {
-    let (w, s) = if idx.len() >= PAR_THRESHOLD {
-        idx.par_iter()
-            .fold(
-                || (0.0_f64, [0.0_f64; 3]),
-                |(mut w, mut s), &i| {
-                    let m = finite_mass(mass[i]);
-                    let v = vals[i];
-                    if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                        let d = delta_3(v, c, period);
-                        w += m;
-                        s[0] += m * d[0];
-                        s[1] += m * d[1];
-                        s[2] += m * d[2];
-                    }
-                    (w, s)
-                },
-            )
-            .reduce(
-                || (0.0_f64, [0.0_f64; 3]),
-                |a, b| (a.0 + b.0, [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]]),
-            )
-    } else {
-        let mut w = 0.0_f64;
-        let mut s = [0.0_f64; 3];
-        for &i in idx {
-            let m = finite_mass(mass[i]);
-            let v = vals[i];
-            if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                let d = delta_3(v, c, period);
-                w += m;
-                s[0] += m * d[0];
-                s[1] += m * d[1];
-                s[2] += m * d[2];
-            }
-        }
-        (w, s)
-    };
+    let (w, s) = sum_in_order(
+        idx.len(),
+        &|| (0.0_f64, [0.0_f64; 3]),
+        &|(w, s), k| add_weighted(w, s, mass[idx[k]], vals[idx[k]], || delta_3(vals[idx[k]], c, period)),
+        &|a, b| (a.0 + b.0, add_3(a.1, b.1)),
+    );
     if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
         let raw = [
@@ -342,59 +298,21 @@ fn within_all_and_vsys(
     period: Option<f64>,
 ) -> (Vec<usize>, [f64; 3]) {
     let r2 = r * r;
-    let (kin, w, s) = if pos.len() >= PAR_THRESHOLD {
-        pos.par_iter()
-            .enumerate()
-            .fold(
-                || (Vec::new(), 0.0_f64, [0.0_f64; 3]),
-                |(mut ids, mut w, mut s), (i, &p)| {
-                    if dist2_3_periodic(p, c, period) <= r2 {
-                        ids.push(i);
-                        let m = finite_mass(mass[i]);
-                        let v = vel[i];
-                        if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                            w += m;
-                            s[0] += m * v[0];
-                            s[1] += m * v[1];
-                            s[2] += m * v[2];
-                        }
-                    }
-                    (ids, w, s)
-                },
-            )
-            .reduce(
-                || (Vec::new(), 0.0_f64, [0.0_f64; 3]),
-                |(mut a_ids, aw, as_), (mut b_ids, bw, bs)| {
-                    if a_ids.len() < b_ids.len() {
-                        std::mem::swap(&mut a_ids, &mut b_ids);
-                    }
-                    a_ids.append(&mut b_ids);
-                    (
-                        a_ids,
-                        aw + bw,
-                        [as_[0] + bs[0], as_[1] + bs[1], as_[2] + bs[2]],
-                    )
-                },
-            )
-    } else {
-        let mut ids = Vec::new();
-        let mut w = 0.0_f64;
-        let mut s = [0.0_f64; 3];
-        for (i, &p) in pos.iter().enumerate() {
-            if dist2_3_periodic(p, c, period) <= r2 {
+    let (kin, w, s) = sum_in_order(
+        pos.len(),
+        &|| (Vec::new(), 0.0_f64, [0.0_f64; 3]),
+        &|(mut ids, mut w, mut s), i| {
+            if dist2_3_periodic(pos[i], c, period) <= r2 {
                 ids.push(i);
-                let m = finite_mass(mass[i]);
-                let v = vel[i];
-                if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                    w += m;
-                    s[0] += m * v[0];
-                    s[1] += m * v[1];
-                    s[2] += m * v[2];
-                }
+                (w, s) = add_weighted(w, s, mass[i], vel[i], || vel[i]);
             }
-        }
-        (ids, w, s)
-    };
+            (ids, w, s)
+        },
+        &|(mut ids, w, s), (mut more, dw, ds)| {
+            ids.append(&mut more);
+            (ids, w + dw, add_3(s, ds))
+        },
+    );
     let vsys = if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
         let out = [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w];
@@ -502,34 +420,11 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
         r.clamp(lo, hi)
     };
     let (kin, vsys) = within_all_and_vsys(&t.pos, &t.vel, &t.mass, c, kin_r, period);
-    let l = if kin.len() >= PAR_THRESHOLD {
-        kin.par_iter()
-            .fold(
-                || [0.0_f64; 3],
-                |mut acc, &i| {
-                    let m = finite_mass(t.mass[i]);
-                    if m > 0.0 {
-                        let [dx, dy, dz] = delta_3(t.pos[i], c, period);
-                        let vel = t.vel[i];
-                        let vx = vel[0] - vsys[0];
-                        let vy = vel[1] - vsys[1];
-                        let vz = vel[2] - vsys[2];
-                        let jx = dy * vz - dz * vy;
-                        let jy = dz * vx - dx * vz;
-                        let jz = dx * vy - dy * vx;
-                        if jx.is_finite() && jy.is_finite() && jz.is_finite() {
-                            acc[0] += m * jx;
-                            acc[1] += m * jy;
-                            acc[2] += m * jz;
-                        }
-                    }
-                    acc
-                },
-            )
-            .reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
-    } else {
-        let mut acc = [0.0_f64; 3];
-        for &i in &kin {
+    let l = sum_in_order(
+        kin.len(),
+        &|| [0.0_f64; 3],
+        &|mut acc, k| {
+            let i = kin[k];
             let m = finite_mass(t.mass[i]);
             if m > 0.0 {
                 let [dx, dy, dz] = delta_3(t.pos[i], c, period);
@@ -546,9 +441,10 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
                     acc[2] += m * jz;
                 }
             }
-        }
-        acc
-    };
+            acc
+        },
+        &add_3,
+    );
     // Keep the old major axis as the hint so a re-solve does not spin the face-on image.
     let [xhat, yhat, lhat] = build_orthonormal_frame(l, Some(snap.meta.xhat));
     Some(GalaxyFrame {

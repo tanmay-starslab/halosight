@@ -816,13 +816,11 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mut mo
         ));
     }
     let budget = map_mem_budget_bytes();
-    let threads = rayon::current_num_threads();
     let (gx, gy) = if projection.is_sky() { projection.grid_dims(n_pix, n_pix_y) } else { (n_pix, n_pix_y) };
     let Some((est, max_accumulators)) = plan_map_memory_px(
         (gx as u64) * (gy as u64),
         method,
         field == MapField::VelSigmaLos,
-        threads,
         budget,
     ) else {
         return Err(err_json(
