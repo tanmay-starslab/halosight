@@ -295,15 +295,37 @@ function formatErrorMessage(err: unknown): string {
   return text || 'Unexpected error';
 }
 
+/** Presets whose column densities the server computes with CLOUDY, or that are typed in below: no survey measured them. */
+const EXAMPLE_ABSORBERS: Record<string, string> = {
+  cos_halos_lls: 'Cool LLS',
+  cos_halos_ovi_multiphase: 'Warm-Hot O VI',
+  ccc_metal_poor_plls: 'Metal-Poor pLLS',
+  highz_kodiaq_metal: 'High-z Metal LLS',
+};
+
+/** A made-up preset under a name that says so; any other preset unchanged. */
+export function nameExampleAbsorber(p: AbsorberPreset): AbsorberPreset {
+  const kind = Object.hasOwn(EXAMPLE_ABSORBERS, p.id) ? EXAMPLE_ABSORBERS[p.id] : null;
+  if (!kind) return p;
+  const z = Number.isFinite(p.redshift) ? ` (z = ${p.redshift.toFixed(2)})` : '';
+  return {
+    ...p,
+    name: `Example: ${kind}${z}, not observed`,
+    short_label: `Example: ${kind}`,
+    description: `${p.description ?? ''} Example column densities, not observed.`.trim(),
+    literature_ref: '',
+  };
+}
+
 const FALLBACK_PRESETS: AbsorberPreset[] = [
-  {
+  nameExampleAbsorber({
     id: 'cos_halos_lls',
-    name: 'COS-Halos Cool LLS (z = 0.22)',
-    short_label: 'COS-Halos LLS',
+    name: 'Cool LLS',
+    short_label: 'Cool LLS',
     category: 'Low-z CGM',
     description:
       'Cool photoionized Lyman Limit System with saturated C III lower limit and upper limits on O I and O VI.',
-    literature_ref: 'Prochaska et al. (2017), ApJ 837, 169',
+    literature_ref: '',
     redshift: 0.22,
     cloudy_model: 'c23-fg20',
     recommended_model: 'single_phase_pie',
@@ -319,7 +341,7 @@ const FALLBACK_PRESETS: AbsorberPreset[] = [
       { ion: 'CIV', log_n: 13.85, sigma: 0.1, flag: 'detection' },
       { ion: 'OVI', log_n: 13.5, sigma: 0.15, flag: 'upper_limit' },
     ],
-  },
+  }),
 ];
 
 /** Marching-squares vector contour segment extractor for a 2D grid. */
@@ -479,7 +501,7 @@ export class BayesianAbsorberModal {
   private activeTab: BayesianTabId = 'corner';
   private presets: AbsorberPreset[] = [...FALLBACK_PRESETS];
   private activePresetId = 'cos_halos_lls';
-  private systemName = 'COS-Halos Cool LLS (z = 0.22)';
+  private systemName = FALLBACK_PRESETS[0].name;
   private observations: IonConstraintRow[] = FALLBACK_PRESETS[0].observations.map((o) => ({ ...o }));
   private redshift = 0.22;
   private cloudyModel = 'c23-fg20';
@@ -1276,7 +1298,7 @@ export class BayesianAbsorberModal {
             Boolean(p && typeof p === 'object' && !Array.isArray(p) && typeof p.id === 'string' && p.id.trim()),
         );
         if (valid.length > 0) {
-          this.presets = valid;
+          this.presets = valid.map(nameExampleAbsorber);
           this.renderPresetBar();
         }
       }
@@ -1349,21 +1371,19 @@ export class BayesianAbsorberModal {
     this.renderPresetBar();
   }
 
+  /** Name sent with a run: a preset's own name holds only while its column densities are unchanged. */
+  private requestName(): string {
+    const p = this.presets.find((x) => x.id === this.activePresetId);
+    return p && JSON.stringify(sanitizeObservations(p.observations)) !== JSON.stringify(sanitizeObservations(this.observations))
+      ? `Edited constraints, started from ${p.short_label}`
+      : this.systemName;
+  }
+
   private importFromActiveSightline(): void {
     const specs = this.opts.getActiveSpectra?.() ?? [];
     const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
     const objName = typeof obj?.name === 'string' && obj.name.trim() ? obj.name : 'Target';
     const objZ = obj?.redshift;
-    this.activePresetId = 'active_sightline';
-    this.systemName = `${objName} Active Sightline`;
-    this.redshift = typeof objZ === 'number' && Number.isFinite(objZ) ? clampNumber(objZ, 0, 3) : 0.2;
-    this.modelKind = 'single_phase_pie';
-    this.comparison = null;
-    this.hoverCell = null;
-    if (this.hoverReadoutEl) {
-      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
-    }
-
     const imported: IonConstraintRow[] = [];
     for (const s of specs) {
       if (!s || typeof s.ionId !== 'string') continue;
@@ -1390,6 +1410,15 @@ export class BayesianAbsorberModal {
     }
 
     if (imported.length >= 3) {
+      this.activePresetId = 'active_sightline';
+      this.systemName = `${objName} Active Sightline`;
+      this.redshift = typeof objZ === 'number' && Number.isFinite(objZ) ? clampNumber(objZ, 0, 3) : 0.2;
+      this.modelKind = 'single_phase_pie';
+      this.comparison = null;
+      this.hoverCell = null;
+      if (this.hoverReadoutEl) {
+        this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+      }
       this.observations = imported.slice(0, 10);
       this.opts.onNotify?.(
         'Imported Active Sightline',
@@ -1607,7 +1636,7 @@ export class BayesianAbsorberModal {
         seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
         compute_evidence: true,
         n_live: 100,
-        system_name: this.systemName,
+        system_name: this.requestName(),
       };
       const resp = await fetch(`${API_BASE}/api/bayesian/infer`, {
         method: 'POST',
@@ -1699,7 +1728,7 @@ export class BayesianAbsorberModal {
           fit_c_alpha: this.fitCAlpha,
           n_live: 120,
           seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
-          system_name: this.systemName,
+          system_name: this.requestName(),
         }),
         signal: controller.signal,
       });
@@ -3124,19 +3153,26 @@ export class BayesianAbsorberModal {
     const baseW = clampNumber(canvas.clientWidth || Math.round(canvas.width) || 720, 720, 2048);
     const baseH = clampNumber(canvas.clientHeight || Math.round(canvas.height) || 480, 480, 2048);
     const off = document.createElement('canvas');
+    // The corner plot carries the system's name itself; the other tabs get it on a line above.
+    const head = this.activeTab === 'corner' ? 0 : 24;
     off.width = Math.round(baseW * scale);
-    off.height = Math.round(baseH * scale);
+    off.height = Math.round((baseH + head) * scale);
     const octx = off.getContext('2d');
     if (octx && canvas.width > 0 && canvas.height > 0) {
       octx.setTransform(scale, 0, 0, scale, 0, 0);
       const isLight = store.get().theme === 'light';
       octx.fillStyle = isLight ? '#ffffff' : '#090b10';
-      octx.fillRect(0, 0, baseW, baseH);
+      octx.fillRect(0, 0, baseW, baseH + head);
       const ratio = Math.min(baseW / canvas.width, baseH / canvas.height);
       const dw = canvas.width * ratio;
       const dh = canvas.height * ratio;
       octx.imageSmoothingEnabled = true;
-      octx.drawImage(canvas, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
+      octx.drawImage(canvas, (baseW - dw) * 0.5, head + (baseH - dh) * 0.5, dw, dh);
+      if (head) {
+        octx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+        octx.font = `600 12px ${UI_SANS}`;
+        octx.fillText(this.result.system_name ?? this.systemName, 14, 17);
+      }
     }
     try {
       const url = off.toDataURL('image/png');

@@ -1,3 +1,4 @@
+import type { SpectralBand } from '../types';
 import { DEFAULT_B_TURB_KMS } from '../data/catalog';
 import '../styles/ion-zoom-export-glass.css';
 import '../styles/export-modal.css';
@@ -42,12 +43,20 @@ export interface ExportContext {
   /** Sightline estimator, when it is not the default. */
   estimator?: string;
   bKpc: number;
+  /** R_200c [kpc]; NaN when the object has none that is known. */
   rVirKpc: number;
   redshift: number;
   activeField?: string;
   activeTab: string;
   theme: 'dark' | 'light';
-  rUV?: number;
+  /** R of the Gaussian LSF per band; null: no LSF. */
+  rUV?: number | null;
+  rEUV?: number | null;
+  rXray?: number | null;
+  /** Bands of the drawn sightline spectra. */
+  bands?: SpectralBand[];
+  /** Tabulated COS LSF used instead of `rUV`. */
+  uvLsf?: string;
   snr?: number;
   bTurbKms?: number;
   velWindow?: number;
@@ -163,10 +172,21 @@ function formatRedshift(z: number): string {
   return z === 0 ? '0.0' : z.toFixed(2);
 }
 
-/** R and S/N of the spectra panel. */
-function instrumentText(ctx: ExportContext): string {
-  if (ctx.activeTab === 'analysis' || !ctx.rUV || !ctx.snr) return '';
-  return `\u2003R (UV) = ${Math.round(ctx.rUV).toLocaleString('en-US')}\u2003S/N = ${ctx.snr}`;
+/** R of each drawn band and S/N of the spectra panel. */
+export function instrumentText(ctx: ExportContext): string {
+  if (ctx.activeTab === 'analysis' || !ctx.bands?.length || !ctx.snr) return '';
+  const r = { UV: ctx.rUV, EUV: ctx.rEUV, 'X-ray': ctx.rXray };
+  const parts = ctx.bands.flatMap((band) =>
+    band === 'UV' && ctx.uvLsf
+      ? ['tabulated COS LSF in its range (UV)']
+      : r[band] ? [`R (${band}) = ${Math.round(r[band]).toLocaleString('en-US')}`] : [],
+  );
+  return `\u2003${parts.join(', ') || 'no LSF'}\u2003S/N = ${ctx.snr}`;
+}
+
+/** R_200c for a caption line; empty when it is not known. */
+export function r200cText(ctx: Pick<ExportContext, 'rVirKpc'>): string {
+  return Number.isFinite(ctx.rVirKpc) && ctx.rVirKpc > 0 ? `\u2003R200c = ${formatKpc(ctx.rVirKpc)} kpc` : '';
 }
 
 function formatActiveTabTitle(activeTab: string): string {
@@ -249,6 +269,10 @@ export function buildReproducibleScriptsForContext(
     | 'galaxyLabel'
     | 'suite' | 'model' | 'estimator'
     | 'bKpc'
+    | 'rEUV'
+    | 'rXray'
+    | 'bands'
+    | 'uvLsf'
     | 'rVirKpc'
     | 'redshift'
     | 'azimuthDeg'
@@ -276,7 +300,11 @@ export function buildReproducibleScriptsForContext(
     : sanitizeFilenameSlug(galaxyLabel);
   const bNote = Number.isFinite(ctx.bKpc) ? `  # impact parameter b = ${Number(ctx.bKpc.toFixed(2))} kpc` : '';
   const vec = (p: readonly number[]): string => `[${p.map((x) => Number(x.toFixed(4))).join(', ')}]`;
-  const rPower = Number.isFinite(ctx.rUV) && ctx.rUV! > 0 ? Math.round(ctx.rUV!) : 20000;
+  // null is the server's "no LSF".
+  const rOf = (r: number | null | undefined, unset: number | null): number | null =>
+    r === null ? null : Number.isFinite(r) && r! > 0 ? Math.round(r!) : unset;
+  const rPower = rOf(ctx.rUV, 20000);
+  const rByBand = { UV: rPower, EUV: rOf(ctx.rEUV, rPower), 'X-ray': rOf(ctx.rXray, rPower) };
   const snr = Number.isFinite(ctx.snr) && ctx.snr! > 0 ? Math.round(ctx.snr!) : 30;
   const bTurb = Number.isFinite(ctx.bTurbKms) ? ctx.bTurbKms! : DEFAULT_B_TURB_KMS;
   const zVal = Number.isFinite(ctx.redshift) ? Number(ctx.redshift.toFixed(3)) : 0;
@@ -306,12 +334,20 @@ export function buildReproducibleScriptsForContext(
     num_pixels: 241,
     redshift: zVal,
     resolving_power: rPower,
+    resolving_power_euv: rByBand.EUV,
+    resolving_power_xray: rByBand['X-ray'],
+    ...(ctx.uvLsf ? { lsf: ctx.uvLsf } : {}),
     snr,
     b_turb_kms: bTurb,
     noise_seed: 42,
     run_voigt_fit: false,
   };
-  const pySynthesis = JSON.stringify(synthesis).replace('false', 'False').replace(/([:,])/g, '$1 ');
+  const pySynthesis = JSON.stringify(synthesis).replace('false', 'False').replaceAll('null', 'None').replace(/([:,])/g, '$1 ');
+
+  // `cast_ray` takes one Gaussian R for all lines; the curl command sends what the app sent.
+  const bands = ctx.bands ?? [];
+  const rCast = bands.length === 1 ? rByBand[bands[0]] : rPower;
+  const otherLsf = (ctx.uvLsf !== undefined && bands.includes('UV')) || bands.some((b) => rByBand[b] !== rCast);
 
   const cast = hosted
     ? [
@@ -332,7 +368,8 @@ export function buildReproducibleScriptsForContext(
         `        direction=[${direction.join(', ')}],`,
         `        length_kpc=${Number(length.toFixed(4))},`,
         `        redshift=${zVal},`,
-        `        resolving_power=${rPower}.0,`,
+        ...(otherLsf ? ['        # The app used another resolution for some of these lines; the curl command sends each'] : []),
+        `        resolving_power=${rCast === null ? 'None' : `${rCast}.0`},`,
         `        snr=${snr}.0,`,
         `        b_turb_kms=${bTurb},`,
         `        v_min_kms=${-vWin},`,
@@ -434,7 +471,7 @@ export function buildPaperPackageSummarySvg(
   const suiteStr = typeof ctx.suite === 'string' ? ctx.suite : '';
   const scaleStr = typeof ctx.scale === 'string' ? ctx.scale : '';
   const sub = escapeSvgText(
-    `${suiteStr}\u2003${scaleStr}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc\u2003R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
+    `${suiteStr}\u2003${scaleStr}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc${r200cText(ctx)}`,
   );
   const view = escapeSvgText(formatActiveTabTitle(ctx.activeTab));
   return [
@@ -3128,11 +3165,10 @@ export class ExportModal {
     const gap = 16;
 
     const bStr = formatKpc(ctx.bKpc);
-    const rVirStr = formatKpc(ctx.rVirKpc);
     const bFrac =
       Number.isFinite(ctx.bKpc) && Number.isFinite(ctx.rVirKpc) && ctx.rVirKpc > 0
-        ? (ctx.bKpc / ctx.rVirKpc).toFixed(2)
-        : '—';
+        ? ` (${(ctx.bKpc / ctx.rVirKpc).toFixed(2)} R200c)`
+        : '';
     const zStr = formatRedshift(ctx.redshift);
 
     const SANS_FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif';
@@ -3148,7 +3184,7 @@ export class ExportModal {
 
     g.fillStyle = pal.inkMuted;
     g.font = `500 11.5px ${MONO_FONT}`;
-    const subline = `${ctx.suite}\u2003z = ${zStr}\u2003b = ${bStr} kpc (${bFrac} R200c)\u2003R200c = ${rVirStr} kpc${instrumentText(ctx)}`;
+    const subline = `${ctx.suite}\u2003z = ${zStr}\u2003b = ${bStr} kpc${bFrac}${r200cText(ctx)}${instrumentText(ctx)}`;
     g.fillText(subline, padX, 50);
 
     // Header right publication tag

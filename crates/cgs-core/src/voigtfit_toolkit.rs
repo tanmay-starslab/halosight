@@ -23,7 +23,7 @@
 
 use crate::cos_lsf::{CosLsf, Radix2Plan};
 use crate::snapshot::SplitMix64;
-use crate::voigt::{faddeeva_voigt_h, AMU_G, SQRT_PI_E2_OVER_MEC};
+use crate::voigt::{faddeeva_voigt_h, frequency_offset, line_in_frequency, AMU_G, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -935,7 +935,6 @@ fn component_tau_profile_into(
         return;
     }
     let b_safe = b_kms.max(0.2);
-    let inv_b_safe = 1.0 / b_safe;
     let b_cms = b_safe * CM_PER_KM;
     let lambda_cm = line.lambda_rest_a * ANGSTROM_TO_CM;
     let col_dens = 10.0_f64.powf(log_n.clamp(8.0, 23.5));
@@ -945,8 +944,9 @@ fn component_tau_profile_into(
     // Line-center optical depth scale tau_0 = (sqrt(pi) e^2 / (m_e c)) * N * f * lambda / b
     let tau_scale = SQRT_PI_E2_OVER_MEC * col_dens * line.f_osc * lambda_cm / b_cms;
 
+    let (x0, inv_b) = line_in_frequency(v_comp_kms, b_safe);
     for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
-        let u = (v - v_comp_kms) * inv_b_safe;
+        let u = (frequency_offset(v) - x0) * inv_b;
         let h = faddeeva_voigt_h(a, u);
         *slot = (tau_scale * h).max(0.0);
     }
@@ -965,7 +965,6 @@ fn component_tau_profile_add_into(
         return;
     }
     let b_safe = b_kms.max(0.2);
-    let inv_b_safe = 1.0 / b_safe;
     let b_cms = b_safe * CM_PER_KM;
     let lambda_cm = line.lambda_rest_a * ANGSTROM_TO_CM;
     let col_dens = 10.0_f64.powf(log_n.clamp(8.0, 23.5));
@@ -975,8 +974,9 @@ fn component_tau_profile_add_into(
     // Line-center optical depth scale tau_0 = (sqrt(pi) e^2 / (m_e c)) * N * f * lambda / b
     let tau_scale = SQRT_PI_E2_OVER_MEC * col_dens * line.f_osc * lambda_cm / b_cms;
 
+    let (x0, inv_b) = line_in_frequency(v_comp_kms, b_safe);
     for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
-        let u = (v - v_comp_kms) * inv_b_safe;
+        let u = (frequency_offset(v) - x0) * inv_b;
         let h = faddeeva_voigt_h(a, u);
         *slot += (tau_scale * h).max(0.0);
     }

@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 const K_B_KEV: f64 = 8.617333262e-8;
 const K_B_ERG: f64 = 1.380649e-16;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
-const MSUN_G: f64 = 1.98847e33;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
 const KPC_CM: f64 = 3.085677581491367e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
 const CS_SQ_KMS_HOT: f64 = ((5.0 / 3.0) * K_B_ERG / (0.60 * PROTON_MASS_G)) * 1e-10;

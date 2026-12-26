@@ -42,7 +42,7 @@ export interface LayerLegendReadout {
   tooltip: string;
 }
 
-function formatLegendBound(value: number, isLog: boolean, signed?: boolean): string {
+export function formatLegendBound(value: number, isLog: boolean, signed?: boolean): string {
   if (!Number.isFinite(value)) return '—';
   if (!isLog) {
     const rounded = Math.round(value);

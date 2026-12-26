@@ -61,12 +61,12 @@ import {
 } from './components/Viewport3D';
 import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
+import { scaleHasMass } from './lib/objectFilter';
 import {
   DEFAULT_B_TURB_KMS,
   CATALOG_OBJECTS,
   RETIRED_PRESET_EVENT,
   ensureFullCatalogLoaded,
-  resolveActiveFieldWindow,
   resolveRetiredPreset,
   takeRetiredPresetNote,
 } from './data/catalog';
@@ -149,7 +149,7 @@ import {
   isInteractiveSpaceTarget,
 } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
-import { parseWorkspaceHash, store } from './state/store';
+import { isLocalObject, parseWorkspaceHash, store } from './state/store';
 import {
   isEditableShortcutTarget,
   UndoHistoryStack,
@@ -3241,12 +3241,10 @@ function bootstrap(): () => void {
   const getFigureComposerContext = (): FigureComposerContext => {
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const halfBoxPhys = obj.boxSize * 0.5;
-    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
-    const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
-    const topIons = spectra
-      .getActiveSpectra()
+    // b, R, S/N and the columns describe a ray cast through this object, not a loaded spectrum
+    const facts = spectra.getFigureFacts();
+    const sliderB = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
+    const topIons = (facts.cast ? spectra.getActiveSpectra() : [])
       .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
       .sort((a, b) => b.logNTotal - a.logNTotal)
       .slice(0, 6)
@@ -3254,42 +3252,25 @@ function bootstrap(): () => void {
         label: s.label || s.ionId,
         logN: s.logNTotal,
       }));
-    const activeFieldWin = resolveActiveFieldWindow({
-      renderMode: st.renderMode,
-      activeField: st.activeField,
-      activeEmissionLine: st.activeEmissionLine,
-      transferPreset: st.transfer.preset,
-      liveRange: viewport.getActiveColorbarRange(),
-    });
     return {
       scale: st.activeScale,
       galaxyLabel: obj.name,
       suite: obj.suite,
-      fieldLabel: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      colormap: st.colorblindSafe ? 'cividis' : st.transfer.colormap || 'inferno',
-      fieldRange: activeFieldWin.fieldRange,
-      fieldUnit: activeFieldWin.fieldUnit,
-      bKpc,
-      rVirKpc,
-      redshift: obj.redshift,
-      resolvingPower: st.spectraControls.rUV,
-      snr: st.spectraControls.snr,
+      bKpc: facts.cast ? spectra.getDrawnImpactKpc() ?? sliderB : NaN,
+      // r200c is in kpc for every object; ISM and IGM entries keep half their box there
+      rVirKpc: scaleHasMass(obj.scale) ? obj.r200c ?? NaN : NaN,
+      // ISM boxes have no redshift, and a local file without one is loaded with 0
+      redshift: obj.scale === 'ISM' || (isLocalObject(obj) && !obj.redshift) ? NaN : obj.redshift,
+      resolvingPower: facts.resolvingPower,
+      snr: facts.cast ? st.spectraControls.snr : NaN,
+      spectraShown: facts.shown,
       theme: st.theme,
       topIons,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
       note3d: () => viewport.capturedIonNote(),
-      captureSpectraCanvas: (themeOverride?: 'dark' | 'light') => {
-        const rendered = spectra.renderExportCanvas(themeOverride);
-        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
-        const c = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
-        return c && c.width > 0 && c.height > 0 ? c : null;
-      },
-      captureAnalysisCanvas: (themeOverride?: 'dark' | 'light') => {
-        const rendered = spectra.renderAnalysisExportCanvas(themeOverride);
-        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
-        const canvases = Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas'));
-        return canvases.find((c) => !c.hidden && c.width > 0 && c.height > 0) ?? canvases.find((c) => c.width > 0 && c.height > 0) ?? null;
-      },
+      view3d: () => viewport.capturedView(),
+      captureSpectraCanvas: (theme) => spectra.renderExportCanvas(theme),
+      captureAnalysisCanvas: (theme) => spectra.renderAnalysisExportCanvas(theme),
     };
   };
 
@@ -6059,9 +6040,7 @@ function bootstrap(): () => void {
   });
   listenWindow('cgs:los-profile-updated', (ev) => {
     const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
-    if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
-      viewport.setDopplerRayProfile(detail);
-    }
+    viewport.setDopplerRayProfile(detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2 ? detail : null);
   });
   listenWindow('cgs:ion-selected', (ev) => {
     const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)

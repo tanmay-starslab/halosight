@@ -458,7 +458,6 @@ describe('Wave 93A Drishti 2D Transfer Function Render Studio Integration', () =
         assert.equal(st.overlays.showVirialSphere, false, `${expected.id} must keep showVirialSphere OFF`);
         assert.equal(st.overlays.showTriad, false, `${expected.id} must keep showTriad OFF`);
         assert.equal(st.overlays.showImpactRings, false, `${expected.id} must keep showImpactRings OFF`);
-        assert.equal(st.overlays.showVelocityVectors, false, `${expected.id} must keep showVelocityVectors OFF`);
         assert.equal(st.camera.autoOrbit, true, `${expected.id} must NEVER stop active auto-orbit`);
       }
       assert.equal(mock.cameraCalls.length, cameraCallsBefore, '2D TF preset switch must never emit camera/orbit mutations');

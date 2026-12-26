@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { MAX_UPLOAD_BYTES, UniversalImporterModal } from '../UniversalImporterModal';
+import { store } from '../../state/store';
 
 // Behavioural tests for the importer flow. There is no DOM in `node --test`, so the modal is
 // built from its prototype with stub elements, the same pattern errorEmptyOfflineUx.test.ts uses.
@@ -194,6 +195,21 @@ describe('UniversalImporterModal flow', () => {
     assert.equal(body.mapping.density, 'rho_custom');
     assert.equal(body.units.preset, 'cgs');
     assert.equal(body.demo_id, 'swift_eagle');
+  });
+
+  it("gives a loaded file no R200c: the server's radius may be a share of the box", async () => {
+    const { modal } = makeModal();
+    modal.report = report('csv');
+    modal.reportSource = modal.activeSource;
+    modal.currentMapping = { ...REQUIRED_MAPPING };
+    modal.currentUnits = { preset: 'cgs' };
+    await withFetch((async () => jsonResponse({
+      source: '/tmp/halo.csv', kdtree_build_ms: 1, inferred_scale: 'CGM',
+      meta: { name: 'halo', num_cells: 8, redshift: 0, box_size_kpc: 400, rvir_kpc: 140 },
+      diagnostics: { format_id: 'csv', format_label: 'CSV', total_gas_mass_msun: 1e10 },
+    })) as unknown as typeof fetch, () => modal.loadIntoStudio());
+    const obj = store.get().activeObject;
+    assert.deepEqual([obj.hdf5Path, obj.boxSize, obj.r200c], ['/tmp/halo.csv', 400, undefined]);
   });
 
   it('close during load aborts the request and does not apply the late response', async () => {

@@ -57,7 +57,7 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     const ism = rules({ ...CGM, scale: 'ISM', hostR200cKpc: 0.025, blackHole: true });
     assert.equal(ism.halo, 'No host halo in this box');
     assert.equal(ism.smbh, 'No black hole data for this object');
-    assert.equal(rules({ ...CGM, hostR200cKpc: null }).halo, 'No host halo in this box');
+    assert.equal(rules({ ...CGM, hostR200cKpc: null }).r200c, 'No R200c for this object');
     assert.equal(rules({ ...CGM, blackHole: false }).smbh, 'No black hole data for this object');
     assert.equal(rules({ ...CGM, scale: 'ICM', hostR200cKpc: 1800 }).halo, null);
   });

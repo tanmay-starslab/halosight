@@ -1109,7 +1109,8 @@ def _voigt_optical_depth(
     lambda_cm = rest_wave_a * 1e-8
     b_cm = b * 1e5
     a = (gamma_s_inv * lambda_cm) / (4.0 * math.pi * b_cm)
-    u = (vel_kms - v_center_kms) / b
+    # lambda = lambda_0 (1 + v/c), and the profile is symmetric in frequency
+    u = (vel_kms - v_center_kms) / (b * np.maximum(1.0 + vel_kms / 299792.458, 1e-6))
 
     try:
         from scipy.special import wofz  # type: ignore

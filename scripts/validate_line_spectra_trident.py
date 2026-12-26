@@ -125,7 +125,7 @@ def voigt_ew(n_col, b_kms, v_kms, lam_a, f_osc, gamma, v_grid):
             continue
         a = gamma * lam_cm / (4 * math.pi * b * 1e5)
         tau0 = SQRT_PI_E2_OVER_MEC * f_osc * lam_cm * n / (b * 1e5)
-        tau += tau0 * wofz((v_grid - v0) / b + 1j * a).real
+        tau += tau0 * wofz((v_grid - v0) / (b * (1.0 + v_grid / C_KMS)) + 1j * a).real
     dv = v_grid[1] - v_grid[0]
     return float(np.sum(1.0 - np.exp(-tau)) * dv * lam_a / C_KMS)
 

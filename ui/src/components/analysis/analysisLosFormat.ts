@@ -14,7 +14,14 @@ import type {
   LosVelocityHighlightDetail,
 } from './analysisTypes';
 
+/** The line a cast followed [kpc, gas cell axes]. */
+export interface CastRayEnds {
+  p0: [number, number, number];
+  p1: [number, number, number];
+}
+
 export interface DopplerRayParcel {
+  /** Position on the cast ray: 0 at its p0, 1 at its p1. */
   s_frac: number;
   v_los_kms: number;
   log_nh: number;
@@ -22,7 +29,7 @@ export interface DopplerRayParcel {
   weight: number;
 }
 
-export interface DopplerRayProfilePayload {
+export interface DopplerRayProfilePayload extends CastRayEnds {
   parcels: DopplerRayParcel[];
   sightlineId: string | null;
   source: 'salsa-los' | 'hosted-los';
@@ -165,19 +172,24 @@ export function computeLosVelocityBounds(
 }
 
 /**
- * Downsample a 1D LOS profile into normalized 3D Doppler-ray parcels,
- * preserving cloud peaks and high-density cells.
+ * Downsample a 1D LOS profile into parcels placed on the ray that was cast, preserving cloud peaks,
+ * high-density cells and both ends. The server's `s_kpc` runs from p0 to p1 and is 0 at the closest
+ * approach to the origin of the cell axes. Null when the samples do not lie on `ray`.
  */
 export function buildDopplerRayProfilePayload(
   samples: readonly LosProfileSample[],
+  ray: CastRayEnds | null,
   sightlineId: string | null,
   losFromSalsa: boolean,
   maxPoints = 128,
 ): DopplerRayProfilePayload | null {
-  if (!samples || samples.length < 2) return null;
-  const sMin = samples[0].s_kpc;
-  const sMax = samples[samples.length - 1].s_kpc;
-  const sSpan = Math.max(1e-6, sMax - sMin);
+  if (!samples || samples.length < 2 || !ray) return null;
+  const { p0, p1 } = ray;
+  const d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  const length = Math.hypot(d[0], d[1], d[2]);
+  const sP0 = (p0[0] * d[0] + p0[1] * d[1] + p0[2] * d[2]) / length;
+  const fracOf = (pt: LosProfileSample): number => (pt.s_kpc - sP0) / length;
+  if (!samples.every((pt) => Math.abs(fracOf(pt) - 0.5) <= 0.51)) return null;
 
   let maxLogNh = -99;
   for (let i = 0; i < samples.length; i++) {
@@ -189,48 +201,36 @@ export function buildDopplerRayProfilePayload(
   const denom = Math.max(0.45, maxLogNh - floorLogNh);
 
   const step = samples.length > maxPoints ? Math.ceil(samples.length / maxPoints) : 1;
-  const parcels: DopplerRayParcel[] = [];
-
+  const picks = new Set<LosProfileSample>([samples[0]]);
   for (let i = 0; i < samples.length; i += step) {
     let pick = samples[i];
-    if (step > 1) {
-      const end = Math.min(samples.length, i + step);
-      for (let j = i + 1; j < end; j++) {
-        if (samples[j].isCloudPeak || samples[j].log_nh > pick.log_nh) {
-          pick = samples[j];
-        }
+    const end = Math.min(samples.length, i + step);
+    for (let j = i + 1; j < end; j++) {
+      if (samples[j].isCloudPeak || samples[j].log_nh > pick.log_nh) {
+        pick = samples[j];
       }
     }
-    const rawSFrac = Number.isFinite(pick.s_kpc) ? (pick.s_kpc - sMin) / sSpan : 0;
-    const sFrac = Number.isFinite(rawSFrac) ? Math.max(0, Math.min(1, rawSFrac)) : 0;
+    picks.add(pick);
+  }
+  picks.add(samples[samples.length - 1]);
+
+  const parcels = [...picks].map((pick): DopplerRayParcel => {
     const rawRelNh = Number.isFinite(pick.log_nh) ? (pick.log_nh - floorLogNh) / denom : 0;
     const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
     const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
-    parcels.push({
-      s_frac: safeRoundedNum(sFrac, 4),
+    return {
+      s_frac: safeRoundedNum(Math.max(0, Math.min(1, fracOf(pick))), 4),
       v_los_kms: safeRoundedNum(pick.v_los_kms, 2),
       log_nh: safeRoundedNum(pick.log_nh, 3),
       ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
       weight: safeRoundedNum(weight, 4),
-    });
-  }
-
-  const last = samples[samples.length - 1];
-  if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
-    const rawRelNh = Number.isFinite(last.log_nh) ? (last.log_nh - floorLogNh) / denom : 0;
-    const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-    const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
-    parcels.push({
-      s_frac: 1,
-      v_los_kms: safeRoundedNum(last.v_los_kms, 2),
-      log_nh: safeRoundedNum(last.log_nh, 3),
-      ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
-      weight: safeRoundedNum(weight, 4),
-    });
-  }
+    };
+  });
 
   return {
     parcels,
+    p0,
+    p1,
     sightlineId,
     source: losFromSalsa ? 'salsa-los' : 'hosted-los',
     vMaxKms: 250,
@@ -241,7 +241,7 @@ export function buildDopplerRayProfilePayload(
 export function buildDopplerProfileSignature(profile: DopplerRayProfilePayload): string {
   const p = profile.parcels;
   const mid = p[p.length >> 1];
-  return `${profile.sightlineId ?? 'custom'}|${profile.source}|${p.length}|${p[0].v_los_kms}|${mid.v_los_kms}|${p[p.length - 1].v_los_kms}`;
+  return `${profile.sightlineId ?? 'custom'}|${profile.source}|${profile.p0}|${profile.p1}|${p.length}|${p[0].v_los_kms}|${mid.v_los_kms}|${p[p.length - 1].v_los_kms}`;
 }
 
 /** Format the 2-line LOS hover tooltip with non-finite guards. */

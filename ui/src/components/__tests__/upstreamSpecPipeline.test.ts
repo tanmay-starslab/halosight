@@ -86,8 +86,8 @@ describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariant
     };
 
     const csv = buildPipelineCsv(spec, mockVoigt);
-    assert.ok(csv.startsWith('velocity_kms,data_flux,data_err,model_flux,continuum,residual'));
-    assert.equal(csv.trim().split('\n').length, 4);
+    assert.ok(csv.startsWith('# Computed example, not observed\nvelocity_kms,data_flux,data_err,model_flux,continuum,residual'));
+    assert.equal(csv.trim().split('\n').length, 5);
 
     const contRes: RunStepResponse = {
       step: 'continuum_fit',
@@ -108,7 +108,7 @@ describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariant
       python_script: 'print("cont", wave_a.size)',
       warnings: [],
     };
-    assert.ok(buildPipelineCsv(spec, contRes).startsWith('wave_a,data_flux,data_err,model_flux,continuum,residual'));
+    assert.ok(buildPipelineCsv(spec, contRes).includes('\nwave_a,data_flux,data_err,model_flux,continuum,residual'));
 
     const lineIdRes: RunStepResponse = {
       step: 'line_id',

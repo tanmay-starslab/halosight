@@ -96,8 +96,9 @@ interface SpsSpectrumPoint {
 interface SpsRadialBin {
   r_kpc: number;
   r_over_re: number;
-  mass_weighted_age_gyr: number;
-  light_weighted_age_gyr: number;
+  /** Absent, like every age of the reply, when the file records no star ages. */
+  mass_weighted_age_gyr?: number;
+  light_weighted_age_gyr?: number;
   fe_h: number;
   dn4000: number;
   hdelta_a: number;
@@ -126,9 +127,37 @@ interface SpsSfhBin {
   cumulative_mass_frac: number;
 }
 
+/** The server draws these stars from a random generator; its own labels name FIRE-2, TNG50 and JWST. */
+const SPS_EXAMPLES: Record<string, string> = {
+  fire2_spiral: 'Computed example: spiral disk',
+  tng50_elliptical: 'Computed example: elliptical',
+  jwst_highz_clumpy: 'Computed example: clumpy disk',
+  post_starburst_ea: 'Computed example: post-starburst',
+};
+
+const exampleNote = (label: string): string => `${label}, not simulation or telescope data`;
+
+/** A server export with the example named as such in the file name and the text. */
+export function nameSpsExampleExport(
+  presetId: string,
+  format: 'csv' | 'latex' | 'bibtex',
+  filename: string,
+  content: string,
+): { filename: string; content: string } {
+  const label = SPS_EXAMPLES[presetId];
+  if (!label) return { filename, content };
+  const note = exampleNote(label);
+  const named = filename.replace(new RegExp(`${presetId}|active`), label.toLowerCase().replace(/\W+/g, '_'));
+  if (format === 'csv') return { filename: named, content: `# ${note}\n${content}` };
+  const text = content.replace(/(\\tablecomments\{)Model: .*?(, \$z=)/, (_m, a: string, b: string) => a + note + b);
+  return { filename: named, content: format === 'latex' ? `% ${note}\n${text}` : content };
+}
+
 interface MockSpsResult {
   preset_id: string;
   preset_label: string;
+  /** The server's sentence when the file records no star ages. */
+  star_ages_note?: string;
   used_active_snapshot: boolean;
   telescope: TelescopeSpec;
   redshift: number;
@@ -147,8 +176,9 @@ interface MockSpsResult {
   total_mstar_msun: number;
   log10_mstar_msun: number;
   sfr_100myr_msun_yr: number;
-  mass_weighted_age_gyr: number;
-  light_weighted_age_gyr: number;
+  /** Absent, like every age of the reply, when the file records no star ages. */
+  mass_weighted_age_gyr?: number;
+  light_weighted_age_gyr?: number;
   mean_fe_h: number;
   t50_gyr: number;
   t90_gyr: number;
@@ -294,7 +324,7 @@ function fmtErrorMessage(err: unknown): string {
   return clean.length > MAX_ERROR_LEN ? `${clean.slice(0, MAX_ERROR_LEN)}...` : clean;
 }
 
-function fmtAge(gyr: number): string {
+function fmtAge(gyr: number | undefined): string {
   if (typeof gyr !== 'number' || !Number.isFinite(gyr) || gyr < 0) return '--';
   if (gyr < 0.1) return `${(gyr * 1000).toFixed(0)} Myr`;
   return `${gyr.toFixed(2)} Gyr`;
@@ -535,13 +565,13 @@ export class MockSpsModal {
             <span class="sps-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="sps-header-controls">
-            <label class="sps-select-wrap" data-tip-title="Galaxy Model / Snapshot" data-tip="Switch between 4 calibrated galaxy models or active simulation PartType4 star particles.">
+            <label class="sps-select-wrap" data-tip-title="Galaxy Model / Snapshot" data-tip="Computed example galaxies, not simulation output, or the PartType4 star particles of the active snapshot.">
               <span class="sps-ctrl-label">Galaxy</span>
               <select class="sps-select" data-slot="preset-select" aria-label="Galaxy Preset">
-                <option value="fire2_spiral">Model: FIRE-2 Spiral (z = 0.05)</option>
-                <option value="tng50_elliptical">Model: TNG50 Elliptical (z = 0.10)</option>
-                <option value="jwst_highz_clumpy">Model: JWST Clumpy Disk (z = 2.50)</option>
-                <option value="post_starburst_ea">Model: Post-Starburst E+A (z = 0.30)</option>
+                <option value="fire2_spiral">${SPS_EXAMPLES.fire2_spiral}</option>
+                <option value="tng50_elliptical">${SPS_EXAMPLES.tng50_elliptical}</option>
+                <option value="jwst_highz_clumpy">${SPS_EXAMPLES.jwst_highz_clumpy}</option>
+                <option value="post_starburst_ea">${SPS_EXAMPLES.post_starburst_ea}</option>
                 <option value="active">Active Snapshot PartType4</option>
               </select>
             </label>
@@ -687,7 +717,7 @@ export class MockSpsModal {
                 </div>
                 <div class="sps-canvas-card">
                   <div class="sps-card-head">
-                    <span class="sps-card-title">Observed Telescope RGB (Dust + PSF + Noise)</span>
+                    <span class="sps-card-title">Mock Telescope RGB (Dust + PSF + Noise)</span>
                     <span class="sps-card-meta mono" data-slot="obs-badge">PSF + Noise</span>
                   </div>
                   <div class="sps-canvas-wrap sps-canvas-square">
@@ -708,7 +738,7 @@ export class MockSpsModal {
                         <th scope="col">Filter Band</th>
                         <th scope="col">${formatMathHtml('$\\lambda_{\\rm eff}$ ($\\mu$m)')}</th>
                         <th scope="col">Intrinsic (AB)</th>
-                        <th scope="col">Observed (AB)</th>
+                        <th scope="col">With Dust (AB)</th>
                         <th scope="col">${formatMathHtml('Dust $\\Delta m$ (mag)')}</th>
                         <th scope="col">Notes</th>
                       </tr>
@@ -742,7 +772,7 @@ export class MockSpsModal {
                       <tr>
                         <th scope="col">Index</th>
                         <th scope="col">Passband (Å)</th>
-                        <th scope="col">Galaxy (Observed)</th>
+                        <th scope="col">Galaxy (With Dust)</th>
                         <th scope="col">Galaxy (Intrinsic)</th>
                         <th scope="col">Single-SSP Comp.</th>
                         <th scope="col">Diagnostic Role</th>
@@ -1147,6 +1177,9 @@ export class MockSpsModal {
         throw new Error('Invalid SPS response payload');
       }
       const result = raw as unknown as MockSpsResult;
+      // An opened demo has no stars, and the server then draws the spiral example.
+      if (result.preset_id === 'active' && result.used_active_snapshot === false) result.preset_id = 'fire2_spiral';
+      result.preset_label = SPS_EXAMPLES[result.preset_id] ?? result.preset_label;
       this.data = result;
       setLabRefusal(this.el, '.sps-main', null);
       if (this.statusEl) {
@@ -1232,11 +1265,13 @@ export class MockSpsModal {
     this.exportAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.exportAbortCtrl = ctrl;
+    const params = this.currentMockPayload();
+    const shownId = this.data?.preset_id;
     try {
       const resp = await fetch(`${API_BASE}/api/sps/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ format, params: this.currentMockPayload() }),
+        body: JSON.stringify({ format, params }),
         signal: ctrl.signal,
       });
       if (this.destroyed || ctrl.signal.aborted) return;
@@ -1260,9 +1295,10 @@ export class MockSpsModal {
       }
       const mime =
         format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
+      const file = nameSpsExampleExport(String(params.preset === 'active' ? shownId : params.preset), format, payload.filename, payload.content);
+      downloadTextFile(file.content, file.filename, mime);
       uisfx.play('select');
-      this.opts.onNotify?.(`Exported ${payload.filename}`, `Wave 56C Mock SPS (${format.toUpperCase()})`);
+      this.opts.onNotify?.(`Exported ${file.filename}`, `Wave 56C Mock SPS (${format.toUpperCase()})`);
     } catch (err) {
       if (this.destroyed || ctrl.signal.aborted || isAbortError(err)) return;
       this.opts.onNotify?.('SPS Export Failed', fmtErrorMessage(err));
@@ -1294,6 +1330,8 @@ export class MockSpsModal {
           : peakSnr.toFixed(1)
         : '\u2014';
 
+    const example = SPS_EXAMPLES[d.preset_id];
+    const note = d.star_ages_note ?? (example && exampleNote(example));
     const cards = [
       {
         label: formatMathHtml('$D_n(4000)$ / $\\mathrm{H}\\delta_A$'),
@@ -1335,7 +1373,7 @@ export class MockSpsModal {
         <div class="sps-kpi-sub">${c.sub}</div>
       </div>`,
       )
-      .join('');
+      .join('') + (note ? `<div class="sps-ages-note">${escapeHtml(note)}</div>` : '');
 
     const intrBadge = this.el.querySelector('[data-slot="intr-badge"]');
     const obsBadge = this.el.querySelector('[data-slot="obs-badge"]');
@@ -1629,6 +1667,12 @@ export class MockSpsModal {
     ctx.fillStyle = '#f87171';
     ctx.fillText(`R:${String(bands[2] ?? '--')}`, badgeX + 121, badgeY + 14.5);
 
+    const note = d.star_ages_note ?? SPS_EXAMPLES[d.preset_id];
+    if (note) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(note, badgeX, badgeY + 37, side - 20);
+    }
+
     // Bottom-right astronomical scalebar (25% of FOV)
     if (fovKpc !== null) {
       const barFrac = 0.25;
@@ -1861,7 +1905,7 @@ export class MockSpsModal {
       ctx.font = `500 10.5px ${UI_SANS}`;
       ctx.fillText(label, lx + 32, ry);
     };
-    drawLegItem(0, th.accent, 'Galaxy Observed (CF00 Dust)', false);
+    drawLegItem(0, th.accent, 'Galaxy With Dust (CF00)', false);
     drawLegItem(1, th.cyan, 'Galaxy Intrinsic (Dust-Free)', true);
     if (this.showSspOverlay) {
       drawLegItem(
@@ -2109,29 +2153,6 @@ export class MockSpsModal {
       ctx.stroke();
     }
 
-    // Approximate iso-metallicity & iso-age schematic Thomas+03 grid lines
-    ctx.save();
-    ctx.strokeStyle = th.isLight ? 'rgba(71,85,105,0.28)' : 'rgba(148,163,184,0.24)';
-    ctx.lineWidth = 1;
-    const isoFeH = [
-      { label: '[Fe/H]=-1.0', pts: [[0.55, 5.1], [1.10, 3.6], [1.55, 2.1], [1.85, 1.3]] },
-      { label: '[Fe/H]=0.0', pts: [[1.15, 4.9], [1.95, 3.4], [2.75, 1.9], [3.25, 1.1]] },
-      { label: '[Fe/H]=+0.3', pts: [[1.55, 4.6], [2.45, 3.1], [3.45, 1.7], [4.05, 0.9]] },
-    ];
-    for (const track of isoFeH) {
-      ctx.beginPath();
-      track.pts.forEach(([mx, hy], i) => {
-        if (i === 0) ctx.moveTo(toX(mx), toY(hy));
-        else ctx.lineTo(toX(mx), toY(hy));
-      });
-      ctx.stroke();
-      const last = track.pts[track.pts.length - 1];
-      ctx.fillStyle = th.textMuted;
-      ctx.font = `500 9.5px ${UI_SANS}`;
-      ctx.fillText(track.label, toX(last[0]) - 22, toY(last[1]) + 13);
-    }
-    ctx.restore();
-
     // Spaxels colored by R/Re
     const spaxels = Array.isArray(d.spaxels) ? d.spaxels : [];
     for (const sp of spaxels) {
@@ -2218,8 +2239,9 @@ export class MockSpsModal {
     for (const b of d.radial_bins) {
       if (!b) continue;
       if (Number.isFinite(b.r_over_re)) xMax = Math.max(xMax, b.r_over_re * 1.05);
-      if (Number.isFinite(b.mass_weighted_age_gyr)) ageMax = Math.max(ageMax, b.mass_weighted_age_gyr * 1.15);
-      if (Number.isFinite(b.light_weighted_age_gyr)) ageMax = Math.max(ageMax, b.light_weighted_age_gyr * 1.15);
+      for (const age of [b.mass_weighted_age_gyr, b.light_weighted_age_gyr]) {
+        if (typeof age === 'number' && Number.isFinite(age)) ageMax = Math.max(ageMax, age * 1.15);
+      }
     }
     const fehMin = -1.6;
     const fehMax = 0.5;
@@ -2247,7 +2269,7 @@ export class MockSpsModal {
     }
 
     const drawSeries = (
-      getVal: (b: SpsRadialBin) => number,
+      getVal: (b: SpsRadialBin) => number | undefined,
       toY: (v: number) => number,
       color: string,
       dash: number[] = [],
@@ -2265,7 +2287,7 @@ export class MockSpsModal {
           continue;
         }
         const rawY = getVal(b);
-        if (!Number.isFinite(rawY)) {
+        if (typeof rawY !== 'number' || !Number.isFinite(rawY)) {
           started = false;
           continue;
         }
@@ -2307,7 +2329,7 @@ export class MockSpsModal {
       ctx.fillText(r.toFixed(1), toX(r), pad.t + ph + 14);
     }
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
+    for (let i = 0; i <= 4 && !d.star_ages_note; i++) {
       const aVal = ageMax * (1 - i / 4);
       ctx.fillStyle = th.cyan;
       ctx.fillText(aVal.toFixed(1), pad.l - 7, pad.t + (ph * i) / 4 + 3.5);
@@ -2326,7 +2348,7 @@ export class MockSpsModal {
     ctx.save();
     ctx.translate(14, pad.t + ph * 0.65);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Stellar Age (Gyr)', 0, 0, {
+    if (!d.star_ages_note) drawMathText(ctx, 'Stellar Age (Gyr)', 0, 0, {
       color: th.cyan,
       font: `600 11px ${UI_SANS}`,
     });
@@ -2344,14 +2366,20 @@ export class MockSpsModal {
     const lx = pad.l + 8;
     const ly = pad.t + 8;
     ctx.fillStyle = th.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
-    ctx.fillRect(lx, ly, 166, 54);
+    const boxW = d.star_ages_note ? 260 : 166;
+    ctx.fillRect(lx, ly, boxW, 54);
     ctx.strokeStyle = th.border;
-    ctx.strokeRect(lx, ly, 166, 54);
+    ctx.strokeRect(lx, ly, boxW, 54);
     ctx.font = `500 10px ${UI_SANS}`;
-    ctx.fillStyle = th.cyan;
-    ctx.fillText('— Light-Weighted Age', lx + 7, ly + 15);
-    ctx.fillStyle = th.accent;
-    ctx.fillText('-- Mass-Weighted Age', lx + 7, ly + 31);
+    if (d.star_ages_note) {
+      ctx.fillStyle = th.text;
+      ctx.fillText(d.star_ages_note, lx + 7, ly + 23, boxW - 14);
+    } else {
+      ctx.fillStyle = th.cyan;
+      ctx.fillText('— Light-Weighted Age', lx + 7, ly + 15);
+      ctx.fillStyle = th.accent;
+      ctx.fillText('-- Mass-Weighted Age', lx + 7, ly + 31);
+    }
     ctx.fillStyle = th.emerald;
     ctx.fillText('— [Fe/H] (right axis)', lx + 7, ly + 47);
   }

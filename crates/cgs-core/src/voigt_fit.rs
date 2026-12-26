@@ -29,7 +29,7 @@ use crate::kinematics::{AOD_CONST, C_KMS};
 use crate::transmission::transmission_into;
 use crate::voigt::{
     apply_photon_noise, bin_subpixels, build_padded_vel_grid, normal_equations_into, subpixel_grid,
-    subsample_factor, voigt_profile_slice, wing_half_width, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
+    frequency_offset, line_in_frequency, subsample_factor, voigt_profile_slice, wing_half_width, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1119,6 +1119,8 @@ struct ResolvedTransition {
     /// Padded velocity grid (`vel_kms.len() + 2 * lsf_plan.pad_radius()` pixels) so optical depth
     /// is evaluated beyond the window edges before LSF convolution, with `sub` points per pixel.
     vel_model: Vec<f64>,
+    /// [`frequency_offset`] of `vel_model`, where a line's profile is a Voigt function.
+    offset_model: Vec<f64>,
     /// Sub-pixel points per pixel of `vel_model` (odd). A spectrum's pixel holds the mean flux over
     /// the pixel, so a line narrower than about 3 pixels needs more than its centre value.
     sub: usize,
@@ -1265,6 +1267,7 @@ impl ResolvedTransition {
             let centres: Vec<f64> =
                 self.vel_model.iter().skip(self.sub / 2).step_by(self.sub).copied().collect();
             self.vel_model = subpixel_grid(&centres, sub);
+            self.offset_model = offsets(&self.vel_model);
             self.sub = sub;
         }
     }
@@ -1300,18 +1303,23 @@ impl ResolvedTransition {
     fn line(&self, c: CompState) -> ComponentLine {
         let lambda_cm = self.lambda_rest_a * 1e-8;
         let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-        let inv_b = 1.0 / b_kms;
-        let inv_b_cms = inv_b * 1e-5;
+        let (x0, inv_b) = line_in_frequency(c.v, b_kms);
+        let inv_b_cms = 1.0 / b_kms * 1e-5;
         let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (self.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
         let tau_0 = SQRT_PI_E2_OVER_MEC * self.f_osc * lambda_cm * n_col * inv_b_cms;
-        ComponentLine { v: c.v, inv_b, a_damp, tau_0, win: self.window(c.v, b_kms, a_damp, tau_0) }
+        ComponentLine { x0, inv_b, a_damp, tau_0, win: self.window(c.v, b_kms, a_damp, tau_0) }
     }
 }
 
-/// One component's line in one transition: tau = tau_0 H((v - v_c) / b, a) on the points `win`.
+fn offsets(vel_kms: &[f64]) -> Vec<f64> {
+    vel_kms.iter().map(|&v| frequency_offset(v)).collect()
+}
+
+/// One component's line in one transition: tau = tau_0 H((x - x0) inv_b, a) on the points `win`
+/// ([`line_in_frequency`]).
 struct ComponentLine {
-    v: f64,
+    x0: f64,
     inv_b: f64,
     a_damp: f64,
     tau_0: f64,
@@ -1319,11 +1327,11 @@ struct ComponentLine {
 }
 
 impl ComponentLine {
-    /// H on the points `win` of `vel_model`.
-    fn profile<'a>(&self, vel_model: &[f64], u_buf: &mut [f64], h_buf: &'a mut [f64]) -> &'a [f64] {
+    /// H on the points `win` of `offset_model`.
+    fn profile<'a>(&self, offset_model: &[f64], u_buf: &mut [f64], h_buf: &'a mut [f64]) -> &'a [f64] {
         let n_w = self.win.len();
-        for (u, &v) in u_buf.iter_mut().zip(&vel_model[self.win.clone()]) {
-            *u = (v - self.v) * self.inv_b;
+        for (u, &x) in u_buf.iter_mut().zip(&offset_model[self.win.clone()]) {
+            *u = (x - self.x0) * self.inv_b;
         }
         voigt_profile_slice(&u_buf[..n_w], self.a_damp, &mut h_buf[..n_w]);
         &h_buf[..n_w]
@@ -1389,7 +1397,7 @@ impl TauState {
     fn evaluate(&mut self, tr: &ResolvedTransition, comps: &[CompState]) {
         let one = |((&c, tau), win): ((&CompState, &mut Vec<f64>), &mut std::ops::Range<usize>), s: &mut Scratch| {
             let line = tr.line(c);
-            let h = line.profile(&tr.vel_model, &mut s.u, &mut s.h);
+            let h = line.profile(&tr.offset_model, &mut s.u, &mut s.h);
             *win = line.win.clone();
             for (t, &h) in tau[win.clone()].iter_mut().zip(h) {
                 *t = line.tau_0 * h;
@@ -1539,6 +1547,7 @@ fn resolve_transition(
         f_osc,
         gamma_s,
         vel_kms,
+        offset_model: offsets(&vel_model),
         vel_model,
         sub: 1,
         dv_kms,
@@ -1653,6 +1662,7 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         1
     };
     let vel_model = subpixel_grid(&vel_model, sub);
+    let offset_model = offsets(&vel_model);
     let n_m = vel_model.len();
     let lambda_cm = lambda_rest_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
@@ -1666,7 +1676,7 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         }
         let b_kms = b_in.clamp(B_KMS_MIN, B_KMS_MAX);
         let b_cms = b_kms * 1e5;
-        let inv_b = 1.0 / b_kms;
+        let (x0, inv_b) = line_in_frequency(vc, b_kms);
         let n_col = 10.0_f64.powf(log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
         let tau_0 = coeff_tau * n_col / b_cms;
@@ -1674,7 +1684,7 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
             continue;
         }
         for i in 0..n_m {
-            u_buf[i] = (vel_model[i] - vc) * inv_b;
+            u_buf[i] = (offset_model[i] - x0) * inv_b;
         }
         voigt_profile_slice(&u_buf, a_damp, &mut h_buf);
         for i in 0..n_m {
@@ -2386,7 +2396,7 @@ fn fit_voigt_lm_on_grid(
                     tau_minus.copy_from_slice(tau_plus);
                     for (_, pair) in &changed {
                         for (line, tau) in pair.iter().zip([&mut *tau_plus, &mut *tau_minus]) {
-                            let prof = line.profile(&tr.vel_model, &mut s.u, &mut s.h);
+                            let prof = line.profile(&tr.offset_model, &mut s.u, &mut s.h);
                             for (t, &h) in tau[line.win.start - lo..line.win.end - lo].iter_mut().zip(prof) {
                                 *t += line.tau_0 * h;
                             }
@@ -3628,6 +3638,7 @@ fn finalize_parsed_spectrum(
         gamma_s,
         vel_kms: vel_kms.clone(),
         vel_model: vel_kms.clone(),
+        offset_model: offsets(&vel_kms),
         sub: 1,
         dv_kms: 1.0,
         flux: flux_norm.clone(),
@@ -5699,15 +5710,15 @@ mod tests {
     ) {
         let n_m = tr.vel_model.len();
         let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-        let inv_b = 1.0 / b_kms;
-        let inv_b_cms = inv_b * 1e-5;
+        let (x0, inv_b) = line_in_frequency(c.v, b_kms);
+        let inv_b_cms = 1.0 / b_kms * 1e-5;
         let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
         let tau_0 = coeff_tau * n_col * inv_b_cms;
         let win = tr.window(c.v, b_kms, a_damp, tau_0);
         let n_w = win.len();
-        for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
-            *u = (v - c.v) * inv_b;
+        for (u, &x) in u_buf.iter_mut().zip(&tr.offset_model[win.clone()]) {
+            *u = (x - x0) * inv_b;
         }
         voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
         tau_out[..win.start].fill(0.0);
@@ -5727,15 +5738,15 @@ mod tests {
         tau_acc: &mut [f64],
     ) -> std::ops::Range<usize> {
         let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-        let inv_b = 1.0 / b_kms;
-        let inv_b_cms = inv_b * 1e-5;
+        let (x0, inv_b) = line_in_frequency(c.v, b_kms);
+        let inv_b_cms = 1.0 / b_kms * 1e-5;
         let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
         let tau_0 = coeff_tau * n_col * inv_b_cms;
         let win = tr.window(c.v, b_kms, a_damp, tau_0);
         let n_w = win.len();
-        for (u, &v) in u_buf.iter_mut().zip(&tr.vel_model[win.clone()]) {
-            *u = (v - c.v) * inv_b;
+        for (u, &x) in u_buf.iter_mut().zip(&tr.offset_model[win.clone()]) {
+            *u = (x - x0) * inv_b;
         }
         voigt_profile_slice(&u_buf[..n_w], a_damp, &mut h_buf[..n_w]);
         for (t, &h) in tau_acc[win.clone()].iter_mut().zip(h_buf.iter()) {
@@ -6804,7 +6815,8 @@ mod tests {
             line_id: "OVI_1032".to_string(),
             label: "O VI 1032".to_string(),
             vel_kms: vel.clone(),
-            vel_model,
+            offset_model: offsets(&vel_model),
+        vel_model,
             sub: 1,
             dv_kms: 1.0,
             flux: vec![1.0; n_pix],

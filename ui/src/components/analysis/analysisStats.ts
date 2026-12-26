@@ -851,16 +851,6 @@ export function normalizeLosProfileSamples(
   }
   if (clean.length === 0) return [];
   clean.sort((a, b) => a.s_kpc - b.s_kpc);
-
-  // If raw coordinates are strictly non-negative [0, L], center around closest approach s = 0
-  const sFirst = clean[0].s_kpc;
-  const sLast = clean[clean.length - 1].s_kpc;
-  if (sFirst >= -1e-6 && sLast > 1e-3 && sLast - sFirst > 1e-3) {
-    const mid = 0.5 * (sFirst + sLast);
-    for (const pt of clean) {
-      pt.s_kpc -= mid;
-    }
-  }
   return clean;
 }
 

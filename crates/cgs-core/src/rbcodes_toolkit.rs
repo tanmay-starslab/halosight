@@ -1103,15 +1103,14 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     // 0.0149715 * 1e-8 / 1e5 = 1.49715e-15
     let mut tau = vec![0.0_f64; n_pix];
     for comp in &req.components {
-        let inv_b = 1.0 / comp.b_kms;
         let col_n = 10.0_f64.powf(comp.log_n);
-        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a * inv_b;
+        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a / comp.b_kms;
         // Damping parameter a = gamma * lambda_0[cm] / (4 * pi * b[cm/s])
         let a_damp = req.gamma_s_inv * (req.rest_wavelength_a * 1e-8)
             / (4.0 * PI * comp.b_kms * 1e5);
-        let v_off = comp.v_offset_kms;
+        let (x0, inv_b) = crate::voigt::line_in_frequency(comp.v_offset_kms, comp.b_kms);
         for (t_slot, &v) in tau.iter_mut().zip(vel.iter()) {
-            let u = (v - v_off) * inv_b;
+            let u = (crate::voigt::frequency_offset(v) - x0) * inv_b;
             *t_slot += tau0 * voigt_hjerting(a_damp, u);
         }
     }

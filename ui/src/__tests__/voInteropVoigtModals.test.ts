@@ -558,7 +558,7 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         const inner = modal as unknown as {
           opts: { getContext: () => VoInteropContext };
           buildVotableRequestBody: (kind: string, format: string) => Record<string, unknown>;
-          buildSessionStatePayload: () => { instrument: Record<string, unknown> };
+          buildSessionStatePayload: () => { instrument: Record<string, unknown>; r200c_kpc: number | null };
           normalizeBundleToFlatSession: (state: Record<string, unknown>) => { spectraControls: Record<string, unknown> };
         };
         const realContext = inner.opts.getContext;
@@ -571,6 +571,12 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         assert.deepEqual([instrument.b_turb_kms, instrument.estimator], [0, 'auto']);
         const restored = inner.normalizeBundleToFlatSession({ instrument: { ...instrument, b_turb_kms: 5, estimator: 'nearest_cell' } }).spectraControls;
         assert.deepEqual([restored.bTurbKms, restored.estimator], [5, 'nearest_cell']);
+        const before = store.get().activeObject;
+        store.selectObject({ ...before, scale: 'ICM', unit: 'Mpc', boxSize: 6, r200c: 1500 });
+        assert.equal(inner.buildSessionStatePayload().r200c_kpc, 1500);
+        store.selectObject({ ...before, scale: 'IGM', unit: 'Mpc', boxSize: 6, r200c: 3000 });
+        assert.equal(inner.buildSessionStatePayload().r200c_kpc, null);
+        store.selectObject(before);
         inner.opts.getContext = realContext;
 
         // Validation tolerates missing computed_sha256

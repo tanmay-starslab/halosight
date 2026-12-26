@@ -190,6 +190,7 @@ import {
   formatLosClosestApproachTag,
   formatLosHoverTooltip,
   formatLosToolbarMeta,
+  type CastRayEnds,
 } from './analysis/analysisLosFormat';
 import {
   buildRayCastRequestPayload,
@@ -978,6 +979,8 @@ export class AnalysisView {
   private phaseFromRustSamples = false;
   private phaseFromLos = false;
   private losSamples: LosProfileSample[] = [];
+  /** The ray `losSamples` were cast on. */
+  private losRay: CastRayEnds | null = null;
   private externalLosSamples: LosProfileSample[] | null = null;
   private externalLosRaySig: string | null = null;
   private losFromSalsa = false;
@@ -1750,14 +1753,21 @@ export class AnalysisView {
    */
   private lastDopplerEmitSig = '';
 
+  private dopplerHeld = false;
+
+  /** A new cast begins: the profile at hand is another ray's, so the 3D view draws none until setLosProfile brings the new one. */
+  holdDopplerRay(): void {
+    this.dopplerHeld = true;
+    this.emitDopplerRayProfile();
+  }
+
+  /** Send the traced profile of the current ray to the 3D view, or null once there is none. */
   private emitDopplerRayProfile(): void {
-    const profile = buildDopplerRayProfilePayload(
-      this.losSamples,
-      this.lastUpdate?.activeHosted?.sid ?? null,
-      this.losFromSalsa,
-    );
-    if (!profile || profile.parcels.length < 2) return;
-    const sig = buildDopplerProfileSignature(profile);
+    const profile =
+      this.dopplerHeld || !this.losFromSalsa
+        ? null
+        : buildDopplerRayProfilePayload(this.losSamples, this.losRay, this.lastUpdate?.activeHosted?.sid ?? null, true);
+    const sig = profile ? buildDopplerProfileSignature(profile) : '';
     if (sig === this.lastDopplerEmitSig) return;
     this.lastDopplerEmitSig = sig;
     window.dispatchEvent(new CustomEvent('cgs:los-profile-updated', { detail: profile }));
@@ -1771,13 +1781,16 @@ export class AnalysisView {
       log_z: number;
       v_los_kms: number;
     }> | null,
+    ray: CastRayEnds | null = null,
   ): void {
     if (this.destroyed) return;
+    this.dopplerHeld = false;
     const normalized = normalizeLosProfileSamples(samples);
     if (normalized.length > 0) {
       this.externalLosSamples = normalized;
       this.externalLosRaySig = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : null;
       this.losSamples = normalized;
+      this.losRay = ray;
       this.losFromSalsa = true;
       this.takePhaseFromLos();
     } else {
@@ -1900,6 +1913,7 @@ export class AnalysisView {
         this.externalLosSamples = normalized;
         this.externalLosRaySig = nextRayKey;
         this.losSamples = normalized;
+        this.losRay = payload.losRay ?? null;
         this.losFromSalsa = true;
       } else {
         this.externalLosSamples = null;
@@ -3470,6 +3484,14 @@ export class AnalysisView {
   private async fetchRustRaySamples(u: AnalysisViewUpdate): Promise<void> {
     if (this.destroyed) return;
     const sig = this.buildRaySig(u);
+    const geometry = computeRayCastGeometry({
+      update: u,
+      optimisticSid: this.optimisticSid,
+      localSurveyCatalog: this.localSurveyCatalog,
+      localSurveyObjectId: this.localSurveyObjectId,
+    });
+    const { originKpc: o, rayDir: d, rayLengthKpc: len } = geometry;
+    const losRay: CastRayEnds = { p0: o, p1: [o[0] + d[0] * len, o[1] + d[1] * len, o[2] + d[2] * len] };
     const cachedPhase = raySamplesCache.get(sig);
     const cachedLos = losSamplesCache.get(sig);
     if (cachedPhase && cachedLos) {
@@ -3477,6 +3499,7 @@ export class AnalysisView {
       this.phaseFromRustSamples = true;
       if (!this.externalLosSamples) {
         this.losSamples = cachedLos;
+        this.losRay = losRay;
         this.losFromSalsa = true;
       }
       this.syncLosToolbarMeta();
@@ -3489,12 +3512,6 @@ export class AnalysisView {
     this.samplesAbort = ctrl;
     const doneLoading = this.beginAnalysisLoading('ray-samples', 'Sampling Voronoi sightline…');
 
-    const geometry = computeRayCastGeometry({
-      update: u,
-      optimisticSid: this.optimisticSid,
-      localSurveyCatalog: this.localSurveyCatalog,
-      localSurveyObjectId: this.localSurveyObjectId,
-    });
     const requestPayload = buildRayCastRequestPayload(
       geometry,
       this.selectedCloudyModel,
@@ -3535,6 +3552,7 @@ export class AnalysisView {
           lruPut(losSamplesCache, sig, finalLos, 24);
           if (!this.externalLosSamples) {
             this.losSamples = finalLos;
+            this.losRay = losRay;
             this.losFromSalsa = true;
           }
         }

@@ -237,7 +237,7 @@ pub async fn maps_estimate_handler(Query(q): Query<EstimateQuery>) -> Response {
     };
     let sigma = q.field.as_deref().and_then(MapField::from_name) == Some(MapField::VelSigmaLos);
     let budget = map_mem_budget_bytes();
-    match plan_map_memory_px((nx as u64) * (ny as u64), method, sigma, rayon::current_num_threads(), budget) {
+    match plan_map_memory_px((nx as u64) * (ny as u64), method, sigma, budget) {
         Some((est, _)) => Json(estimate_json(nx, ny, est, budget)).into_response(),
         None => err(
             StatusCode::PAYLOAD_TOO_LARGE,

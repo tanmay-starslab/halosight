@@ -8,7 +8,7 @@
 //!   $D_n(4000)\text{--}\mathrm{H}\delta_A$ tracks, MaNGA/CALIFA/SAMI gradients, and ADS BibTeX.
 //! - `POST /api/sps/export`: Export RFC-4180 CSV, ApJ `deluxetable*` LaTeX, or ADS BibTeX.
 
-use crate::{api_helpers::is_demo, AppState, NoData};
+use crate::{api_helpers::{is_demo, no_star_ages}, AppState, NoData};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -218,6 +218,8 @@ fn run_sps(req: &MockSpsRequest, active: Option<&crate::LoadedSnapshot>) -> Resu
     let result = synthesize_mock_sps(req, active.map(|l| &l.snapshot));
     match active {
         Some(l) if !result.used_active_snapshot && !is_demo(&l.snapshot) => Err(NoData::Stars),
+        // without an age column the pipeline guesses ages from the colours
+        Some(l) if no_star_ages(&l.snapshot) && !l.snapshot.star_ages_assumed() => Err(NoData::StarAges),
         _ => Ok(result),
     }
 }

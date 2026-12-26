@@ -7,6 +7,7 @@ import {
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
+  unitToKpcFactor,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { setInlineParts } from '../lib/inlineParts';
@@ -25,7 +26,8 @@ import {
   type CameraSnapshot,
 } from '../lib/cameraHistory';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { hasHostedVizPack, hostedIonModel } from '../lib/hostedVizCube';
+import { hasHostedVizPack, hostedIonModel, publishesGasCells } from '../lib/hostedVizCube';
+import { type CapturedView, readCapturedView } from '../lib/capturedView';
 import { ION_CUBE_NOTE, ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
@@ -36,6 +38,7 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { setGovernorSource, setGpuTierInfo, setWebGpuInfo } from '../lib/gpuTierInfo';
+import { scaleHasMass } from '../lib/objectFilter';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import type { CosmicObject, LayerState, StudioState, ThemeMode } from '../types';
@@ -509,6 +512,9 @@ export interface DopplerRayParcel {
 
 export interface DopplerRayProfile {
   parcels: DopplerRayParcel[];
+  /** Ends of the ray that was cast [kpc, gas cell axes]; the parcels lie on it. */
+  p0: [number, number, number];
+  p1: [number, number, number];
   sightlineId?: string | null;
   source?: string;
   vMaxKms?: number;
@@ -1028,8 +1034,8 @@ export class Viewport3D {
   private lastTelemetryRenderer = '';
   private disposed = false;
   private captureSeq = 0;
-  private lastColorbarRange: [number, number] | null = null;
   private lastFrameIonNote = '';
+  private lastFrameView: CapturedView | null = null;
   private pendingCaptures = new Map<
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
@@ -1315,16 +1321,6 @@ export class Viewport3D {
         }
       }
 
-      if (
-        changed.has('activeField') ||
-        changed.has('activeEmissionLine') ||
-        changed.has('renderMode') ||
-        changed.has('transfer') ||
-        changed.has('activeObject')
-      ) {
-        this.lastColorbarRange = null;
-      }
-
       if (changed.has('activeField') && state.uiMode !== 'explorer') {
         this.setSpecies(state.activeField);
       }
@@ -1486,6 +1482,11 @@ export class Viewport3D {
   private buildParams(state: StudioState): Record<string, string | number | null> {
     const obj = state.activeObject;
     const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
+    // ISM and IGM entries keep a share of their box as r200c; the box half length goes under its own name.
+    const size = {
+      r200c: scaleHasMass(obj.scale) ? obj.r200c ?? null : null,
+      half_box_kpc: obj.boxSize * 0.5 * unitToKpcFactor(obj.unit),
+    };
     if (isLocal) {
       return {
         mode: 'local',
@@ -1499,7 +1500,7 @@ export class Viewport3D {
         scale: obj.scale,
         suite: obj.suite,
         box_size: obj.boxSize,
-        r200c: obj.r200c ?? obj.boxSize * 0.5,
+        ...size,
         redshift: obj.redshift,
         mstar: obj.mstar ?? null,
         m200c: obj.m200c ?? null,
@@ -1518,7 +1519,9 @@ export class Viewport3D {
       scale: obj.scale,
       suite: obj.suite,
       box_size: obj.boxSize,
-      r200c: obj.r200c ?? obj.boxSize * 0.5,
+      ...size,
+      // null is left out of the URL
+      gas_cells: publishesGasCells(obj) ? null : 0,
       redshift: obj.redshift,
       mstar: obj.mstar ?? null,
       m200c: obj.m200c ?? null,
@@ -2146,6 +2149,11 @@ export class Viewport3D {
   /** The ion model line of the last captured frame (the 3D page's own field, which the app's may not follow), else ''. */
   capturedIonNote(): string {
     return this.lastFrameIonNote;
+  }
+
+  /** Scale and colour bar of the last captured frame; null before the first one. */
+  capturedView(): CapturedView | null {
+    return this.lastFrameView;
   }
 
   /** Label hosted ion cubes with the model their manifest records and local cubes with the selected grid. */
@@ -3349,16 +3357,10 @@ export class Viewport3D {
         store.updateLayers(layerPatch);
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
-      // a failed capture leaves the picture before it, and that picture's line
-      if (typeof msg.dataUrl === 'string') this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
-      if (
-        Array.isArray(msg.fieldRange) &&
-        msg.fieldRange.length === 2 &&
-        Number.isFinite(Number(msg.fieldRange[0])) &&
-        Number.isFinite(Number(msg.fieldRange[1])) &&
-        Number(msg.fieldRange[1]) > Number(msg.fieldRange[0])
-      ) {
-        this.lastColorbarRange = [Number(msg.fieldRange[0]), Number(msg.fieldRange[1])];
+      // a failed capture leaves the picture before it, and what was said about that picture
+      if (typeof msg.dataUrl === 'string') {
+        this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
+        this.lastFrameView = readCapturedView(msg.view);
       }
       const reqId = typeof msg.requestId === 'string' || typeof msg.requestId === 'number'
         ? String(msg.requestId)
@@ -3625,11 +3627,6 @@ export class Viewport3D {
     } else if (msg.type === 'cgs:camera-interact-end') {
       this.interactiveDpr.endDrag();
     } else if (msg.type === 'cgs:colorbar-autorange-changed') {
-      const lo = Number(msg.lo);
-      const hi = Number(msg.hi);
-      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
-        this.lastColorbarRange = [lo, hi];
-      }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     } else if (msg.type === 'cgs:lod-stage') {
       const stage = typeof msg.stage === 'string' ? msg.stage : 'instant_prior';
@@ -4219,6 +4216,8 @@ export class Viewport3D {
     this.post({
       type: 'cgs-set-doppler-ray-profile',
       parcels,
+      p0: profile?.p0,
+      p1: profile?.p1,
       sightlineId: profile?.sightlineId ?? null,
       source: profile?.source ?? 'studio',
       vMaxKms:
@@ -4248,10 +4247,6 @@ export class Viewport3D {
 
   isDopplerRayEnabled(): boolean {
     return this.dopplerRayEnabled;
-  }
-
-  getActiveColorbarRange(): [number, number] | null {
-    return this.lastColorbarRange ? [this.lastColorbarRange[0], this.lastColorbarRange[1]] : null;
   }
 
   captureFrameDataUrl(timeoutMs = 5000): Promise<string | null> {
@@ -4581,7 +4576,6 @@ export class Viewport3D {
     this.telemetrySubscribed = false;
     this.lastTelemetryRenderer = '';
     this.lastKnownCameraPose = null;
-    this.lastColorbarRange = null;
     this.pendingLocalSurvey = null;
     this.view3dRules = null;
     this.studioBaseline = null;

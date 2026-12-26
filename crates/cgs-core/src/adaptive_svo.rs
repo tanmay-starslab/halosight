@@ -34,8 +34,8 @@ use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
-const MSUN_G: f64 = 1.98847e33;
-const KPC_CM: f64 = 3.08567758e21;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
+const KPC_CM: f64 = crate::universal_import::KPC_CM;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
 const M4_3D_NORM: f64 = 8.0 / std::f64::consts::PI;
 

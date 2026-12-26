@@ -594,7 +594,7 @@ export function sceneMeta(viewer) {
   const mode = v.mode || snap.mode || "integral";
   const estimate = (mode !== "emission" && v.manifest?.gas?.fields?.[species]?.sfr_estimate) || "";
   const rawR200c = [v.frame?.R200c, gixEntry?.R200c, g.R200c_kpc].find(x => Number.isFinite(+x) && +x > 0);
-  const R200c = rawR200c !== undefined ? +rawR200c : 246.35;
+  const R200c = rawR200c !== undefined ? +rawR200c : null;
   const rawMstar = gixEntry?.Mstar ?? g.Mstar_Msun ?? g.Mstar ?? null;
   const rawM200c = gixEntry?.M200c ?? g.M200c_Msun ?? g.M200c ?? null;
   const logMstar = g.log_Mstar ?? g.logMstar ?? (Number.isFinite(+rawMstar) && +rawMstar > 0 ? +(Math.log10(+rawMstar)).toFixed(2) : null);
@@ -615,7 +615,6 @@ export function sceneMeta(viewer) {
 export function formatGalaxyHeaderLines(m) {
   const meta = m && typeof m === "object" ? m : {};
   const zNum = Number.isFinite(+meta.z) ? +meta.z : 0;
-  const r200Num = Number.isFinite(+meta.R200c) ? +meta.R200c : 0;
   const line1 = `${escLatex(meta.sim)} (Snap ${escLatex(meta.snapshot ?? "")})    ${escLatex(meta.noun)} ${escLatex(meta.galId)}    $z = ${zNum.toFixed(2)}$`;
   const props = [];
   if (meta.logMstar !== null && meta.logMstar !== undefined && Number.isFinite(+meta.logMstar)) {
@@ -624,7 +623,7 @@ export function formatGalaxyHeaderLines(m) {
   if (meta.logM200c !== null && meta.logM200c !== undefined && Number.isFinite(+meta.logM200c)) {
     props.push(`$\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+meta.logM200c).toFixed(2)}$`);
   }
-  props.push(`$R_{200\\mathrm{c}} = ${Math.round(r200Num)}\\ \\mathrm{kpc}$`);
+  if (meta.R200c > 0) props.push(`$R_{200\\mathrm{c}} = ${Math.round(meta.R200c)}\\ \\mathrm{kpc}$`);
   const line2 = props.join("    ");
   return {line1, line2};
 }
@@ -825,7 +824,7 @@ export function buildLatexCaption(viewer) {
   const massTex = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `$\\log_{10}(M_*/\\mathrm{M_\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M_\\odot}) = ${(+m.logM200c).toFixed(2)}$, `
     : "";
-  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).${m.ionNote}}`;
+  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}${m.R200c ? `$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, ` : ""}field of view ${fovStr}${starsNote}${sel}).${m.ionNote}}`;
 }
 
 export function buildFigureVisualCaption(viewer) {
@@ -846,7 +845,7 @@ export function buildFigureVisualCaption(viewer) {
   const massNote = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `, $\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`
     : "";
-  return `Figure: ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.${m.ionNote}`;
+  return `Figure: ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}${m.R200c ? `, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc` : ""}). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.${m.ionNote}`;
 }
 
 export function buildLatexFigureBlock(viewer, pdfFilename) {
@@ -2369,7 +2368,7 @@ export async function exportHTML(viewer, opts = {}) {
       <h1>${escHtml(m.sim)} ${escHtml(m.noun)} ${escHtml(m.galId)} (z = ${escHtml(m.z)})</h1>
       <div class="kv">
         <span>Field: <b>${escHtml(m.species)}</b> (${escHtml(m.mode)})</span>
-        <span>R200c: <b>${Math.round(m.R200c)} kpc</b></span>
+        ${m.R200c ? `<span>R200c: <b>${Math.round(m.R200c)} kpc</b></span>` : ""}
       </div>
       <h2>Interactive Sightline Inspector</h2>
       <div class="kv" id="sl-info">Hover or tap a sightline on the figure to inspect its ID, impact parameter b, and ion column densities.</div>

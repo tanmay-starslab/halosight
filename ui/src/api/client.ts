@@ -1277,6 +1277,8 @@ export interface GalaxyPhotometry {
   is_quiescent_uvj: boolean;
   uvj_class: string;
   source_label: string;
+  /** The server's sentence when the colours use an age the file does not record. */
+  star_ages_note?: string;
 }
 
 export interface PopulationGalaxyPoint {

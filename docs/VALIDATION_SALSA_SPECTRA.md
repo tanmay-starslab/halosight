@@ -13,18 +13,19 @@ sightline at a time, using exactly the same TNG50-1 gas cells. The closed-form c
   It uses the snapshot's tracked element fractions (`GFM_Metals` for TNG) and its per-cell X_H. The
   test runs that rule on a snapshot stored the way the importer stores it (f32 fields, element block,
   X_H block). The result matches the tracked reference to better than 1e-4 dex. Against SALSA
-  (asserted): N within -0.008 to -0.063 dex, EW within -0.001 to -0.051 dex, centroid within
-  2.66 km/s, RMS at most 0.034.
-- **Before the fix**, the ray caster used solar ratios scaled by Z. C IV came out 0.19 to 0.22 dex
+  (asserted): N within -0.049 to +0.018 dex, EW within -0.023 to +0.007 dex, centroid within
+  2.32 km/s, RMS at most 0.025.
+- **Before the fix** (numbers of that time), the ray caster used solar ratios scaled by Z. C IV came out 0.19 to 0.22 dex
   high (flux RMS 0.07 to 0.11) and O VI 0.08 to 0.11 dex low. Mg II was within 0.024 dex, closer
   than with tracked Mg (-0.035 to -0.063 dex). SALSA uses tracked Mg, so solar-scaled Mg is not the
   matched comparison; why it lands closer was not traced. Snapshots without element fractions
-  still fall back to this rule. Ray and spectrum responses now report which rule was used
+  still fall back to this rule; today it gives C IV 0.12 to 0.29 dex high, O VI 0.06 to 0.47 dex low
+  and Mg II 0.03 to 0.06 dex low, no closer than tracked Mg. Ray and spectrum responses now report which rule was used
   (`abundance_source`).
-- **Per-cell X_H matters at the limit.** n_X / n_H = (X_el / X_H)(m_H / m_X) needs the same X_H
+- **Per-cell X_H matters near the limit.** n_X / n_H = (X_el / X_H)(m_H / m_X) needs the same X_H
   that was used to build n_H. A CGS1 cache written before X_H was stored falls back to 0.76. That
-  shifts N by up to 0.023 dex and moves the O VI centroid on sightline 671057 by 0.8 km/s, to
-  3.48 km/s, which is over the 3 km/s limit. Re-import such a cutout to get the X_H block.
+  shifts N by up to 0.024 dex and moves the O VI centroid on sightline 671057 by 0.8 km/s, to
+  2.71 km/s, close to the 3 km/s limit (3.48 km/s, over it, with the linear table interpolation). Re-import such a cutout to get the X_H block.
 
 ## What is compared
 
@@ -59,7 +60,7 @@ centroid metric itself was redefined after the first run (see below).
 
 | Metric | Tolerance | Why this size |
 | :--- | :--- | :--- |
-| Total column, log N(HaloSight) - log N(SALSA) | 0.15 dex | The two ionization tables differ. HaloSight interpolates its embedded uint8 c17.03 table linearly in all four dimensions, between redshift slices at z = 0, 0.5, 1, 2 and 3. SALSA's temet code interpolates its own float `lg_c17` table at cubic order (`cloudyIon(..., redshiftInterp=True)`, `order=3`). temet also evaluates the table at n_H = 0.76 rho/m_p, where HaloSight uses each cell's own X_H. |
+| Total column, log N(HaloSight) - log N(SALSA) | 0.15 dex | The two ionization tables differ. HaloSight interpolates its embedded uint8 c17.03 table by the rule in [IONS_AND_LINES.md](IONS_AND_LINES.md): cubic in density and temperature, linear in metallicity, and at constant ionization parameter between redshift slices at z = 0, 0.5, 1, 2 and 3. SALSA's temet code interpolates its own float `lg_c17` table at cubic order (`cloudyIon(..., redshiftInterp=True)`, `order=3`). temet also evaluates the table at n_H = 0.76 rho/m_p, where HaloSight uses each cell's own X_H. |
 | Equivalent width, log ratio | 0.15 dex | The same sources as for N, plus the oscillator-strength differences listed below. |
 | Centroid offset per absorber | 3 km/s | Kinematics should be identical, so the limit is about one pixel (1.0 to 2.6 km/s for these lines). An absorber is a run of pixels absorbing more than 2% in either spectrum, joined across gaps of up to 5 pixels. Only absorbers holding at least one pixel of SALSA equivalent width count. Both spectra share one velocity axis, defined by each code's own rest wavelength. |
 | RMS of (1 - F) over absorbing pixels | 0.05 | F is the pixel-mean flux in both codes: SALSA's exp(-tau) on its instrument grid, and HaloSight's `flux_true`. |
@@ -73,37 +74,38 @@ tracked `GFM_Metals` reference with per-cell X_H (also asserted) to better than 
 
 | Sightline | Line | log N (SALSA) | d log N | EW obs (SALSA) [A] | d log EW | max centroid offset [km/s] | RMS(1 - F) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 865557 | C IV 1548 | 14.47 | -0.055 | 0.753 | -0.032 | 0.89 | 0.034 |
-| 865557 | O VI 1031 | 15.28 | -0.022 | 0.882 | -0.013 | 0.59 | 0.013 |
-| 865557 | Mg II 2796 | 14.30 | -0.060 | 0.492 | -0.010 | 0.07 | 0.027 |
-| 400394 | C IV 1548 | 13.75 | -0.008 | 0.144 | -0.012 | 0.15 | 0.010 |
-| 400394 | O VI 1031 | 14.14 | -0.052 | 0.176 | -0.051 | -0.57 | 0.012 |
-| 400394 | Mg II 2796 | 13.91 | -0.063 | 0.207 | -0.001 | -0.09 | 0.014 |
-| 671057 | C IV 1548 | 14.42 | -0.045 | 0.641 | -0.033 | -0.94 | 0.029 |
-| 671057 | O VI 1031 | 14.91 | -0.033 | 0.743 | -0.024 | -2.66 | 0.021 |
-| 671057 | Mg II 2796 | 14.58 | -0.035 | 0.531 | -0.001 | -0.02 | 0.005 |
+| 865557 | C IV 1548 | 14.47 | -0.025 | 0.753 | -0.013 | 1.64 | 0.025 |
+| 865557 | O VI 1031 | 15.28 | 0.005 | 0.882 | 0.007 | 2.32 | 0.023 |
+| 865557 | Mg II 2796 | 14.30 | -0.015 | 0.492 | -0.001 | -0.03 | 0.011 |
+| 400394 | C IV 1548 | 13.75 | 0.018 | 0.144 | 0.002 | 0.13 | 0.012 |
+| 400394 | O VI 1031 | 14.14 | -0.024 | 0.176 | -0.023 | -0.76 | 0.007 |
+| 400394 | Mg II 2796 | 13.91 | -0.049 | 0.207 | 0.001 | -0.09 | 0.015 |
+| 671057 | C IV 1548 | 14.42 | -0.000 | 0.641 | -0.007 | -0.91 | 0.016 |
+| 671057 | O VI 1031 | 14.91 | 0.010 | 0.743 | 0.005 | -1.87 | 0.023 |
+| 671057 | Mg II 2796 | 14.58 | -0.021 | 0.531 | 0.001 | -0.02 | 0.006 |
 
-- HaloSight's columns are lower than SALSA's by 0.01 to 0.06 dex on every line. We have not traced
-  the cause.
-- The largest centroid offset, 2.7 km/s for O VI on sightline 671057, is close to the limit.
+- HaloSight's columns differ from SALSA's by -0.049 to +0.018 dex. Until 0.9.4 they were lower on
+  every line, by 0.008 to 0.063 dex, because the ion table was interpolated linearly. The line profile,
+  which now follows frequency, moves no column and changes the equivalent widths by at most 0.004 dex.
+- The largest centroid offset, 2.3 km/s for O VI on sightline 865557, is close to the limit.
 
 With solar-scaled abundances, as the ray caster did before #1448 and as it still does for snapshots
 without element fractions (reported, not asserted):
 
 | Sightline | C IV d log N / RMS | O VI d log N / RMS | Mg II d log N / RMS |
 | :--- | :--- | :--- | :--- |
-| 865557 | +0.203 / 0.112 | -0.080 / 0.028 | -0.002 / 0.010 |
-| 400394 | +0.218 / 0.080 | -0.105 / 0.023 | -0.005 / 0.016 |
-| 671057 | +0.191 / 0.069 | -0.080 / 0.042 | +0.024 / 0.015 |
+| 865557 | +0.181 / 0.105 | -0.064 / 0.062 | -0.029 / 0.008 |
+| 400394 | +0.285 / 0.119 | -0.465 / 0.072 | -0.063 / 0.016 |
+| 671057 | +0.121 / 0.065 | -0.065 / 0.081 | -0.033 / 0.006 |
 
 Live path on a cache without per-cell X_H (0.76 used; reported, not asserted against SALSA). It is
 asserted to differ from the reference by no more than each sightline's largest |log10(X_H / 0.76)|:
 
 | Sightline | C IV d log N / dv | O VI d log N / dv | Mg II d log N / dv |
 | :--- | :--- | :--- | :--- |
-| 865557 | -0.064 / 1.18 | -0.029 / 0.55 | -0.065 / 0.08 |
-| 400394 | -0.023 / 0.15 | -0.056 / -0.64 | -0.086 / -0.09 |
-| 671057 | -0.056 / -0.98 | -0.043 / -3.48 | -0.042 / -0.02 |
+| 865557 | -0.034 / 1.94 | -0.002 / 2.32 | -0.020 / -0.03 |
+| 400394 | 0.003 / 0.14 | -0.029 / -0.77 | -0.073 / -0.09 |
+| 671057 | -0.011 / -0.95 | 0.000 / -2.71 | -0.028 / -0.02 |
 
 ### What the first run showed
 

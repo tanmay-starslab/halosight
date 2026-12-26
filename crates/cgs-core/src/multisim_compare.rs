@@ -371,6 +371,9 @@ pub struct MultiSimCompareRequest {
     pub phase_bins: usize,
 }
 
+/// Hydrogen atoms in a solar mass of gas, with the readers' solar mass.
+const H_ATOMS_PER_MSUN: f64 = 0.76 * crate::cosmology::MSUN_G / 1.672_621_9e-24;
+
 fn default_field() -> String {
     "nH".to_string()
 }
@@ -1457,7 +1460,7 @@ fn project_snapshot_matched(
     let min_h_units = pix_extent_units * 1.15;
     let pix_kpc = pix_extent_units * coord_div;
     let pix_area_cm2 = (pix_kpc * KPC_CM).powi(2).max(1.0);
-    let vol_over_area_prefactor = (0.76 * 1.988_47e33 / 1.672_621_9e-24) / pix_area_cm2;
+    let vol_over_area_prefactor = H_ATOMS_PER_MSUN / pix_area_cm2;
     let grid_scale = (grid_size as f64) / (2.0 * half_extent);
 
     // Pre-compose disk-frame rotation + camera basis + coordinate normalization into 2 dot products.
@@ -2898,6 +2901,11 @@ fn build_compare_latex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_use_the_solar_mass_of_the_readers() {
+        assert!((H_ATOMS_PER_MSUN / 9.034_866_168_681_15e56 - 1.0).abs() < 1e-12);
+    }
 
     #[test]
     fn identical_objects_produce_exact_zero_discrepancy() {

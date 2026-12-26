@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import {
   buildDopplerProfileSignature,
   buildDopplerRayProfilePayload,
+  type CastRayEnds,
+  type DopplerRayProfilePayload,
   buildLosVelocityHighlight,
   buildPhaseVelocityHighlight,
   computeLosPathBounds,
@@ -39,6 +41,8 @@ function makeSample(overrides: Partial<LosProfileSample> = {}): LosProfileSample
   };
 }
 
+const safeFrac = (v: number): number => Number(v.toFixed(4));
+
 describe('analysisLosFormat', () => {
   it('computeLosPathBounds derives bounds from samples or falls back to object/default bounds', () => {
     const samples = [makeSample({ s_kpc: -120 }), makeSample({ s_kpc: 145 })];
@@ -74,9 +78,10 @@ describe('analysisLosFormat', () => {
     assert.equal(large.vMax, 500);
   });
 
-  it('buildDopplerRayProfilePayload downsamples >128 samples while preserving cloud peaks and endpoint', () => {
-    assert.equal(buildDopplerRayProfilePayload([], null, false), null);
-    assert.equal(buildDopplerRayProfilePayload([makeSample()], null, false), null);
+  it('buildDopplerRayProfilePayload downsamples >128 samples while preserving cloud peaks and both ends', () => {
+    const ray: CastRayEnds = { p0: [3, 0, -150], p1: [3, 0, 150] };
+    assert.equal(buildDopplerRayProfilePayload([], ray, null, false), null);
+    assert.equal(buildDopplerRayProfilePayload([makeSample()], ray, null, false), null);
 
     const dense: LosProfileSample[] = [];
     for (let i = 0; i < 300; i++) {
@@ -91,17 +96,36 @@ describe('analysisLosFormat', () => {
       );
     }
 
-    const payload = buildDopplerRayProfilePayload(dense, 'sl-0042', true, 128);
+    const payload = buildDopplerRayProfilePayload(dense, ray, 'sl-0042', true, 128);
     assert.ok(payload !== null);
     assert.equal(payload.sightlineId, 'sl-0042');
     assert.equal(payload.source, 'salsa-los');
     assert.equal(payload.vMaxKms, 250);
     assert.ok(payload.parcels.length <= 129);
     assert.ok(payload.parcels.some((p) => p.log_nh === -1.2), 'must preserve cloud peak cell');
-    assert.equal(payload.parcels[payload.parcels.length - 1].s_frac, 1);
+    assert.equal(payload.parcels[0].s_frac, 0);
+    assert.equal(payload.parcels[payload.parcels.length - 1].s_frac, safeFrac(299 / 300));
 
     const sig = buildDopplerProfileSignature(payload);
     assert.ok(sig.startsWith('sl-0042|salsa-los|'));
+  });
+
+  it('places partly covered gas where it lies on the cast ray, in either direction', () => {
+    // a ray 3000 kpc long that passes closest to the centre at 1800 kpc; gas from +100 to +400 kpc only
+    const gas = [100, 200, 400].map((s) => makeSample({ s_kpc: s, v_los_kms: s / 10 }));
+    const ray: CastRayEnds = { p0: [50, -1800, 0], p1: [50, 1200, 0] };
+    const got = buildDopplerRayProfilePayload(gas, ray, null, true)!;
+    assert.deepEqual(got.parcels.map((p) => [p.s_frac, p.v_los_kms]), [[safeFrac(1900 / 3000), 10], [safeFrac(2000 / 3000), 20], [safeFrac(2200 / 3000), 40]]);
+    assert.deepEqual([got.p0, got.p1], [ray.p0, ray.p1]);
+    // the same gas from the other end: positions along the ray and velocities change sign, the place in space stays
+    const back = buildDopplerRayProfilePayload(gas.map((g) => ({ ...g, s_kpc: -g.s_kpc, v_los_kms: -g.v_los_kms })).reverse(), { p0: ray.p1, p1: ray.p0 }, null, true)!;
+    const y = (r: DopplerRayProfilePayload) => r.parcels.map((p) => Math.round(r.p0[1] + (r.p1[1] - r.p0[1]) * p.s_frac));
+    assert.deepEqual(y(back).reverse(), y(got));
+    assert.deepEqual(y(got), [100, 200, 400]);
+    // samples of another ray, or no ray: nothing to draw
+    assert.equal(buildDopplerRayProfilePayload(gas, { p0: [0, 0, -50], p1: [0, 0, 50] }, null, true), null);
+    assert.equal(buildDopplerRayProfilePayload(gas, null, null, true), null);
+    assert.notEqual(buildDopplerProfileSignature(got), buildDopplerProfileSignature({ ...got, p0: ray.p1, p1: ray.p0 }));
   });
 
   it('formatLosHoverTooltip formats finite values and guards NaN/Infinity cleanly', () => {

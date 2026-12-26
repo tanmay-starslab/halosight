@@ -118,10 +118,14 @@ describe('ion model of the hosted cubes, from their own records', () => {
         const loadId = Number(new URL(frame.src, window.location.href).searchParams.get('load_id') ?? 1);
         for (const [field, want] of [['OVI', ION_CUBE_NOTE], ['nH', '']] as const) {
           portal.showIonNote(line, served, field);
-          const data = { type: 'cgs:capture-frame-result', loadId, dataUrl: 'data:image/png;base64,AA==', ionNote: portal.shownIonNote(line) };
+          const data = { type: 'cgs:capture-frame-result', loadId, dataUrl: 'data:image/png;base64,AA==', ionNote: portal.shownIonNote(line), view: { heightKpc: 300, field } };
           window.dispatchEvent(new window.MessageEvent('message', { data, origin: window.location.origin, source: source as never }) as never);
           assert.equal(vp.capturedIonNote(), want, field);
+          assert.deepEqual(vp.capturedView(), { heightKpc: 300, flat: false, field, bar: null });
         }
+        const failed = { type: 'cgs:capture-frame-result', loadId, dataUrl: null };
+        window.dispatchEvent(new window.MessageEvent('message', { data: failed, origin: window.location.origin, source: source as never }) as never);
+        assert.equal(vp.capturedView()?.field, 'nH', 'a failed capture says nothing about the picture before it');
       } finally {
         vp.dispose();
         globalThis.fetch = prevFetch;

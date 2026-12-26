@@ -28,8 +28,8 @@ fn analytic_doppler_b_kms(temp_k: f64, mass_amu: f64, b_turb_kms: f64) -> f64 {
 }
 
 /// Analytic SALSA Voigt optical depth `tau(v)` for a single homogeneous component:
-///   tau(v) = (sqrt(pi) e^2 / (m_e c)) * (N * f * lambda_0 / b) * H(a, (v - v0) / b)
-/// where lambda_0 is in cm and b is in cm/s.
+///   tau(v) = (sqrt(pi) e^2 / (m_e c)) * (N * f * lambda_0 / b) * H(a, (v - v0) / (b (1 + v/c)))
+/// where lambda_0 is in cm and b is in cm/s. The axis is linear in wavelength and H symmetric in frequency.
 fn analytic_salsa_voigt_tau(
     v_kms: f64,
     v0_kms: f64,
@@ -43,7 +43,7 @@ fn analytic_salsa_voigt_tau(
     let b_cms = b_kms * 1.0e5;
     let tau0 = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_cm2 / b_cms;
     let a = gamma_s * lambda_cm / (4.0 * PI * b_cms);
-    let u = (v_kms - v0_kms) / b_kms;
+    let u = (v_kms - v0_kms) / (b_kms * (1.0 + v_kms / C_LIGHT_KMS));
     (tau0 * faddeeva_voigt_h(a, u), tau0, a)
 }
 
@@ -608,7 +608,8 @@ fn test_salsa_voigt_optical_depth_profile_and_integral_conservation_all_regimes(
             trap_sum += t;
         }
         let int_tau_cms = trap_sum * dv_kms * 1.0e5;
-        let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8);
+        // A line shifted to v0 is 1 + v0/c wider in wavelength.
+        let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8) * (1.0 + c.v0_kms / C_LIGHT_KMS);
         // Account for finite Lorentzian wing truncation outside [-v_span, +v_span] for off-center v0:
         // \int_{-\infty}^{-u_lo} H(a, u) du / sqrt(pi) + \int_{u_hi}^{+\infty} H(a, u) du / sqrt(pi)
         // ~= (a / pi) * (1 / u_lo + 1 / u_hi)
@@ -996,7 +997,8 @@ fn test_wave95c_asymmetric_off_center_voigt_tail_fraction() {
         trap_sum += t;
     }
     let int_tau_cms = trap_sum * dv_kms * 1.0e5;
-    let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8);
+    // A line shifted to v0 is 1 + v0/c wider in wavelength.
+    let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8) * (1.0 + v0_kms / C_LIGHT_KMS);
 
     let u_lo = (v_span + v0_kms) / b_kms;
     let u_hi = (v_span - v0_kms) / b_kms;

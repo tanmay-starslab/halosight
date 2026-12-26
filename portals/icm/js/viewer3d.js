@@ -509,7 +509,7 @@ async function create(app, opts = {}) {
   if (!document.getElementById("v3d-css")) { const st = document.createElement("style"); st.id = "v3d-css"; st.textContent = CSS; document.head.appendChild(st); }
   const cfg = app.config || {}, G = cfg.galaxy || {}, F0 = cfg.frame || {};
   const viz = opts.viz === undefined ? (cfg.viz ?? null) : opts.viz;
-  const frame = {Lhat: F0.Lhat || G.Lhat, xhat: F0.xhat || G.xhat, yhat: F0.yhat || G.yhat, R200c: F0.R200c_kpc || G.R200c_kpc || 246.35};
+  const frame = {Lhat: F0.Lhat || G.Lhat, xhat: F0.xhat || G.xhat, yhat: F0.yhat || G.yhat, R200c: F0.R200c_kpc || G.R200c_kpc || null};
   if (!(opts.webgl2 ?? webgl2Available()))
     return stub("3D view needs WebGL2, which this browser does not provide. The Spectra tab and the numeric ray form still work.", frame, "no-webgl");
   let T, OrbitControls;
@@ -524,6 +524,7 @@ async function create(app, opts = {}) {
       catch (x) { manErr ||= x.message;
         if (u === viz.manifest_override && x.network) { try { hostDown = new URL(u, location.href).host; } catch { hostDown = "the data host"; } break; } } } }
   if (manifest?.galaxy) { for (const k of ["Lhat", "xhat", "yhat"]) if (manifest.galaxy[k]) frame[k] = manifest.galaxy[k]; if (manifest.galaxy.R200c_kpc) frame.R200c = manifest.galaxy.R200c_kpc; }
+  if (opts.r200cKpc !== undefined) frame.R200c = opts.r200cKpc;   // the host page knows better than the manifest; null: no R200c
   frame.Lhat ||= [0, 0, 1]; frame.xhat ||= [1, 0, 0]; frame.yhat ||= [0, 1, 0];
   const V3 = a => new T.Vector3(a[0], a[1], a[2]);
   const Lv = V3(frame.Lhat).normalize(), Xv = V3(frame.xhat).normalize(), Yv = V3(frame.yhat).normalize();
@@ -872,7 +873,7 @@ vec3 starAt(vec3 p, int l) {`)
 
   /* ---- guides: camera-facing R200c ring + L arrow (default off) ---- */
   const guides = new T.Group(); guides.visible = false; scene.add(guides);
-  const ringPts = []; for (let i = 0; i <= 128; i++) { const t = i / 128 * 2 * Math.PI; ringPts.push(new T.Vector3(frame.R200c * Math.cos(t), frame.R200c * Math.sin(t), 0)); }
+  const ringPts = []; for (let i = 0; i <= 128; i++) { const t = i / 128 * 2 * Math.PI; ringPts.push(new T.Vector3(Math.cos(t), Math.sin(t), 0)); }
   /* fix-ui V5: one neutral guide colour (sand; no sightline category uses it), the ring drops to a round radius that fits
      when R200c is off-screen (the legend says which), and the arrow is shortened so its head stays in view */
   const GUIDE = 0xd9c38c;
@@ -1794,12 +1795,12 @@ vec3 starAt(vec3 p, int l) {`)
     ring.quaternion.copy(camera.quaternion);
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     const hv = hVis(), hh = hv * Math.min(aspect, 1);       // the smaller half-extent of the view at the target
-    const r = frame.R200c <= 0.92 * hh ? frame.R200c : [2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05].find(v => v <= 0.8 * hh) || 0.05;
-    ring.scale.setScalar(r / frame.R200c);
+    const r = frame.R200c && frame.R200c <= 0.92 * hh ? frame.R200c : [2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05].find(v => v <= 0.8 * hh) || 0.05;
+    ring.scale.setScalar(r);
     const len = Math.min(150 * boxScale, 0.7 * hv); arrow.setLength(len, 0.16 * len, 0.08 * len);
     if (r !== ringR) { ringR = r; const g = q(".v3d-leg .gd"), rTxt = r < 1 ? `${Math.round(r * 1000)} pc` : `${r} kpc`;
       g.innerHTML = r === frame.R200c ? `<i></i>guides: ring R<sub>200c</sub> = ${Math.round(r)} kpc<br><i></i>arrow: principal axis`
-        : `<i></i>guides: ring ${rTxt} (R<sub>200c</sub> = ${Math.round(frame.R200c)} kpc is off-screen)<br><i></i>arrow: principal axis`; } }
+        : `<i></i>guides: ring ${rTxt}${frame.R200c ? ` (R<sub>200c</sub> = ${Math.round(frame.R200c)} kpc is off-screen)` : ""}<br><i></i>arrow: principal axis`; } }
   /* tune4: 0 in close views → 1 in wide views (STAR_ZOOM) */
   function zoomW() { const hv = hVis() / boxScale, t = Math.min(1, Math.max(0, (hv - STAR_ZOOM.h[0]) / (STAR_ZOOM.h[1] - STAR_ZOOM.h[0]))); return t * t * (3 - 2 * t); }
   function mu0Eff() { return layer.mu0 + STAR_ZOOM.dmag[0] + (STAR_ZOOM.dmag[1] - STAR_ZOOM.dmag[0]) * zoomW(); }

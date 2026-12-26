@@ -44,6 +44,36 @@ pub fn rayon_thread_count() -> usize {
     rayon::current_num_threads()
 }
 
+/// Most parts a parallel sum is cut into. A power of two; more parts balance better and cost one merge each.
+pub(crate) const FOLD_PARTS: usize = 64;
+
+/// Fold `range` in `parts` equal pieces and merge neighbours pairwise. The order of every addition follows
+/// `range` and `parts` alone, so a sum of floats has the same bits on any number of threads; rayon's own
+/// `fold` and `reduce` split where idle threads happen to steal. `parts` must not depend on the threads.
+pub(crate) fn fold_in_order<A: Send>(
+    range: std::ops::Range<usize>,
+    parts: usize,
+    make: &(impl Fn() -> A + Sync),
+    fold: &(impl Fn(A, usize) -> A + Sync),
+    merge: &(impl Fn(A, A) -> A + Sync),
+) -> A {
+    if parts <= 1 || range.len() <= 1 {
+        return range.fold(make(), fold);
+    }
+    let left = parts / 2;
+    let mid = range.start + (range.len() as u128 * left as u128 / parts as u128) as usize;
+    let (a, b) = rayon::join(
+        || fold_in_order(range.start..mid, left, make, fold, merge),
+        || fold_in_order(mid..range.end, parts - left, make, fold, merge),
+    );
+    merge(a, b)
+}
+
+/// Parts for a sum over `n` items of which at least `min_len` make a part worth its merge.
+pub(crate) fn fold_parts(n: usize, min_len: usize) -> usize {
+    (n / min_len.max(1)).clamp(1, FOLD_PARTS)
+}
+
 /// Safely clamp requested benchmark cell count to `[MIN_BENCHMARK_CELLS, MAX_BENCHMARK_CELLS]`.
 #[inline]
 pub fn clamp_benchmark_cells(requested: usize) -> usize {
@@ -599,8 +629,8 @@ impl MortonBvhIndex {
         let sorted_mass = &self.mass_msun;
         let n = self.len();
 
-        let n_threads = rayon::current_num_threads().max(1);
-        let chunk_len = n.div_ceil(n_threads).max(256);
+        // not the thread count: the partial sums must be the same on any pool
+        let chunk_len = n.div_ceil(FOLD_PARTS).max(256);
         let n_chunks = n.div_ceil(chunk_len);
 
         let partials: Vec<Vec<f64>> = (0..n_chunks)

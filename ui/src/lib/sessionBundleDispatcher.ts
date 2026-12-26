@@ -28,6 +28,10 @@ import { normalizeDeepLinkLabId } from './deepLinks';
 import { isSupportedProjectSchemaVersion } from './projectBundle';
 import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from './observatories';
 import { requestLayerResync } from './layerSync';
+import { effectiveBandFilter, filterBySelection } from './lineSelection';
+import { effectiveUvLsf } from './mapSpectraRules';
+import { objectR200cKpc } from './objectFilter';
+import { SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
   applyWorkspaceSession,
   captureWorkspaceSession,
@@ -732,13 +736,51 @@ export interface ExportContextHost {
   readAnalysisSessionState: (spectraEl: HTMLElement) => Record<string, unknown>;
 }
 
+/** The LSF the drawn spectra were made with: R of each drawn band, null without an LSF, and the tabulated UV LSF in use. */
+function drawnResolution(
+  host: ExportContextHost,
+  activeTab: string,
+  isLocal: boolean,
+): Pick<ExportContext, 'rUV' | 'rEUV' | 'rXray' | 'bands' | 'uvLsf'> {
+  const c = store.get().spectraControls;
+  const { lsfMode } = settingsStore.get();
+  const { presetId, zObs } = getObservatoryState();
+  const active = host.spectra.getActiveSpectra?.() ?? [];
+  // The stored ray stays set when a spectrum is loaded over it, but a loaded one records no turbulence.
+  const cast =
+    host.spectra.getCastEnds?.() ||
+    (host.spectra.getDrawnImpactKpc?.() != null && active.some((s) => s.bTurbKms !== undefined));
+  const all = cast ? active : [];
+  const picked = activeTab === 'detectability' ? all : filterBySelection(all, c.selectedLineIds, SPECTRA_LINE_CATALOG);
+  const band = activeTab === 'detectability' ? 'ALL' : effectiveBandFilter(c.bandFilter, picked, picked.length < all.length);
+  const shown = band === 'ALL' ? picked : picked.filter((s) => s.band === band);
+  const r = (v: number): number | null => (lsfMode === 'none' ? null : v);
+  return {
+    rUV: r(c.rUV),
+    rEUV: r(c.rEUV),
+    rXray: r(c.rXray),
+    bands: [...new Set(shown.map((s) => s.band))],
+    uvLsf:
+      c.bandFilter === 'ALL' || c.bandFilter === 'UV'
+        ? effectiveUvLsf(c.uvLsf, presetId, {
+            lsfMode,
+            salsaFixed: false,
+            hosted: !isLocal,
+            zObs,
+            showNoise: c.showNoise,
+            uvLinesRestA: shown.filter((s) => s.band === 'UV').map((s) => s.wavelengthA),
+          })
+        : undefined,
+  };
+}
+
 export function buildExportContext(host: ExportContextHost): ExportContext {
   const st = store.get();
   const obj = st.activeObject;
   const toKpc = unitToKpcFactor(obj.unit);
   const halfBoxPhys = obj.boxSize * 0.5;
   const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
-  const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+  const rVirKpc = objectR200cKpc(obj);
   const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
   const activeTab = host.getActiveRightTab(host.spectra.el);
 
@@ -757,7 +799,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     activeField: st.activeField,
     activeTab,
     theme: st.theme,
-    rUV: st.spectraControls.rUV,
+    ...drawnResolution(host, activeTab, isLocal),
     snr: st.spectraControls.snr,
     bTurbKms: st.spectraControls.bTurbKms,
     velWindow: st.spectraControls.velWindow,

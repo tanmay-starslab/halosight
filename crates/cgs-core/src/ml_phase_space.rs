@@ -35,7 +35,7 @@ use std::time::Instant;
 
 const K_B_ERG: f64 = 1.380649e-16;
 const G_CGS: f64 = 6.67430e-8;
-const MSUN_G: f64 = 1.98847e33;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
 const KPC_CM: f64 = 3.085677581491367e21;
 #[allow(clippy::approx_constant)]
 const EULER_GAMMA: f64 = 0.5772156649015329;

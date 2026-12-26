@@ -314,6 +314,9 @@ describe('XspecToolkitModal happy-dom runtime behavior', () => {
         assert.ok(capturedBlobs.length > 0, 'Expected CSV blob download');
         const headerLine = capturedBlobs[0].text.split(/\r?\n/)[0];
         assert.ok(headerLine.includes('ratio,ratio_err,delta_chi'), `CSV header missing ratio_err: ${headerLine}`);
+        assert.ok(headerLine.includes('synthetic_rate,synthetic_err') && !headerLine.includes('observed'), headerLine);
+        const note = modal.el.querySelector<HTMLElement>('[data-xspec-data-note]')!;
+        assert.deepEqual([note.hidden, note.textContent], [false, 'Synthetic spectrum, not observed.']);
 
         // Preset switch to galaxy_cluster updates KPI 5 to show Fitted kT / N_H
         nextResp = makeMockXspecResponse({
@@ -337,7 +340,7 @@ describe('XspecToolkitModal happy-dom runtime behavior', () => {
         assert.ok(kpisText.includes('Fitted kT'), `Expected Fitted kT KPI for galaxy_cluster, got: ${kpisText}`);
         assert.ok(kpisText.includes('5.50 / 0.14'), `Expected 5.50 / 0.14 in KPI 5, got: ${kpisText}`);
 
-        // Narrow canvas drawPlot() keeps legend inside [padL, padL + plotW] and lists only active components + Observed
+        // Narrow canvas drawPlot() keeps legend inside [padL, padL + plotW] and lists only active components + the data
         const canvas = modal.el.querySelector<HTMLCanvasElement>('[data-xspec-canvas]')!;
         const drawnTexts: Array<{ text: string; x: number; y: number }> = [];
         const mockCtx = {
@@ -372,9 +375,9 @@ describe('XspecToolkitModal happy-dom runtime behavior', () => {
         // Trigger resize to call drawPlot() on narrow 220px canvas (plotW = 142 < 235)
         window.dispatchEvent(new window.Event('resize'));
         const legendLabels = drawnTexts.filter((d) =>
-          ['Observed', 'Total', 'apec', 'powerlaw', 'diskbb'].includes(d.text),
+          ['Synthetic data', 'Total', 'apec', 'powerlaw', 'diskbb'].includes(d.text),
         );
-        assert.ok(legendLabels.some((d) => d.text === 'Observed'), 'Legend must include Observed');
+        assert.ok(legendLabels.some((d) => d.text === 'Synthetic data') && !drawnTexts.some((d) => d.text === 'Observed'), 'Legend must not call synthetic data observed');
         assert.ok(legendLabels.some((d) => d.text === 'Total'), 'Legend must include Total');
         assert.ok(legendLabels.some((d) => d.text === 'apec'), 'Legend must include active apec');
         assert.ok(!legendLabels.some((d) => d.text === 'powerlaw'), 'Legend must omit inactive powerlaw');
@@ -396,6 +399,8 @@ describe('XspecToolkitModal happy-dom runtime behavior', () => {
         await new Promise((r) => setTimeout(r, 30));
         const uploadRunCall = fetchCalls.filter((c) => c.url.includes('/api/toolkits/xspec/run')).pop();
         assert.ok(Array.isArray(uploadRunCall?.body?.observed_counts_per_s_kev), 'Valid CSV must send observed_counts_per_s_kev');
+        assert.equal(note.hidden, true);
+        assert.ok(drawnTexts.some((d) => d.text === 'Observed'), 'Legend must call the uploaded data observed');
 
         // Now upload an HDF5 file (yields 0 tabular rows) — must clear previous observed spectrum!
         const h5File = new window.File([new Uint8Array([0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a])], 'empty.h5', {
@@ -410,6 +415,8 @@ describe('XspecToolkitModal happy-dom runtime behavior', () => {
           undefined,
           'Invalid/HDF5 upload must clear previous observed_counts_per_s_kev',
         );
+        assert.equal(note.hidden, false);
+        assert.equal(note.textContent, 'No usable (energy, rate) spectrum in empty.h5. Synthetic spectrum, not observed.');
 
         modal.close();
         assert.equal(modal.el.getAttribute('aria-hidden'), 'true');

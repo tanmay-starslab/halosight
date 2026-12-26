@@ -628,6 +628,10 @@ export class XspecToolkitModal {
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private observedCountsPerSKev: number[] | null = null;
+  /** Why the last upload is not in the plot. */
+  private uploadProblem: string | null = null;
+  /** Whether the data points of `lastResult` are synthetic. */
+  private syntheticData = true;
   private bridgeChecked = false;
   private openState = false;
   private runAbortController: AbortController | null = null;
@@ -879,6 +883,7 @@ export class XspecToolkitModal {
             </div>
 
             <div id="xspec-main-pane-spectrum" role="tabpanel" aria-labelledby="xspec-main-tab-spectrum" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="xspec-status" data-xspec-data-note role="status" hidden></div>
             <div class="xspec-canvas-wrap">
               <canvas role="img" data-cursor="crosshair" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
             </div>
@@ -972,6 +977,7 @@ export class XspecToolkitModal {
     this.backdrop.querySelector('[data-xspec-clear-upload]')?.addEventListener('click', () => {
       this.uploadedDataset = null;
       this.observedCountsPerSKev = null;
+      this.uploadProblem = null;
       this.syncUploadUi();
       void this.runModel(true);
     });
@@ -1156,6 +1162,7 @@ export class XspecToolkitModal {
         this.clearUpstreamState();
         this.syncUploadUi();
         const msg = `No usable (energy, rate) spectrum in ${file.name}; using synthetic spectrum`;
+        this.uploadProblem = `No usable (energy, rate) spectrum in ${file.name}`;
         if (uploadStatusEl) uploadStatusEl.textContent = msg;
         if (statusEl) statusEl.textContent = msg;
         this.options.onNotify?.('Spectrum upload ignored', msg);
@@ -1164,6 +1171,7 @@ export class XspecToolkitModal {
       }
       this.uploadedDataset = ds;
       this.observedCountsPerSKev = rebinned;
+      this.uploadProblem = null;
       this.clearUpstreamState();
       this.syncUploadUi();
       this.options.onNotify?.('Loaded X-ray spectrum', `${ds.summary} (rebinned to ${rebinned.length} log bins)`);
@@ -1173,7 +1181,9 @@ export class XspecToolkitModal {
       this.observedCountsPerSKev = null;
       this.syncUploadUi();
       const msg = err instanceof Error ? err.message : String(err);
-      if (statusEl) statusEl.textContent = `Upload failed: ${msg}`;
+      this.uploadProblem = `Upload failed: ${msg}`;
+      if (statusEl) statusEl.textContent = this.uploadProblem;
+      await this.runModel(true);
     }
   }
 
@@ -1199,15 +1209,16 @@ export class XspecToolkitModal {
 
   private exportCsv(): void {
     if (!this.lastResult) return;
+    const kind = this.syntheticData ? 'synthetic' : 'observed';
     exportToolkitCsv(
-      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.csv`,
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}${this.syntheticData ? '_synthetic' : ''}.csv`,
       [
         'energy_kev',
         'd_energy_kev',
         'arf_cm2',
         'transmission',
-        'observed_rate',
-        'observed_err',
+        `${kind}_rate`,
+        `${kind}_err`,
         'model_rate',
         'apec_rate',
         'powerlaw_rate',
@@ -1239,7 +1250,7 @@ export class XspecToolkitModal {
     if (!this.lastResult) return;
     const prov = this.currentProvenance();
     exportToolkitJson(
-      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.json`,
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}${this.syntheticData ? '_synthetic' : ''}.json`,
       {
         toolkit: 'xspec',
         engine_mode: prov.mode,
@@ -1257,6 +1268,7 @@ export class XspecToolkitModal {
         params: this.params,
       },
       {
+        data_source: this.syntheticData ? 'Synthetic spectrum, not observed' : 'Uploaded spectrum',
         analytical_preview: this.lastResult,
         upstream: this.upstreamResult,
       },
@@ -1337,6 +1349,7 @@ export class XspecToolkitModal {
     const controller = new AbortController();
     this.runAbortController = controller;
     const gen = ++this.requestGen;
+    const synthetic = !this.observedCountsPerSKev;
     this.runFit = runFit;
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
     if (statusEl) statusEl.textContent = runFit ? 'Fitting spectrum...' : 'Evaluating model...';
@@ -1370,6 +1383,14 @@ export class XspecToolkitModal {
       const data = (await resp.json()) as XspecToolkitResponse;
       if (gen !== this.requestGen || controller.signal.aborted || !this.openState) return;
       this.lastResult = data;
+      this.syntheticData = synthetic;
+      const note = this.backdrop.querySelector<HTMLElement>('[data-xspec-data-note]');
+      if (note) {
+        note.hidden = !synthetic;
+        note.textContent = synthetic
+          ? `${this.uploadProblem ? `${this.uploadProblem}. ` : ''}Synthetic spectrum, not observed.`
+          : '';
+      }
       this.renderKpis(data);
       this.renderScriptPreview();
       this.drawPlot();
@@ -1761,7 +1782,7 @@ export class XspecToolkitModal {
     // Compact legend (clamped & wrapped strictly inside [padL + 6, padL + plotW - 6])
     const fp = this.lastResult.fitted_params;
     const legendItems: Array<[string, string]> = [
-      ['Observed', colors.data],
+      [this.syntheticData ? 'Synthetic data' : 'Observed', colors.data],
       ['Total', colors.model],
     ];
     if (fp.apec_norm > 0) legendItems.push(['apec', colors.apec]);
