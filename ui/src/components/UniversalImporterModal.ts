@@ -2209,7 +2209,7 @@ export class UniversalImporterModal {
         suite: loaded.diagnostics.format_label,
         redshift: loaded.meta.redshift,
         massLabel: formatMassMsun(loaded.diagnostics.total_gas_mass_msun),
-        r200c: useMpc ? loaded.meta.rvir_kpc / 1000.0 : loaded.meta.rvir_kpc,
+        r200c: loaded.meta.rvir_kpc, // kpc for every unit
         boxSize: useMpc ? boxKpc / 1000.0 : boxKpc,
         unit: useMpc ? 'Mpc' : 'kpc',
         cells: loaded.meta.num_cells,
