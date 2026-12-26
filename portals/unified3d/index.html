@@ -6804,7 +6804,9 @@ function ensureDopplerLegendElement() {
     note.className = "v3d-ov v3d-doppler-note";
     note.id = "v3-doppler-note";
     note.setAttribute("role", "status");
-    note.textContent = "No velocity profile is loaded for this object. Move a ray slider in Spectra, then open Analysis.";
+    note.textContent = "No velocity profile is loaded for this object. " + (qs.get("gas_cells") === "0"
+      ? "Its gas cells are not published. Open a local file to cast a ray."
+      : "Move a ray slider in Spectra, then open Analysis.");
     note.hidden = true;
     leg.insertAdjacentElement("afterend", note);
   }
@@ -10227,7 +10229,7 @@ window.addEventListener("message", (ev) => {
     const params = msg.params || {};
     const keys = [
       "mode", "viz_base", "manifest_url", "catalog_url", "galaxy_name",
-      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "half_box_kpc", "redshift", "mstar", "m200c", "species"
+      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "half_box_kpc", "gas_cells", "redshift", "mstar", "m200c", "species"
     ];
     for (const k of keys) {
       if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {

@@ -25,6 +25,11 @@ function slice(src: string, from: string, to: string): string {
   return src.slice(i, j);
 }
 
+const params = (over: Partial<CosmicObject>, scale: CosmicObject['scale'] = 'CGM') => {
+  const state = { activeObject: { ...CATALOG_OBJECTS.find((o) => o.scale === scale)!, ...over }, cloudyModel: 'c17-fg11' };
+  return (Viewport3D.prototype as unknown as { buildParams(s: unknown): Record<string, unknown> }).buildParams.call({ localVizN: null }, state);
+};
+
 describe('the velocity ribbon of the 3D page', () => {
   class Geometry {
     attributes: Record<string, { array: Float32Array }> = {};
@@ -49,7 +54,7 @@ describe('the velocity ribbon of the 3D page', () => {
     rebuild: () => void;
     profile: (msg: unknown) => void;
     el: (id: string) => HTMLElement;
-  }) => void) =>
+  }) => void, query = '') =>
     withDom(({ document }) => {
       const stageEl = document.createElement('div');
       const obj = () => ({ geometry: new Geometry(), visible: true });
@@ -63,11 +68,11 @@ describe('the velocity ribbon of the 3D page', () => {
         + slice(page, 'function dopplerVelocityRgb(', 'function attachDopplerRay3DLayer(').replace(/function syncDopplerRibbonUniforms\(\) \{/, '$& return;')
         + slice(page, 'function setDopplerRayProfile(', 'function disposeDopplerRay3DLayer(');
       const api = new Function(
-        'document', 'stageEl', 'viewer', 'dopplerRayGroup', 'dopplerLineObj', 'dopplerBeadsPoints', 'dopplerRibbonMesh', 'dopplerRibbonUniforms',
+        'qs', 'document', 'stageEl', 'viewer', 'dopplerRayGroup', 'dopplerLineObj', 'dopplerBeadsPoints', 'dopplerRibbonMesh', 'dopplerRibbonUniforms',
         'dopplerEndsPoints', 'dopplerBeadsUniforms', 'dopplerEndsUniforms', 'clampNum', 'activeRayEntry', 'parcelState',
         `${src}; return { state: dopplerRayState, rebuild: rebuildDopplerRayGeometry, profile: setDopplerRayProfile };`,
       )(
-        document, stageEl, viewer, group, line, beads, obj(), uniform, obj(), null, null,
+        new URLSearchParams(query), document, stageEl, viewer, group, line, beads, obj(), uniform, obj(), null, null,
         (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v)),
         () => ({ p0: [0, 0, -10], p1: [0, 0, 10] }), { active: false },
       );
@@ -84,11 +89,21 @@ describe('the velocity ribbon of the 3D page', () => {
       assert.equal(r.suppressed(), false, 'the plain sightline stays');
       assert.equal(r.el('v3-doppler-leg').hidden, true, 'no velocity legend');
       assert.equal(r.el('v3-doppler-note').hidden, false);
-      assert.match(r.el('v3-doppler-note').textContent!, /^No velocity profile is loaded for this object\. /);
+      assert.equal(r.el('v3-doppler-note').textContent, 'No velocity profile is loaded for this object. Move a ray slider in Spectra, then open Analysis.');
       r.state.enabled = false;
       r.rebuild();
       assert.equal(r.el('v3-doppler-note').hidden, true, 'control off: no line');
     });
+  });
+
+  it('does not promise a cast for an object without published gas cells', async () => {
+    await withRibbon((r) => {
+      r.state.enabled = true;
+      r.rebuild();
+      assert.equal(r.el('v3-doppler-note').textContent, 'No velocity profile is loaded for this object. Its gas cells are not published. Open a local file to cast a ray.');
+    }, 'gas_cells=0');
+    assert.deepEqual([params({}, 'IGM').gas_cells, params({}, 'CGM').gas_cells], [0, null]);
+    assert.match(page, /"half_box_kpc", "gas_cells"/);
   });
 
   it('draws a received profile, and stops when it is taken back', async () => {
@@ -138,11 +153,6 @@ describe('the velocity ribbon of the 3D page', () => {
 });
 
 describe('R200c in the 3D page', () => {
-  const params = (over: Partial<CosmicObject>, scale: CosmicObject['scale'] = 'CGM') => {
-    const state = { activeObject: { ...CATALOG_OBJECTS.find((o) => o.scale === scale)!, ...over }, cloudyModel: 'c17-fg11' };
-    return (Viewport3D.prototype as unknown as { buildParams(s: unknown): Record<string, unknown> }).buildParams.call({ localVizN: null }, state);
-  };
-
   it('the app sends R200c only when the object has one, and the box half length under its own name', () => {
     for (const local of [{}, { vizBaseUrl: undefined }]) {
       assert.deepEqual((({ r200c, half_box_kpc }) => ({ r200c, half_box_kpc }))(params({ ...local, r200c: undefined, boxSize: 320, unit: 'kpc' })), { r200c: null, half_box_kpc: 160 });

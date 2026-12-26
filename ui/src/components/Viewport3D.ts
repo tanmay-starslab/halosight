@@ -26,7 +26,7 @@ import {
   type CameraSnapshot,
 } from '../lib/cameraHistory';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { hasHostedVizPack, hostedIonModel } from '../lib/hostedVizCube';
+import { hasHostedVizPack, hostedIonModel, publishesGasCells } from '../lib/hostedVizCube';
 import { type CapturedView, readCapturedView } from '../lib/capturedView';
 import { ION_CUBE_NOTE, ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
@@ -1517,6 +1517,8 @@ export class Viewport3D {
       suite: obj.suite,
       box_size: obj.boxSize,
       ...size,
+      // null is left out of the URL
+      gas_cells: publishesGasCells(obj) ? null : 0,
       redshift: obj.redshift,
       mstar: obj.mstar ?? null,
       m200c: obj.m200c ?? null,
