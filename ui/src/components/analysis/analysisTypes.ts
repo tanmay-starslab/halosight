@@ -14,6 +14,8 @@ import type {
   StudioState,
 } from '../../types';
 
+import type { CastRayEnds } from './analysisLosFormat';
+
 export type { CloudyModelId };
 
 export function normalizeCloudyModelId(raw: string | null | undefined): CloudyModelId {
@@ -146,6 +148,8 @@ export interface AnalysisViewUpdate {
     log_z: number;
     v_los_kms: number;
   }> | null;
+  /** The ray `losProfile` was cast on. */
+  losRay?: CastRayEnds | null;
 }
 
 export interface AnalysisViewCallbacks {

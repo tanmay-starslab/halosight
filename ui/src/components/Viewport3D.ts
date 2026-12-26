@@ -512,6 +512,9 @@ export interface DopplerRayParcel {
 
 export interface DopplerRayProfile {
   parcels: DopplerRayParcel[];
+  /** Ends of the ray that was cast [kpc, gas cell axes]; the parcels lie on it. */
+  p0: [number, number, number];
+  p1: [number, number, number];
   sightlineId?: string | null;
   source?: string;
   vMaxKms?: number;
@@ -4213,6 +4216,8 @@ export class Viewport3D {
     this.post({
       type: 'cgs-set-doppler-ray-profile',
       parcels,
+      p0: profile?.p0,
+      p1: profile?.p1,
       sightlineId: profile?.sightlineId ?? null,
       source: profile?.source ?? 'studio',
       vMaxKms:

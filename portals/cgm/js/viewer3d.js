@@ -1081,26 +1081,6 @@ void main() {
   impactRingsGroup.visible = false;
   studioOverlays.add(impactRingsGroup);
 
-  const velocityVectorsGroup = new T.Group();
-  const vLen = Math.max(18, frame.R200c * 0.18);
-  for (let i = 0; i < 8; i++) {
-    const th = (i / 8) * 2 * Math.PI, r = frame.R200c * 0.36;
-    const orig = new T.Vector3().addScaledVector(Xv, r * Math.cos(th)).addScaledVector(Yv, r * Math.sin(th));
-    const tang = new T.Vector3().addScaledVector(Xv, -Math.sin(th)).addScaledVector(Yv, Math.cos(th)).normalize();
-    const va = new T.ArrowHelper(tang, orig, vLen, 0x38bdf8, vLen * 0.28, vLen * 0.14);
-    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.75; c.material.depthTest = false; c.renderOrder = 2; });
-    velocityVectorsGroup.add(va);
-  }
-  for (const sign of [-1, 1]) {
-    const orig = new T.Vector3().addScaledVector(Lv, sign * frame.R200c * 0.12);
-    const dir = Lv.clone().multiplyScalar(sign);
-    const va = new T.ArrowHelper(dir, orig, vLen * 1.45, 0xfb7185, vLen * 0.34, vLen * 0.16);
-    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.8; c.material.depthTest = false; c.renderOrder = 2; });
-    velocityVectorsGroup.add(va);
-  }
-  velocityVectorsGroup.visible = false;
-  studioOverlays.add(velocityVectorsGroup);
-
   const vignetteOv = document.createElement("div");
   vignetteOv.className = "v3d-vignette-ov";
   vignetteOv.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:2;opacity:0;transition:opacity 120ms ease;";
@@ -3768,7 +3748,6 @@ void main() {
     if (ov.showScaleBar !== undefined) setGuides({scale: !!ov.showScaleBar});
     if (ov.showSightlines !== undefined) setLines(ov.showSightlines ? "all" : "none");
     if (ov.showImpactRings !== undefined) impactRingsGroup.visible = !!ov.showImpactRings && !!frame.R200c;
-    if (ov.showVelocityVectors !== undefined) velocityVectorsGroup.visible = !!ov.showVelocityVectors && !!frame.R200c;
     render();
   }
 

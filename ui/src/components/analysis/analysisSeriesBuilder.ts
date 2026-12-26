@@ -17,29 +17,11 @@ import type {
   RadialSightlinePoint,
 } from '../../types';
 
-export interface AnalysisLosSample {
-  s_kpc: number;
-  log_nh: number;
-  log_t: number;
-  log_z: number;
-  v_los_kms: number;
-  dl_kpc?: number;
-  ionTag?: string;
-  isCloudPeak?: boolean;
-}
-
 export interface AnalysisIonIonPoint {
   pt: RadialSightlinePoint;
   logNX: number;
   logNY: number;
   logRatio: number;
-}
-
-export interface DopplerRayProfile {
-  parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }>;
-  sightlineId: string | null;
-  source: string;
-  vMaxKms: number;
 }
 
 export interface RayGeometryInput {
@@ -63,79 +45,6 @@ export function getActiveSpectrumLogN(
     return match.logNTotal;
   }
   return null;
-}
-
-/** Downsample and normalize 1D line-of-sight samples into a Doppler ray profile payload. */
-export function buildDopplerRayProfile(
-  samples: ReadonlyArray<AnalysisLosSample>,
-  sightlineId: string | null,
-  fromSalsa: boolean,
-): DopplerRayProfile | null {
-  if (!samples || samples.length < 2) return null;
-  const sMin = samples[0].s_kpc;
-  const sMax = samples[samples.length - 1].s_kpc;
-  const sSpan = Math.max(1e-6, sMax - sMin);
-
-  let maxLogNh = -99;
-  for (let i = 0; i < samples.length; i++) {
-    if (Number.isFinite(samples[i].log_nh) && samples[i].log_nh > maxLogNh) {
-      maxLogNh = samples[i].log_nh;
-    }
-  }
-  const floorLogNh = Math.max(-7.0, maxLogNh - 3.2);
-  const denom = Math.max(0.45, maxLogNh - floorLogNh);
-
-  const maxPoints = 128;
-  const step = samples.length > maxPoints ? Math.ceil(samples.length / maxPoints) : 1;
-  const parcels: DopplerRayProfile['parcels'] = [];
-
-  const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-    typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-
-  for (let i = 0; i < samples.length; i += step) {
-    let pick = samples[i];
-    if (step > 1) {
-      const end = Math.min(samples.length, i + step);
-      for (let j = i + 1; j < end; j++) {
-        if (samples[j].isCloudPeak || samples[j].log_nh > pick.log_nh) {
-          pick = samples[j];
-        }
-      }
-    }
-    const rawSFrac = Number.isFinite(pick.s_kpc) ? (pick.s_kpc - sMin) / sSpan : 0;
-    const sFrac = Number.isFinite(rawSFrac) ? Math.max(0, Math.min(1, rawSFrac)) : 0;
-    const rawRelNh = Number.isFinite(pick.log_nh) ? (pick.log_nh - floorLogNh) / denom : 0;
-    const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-    const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
-    parcels.push({
-      s_frac: safeNum(sFrac, 4),
-      v_los_kms: safeNum(pick.v_los_kms, 2),
-      log_nh: safeNum(pick.log_nh, 3),
-      ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
-      weight: safeNum(weight, 4),
-    });
-  }
-
-  const last = samples[samples.length - 1];
-  if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
-    const rawRelNh = Number.isFinite(last.log_nh) ? (last.log_nh - floorLogNh) / denom : 0;
-    const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-    const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
-    parcels.push({
-      s_frac: 1,
-      v_los_kms: safeNum(last.v_los_kms, 2),
-      log_nh: safeNum(last.log_nh, 3),
-      ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
-      weight: safeNum(weight, 4),
-    });
-  }
-
-  return {
-    parcels,
-    sightlineId,
-    source: fromSalsa ? 'salsa-los' : 'hosted-los',
-    vMaxKms: 250,
-  };
 }
 
 /** Build radial sightline points from either a hosted catalog or calibrated multi-ray fallback. */

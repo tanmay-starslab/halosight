@@ -305,8 +305,9 @@ describe('analysisStats', () => {
       { s_kpc: Number.NaN, log_nh: -3, log_t: 5, log_z: 0, v_los_kms: 0 },
     ]);
     assert.equal(los.length, 2);
-    assert.equal(los[0].s_kpc, -50);
-    assert.equal(los[1].s_kpc, 50);
+    // a ray whose gas lies on one side of closest approach keeps the server's zero
+    assert.equal(los[0].s_kpc, 0);
+    assert.equal(los[1].s_kpc, 100);
     assert.equal(los[0].log_nh, -9.0);
     assert.equal(los[0].log_t, 9.0);
     assert.equal(los[0].log_z, 0.8);

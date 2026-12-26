@@ -4,7 +4,6 @@ import type { HostedCatalog, HostedSightlineEntry } from '../../../api/client';
 import type { PinnedComparisonRef } from '../../../state/comparison';
 import type { CosmicObject, IonSpectrum } from '../../../types';
 import {
-  buildDopplerRayProfile,
   buildIonIonPointsSeries,
   buildRadialPointsSeries,
   buildRefRadialPoints,
@@ -65,15 +64,6 @@ describe('analysisSeriesBuilder', () => {
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'OVI', 'OVI_1032'), 14.35);
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'HI'), 16.2);
     assert.equal(getActiveSpectrumLogN(SPECTRA, 'MgII', 'MgII_2796'), null);
-  });
-
-  it('builds a Doppler ray profile from real samples only', () => {
-    const los = Array.from({ length: 220 }, (_, i) => ({ s_kpc: i - 110, log_nh: -4, log_t: 5, log_z: -1, v_los_kms: i / 10 }));
-    const doppler = buildDopplerRayProfile(los, 'sid-01', false);
-    assert.ok(doppler !== null);
-    assert.ok(doppler.parcels.length <= 129);
-    assertClose(doppler.parcels[doppler.parcels.length - 1].s_frac, 1, 1e-2);
-    assert.equal(buildDopplerRayProfile([], null, true), null);
   });
 
   it('builds radial and ion-ion series from hosted catalogs, and only the ray on screen without one', () => {

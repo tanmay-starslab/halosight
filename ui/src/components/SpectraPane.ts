@@ -2208,7 +2208,7 @@ export class SpectraPane {
             this.pendingAnalysisHydrateRef = null;
           }
           if (this.lastLosProfile) {
-            av.setLosProfile(this.lastLosProfile);
+            av.setLosProfile(this.lastLosProfile, this.getCastEnds());
           }
           this.analysisView = av;
           this.syncAnalysisView(store.get());
@@ -3484,6 +3484,7 @@ export class SpectraPane {
       lastSource: this.lastSource,
       lastProvenance: this.lastProvenance,
       losProfile: this.lastLosProfile,
+      losRay: this.getCastEnds(),
     });
   }
 
@@ -9053,7 +9054,7 @@ export class SpectraPane {
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
           ? res.losProfile
           : null;
-      this.analysisView?.setLosProfile(this.lastLosProfile);
+      this.analysisView?.setLosProfile(this.lastLosProfile, this.getCastEnds());
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
       const latestState = store.get();
       this.syncControls(latestState);

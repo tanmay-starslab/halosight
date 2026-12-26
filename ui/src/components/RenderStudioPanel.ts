@@ -190,7 +190,6 @@ export interface RenderStudioOverlaysState {
   showScaleBar: boolean;
   showSightlines: boolean;
   showImpactRings: boolean;
-  showVelocityVectors: boolean;
 }
 
 export interface RenderStudioState {
@@ -507,7 +506,6 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       showScaleBar: true,
       showSightlines: false,
       showImpactRings: false,
-      showVelocityVectors: false,
     },
     renderEngine: {
       engineMode: 'volume-raymarch',
@@ -640,7 +638,6 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (typeof ov.showScaleBar === 'boolean') base.overlays.showScaleBar = ov.showScaleBar;
     if (typeof ov.showSightlines === 'boolean') base.overlays.showSightlines = ov.showSightlines;
     if (typeof ov.showImpactRings === 'boolean') base.overlays.showImpactRings = ov.showImpactRings;
-    if (typeof ov.showVelocityVectors === 'boolean') base.overlays.showVelocityVectors = ov.showVelocityVectors;
   }
   if (obj.renderEngine && typeof obj.renderEngine === 'object') {
     const re = obj.renderEngine as Record<string, unknown>;
@@ -3151,15 +3148,6 @@ export class RenderStudioPanel {
           this.emitRenderStudio();
         },
       }),
-      this.createToggleRow({
-        id: 'ov-velvec',
-        label: 'Velocity Vectors',
-        tip: 'Toggle 3D gas inflow and outflow velocity vector arrows',
-        onChange: (checked) => {
-          this.state.overlays.showVelocityVectors = checked;
-          this.emitRenderStudio();
-        },
-      }),
     );
 
     pane.append(clipSec, ovSec);
@@ -3695,7 +3683,6 @@ export class RenderStudioPanel {
     this.setToggleDom('ov-scale', overlays.showScaleBar);
     this.setToggleDom('ov-sightlines', overlays.showSightlines);
     this.setToggleDom('ov-rings', overlays.showImpactRings);
-    this.setToggleDom('ov-velvec', overlays.showVelocityVectors);
 
     // Pro Presets
     this.syncProPresetsDom();

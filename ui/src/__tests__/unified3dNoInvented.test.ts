@@ -53,8 +53,9 @@ describe('the velocity ribbon of the 3D page', () => {
     suppressed: () => boolean;
     rebuild: () => void;
     profile: (msg: unknown) => void;
+    drawnT: (s: number) => number;
     el: (id: string) => HTMLElement;
-  }) => void, query = '') =>
+  }) => void, query = '', drawn = { p0: [0, 0, -10], p1: [0, 0, 10] }, frame: unknown = {}) =>
     withDom(({ document }) => {
       const stageEl = document.createElement('div');
       const obj = () => ({ geometry: new Geometry(), visible: true });
@@ -62,19 +63,20 @@ describe('the velocity ribbon of the 3D page', () => {
       const line = obj();
       const beads = obj();
       let suppressed = false;
-      const viewer = { THREE, linesMode: 'selected', render() {}, setSelectedRaySuppressed: (v: boolean) => { suppressed = v; } };
+      const viewer = { THREE, linesMode: 'selected', frame, render() {}, setSelectedRaySuppressed: (v: boolean) => { suppressed = v; } };
       const uniform = { uP0: { value: { set() {} } }, uP1: { value: { set() {} } } };
       const src = slice(page, 'const dopplerRayState = {', 'let pendingDopplerRayEnabled')
         + slice(page, 'function dopplerVelocityRgb(', 'function attachDopplerRay3DLayer(').replace(/function syncDopplerRibbonUniforms\(\) \{/, '$& return;')
+        + slice(page, 'function twoPointRows(', 'function attachTwoPointPicker(')
         + slice(page, 'function setDopplerRayProfile(', 'function disposeDopplerRay3DLayer(');
       const api = new Function(
         'qs', 'document', 'stageEl', 'viewer', 'dopplerRayGroup', 'dopplerLineObj', 'dopplerBeadsPoints', 'dopplerRibbonMesh', 'dopplerRibbonUniforms',
         'dopplerEndsPoints', 'dopplerBeadsUniforms', 'dopplerEndsUniforms', 'clampNum', 'activeRayEntry', 'parcelState',
-        `${src}; return { state: dopplerRayState, rebuild: rebuildDopplerRayGeometry, profile: setDopplerRayProfile };`,
+        `${src}; return { state: dopplerRayState, rebuild: rebuildDopplerRayGeometry, profile: setDopplerRayProfile, drawnT: dopplerDrawnT };`,
       )(
         new URLSearchParams(query), document, stageEl, viewer, group, line, beads, obj(), uniform, obj(), null, null,
         (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v)),
-        () => ({ p0: [0, 0, -10], p1: [0, 0, 10] }), { active: false },
+        () => drawn, { active: false },
       );
       run({ ...api, group, line, beads, suppressed: () => suppressed, el: (id) => stageEl.querySelector<HTMLElement>(`#${id}`)! });
     });
@@ -109,7 +111,7 @@ describe('the velocity ribbon of the 3D page', () => {
   it('draws a received profile, and stops when it is taken back', async () => {
     await withRibbon((r) => {
       r.state.enabled = true;
-      r.profile({ parcels: received, vMaxKms: 250 });
+      r.profile({ parcels: received, p0: [0, 0, -10], p1: [0, 0, 10], vMaxKms: 250 });
       assert.equal(r.group.visible, true);
       assert.equal(r.suppressed(), true);
       assert.equal(r.line.geometry.attributes.color.array.length, received.length * 3);
@@ -121,6 +123,24 @@ describe('the velocity ribbon of the 3D page', () => {
       r.profile({ parcels: [] });
       assert.deepEqual([r.group.visible, r.suppressed(), r.el('v3-doppler-leg').hidden, r.el('v3-doppler-note').hidden], [false, false, true, false]);
     });
+  });
+
+  it('draws partly covered gas in its place on a ray drawn the other way, and keeps the plain ray', async () => {
+    // cell axes to world: x is world y, y is world z, z is world x; the library draws the ray end to end the other way
+    const frame = { xhat: [0, 1, 0], yhat: [0, 0, 1], Lhat: [1, 0, 0] };
+    await withRibbon((r) => {
+      r.state.enabled = true;
+      const parcels = [0.6, 0.65, 0.7].map((s) => ({ s_frac: s, v_los_kms: 200, log_nh: -4, weight: 0.5 }));
+      r.profile({ parcels, p0: [5, 0, -100], p1: [5, 0, 100] });
+      const at = Array.from(r.line.geometry.attributes.position.array, (v) => Math.round(v * 1e3) / 1e3);
+      assert.deepEqual(at, [20, 5, 0, 30, 5, 0, 40, 5, 0]);
+      const [red0, , blue0] = r.line.geometry.attributes.color.array;
+      assert.ok(red0 > blue0, 'the velocity keeps its sign');
+      assert.equal(r.suppressed(), false, 'the plain ray stays where nothing was sampled');
+      assert.ok(Math.abs(r.drawnT(0.6) - 0.4) < 1e-9, 'the highlight marker finds the same place on the drawn ray');
+      r.profile({ parcels });
+      assert.equal(r.group.visible, false, 'no ribbon without the ray it was cast on');
+    }, '', { p0: [100, 5, 0], p1: [-100, 5, 0] }, frame);
   });
 
   it('has no velocity formula left, and the CGM viewer tells its live line mode', () => {
@@ -137,13 +157,14 @@ describe('the velocity ribbon of the 3D page', () => {
       const view = new AnalysisView({} as never);
       const sent: unknown[] = [];
       window.addEventListener('cgs:los-profile-updated', (e) => sent.push((e as unknown as CustomEvent).detail));
+      const ray = { p0: [4, 0, -20] as [number, number, number], p1: [4, 0, 20] as [number, number, number] };
       const los = [-10, 0, 10].map((s) => ({ s_kpc: s, log_nh: -4, log_t: 5, log_z: -1, v_los_kms: 2 * s }));
       try {
-        view.setLosProfile(los);
+        view.setLosProfile(los, ray);
         view.holdDopplerRay();
         assert.equal(sent.at(-1), null, 'before the new cast answers');
         view.setLosProfile(null);
-        view.setLosProfile(los);
+        view.setLosProfile(los, ray);
         assert.deepEqual(sent.map((d) => (d as { parcels: unknown[] } | null)?.parcels.length ?? null), [3, null, 3]);
       } finally {
         view.destroy();
@@ -201,14 +222,14 @@ describe('R200c in the 3D page', () => {
     }
     const ov = slice(read('portals/cgm/js/viewer3d.js'), 'function setStudioOverlays(', 'function setCameraControls(');
     const shown = (R200c: number | null) => {
-      const g = [{ visible: false }, { visible: false }, { visible: false }];
+      const g = [{ visible: false }, { visible: false }];
       const rings: unknown[] = [];
-      new Function('frame', 'virialWireSphere', 'impactRingsGroup', 'velocityVectorsGroup', 'triadGroup', 'setGuides', 'setLines', 'render', `${ov}; setStudioOverlays({ showVirialSphere: true, showImpactRings: true, showVelocityVectors: true });`)(
+      new Function('frame', 'virialWireSphere', 'impactRingsGroup', 'triadGroup', 'setGuides', 'setLines', 'render', `${ov}; setStudioOverlays({ showVirialSphere: true, showImpactRings: true, showVelocityVectors: true });`)(
         { R200c }, ...g, {}, (o: { ring: unknown }) => rings.push(o.ring), () => {}, () => {});
       return [...g.map((x) => x.visible), ...rings];
     };
-    assert.deepEqual(shown(null), [false, false, false, false]);
-    assert.deepEqual(shown(210), [true, true, true, true]);
+    assert.deepEqual(shown(null), [false, false, false]);
+    assert.deepEqual(shown(210), [true, true, true]);
   });
 
   it('saved pictures and captions leave it out', () => {

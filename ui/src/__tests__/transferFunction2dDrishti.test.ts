@@ -325,7 +325,6 @@ describe('Wave 88E Drishti-Inspired 2D Gradient-Magnitude Transfer Function Engi
         showScaleBar: false,
         showSightlines: true,
         showImpactRings: true,
-        showVelocityVectors: false,
       },
     };
     const snapshotBefore = JSON.stringify(viewerState);
@@ -343,7 +342,6 @@ describe('Wave 88E Drishti-Inspired 2D Gradient-Magnitude Transfer Function Engi
         showScaleBar: false,
         showSightlines: true,
         showImpactRings: true,
-        showVelocityVectors: false,
       });
     }
 

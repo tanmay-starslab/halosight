@@ -369,10 +369,32 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
         zMax: 1,
       });
 
-      const velVecToggle = el.querySelector('[data-rs-toggle-ctrl="ov-velvec"]')!;
-      velVecToggle.click();
-      assert.equal(mock.renderStudioCalls.at(-1)?.overlays.showVelocityVectors, true);
+      const ringsToggle = el.querySelector('[data-rs-toggle-ctrl="ov-rings"]')!;
+      ringsToggle.click();
+      assert.equal(mock.renderStudioCalls.at(-1)?.overlays.showImpactRings, true);
 
+      panel.dispose();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('has no velocity arrows, and still loads a look saved with them', () => {
+    const dom = installFakeDom();
+    try {
+      const old = createDefaultRenderStudioState();
+      Object.assign(old.overlays, { showVelocityVectors: true, showImpactRings: true });
+      const storage = createMemoryStorage();
+      storage.setItem(STARRED_PRESETS_STORAGE_KEY, JSON.stringify([{ id: 'a', name: 'Old', createdAt: 1, state: old }]));
+      const [saved] = loadStarredPresets(storage);
+      assert.equal(saved.name, 'Old');
+      assert.equal('showVelocityVectors' in saved.state.overlays, false);
+      const mock = createMockHost();
+      const panel = new RenderStudioPanel(mock.host, { storage, initialOpen: true });
+      panel.applyState(old);
+      assert.equal(panel.getState().overlays.showImpactRings, true);
+      assert.equal('showVelocityVectors' in mock.renderStudioCalls.at(-1)!.overlays, false);
+      assert.equal(panel.el.querySelector('[data-rs-toggle-ctrl="ov-velvec"]'), null);
       panel.dispose();
     } finally {
       dom.cleanup();
