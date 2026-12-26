@@ -96,7 +96,7 @@ Draw a circle, an annulus, a box or a polygon on a map and read its aperture sta
 
 HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
 
-HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused, with the number of cells that fits. A file that can only be thinned in blocks is not rescaled, and the map says so.
+HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. Without thinning, a file that does not fit in memory is refused, with the number of cells that fits. A file that can only be thinned in blocks is not rescaled, and the map says so.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -156,7 +156,7 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 
 | Scale | In the catalog |
 | :--- | :--- |
-| ISM | 38 volumes from published simulations: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II, Dhandha et al. (2024), TIGRESS, STARFORGE, SILCC and FIRE-2 disc patches. Each shows its own licence; STARFORGE and SILCC state none |
+| ISM | 38 volumes from published simulations: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II, Dhandha et al. (2024), TIGRESS, STARFORGE, SILCC and FIRE-2 disk patches. Each shows its own license; STARFORGE and SILCC state none |
 | CGM | 519 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS, AGORA and DREAMS |
 | ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA |
 | IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS |
@@ -220,7 +220,7 @@ make dev     # serve on http://127.0.0.1:8790
 - Dense star-forming gas is treated as cold gas where the simulation gives it a pressure instead of a real temperature. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
 - 3D ion views, and some precomputed sightlines, use older ion models without that correction. Use new sightlines and maps from gas cells for numbers. See [docs/IONS_AND_LINES.md](docs/IONS_AND_LINES.md).
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied. Light from star-forming regions is not modeled.
-- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In grid data (RAMSES, Enzo, FLASH, Athena++, TIGRESS, SILCC) they follow each cell's own box. In moving-mesh data each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
+- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In grid data (RAMSES, Enzo, FLASH, Athena++, TIGRESS, SILCC) they follow each cell's own box. In moving-mesh data, and in the five volumes from The Well, each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
 - Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [docs/LINE_WIDTHS.md](docs/LINE_WIDTHS.md).
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
