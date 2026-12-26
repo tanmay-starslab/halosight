@@ -306,7 +306,7 @@ describe('portals/shared/js/export3d.js hardening', () => {
   it('guards sceneMeta, formatGalaxyHeaderLines, buildFilename, buildDeepLink, getFieldTexInfo, and captions', () => {
     const metaNull = sceneMeta(null);
     assert.equal(metaNull.prefix, 'tng50');
-    assert.equal(metaNull.R200c, 246.35);
+    assert.equal(metaNull.R200c, null);
     assert.equal(metaNull.z, 0);
 
     const metaBad = sceneMeta({
@@ -320,7 +320,7 @@ describe('portals/shared/js/export3d.js hardening', () => {
       getSceneSnapshot: () => ({ layers: { dustLaw: 'toString' } }),
     });
     assert.equal(metaBad.z, 0);
-    assert.equal(metaBad.R200c, 246.35);
+    assert.equal(metaBad.R200c, null);
     assert.equal(metaBad.dustLawName, 'SKIRT (THEMIS + Henyey-Greenstein scattering)');
 
     const hdr = formatGalaxyHeaderLines({ sim: 'TNG', snapshot: '9_9', noun: 'Subhalo', galId: '1', z: Number.NaN, R200c: Number.NaN });

@@ -313,6 +313,23 @@ describe('what a figure may say about the drawn spectra', () => {
     });
   });
 
+  it('leaves out the R of a band as soon as one of its lines has a tabulated LSF, in either order', async () => {
+    await withPane(async (pane, inner) => {
+      const { rXray } = store.get().spectraControls;
+      inner.lastCastParams = { object: CGM };
+      const own = pane as unknown as { fitInputFor(s: IonSpectrum, st: unknown): { lsf?: unknown } };
+      const fitInputFor = own.fitInputFor.bind(pane);
+      own.fitInputFor = (s, st) => ({ ...fitInputFor(s, st), lsf: s.ionId === 'SiII_1260' ? {} : undefined });
+      const lines = [spectrum('SiII_1260'), spectrum('MgII_2796')];
+      for (const spectra of [lines, [...lines].reverse()]) {
+        inner.spectra = spectra;
+        assert.equal(pane.getFigureFacts().resolvingPower, '');
+        inner.spectra = [...spectra, spectrum('OVII_21.6')];
+        assert.equal(pane.getFigureFacts().resolvingPower, `${rXray} (X-ray)`);
+      }
+    });
+  });
+
   it('gives a loaded spectrum no b, R or S/N of the object, and calls the made-up one a demo', async () => {
     await withPane(async (pane, inner) => {
       inner.lastCastParams = { object: CGM };

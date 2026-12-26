@@ -7,6 +7,7 @@ import {
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
+  unitToKpcFactor,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { setInlineParts } from '../lib/inlineParts';
@@ -37,6 +38,7 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { setGovernorSource, setGpuTierInfo, setWebGpuInfo } from '../lib/gpuTierInfo';
+import { scaleHasMass } from '../lib/objectFilter';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import type { CosmicObject, LayerState, StudioState, ThemeMode } from '../types';
@@ -1477,6 +1479,11 @@ export class Viewport3D {
   private buildParams(state: StudioState): Record<string, string | number | null> {
     const obj = state.activeObject;
     const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
+    // ISM and IGM entries keep a share of their box as r200c; the box half length goes under its own name.
+    const size = {
+      r200c: scaleHasMass(obj.scale) ? obj.r200c ?? null : null,
+      half_box_kpc: obj.boxSize * 0.5 * unitToKpcFactor(obj.unit),
+    };
     if (isLocal) {
       return {
         mode: 'local',
@@ -1490,7 +1497,7 @@ export class Viewport3D {
         scale: obj.scale,
         suite: obj.suite,
         box_size: obj.boxSize,
-        r200c: obj.r200c ?? obj.boxSize * 0.5,
+        ...size,
         redshift: obj.redshift,
         mstar: obj.mstar ?? null,
         m200c: obj.m200c ?? null,
@@ -1509,7 +1516,7 @@ export class Viewport3D {
       scale: obj.scale,
       suite: obj.suite,
       box_size: obj.boxSize,
-      r200c: obj.r200c ?? obj.boxSize * 0.5,
+      ...size,
       redshift: obj.redshift,
       mstar: obj.mstar ?? null,
       m200c: obj.m200c ?? null,

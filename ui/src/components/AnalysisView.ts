@@ -1750,14 +1750,21 @@ export class AnalysisView {
    */
   private lastDopplerEmitSig = '';
 
+  private dopplerHeld = false;
+
+  /** A new cast begins: the profile at hand is another ray's, so the 3D view draws none until setLosProfile brings the new one. */
+  holdDopplerRay(): void {
+    this.dopplerHeld = true;
+    this.emitDopplerRayProfile();
+  }
+
+  /** Send the traced profile of the current ray to the 3D view, or null once there is none. */
   private emitDopplerRayProfile(): void {
-    const profile = buildDopplerRayProfilePayload(
-      this.losSamples,
-      this.lastUpdate?.activeHosted?.sid ?? null,
-      this.losFromSalsa,
-    );
-    if (!profile || profile.parcels.length < 2) return;
-    const sig = buildDopplerProfileSignature(profile);
+    const profile =
+      this.dopplerHeld || !this.losFromSalsa
+        ? null
+        : buildDopplerRayProfilePayload(this.losSamples, this.lastUpdate?.activeHosted?.sid ?? null, true);
+    const sig = profile ? buildDopplerProfileSignature(profile) : '';
     if (sig === this.lastDopplerEmitSig) return;
     this.lastDopplerEmitSig = sig;
     window.dispatchEvent(new CustomEvent('cgs:los-profile-updated', { detail: profile }));
@@ -1773,6 +1780,7 @@ export class AnalysisView {
     }> | null,
   ): void {
     if (this.destroyed) return;
+    this.dopplerHeld = false;
     const normalized = normalizeLosProfileSamples(samples);
     if (normalized.length > 0) {
       this.externalLosSamples = normalized;

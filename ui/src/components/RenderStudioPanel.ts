@@ -1631,12 +1631,11 @@ export const STUDIO_RULE_TARGETS: Record<string, readonly string[]> = {
     '[data-rs-seg="render-engine-mode"] [data-rs-seg-val="hybrid-volume-3dgs"]',
   ],
   radiativeTransfer: ['[data-rs-seg="splat-rt-mode"] [data-rs-seg-val]'],
-  halo: [
+  halo: ['[data-rs-cam-bookmark="zoom-core"]', '[data-rs-cam-bookmark="wide-halo"]'],
+  r200c: [
     '[data-rs-toggle-ctrl="ov-virial"]',
     '[data-rs-toggle-ctrl="ov-rings"]',
-    '[data-rs-cam-bookmark="zoom-core"]',
     '[data-rs-cam-bookmark="virial-r200c"]',
-    '[data-rs-cam-bookmark="wide-halo"]',
   ],
 };
 

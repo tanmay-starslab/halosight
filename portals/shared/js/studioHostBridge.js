@@ -276,10 +276,11 @@ export function createTelemetryTracker(opts = {}) {
   };
 }
 
-/** The viewer's own canvas while it can draw. null without a viewer, without WebGL, or once the GPU context is lost: such a
-    canvas reads back blank, and a stage overlay's canvas is not the 3D view. */
+/** The viewer's own canvas while it can draw. null without a viewer, without WebGL, once the GPU context is lost, or before
+    the first gas cube is up (`species` is null until then): such a canvas reads back blank or shows an empty scene, and a
+    stage overlay's canvas is not the 3D view. */
 export const liveViewerCanvas = (viewer) =>
-  viewer?.canvas && !viewer.renderer?.getContext?.()?.isContextLost?.() ? viewer.canvas : null;
+  viewer?.canvas && viewer.species !== null && !viewer.renderer?.getContext?.()?.isContextLost?.() ? viewer.canvas : null;
 
 const NEUTRAL_FX = { exposure: 1, contrast: 1, saturation: 1, toneMapping: "linear", bloomStrength: 0, vignette: 0 };
 

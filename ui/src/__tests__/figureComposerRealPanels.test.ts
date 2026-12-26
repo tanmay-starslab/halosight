@@ -299,6 +299,10 @@ describe('the 3D page says what its captured frame shows', () => {
       assert.equal((await capture()).dataUrl, null, 'lost context');
       viewer.renderer = { getContext: () => ({ isContextLost: () => false }) };
       assert.equal((await capture()).dataUrl, PNG);
+      viewer.species = null;
+      assert.equal((await capture()).dataUrl, null, 'the first cube is still loading');
+      viewer.species = 'nH';
+      assert.equal((await capture()).dataUrl, PNG);
       delete viewer.canvas;
       assert.equal((await capture()).dataUrl, null, 'no viewer canvas');
     });

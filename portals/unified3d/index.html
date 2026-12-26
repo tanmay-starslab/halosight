@@ -433,10 +433,26 @@
   [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #c8550e;
   }
+  #v3d-stage .v3d-doppler-note {
+    right: 14px;
+    bottom: 146px;
+    left: auto;
+    top: auto;
+    z-index: 9;
+    max-width: 220px;
+    padding: 6px 10px;
+    font-family: var(--sans);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  #v3d-stage .v3d-doppler-note[hidden] {
+    display: none;
+  }
   /* A wide stage is a projector or a large screen: read from across a room, not from the desk. The scale bar grows by
      its text only, since its length is a distance. */
   @media (min-width: 1500px) {
     #v3d-stage .v3d-leg,
+    #v3d-stage .v3d-doppler-note,
     #v3d-stage .v3d-doppler-leg {
       zoom: 1.35;
     }
@@ -452,6 +468,7 @@
   }
   @media (max-width: 559px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-doppler-leg,
+    #unified3d-shell.drawer-open #v3d-stage .v3d-doppler-note,
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
       opacity: 0;
       pointer-events: none;
@@ -2275,6 +2292,7 @@
   [data-ui-mode="explorer"] .v3d-tr,
   [data-ui-mode="explorer"] .v3d-leg,
   [data-ui-mode="explorer"] .v3d-doppler-leg,
+  [data-ui-mode="explorer"] .v3d-doppler-note,
   [data-ui-mode="explorer"] .v3d-scale,
   [data-ui-mode="explorer"] .v3d-id,
   [data-ui-mode="explorer"] .v3d-pv,
@@ -2299,6 +2317,7 @@
   [data-webgl-missing="1"] .v3d-tr,
   [data-webgl-missing="1"] .v3d-leg,
   [data-webgl-missing="1"] .v3d-doppler-leg,
+  [data-webgl-missing="1"] .v3d-doppler-note,
   [data-webgl-missing="1"] .v3d-scale,
   [data-webgl-missing="1"] .v3d-id,
   [data-webgl-missing="1"] .v3d-pv,
@@ -2310,6 +2329,7 @@
   [data-viewport-empty="1"] .v3d-tr,
   [data-viewport-empty="1"] .v3d-leg,
   [data-viewport-empty="1"] .v3d-doppler-leg,
+  [data-viewport-empty="1"] .v3d-doppler-note,
   [data-viewport-empty="1"] .v3d-scale,
   [data-viewport-empty="1"] .v3d-id,
   [data-viewport-empty="1"] .v3d-pv,
@@ -2749,8 +2769,8 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   const bKpc = Math.max(0, Math.min(1.5, impactB)) * halfKpc * 0.85;
   // Default sightline length, as ScaleLinePreset::sightline_length_kpc: 2 R200c for CGM/ICM,
   // one box crossing otherwise, clamped to the box (matches the ray the spectra are cast on).
-  const r200 = Number(qs.get("r200c"));
-  const halfLen = (scale === "CGM" || scale === "ICM") && r200 > 0 ? Math.min(r200, halfKpc) : halfKpc;
+  const r200 = sentR200cKpc ?? sentHalfBoxKpc;
+  const halfLen = (scale === "CGM" || scale === "ICM") && r200 ? Math.min(r200, halfKpc) : halfKpc;
   return {
     p0: [px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen],
     p1: [px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen],
@@ -2758,10 +2778,14 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   };
 }
 
+// R200c of the object, or null when the app knows none; the box half length only sets ray geometry, never a halo radius.
+const sentR200cKpc = Number(qs.get("r200c")) > 0 ? Number(qs.get("r200c")) : null;
+const sentHalfBoxKpc = Number(qs.get("half_box_kpc")) > 0 ? Number(qs.get("half_box_kpc")) : null;
+
 class UnifiedStudioApp extends EventTarget {
   constructor() {
     super();
-    this.halfKpc = Number(qs.get("r200c") ?? 246.4) || 246.4;
+    this.halfKpc = sentR200cKpc ?? sentHalfBoxKpc ?? 246.4;
     this.selectedId = "custom-ray";
     this.hostedEntries = [];
     this.customRay = {
@@ -2776,7 +2800,7 @@ class UnifiedStudioApp extends EventTarget {
         sim: qs.get("suite") || (mode === "local" ? "Local HDF5 (Rust)" : "TNG50-1"),
         redshift: Number(qs.get("redshift") ?? 0.0) || 0.0,
         subhalo_id: rawObjId || qs.get("galaxy_name") || "488530",
-        R200c_kpc: this.halfKpc,
+        R200c_kpc: sentR200cKpc,
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
@@ -2785,7 +2809,7 @@ class UnifiedStudioApp extends EventTarget {
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
-        R200c_kpc: this.halfKpc,
+        R200c_kpc: sentR200cKpc,
       },
       ions: ION_FALLBACK.map((x, idx) => ({ ...x, order: idx })),
     };
@@ -4703,7 +4727,7 @@ const dopplerRayState = {
   vScale: 250,
   parcels: null,
   sightlineId: null,
-  source: "fallback",
+  source: null,
   beads: [],
 };
 let pendingDopplerRayEnabled = null;
@@ -5294,11 +5318,6 @@ function hostR200cKpc() {
   const fromGal = Number(app?.config?.galaxy?.R200c_kpc);
   if (Number.isFinite(fromGal) && fromGal > 0) return fromGal;
   return null;
-}
-
-// A length for overlay geometry only (Doppler fallback rays, label sizing); never drawn as a halo radius.
-function getActiveR200cKpc() {
-  return hostR200cKpc() ?? (Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 200);
 }
 
 function syncPartTypeTheme3D() {
@@ -6648,7 +6667,7 @@ function renderPartTypeOverlay2D(force = false) {
 
 function setPartTypeLayer(layer, enabled, { silent = false } = {}) {
   const key = layer === "smbh" ? "smbh" : "dm";
-  const next = Boolean(enabled) && (!viewer || !view3dRulesNow?.[key === "dm" ? "halo" : "smbh"]);
+  const next = Boolean(enabled) && (!viewer || !view3dRulesNow?.[key === "dm" ? "r200c" : "smbh"]);
   if (!viewer) {
     pendingPartTypeLayers.set(key, next);
   }
@@ -6717,50 +6736,6 @@ function dopplerVelocityRgb(vKms, vScale = 250, isLight = false) {
   return u <= 0.62 ? lerp3(mid, redMid, u / 0.62) : lerp3(redMid, redHi, (u - 0.62) / 0.38);
 }
 
-function buildFallbackDopplerParcels(entry, nSamples = 72) {
-  if (viewer?.sampleRayVelocityProfile && entry?.p0 && entry?.p1) {
-    const sampled = viewer.sampleRayVelocityProfile(entry.p0, entry.p1, nSamples);
-    if (Array.isArray(sampled) && sampled.length >= 2) return sampled;
-  }
-  const r200 = Math.max(10, getActiveR200cKpc());
-  const p0 = entry?.p0 || [0, 0, -r200];
-  const p1 = entry?.p1 || [0, 0, r200];
-  const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
-  const len = Math.hypot(dx, dy, dz) || 1;
-  const dir = [dx / len, dy / len, dz / len];
-  const raw = [];
-  let maxNh = -99;
-  for (let i = 0; i < nSamples; i++) {
-    const sFrac = i / (nSamples - 1);
-    const px = p0[0] + dx * sFrac;
-    const py = p0[1] + dy * sFrac;
-    const pz = p0[2] + dz * sFrac;
-    const rxy = Math.hypot(px, py);
-    const r3 = Math.hypot(px, py, pz);
-    const xR = Math.max(0.05, r3 / r200);
-    let logNh = -2.4 - 1.5 * Math.log10(1 + (xR / 0.18) ** 2);
-    // Crisp density clumps near inner/mid halo for absorber beads
-    logNh +=
-      0.85 * Math.exp(-(((sFrac - 0.24) / 0.055) ** 2)) +
-      1.15 * Math.exp(-(((sFrac - 0.48) / 0.045) ** 2)) +
-      0.95 * Math.exp(-(((sFrac - 0.67) / 0.050) ** 2)) +
-      0.72 * Math.exp(-(((sFrac - 0.81) / 0.055) ** 2));
-    if (logNh > maxNh) maxNh = logNh;
-    const vCirc = 195 * Math.tanh(rxy / Math.max(6, r200 * 0.08));
-    const tx = rxy > 1e-4 ? -py / rxy : 0;
-    const ty = rxy > 1e-4 ? px / rxy : 0;
-    const vRot = vCirc * (tx * dir[0] + ty * dir[1]);
-    const radProj = r3 > 1e-4 ? (px * dir[0] + py * dir[1] + pz * dir[2]) / r3 : 0;
-    const vLos = vRot + 145 * radProj * Math.min(1, 0.35 + 0.65 * Math.exp(-xR * 0.4)) + 65 * Math.sin(sFrac * Math.PI * 3.4);
-    raw.push({ s_frac: sFrac, v_los_kms: vLos, log_nh: logNh });
-  }
-  const floorNh = Math.max(-7.0, maxNh - 3.0);
-  return raw.map((pt) => {
-    const rel = clampNum((pt.log_nh - floorNh) / Math.max(0.4, maxNh - floorNh), 0, 1);
-    return { ...pt, weight: Math.pow(rel, 1.35) };
-  });
-}
-
 function selectAbsorberCloudBeads(parcels, maxBeads = 6, minBeads = 4) {
   if (!Array.isArray(parcels) || parcels.length < 3) return [];
   const scoreOf = (p) => {
@@ -6824,6 +6799,15 @@ function ensureDopplerLegendElement() {
       "</div>";
     host.appendChild(leg);
   }
+  if (!stageEl.querySelector("#v3-doppler-note")) {
+    const note = document.createElement("div");
+    note.className = "v3d-ov v3d-doppler-note";
+    note.id = "v3-doppler-note";
+    note.setAttribute("role", "status");
+    note.textContent = "No velocity profile is loaded for this object. Open Spectra, then Analysis.";
+    note.hidden = true;
+    leg.insertAdjacentElement("afterend", note);
+  }
   return leg;
 }
 
@@ -6831,8 +6815,10 @@ function syncDopplerLegendDOM() {
   const leg = ensureDopplerLegendElement();
   if (!leg) return;
   const linesHidden = viewer?.linesMode === "none";
-  const show = Boolean(dopplerRayState.enabled) && !linesHidden;
-  leg.hidden = !show;
+  const on = Boolean(dopplerRayState.enabled) && !linesHidden;
+  leg.hidden = !on || !dopplerRayState.parcels;
+  const note = stageEl.querySelector("#v3-doppler-note");
+  if (note) note.hidden = !on || Boolean(dopplerRayState.parcels);
   const vMax = Math.round(dopplerRayState.vScale || 250);
   const loEl = leg.querySelector(".v3d-doppler-lo");
   const hiEl = leg.querySelector(".v3d-doppler-hi");
@@ -6892,12 +6878,14 @@ function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
   if (!viewer?.THREE || !dopplerRayGroup) return;
   const T = viewer.THREE;
   const linesHidden = viewer?.linesMode === "none";
-  const visible = Boolean(dopplerRayState.enabled) && !linesHidden;
+  const parcels = dopplerRayState.parcels;
+  const visible = Boolean(dopplerRayState.enabled) && !linesHidden && Boolean(parcels);
   dopplerRayGroup.visible = visible;
   viewer?.setSelectedRaySuppressed?.(visible);
   syncDopplerLegendDOM();
 
   if (!visible) {
+    dopplerRayState.beads = [];
     if (triggerRender) viewer.render?.();
     return;
   }
@@ -6913,10 +6901,6 @@ function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
   const p1 = entry.p1;
   const isLight = document.documentElement.dataset.theme === "light";
   const vScale = dopplerRayState.vScale || 250;
-  const parcels =
-    Array.isArray(dopplerRayState.parcels) && dopplerRayState.parcels.length >= 2
-      ? dopplerRayState.parcels
-      : buildFallbackDopplerParcels(entry, 72);
 
   const n = parcels.length;
   const pts = new Array(n);
@@ -7803,8 +7787,9 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const preset = normalizeCameraPreset(rawPreset);
   if (!preset) return false;
   // Halo-frame presets (disk normal, R200c) are off without a host halo (view3d_rules "halo"), whatever asked for them.
-  if (view3dRulesNow?.halo && preset !== "iso" && preset !== "reset") {
-    if (!silent) showToast(view3dRulesNow.halo, { warn: true });
+  const off = preset === "virial-r200c" ? view3dRulesNow?.r200c : view3dRulesNow?.halo;
+  if (off && preset !== "iso" && preset !== "reset") {
+    if (!silent) showToast(off, { warn: true });
     return false;
   }
   if (!viewer || !viewer.THREE || !viewer.camera || !viewer.controls) {
@@ -9561,6 +9546,8 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
   mount(root, app, {
     controls,
     viz: app.config.viz,
+    // The manifest of a local file carries a share of its box as R200c, and boxes without a host halo have none.
+    ...(scale === "IGM" || scale === "ISM" ? { r200cKpc: null } : mode === "local" ? { r200cKpc: sentR200cKpc } : {}),
     ...(fallbackManifest ? { manifest: fallbackManifest } : {}),
     species: qs.get("species") || "nH",
     suppressLodHud: isEmbeddedStudio,
@@ -10240,7 +10227,7 @@ window.addEventListener("message", (ev) => {
     const params = msg.params || {};
     const keys = [
       "mode", "viz_base", "manifest_url", "catalog_url", "galaxy_name",
-      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "redshift", "mstar", "m200c", "species"
+      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "half_box_kpc", "redshift", "mstar", "m200c", "species"
     ];
     for (const k of keys) {
       if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {
@@ -10604,7 +10591,8 @@ var studioBackdrop = DEFAULT_BACKDROP;
 var splatPackReady = null;
 
 const VIEW3D_RULE_TARGETS = {
-  halo: ['#v3d-controls [data-p="face-on"]', '#v3d-controls [data-p="edge-on"]', "#v3-dm-halo"],
+  halo: ['#v3d-controls [data-p="face-on"]', '#v3d-controls [data-p="edge-on"]'],
+  r200c: ["#v3-dm-halo"],
   smbh: ["#v3-smbh"],
   fov: ["#v3-fov"],
   colorblindSafe: ["#v3-cmap"],
@@ -10715,7 +10703,7 @@ function applyView3dRules() {
     }
   }
   // A control that stops applying also stops acting.
-  if (rules.halo && partTypeState.dm) setPartTypeLayer("dm", false, { silent: true });
+  if (rules.r200c && partTypeState.dm) setPartTypeLayer("dm", false, { silent: true });
   if (rules.smbh && partTypeState.smbh) setPartTypeLayer("smbh", false, { silent: true });
   if (rules[currentRenderMode]) setRenderMode("clipmap", { silent: true });
   if (rules.compareDiff && cmp3dMode === "diff") set3dCompareMode("off");

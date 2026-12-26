@@ -2086,6 +2086,7 @@ export class SpectraPane {
           }
           this.lastCastKey = nextKey;
           this.clampCaliperToWindow(state.spectraControls.velWindow);
+          this.analysisView?.holdDopplerRay();
           this.syncAnalysisView(state);
           const isScrubOnly =
             !changed.has('activeObject') &&
@@ -9177,7 +9178,7 @@ export class SpectraPane {
     const byBand = new Map<SpectralBand, number>();
     for (const spec of cast ? visible : []) {
       const { resolvingPower, lsf } = this.fitInputFor(spec, st);
-      byBand.set(spec.band, lsf ? 0 : resolvingPower);
+      byBand.set(spec.band, lsf || byBand.get(spec.band) === 0 ? 0 : resolvingPower);
     }
     const known = [...byBand].filter(([, r]) => r > 0);
     return {

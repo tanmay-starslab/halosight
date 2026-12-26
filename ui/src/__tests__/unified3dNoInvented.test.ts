@@ -1,0 +1,219 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { withDom } from '../test/domHarness';
+import { Viewport3D } from '../components/Viewport3D';
+import { AnalysisView } from '../components/AnalysisView';
+import { CATALOG_OBJECTS } from '../data/catalog';
+import { STUDIO_RULE_TARGETS } from '../components/RenderStudioPanel';
+import type { CosmicObject } from '../types';
+// @ts-expect-error -- plain JS shared portal module import
+import { buildFigureVisualCaption, buildLatexCaption, formatGalaxyHeaderLines, sceneMeta } from '../../../portals/shared/js/export3d.js';
+// @ts-expect-error -- plain JS shared portal module import
+import { view3dControlRules } from '../../../portals/shared/js/view3d_rules.js';
+
+const read = (p: string) => readFileSync(resolve(process.cwd(), '..', p), 'utf8');
+const page = read('portals/unified3d/index.html');
+const VIEWERS = ['cgm', 'icm', 'igm', 'ism'] as const;
+
+/** Text from `from` up to `to`: the page script is inline, so its functions run from the source. */
+function slice(src: string, from: string, to: string): string {
+  const i = src.indexOf(from);
+  const j = src.indexOf(to, i);
+  assert.ok(i >= 0 && j > i, `${from} not found`);
+  return src.slice(i, j);
+}
+
+describe('the velocity ribbon of the 3D page', () => {
+  class Geometry {
+    attributes: Record<string, { array: Float32Array }> = {};
+    setAttribute(k: string, a: { array: Float32Array }) { this.attributes[k] = a; }
+    getAttribute(k: string) { return this.attributes[k]; }
+    setIndex() {}
+    dispose() {}
+  }
+  const THREE = {
+    BufferGeometry: Geometry,
+    BufferAttribute: class { constructor(public array: Float32Array) {} getX() { return 0; } setX() {} },
+    Vector2: class { x = 1; y = 1; },
+  };
+  const received = [0, 0.25, 0.5, 0.75, 1].map((s, i) => ({ s_frac: s, v_los_kms: -200 + 100 * i, log_nh: -4 + (i % 2), weight: i % 2 ? 0.9 : 0.2 }));
+
+  const withRibbon = (run: (r: {
+    state: { enabled: boolean; parcels: unknown };
+    group: { visible: boolean };
+    line: { geometry: Geometry };
+    beads: { geometry: Geometry };
+    suppressed: () => boolean;
+    rebuild: () => void;
+    profile: (msg: unknown) => void;
+    el: (id: string) => HTMLElement;
+  }) => void) =>
+    withDom(({ document }) => {
+      const stageEl = document.createElement('div');
+      const obj = () => ({ geometry: new Geometry(), visible: true });
+      const group = { visible: false };
+      const line = obj();
+      const beads = obj();
+      let suppressed = false;
+      const viewer = { THREE, linesMode: 'selected', render() {}, setSelectedRaySuppressed: (v: boolean) => { suppressed = v; } };
+      const uniform = { uP0: { value: { set() {} } }, uP1: { value: { set() {} } } };
+      const src = slice(page, 'const dopplerRayState = {', 'let pendingDopplerRayEnabled')
+        + slice(page, 'function dopplerVelocityRgb(', 'function attachDopplerRay3DLayer(').replace(/function syncDopplerRibbonUniforms\(\) \{/, '$& return;')
+        + slice(page, 'function setDopplerRayProfile(', 'function disposeDopplerRay3DLayer(');
+      const api = new Function(
+        'document', 'stageEl', 'viewer', 'dopplerRayGroup', 'dopplerLineObj', 'dopplerBeadsPoints', 'dopplerRibbonMesh', 'dopplerRibbonUniforms',
+        'dopplerEndsPoints', 'dopplerBeadsUniforms', 'dopplerEndsUniforms', 'clampNum', 'activeRayEntry', 'parcelState',
+        `${src}; return { state: dopplerRayState, rebuild: rebuildDopplerRayGeometry, profile: setDopplerRayProfile };`,
+      )(
+        document, stageEl, viewer, group, line, beads, obj(), uniform, obj(), null, null,
+        (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v)),
+        () => ({ p0: [0, 0, -10], p1: [0, 0, 10] }), { active: false },
+      );
+      run({ ...api, group, line, beads, suppressed: () => suppressed, el: (id) => stageEl.querySelector<HTMLElement>(`#${id}`)! });
+    });
+
+  it('draws nothing without a received profile, keeps the plain ray, and says so in one line', async () => {
+    await withRibbon((r) => {
+      r.state.enabled = true;
+      r.rebuild();
+      assert.equal(r.group.visible, false);
+      assert.equal(r.line.geometry.attributes.color, undefined);
+      assert.equal(r.beads.geometry.attributes.position, undefined);
+      assert.equal(r.suppressed(), false, 'the plain sightline stays');
+      assert.equal(r.el('v3-doppler-leg').hidden, true, 'no velocity legend');
+      assert.equal(r.el('v3-doppler-note').hidden, false);
+      assert.match(r.el('v3-doppler-note').textContent!, /^No velocity profile is loaded for this object\. /);
+      r.state.enabled = false;
+      r.rebuild();
+      assert.equal(r.el('v3-doppler-note').hidden, true, 'control off: no line');
+    });
+  });
+
+  it('draws a received profile, and stops when it is taken back', async () => {
+    await withRibbon((r) => {
+      r.state.enabled = true;
+      r.profile({ parcels: received, vMaxKms: 250 });
+      assert.equal(r.group.visible, true);
+      assert.equal(r.suppressed(), true);
+      assert.equal(r.line.geometry.attributes.color.array.length, received.length * 3);
+      assert.deepEqual([...r.line.geometry.attributes.position.array.slice(3, 6)], [0, 0, -5]);
+      const [red0, , blue0] = r.line.geometry.attributes.color.array;
+      assert.ok(blue0 > red0, 'the approaching end is blue');
+      assert.ok(r.beads.geometry.attributes.position.array.length > 0);
+      assert.deepEqual([r.el('v3-doppler-leg').hidden, r.el('v3-doppler-note').hidden], [false, true]);
+      r.profile({ parcels: [] });
+      assert.deepEqual([r.group.visible, r.suppressed(), r.el('v3-doppler-leg').hidden, r.el('v3-doppler-note').hidden], [false, false, true, false]);
+    });
+  });
+
+  it('has no velocity formula left, and the CGM viewer tells its live line mode', () => {
+    assert.doesNotMatch(page, /buildFallbackDopplerParcels|vCirc/);
+    for (const v of VIEWERS) assert.doesNotMatch(read(`portals/${v}/js/viewer3d.js`), /sampleRayVelocityProfile|vCirc/);
+    // A getter inside Object.assign is read once: the page then always saw the first mode, "none".
+    const cgm = read('portals/cgm/js/viewer3d.js');
+    assert.doesNotMatch(slice(cgm, '  Object.assign(viewer, {getSceneSnapshot', '    dispose() {'), /\bget \w+\(\)/);
+    assert.match(slice(cgm, '  const viewer = {webgl2: true', '\n  };'), /get linesMode\(\) \{ return linesMode; \}/);
+  });
+
+  it('the app takes the profile back as soon as another ray is cast, and sends it again for the first ray', async () => {
+    await withDom(async ({ window }) => {
+      const view = new AnalysisView({} as never);
+      const sent: unknown[] = [];
+      window.addEventListener('cgs:los-profile-updated', (e) => sent.push((e as unknown as CustomEvent).detail));
+      const los = [-10, 0, 10].map((s) => ({ s_kpc: s, log_nh: -4, log_t: 5, log_z: -1, v_los_kms: 2 * s }));
+      try {
+        view.setLosProfile(los);
+        view.holdDopplerRay();
+        view.setLosProfile(null);
+        view.setLosProfile(los);
+        assert.deepEqual(sent.map((d) => (d as { parcels: unknown[] } | null)?.parcels.length ?? null), [3, null, 3]);
+      } finally {
+        view.destroy();
+      }
+    });
+  });
+});
+
+describe('R200c in the 3D page', () => {
+  const params = (over: Partial<CosmicObject>, scale: CosmicObject['scale'] = 'CGM') => {
+    const state = { activeObject: { ...CATALOG_OBJECTS.find((o) => o.scale === scale)!, ...over }, cloudyModel: 'c17-fg11' };
+    return (Viewport3D.prototype as unknown as { buildParams(s: unknown): Record<string, unknown> }).buildParams.call({ localVizN: null }, state);
+  };
+
+  it('the app sends R200c only when the object has one, and the box half length under its own name', () => {
+    for (const local of [{}, { vizBaseUrl: undefined }]) {
+      assert.deepEqual((({ r200c, half_box_kpc }) => ({ r200c, half_box_kpc }))(params({ ...local, r200c: undefined, boxSize: 320, unit: 'kpc' })), { r200c: null, half_box_kpc: 160 });
+      assert.equal(params({ ...local, r200c: 211 }).r200c, 211);
+      assert.equal(params({ ...local, r200c: undefined, boxSize: 8, unit: 'Mpc' }, 'ICM').half_box_kpc, 4000);
+    }
+    // these entries hold a share of their box as r200c
+    for (const s of ['ISM', 'IGM'] as const) assert.equal(params({}, s).r200c, null);
+  });
+
+  it('the page never turns the box into an R200c', () => {
+    const src = slice(page, 'const sentR200cKpc', 'class UnifiedStudioApp') + slice(page, 'class UnifiedStudioApp', 'const app = new');
+    const app = (q: string) =>
+      new Function('qs', 'mode', 'vizCfg', 'ION_FALLBACK', `${src}; return new UnifiedStudioApp();`)(new URLSearchParams(q), 'local', {}, []);
+    const none = app('half_box_kpc=160');
+    assert.deepEqual([none.halfKpc, none.config.galaxy.R200c_kpc, none.config.frame.R200c_kpc], [160, null, null]);
+    const known = app('half_box_kpc=160&r200c=100');
+    assert.deepEqual([known.halfKpc, known.config.galaxy.R200c_kpc], [100, 100]);
+    // the manifest of a local file and of a box carries a share of the box
+    const opt = page.match(/\.\.\.\((scale === "IGM"[^\n]*)\),\n/)![1];
+    const sent = (scale: string, mode: string, r: number | null) => new Function('scale', 'mode', 'sentR200cKpc', `return (${opt});`)(scale, mode, r);
+    assert.deepEqual([sent('IGM', 'hosted', 5), sent('ISM', 'local', 5), sent('CGM', 'local', null), sent('ICM', 'local', 900), sent('CGM', 'hosted', null)],
+      [{ r200cKpc: null }, { r200cKpc: null }, { r200cKpc: null }, { r200cKpc: 900 }, {}]);
+    for (const v of VIEWERS) assert.match(read(`portals/${v}/js/viewer3d.js`), /if \(opts\.r200cKpc !== undefined\) frame\.R200c = opts\.r200cKpc;/);
+  });
+
+  it('the guide ring keeps a round radius and names no R200c without one', () => {
+    for (const v of VIEWERS) {
+      const src = read(`portals/${v}/js/viewer3d.js`);
+      assert.doesNotMatch(src, /246\.35/);
+      const legend = { innerHTML: '' };
+      const scaled: number[] = [];
+      const run = (R200c: number | null) => {
+        scaled.length = 0;
+        new Function('frame', 'ring', 'arrow', 'camera', 'stage', 'hVis', 'q', 'boxScale', 'fmtLenKpc', 'SCALE_CANDIDATES',
+          `let ringR = 0; ${slice(src, 'function guideFit() {', '  /* tune4: 0 in close views')}; guideFit();`)(
+          { R200c }, { quaternion: { copy() {} }, scale: { setScalar: (r: number) => scaled.push(r) } }, { setLength() {} }, {},
+          { clientWidth: 600, clientHeight: 600 }, () => 300, () => legend, 1, (r: number) => `${r} kpc`, [50, 100, 200, 500]);
+        return legend.innerHTML;
+      };
+      assert.match(run(null), /guides: ring 200 kpc<br>/, v);
+      assert.deepEqual(scaled, [200], `${v}: ring of unit radius`);
+      assert.match(run(210), /ring R<sub>200c<\/sub> = 210 kpc/, v);
+      assert.deepEqual(scaled, [210]);
+      assert.match(run(900), /ring 200 kpc \(R<sub>200c<\/sub> = 900 kpc is off-screen\)/, v);
+    }
+    const ov = slice(read('portals/cgm/js/viewer3d.js'), 'function setStudioOverlays(', 'function setCameraControls(');
+    const shown = (R200c: number | null) => {
+      const g = [{ visible: false }, { visible: false }, { visible: false }];
+      const rings: unknown[] = [];
+      new Function('frame', 'virialWireSphere', 'impactRingsGroup', 'velocityVectorsGroup', 'triadGroup', 'setGuides', 'setLines', 'render', `${ov}; setStudioOverlays({ showVirialSphere: true, showImpactRings: true, showVelocityVectors: true });`)(
+        { R200c }, ...g, {}, (o: { ring: unknown }) => rings.push(o.ring), () => {}, () => {});
+      return [...g.map((x) => x.visible), ...rings];
+    };
+    assert.deepEqual(shown(null), [false, false, false, false]);
+    assert.deepEqual(shown(210), [true, true, true, true]);
+  });
+
+  it('saved pictures and captions leave it out', () => {
+    const viewer = (R200c: number | null) => ({ frame: { R200c }, app: { config: { galaxy: { sim: 'X', subhalo_id: '1' } } }, getSceneSnapshot: () => ({}) });
+    const all = (R: number | null) => [buildFigureVisualCaption(viewer(R)), buildLatexCaption(viewer(R)), formatGalaxyHeaderLines(sceneMeta(viewer(R))).line2];
+    assert.equal(sceneMeta(viewer(null)).R200c, null);
+    for (const t of all(null)) assert.doesNotMatch(t, /200|kpc\)|undefined|null|NaN/);
+    for (const t of all(210)) assert.match(t, /R_\{200\\mathrm\{c\}\} = 210/);
+  });
+
+  it('a galaxy without R200c keeps its face-on and edge-on views, and loses only what needs the radius', () => {
+    const rules = view3dControlRules({ scale: 'CGM', hostR200cKpc: null });
+    assert.deepEqual([rules.halo, rules.r200c], [null, 'No R200c for this object']);
+    assert.equal(view3dControlRules({ scale: 'CGM', hostR200cKpc: 210 }).r200c, null);
+    assert.equal(view3dControlRules({ scale: 'IGM', hostR200cKpc: 210 }).r200c, 'No host halo in a cosmic-web box');
+    assert.match(page, /r200c: \["#v3-dm-halo"\]/);
+    assert.equal(STUDIO_RULE_TARGETS.r200c.length, 3);
+  });
+});

@@ -6040,9 +6040,7 @@ function bootstrap(): () => void {
   });
   listenWindow('cgs:los-profile-updated', (ev) => {
     const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
-    if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
-      viewport.setDopplerRayProfile(detail);
-    }
+    viewport.setDopplerRayProfile(detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2 ? detail : null);
   });
   listenWindow('cgs:ion-selected', (ev) => {
     const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
