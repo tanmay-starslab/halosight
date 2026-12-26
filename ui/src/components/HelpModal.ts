@@ -916,7 +916,7 @@ export class HelpModal {
           <p>Open the <strong>Controls</strong> drawer in the 3D bottom dock (or the <strong>View</strong> menu) to toggle multi-component astrophysical overlays:</p>
           <ul>
             <li><strong>Gas Volume:</strong> GPU WebGL2 3D ray-marched gas cube (Column Density, CLOUDY Surface Brightness, 3D Volume, or 2D Slice).</li>
-            <li><strong>Stars / Stellar Light:</strong> 3D procedural &amp; catalog-scaled stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with Lupton asinh RGB mapping. Includes live <em>Brightness</em> and <em>μ₀</em> controls.</li>
+            <li><strong>Stars / Stellar Light:</strong> Ray-marched light of the star particles in the cutout, or an estimate from the gas when it has none, with Lupton asinh RGB mapping. Includes live <em>Brightness</em> and <em>μ₀</em> controls.</li>
             <li><strong>Dust Lanes / Extinction:</strong> 3D filamentary dark dust lanes aligned with the midplane disk / cold ISM filaments across 5 attenuation laws (SKIRT, Temet MW, Calzetti+00, CCM89, Pei+92).</li>
             <li><strong>Virial R₂₀₀c Reference Shell:</strong> Crisp geodesic wireframe sphere marking the virial radius R₂₀₀c.</li>
             <li><strong>3D Sightline Ray &amp; Bounding Box:</strong> Interactive quasar/background sightline beam showing entry/exit nodes and impact parameter vector <em>b</em>.</li>
