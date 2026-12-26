@@ -30,8 +30,9 @@
 use crate::kinematics::C_KMS;
 use crate::snapshot::SplitMix64;
 use crate::voigt::{apply_photon_noise, convolve_lsf, SQRT_PI_E2_OVER_MEC};
+use crate::voigt_fit::fit_check::{usable, WEAK_DETECTED_SIGMA};
 use crate::voigt_fit::{
-    evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
+    damped_start, evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
     TransitionFitOutput, TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest,
     LINE_ID_CATALOG, MAX_VOIGT_FIT_TRANSITIONS,
 };
@@ -2089,7 +2090,7 @@ fn extract_transition_slice(
 fn make_guess(v: f64, log_n: f64, b: f64) -> VoigtComponentGuess {
     VoigtComponentGuess {
         v_center_kms: v,
-        log10_n_cm2: log_n.clamp(11.0, 21.0),
+        log10_n_cm2: log_n.clamp(11.0, crate::voigt_fit::LOG_N_MAX),
         b_kms: b.clamp(3.0, 120.0),
         fixed: false,
         fix_v: false,
@@ -2098,6 +2099,64 @@ fn make_guess(v: f64, log_n: f64, b: f64) -> VoigtComponentGuess {
         tie_v_to: None,
         tie_b_to: None,
     }
+}
+
+/// Start of a one-component fit: the deepest point of the spectrum (smoothed over 3 pixels) and its apparent depth.
+/// Where that point is not significant by itself and lies outside the most significant absorption of any width, as a
+/// noise spike beside a shallow line does, that absorption.
+pub(crate) fn deepest_start(t: &TransitionSpectrumInput) -> VoigtComponentGuess {
+    // Seed column densities from the transition's own atomic data (every caller fills it).
+    let lambda_cm = t.lambda_rest_a.unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a) * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * t.f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
+    let (p_vel, p_flx) = (&t.vel_kms, &t.flux);
+    let n_p = p_vel.len();
+    let mut min_idx = n_p / 2;
+    let mut min_sm = f64::INFINITY;
+    for i in 1..(n_p - 1) {
+        let f_sm = 0.25 * p_flx[i - 1] + 0.5 * p_flx[i] + 0.25 * p_flx[i + 1];
+        if f_sm < min_sm {
+            min_sm = f_sm;
+            min_idx = i;
+        }
+    }
+    let (mut v0, mut b0) = (p_vel[min_idx], 20.0);
+    let err = |i: usize| t.flux_err.get(i).copied().unwrap_or(f64::INFINITY);
+    let at = min_idx.max(1);
+    let err_sm = (0.25 * err(at - 1)).hypot(0.5 * err(at)).hypot(0.25 * err(at + 1));
+    if err_sm.is_nan() || 1.0 - min_sm <= WEAK_DETECTED_SIGMA * err_sm {
+        if let Some((v, width, depth)) = most_significant_window(t).filter(|w| (w.0 - v0).abs() > 0.5 * w.1) {
+            (v0, b0, min_sm) = (v, 0.5 * width, 1.0 - depth);
+        }
+    }
+    let tau_pk = (-(min_sm.clamp(0.01, 0.96)).ln()).max(0.15);
+    let log_n0 = ((tau_pk * b0 * 1e5) / coeff_tau.max(1e-24))
+        .max(1e11)
+        .log10()
+        .clamp(11.5, 19.5);
+    make_guess(v0, log_n0, b0)
+}
+
+/// Centre [km/s], width [km/s] and mean depth of the window with the most significant absorption, over widths of 2, 4,
+/// 8... pixels up to half the spectrum.
+fn most_significant_window(t: &TransitionSpectrumInput) -> Option<(f64, f64, f64)> {
+    let px = usable(t);
+    // running sums of the weights and of the weighted depths
+    let mut sums = vec![(0.0, 0.0)];
+    for &i in &px {
+        let (w, d) = sums[sums.len() - 1];
+        let wi = t.flux_err[i].powi(-2);
+        sums.push((w + wi, d + wi * (1.0 - t.flux[i])));
+    }
+    let widths = std::iter::successors(Some(2), |k| Some(2 * k)).take_while(|k| 2 * k <= px.len());
+    widths
+        .flat_map(|k| (0..=px.len() - k).step_by((k / 4).max(1)).map(move |i| (i, i + k)))
+        .map(|(i, j)| (i, j, sums[j].0 - sums[i].0, sums[j].1 - sums[i].1))
+        .filter(|&(_, _, w, d)| w > 0.0 && d > 0.0)
+        .max_by(|a, b| (a.3 / a.2.sqrt()).total_cmp(&(b.3 / b.2.sqrt())))
+        .map(|(i, j, w, d)| {
+            let (first, last) = (t.vel_kms[px[i]], t.vel_kms[px[j - 1]]);
+            (0.5 * (first + last), (last - first).abs(), d / w)
+        })
 }
 
 /// Find the deepest residual absorption trough across all fitted transitions (smoothed over 3 pixels).
@@ -2187,6 +2246,27 @@ fn check_deblend(best: &crate::voigt_fit::VoigtLmResult, req: &AutoDeblendReques
     };
     let components: Vec<_> = best.components.iter().map(|c| (c.v_center_kms, c.log10_n_cm2, c.b_kms)).collect();
     Some(crate::voigt_fit::fit_check::check_column(&line, &components, req.weaker_lines.iter().cloned()))
+}
+
+/// [`auto_deblend_voigt`] on one spectrum, with the settings of the Spectra pane.
+pub(crate) fn deblend_line(line: &TransitionSpectrumInput, max_components: usize) -> Result<AutoDeblendResult, String> {
+    auto_deblend_voigt(&AutoDeblendRequest {
+        wave_a: Vec::new(),
+        flux_norm: Vec::new(),
+        flux_norm_err: Vec::new(),
+        preset: None,
+        redshift: line.redshift.unwrap_or(0.0),
+        line_ids: Vec::new(),
+        resolving_power: line.resolving_power,
+        v_window_kms: default_v_window(),
+        max_components,
+        delta_bic_threshold: DEFAULT_DELTA_BIC_THRESHOLD,
+        object_name: None,
+        transitions: vec![line.clone()],
+        lsf: line.lsf,
+        null_test: true,
+        weaker_lines: Vec::new(),
+    })
 }
 
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
@@ -2353,52 +2433,39 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         ));
     }
 
-    // Seed column densities from the primary transition's own atomic data (both paths fill it).
-    let lambda_cm = transitions[0]
-        .lambda_rest_a
-        .unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a)
-        * 1e-8;
+    let lambda_cm = transitions[0].lambda_rest_a.unwrap_or(LINE_ID_CATALOG[7].lambda_rest_a) * 1e-8;
     let coeff_tau =
         SQRT_PI_E2_OVER_MEC * transitions[0].f_osc.unwrap_or(LINE_ID_CATALOG[7].f_osc) * lambda_cm;
-
-    // Seed k = 1 at deepest smoothed optical depth peak of primary transition
-    let p_vel = &transitions[0].vel_kms;
-    let p_flx = &transitions[0].flux;
-    let n_p = p_vel.len();
-    let mut min_idx = n_p / 2;
-    let mut min_sm = f64::INFINITY;
-    for i in 1..(n_p - 1) {
-        let f_sm = 0.25 * p_flx[i - 1] + 0.5 * p_flx[i] + 0.25 * p_flx[i + 1];
-        if f_sm < min_sm {
-            min_sm = f_sm;
-            min_idx = i;
-        }
-    }
-    let tau_pk = (-(min_sm.clamp(0.01, 0.96)).ln()).max(0.15);
-    let b0 = 20.0;
-    let log_n0 = ((tau_pk * b0 * 1e5) / coeff_tau.max(1e-24))
-        .max(1e11)
-        .log10()
-        .clamp(11.5, 19.5);
 
     let mut fit_results: Vec<crate::voigt_fit::VoigtLmResult> = Vec::with_capacity(max_k);
     let mut bic_points: Vec<BicModelPoint> = Vec::with_capacity(max_k);
 
-    let mut current_guesses: Vec<VoigtComponentGuess> = vec![make_guess(p_vel[min_idx], log_n0, b0)];
+    let mut current_guesses: Vec<VoigtComponentGuess> = vec![deepest_start(&transitions[0])];
     let mut optimal_idx = 0usize;
 
-    for k in 1..=max_k {
-        let mut best_fit_k = fit_voigt_lm(&VoigtLmRequest {
+    let fit = |initial_components: Vec<VoigtComponentGuess>| {
+        fit_voigt_lm(&VoigtLmRequest {
             transitions: transitions.clone(),
             resolving_power: r_default,
             lsf: req.lsf,
             redshift: Some(req.redshift),
-            initial_components: current_guesses.clone(),
+            initial_components,
             max_iterations: Some(70),
             v_fit_min_kms: None,
             v_fit_max_kms: None,
             object_name: Some(obj_default.clone()),
-        })?;
+        })
+    };
+    for k in 1..=max_k {
+        // A damped trough is fitted from its wings; the thin start is for one that is not damped after all.
+        let from_wings = damped_start(&transitions[0]).filter(|_| k == 1).and_then(|start| fit(vec![start]).ok());
+        let mut best_fit_k = match from_wings {
+            Some(wings) if wings.chi2_red < 1.5 => wings,
+            wings => {
+                let thin = fit(current_guesses.clone())?;
+                wings.filter(|w| w.chi2 < thin.chi2).unwrap_or(thin)
+            }
+        };
 
         // For k >= 2, also test splitting the broadest previous component (classic VPFIT safeguard
         // against local minima on closely blended velocity profiles) and keep the lower-chi2 solution.
@@ -2418,22 +2485,12 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
                         .map(|(_, c)| make_guess(c.v_center_kms, c.log10_n_cm2, c.b_kms))
                         .collect();
                     let offset = (0.45 * wide_c.b_kms).clamp(8.0, 35.0);
-                    let half_log_n = (wide_c.log10_n_cm2 - 0.301).clamp(11.0, 20.5);
+                    let half_log_n = wide_c.log10_n_cm2 - 0.301;
                     let sub_b = (0.65 * wide_c.b_kms).clamp(6.0, 60.0);
                     split_guesses.push(make_guess(wide_c.v_center_kms - offset, half_log_n, sub_b));
                     split_guesses.push(make_guess(wide_c.v_center_kms + offset, half_log_n, sub_b));
 
-                    if let Ok(alt_fit) = fit_voigt_lm(&VoigtLmRequest {
-                        transitions: transitions.clone(),
-                        resolving_power: r_default,
-                        lsf: req.lsf,
-                        redshift: Some(req.redshift),
-                        initial_components: split_guesses,
-                        max_iterations: Some(70),
-                        v_fit_min_kms: None,
-                        v_fit_max_kms: None,
-                        object_name: Some(obj_default.clone()),
-                    }) {
+                    if let Ok(alt_fit) = fit(split_guesses) {
                         if alt_fit.chi2 < best_fit_k.chi2 {
                             best_fit_k = alt_fit;
                         }
@@ -2756,7 +2813,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
     vec![
         FinderPresetInfo {
             id: "cos_ovi_civ".into(),
-            title: "HST/COS Warm-Hot O VI + C IV System".into(),
+            title: "Demo: HST/COS Warm-Hot O VI + C IV System".into(),
             instrument: "HST/COS G130M + G160M".into(),
             redshift_hint: 0.2270,
             resolving_power: 18_000.0,
@@ -2766,7 +2823,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
         },
         FinderPresetInfo {
             id: "hires_mgii_feii".into(),
-            title: "Keck/HIRES 2-Component Mg II + Fe II System".into(),
+            title: "Demo: Keck/HIRES 2-Component Mg II + Fe II System".into(),
             instrument: "Keck/HIRES".into(),
             redshift_hint: 0.6540,
             resolving_power: 45_000.0,
@@ -2776,7 +2833,7 @@ pub fn builtin_finder_presets() -> Vec<FinderPresetInfo> {
         },
         FinderPresetInfo {
             id: "uves_civ_siiv".into(),
-            title: "VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
+            title: "Demo: VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
             instrument: "VLT/UVES".into(),
             redshift_hint: 1.4250,
             resolving_power: 50_000.0,
@@ -2900,7 +2957,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "hires_mgii_feii".into(),
-                title: "Keck/HIRES 2-Component Mg II + Fe II System".into(),
+                title: "Demo: Keck/HIRES 2-Component Mg II + Fe II System".into(),
                 instrument: "Keck/HIRES".into(),
                 resolving_power: r,
                 snr,
@@ -2964,7 +3021,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "uves_civ_siiv".into(),
-                title: "VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
+                title: "Demo: VLT/UVES Multi-Component C IV + Si IV Absorber".into(),
                 instrument: "VLT/UVES".into(),
                 resolving_power: r,
                 snr,
@@ -3028,7 +3085,7 @@ pub fn build_benchmark_spectrum(preset_id: &str) -> BenchmarkSpectrum {
                 .collect();
             BenchmarkSpectrum {
                 id: "cos_ovi_civ".into(),
-                title: "HST/COS Warm-Hot O VI + C IV System".into(),
+                title: "Demo: HST/COS Warm-Hot O VI + C IV System".into(),
                 instrument: "HST/COS G130M + G160M".into(),
                 resolving_power: r,
                 snr,
@@ -3702,6 +3759,22 @@ pub fn synthesize_flat_noise_spectrum(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Noise off the centre of a broad shallow line moves the start only when it lies outside that line.
+    #[test]
+    fn the_fit_starts_at_the_deepest_pixel_unless_that_is_noise_beside_the_line() {
+        let start = |spike: f64| {
+            let vel_kms: Vec<f64> = (-100..=100).map(|i| 5.0 * i as f64).collect();
+            let depth = |v: f64| if v.abs() < 81.0 { 0.2 } else { 0.0 } + if (v - spike).abs() < 6.0 { 0.25 } else { 0.0 };
+            let flux: Vec<f64> = vel_kms.iter().map(|&v| 1.0 - depth(v)).collect();
+            let t = serde_json::json!({"line_id": "CIV_1548", "lambda_rest_a": 1548.2, "f_osc": 0.19, "vel_kms": vel_kms,
+                "flux_err": vec![0.2; flux.len()], "flux": flux});
+            deepest_start(&serde_json::from_value(t).unwrap())
+        };
+        let (inside, outside) = (start(40.0), start(300.0));
+        assert_eq!((inside.v_center_kms, inside.b_kms), (40.0, 20.0));
+        assert!(outside.v_center_kms.abs() < 20.0 && outside.b_kms > 40.0, "{outside:?}");
+    }
 
     #[test]
     fn test_recover_2comp_civ_doublet_with_exact_bic_selection() {

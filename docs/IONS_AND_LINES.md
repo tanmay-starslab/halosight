@@ -51,14 +51,27 @@ Gamma_HI = 4.6e-14 (1 + z)^4.4 s^-1 for z < 0.47. These two sentences are litera
 measured here. Measured here: integrating the FG20 spectrum the grid uses gives
 Gamma_HI = 3.52e-14 s^-1 at z = 0 and 2.33e-13 s^-1 at z = 0.5 (`fg20_photoion_params` in the
 grid script, `::test_the_document_states_the_fg20_rates`), and on the b = 150 kpc ray
-(log N(H I) below 17) the FG20 table gives 0.13 dex less H I than Trident's HM2012 table on the
+(log N(H I) below 17) the FG20 table gives 0.12 dex less H I than Trident's HM2012 table on the
 same cells (section 7).
 
 **What the choice changes.** On the validation rays (measured, section 7) the 35 metal columns of
 the 16 engine ions with log N above 11 differ from `c17-fg11` by a median of 0.04 dex and at most
 0.19 dex (O I at 150 kpc). More dilute gas moves more: one run of the IGM preset, recorded in pull
-request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed hosted products made
+request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed library spectra made
 with c17.03 / FG11 keep that label until they are regenerated.
+
+**Hosted 3D ion cubes are older.** They come from neither table. Their metals use Trident's
+`hm2012_ss_hr` table and a solar metal pattern scaled by the metallicity; their H I is the
+simulation's own neutral fraction, and in the DREAMS cubes the HM2012 one; none follows the rule for
+star-forming gas (section 3). Up to 0.9.4 the app and the server called them `c17-fg11`. For the same
+gas Mg II differs from the spectra by a factor of about 1.7 through the table alone; through the
+abundances N V differs by about 2 in TNG50 and by about 1.2 in Auriga. The 3D View and 2D maps drawn from cubes say so for each ion this
+touches, and so do exported figures of the 3D View. The model does not touch gas density,
+temperature, metallicity and velocity, nor real-cell maps, sightlines and opened files. The rule reads the object's `viz/manifest_v2.json`
+(`ui/src/lib/ionCubeModel.ts`, `portals/shared/js/ion_cube_model.js`): a rebuilt pack names its model
+in `ionization_model`, for the pack or for one field, and the line goes away. `ion_cubes` in
+`data/dataset_registry.json` lists what each dataset holds. In FIRE-2, AGORA and CROCODILE no rule
+for star-forming gas applies, so their H I cubes carry no line.
 
 ## 3. Self-shielding
 
@@ -83,7 +96,7 @@ the c17.03 / FG11 table, so the two tables differ by CLOUDY version and backgrou
   (`crates/cgs-core/tests/hi_ionization_consistency.rs::sightline_hi_uses_snapshot_x_hi_like_maps_and_volumes`).
   `hi_model=cloudy` takes it from the table
   (`::hi_model_cloudy_overrides_snapshot_x_hi_and_reports_source`). On the three validation
-  rays the two differ by 0.07, 0.85 and 0.38 dex in log N(H I) (measured, section 7), so the
+  rays the two differ by 0.06, 0.85 and 0.37 dex in log N(H I) (measured, section 7), so the
   response always names its `hi_source`.
 
 ### Star-forming gas
@@ -135,23 +148,23 @@ from the recorded fraction (computed by the run at the effective temperature).
 | Suite | Rule, cold temperature | Cells (n_H in cm^-3) | Objects read | Cells cooled (%) | H I in them (%) | H I before / after | Mg II before / after |
 | :-- | :-- | :-- | --: | --: | --: | --: | --: |
 | CGM AGORA-AREPO | none | - | 1 | 0.000 | 0.0 | 1.003 | 1.000 |
-| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.926 | 24.9 | 0.787 | 0.670 |
-| CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.640 | 0.609 |
+| CGM Auriga | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 6.926 | 24.9 | 0.789 | 0.677 |
+| CGM CAMELS-Astrid | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 1.913 | 46.9 | 0.645 | 0.624 |
 | CGM CAMELS-CROCODILE | none | - | 4 | 0.000 | 0.0 | 1.071 | 1.000 |
-| CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.968 | 1.000 |
-| CGM CAMELS-IllustrisTNG | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 0.435 | 6.4 | 0.949 | 0.889 |
-| CGM CAMELS-SIMBA | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 4 | 4.353 | 30.4 | 0.887 | 0.929 |
-| CGM CAMELS-Swift-EAGLE | `eagle_polytrope`, 1000 K | n_H >= 0.10 | 4 | 0.837 | 65.8 | 0.631 | 0.727 |
+| CGM CAMELS-GZ28 | **not applied** | - | 28 | 0.000 | 0.0 | 0.972 | 1.000 |
+| CGM CAMELS-IllustrisTNG | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 0.435 | 6.4 | 0.949 | 0.893 |
+| CGM CAMELS-SIMBA | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 4 | 4.353 | 30.4 | 0.895 | 0.935 |
+| CGM CAMELS-Swift-EAGLE | `eagle_polytrope`, 1000 K | n_H >= 0.10 | 4 | 0.837 | 65.8 | 0.646 | 0.741 |
 | CGM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | 1.000 |
-| CGM Illustris-1 | `sh03_eeos`, 1000 K | n_H >= 0.13 | 3 | 17.549 | 30.9 | 0.707 | 0.465 |
-| CGM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 11.777 | 71.7 | 0.584 | 0.594 |
-| CGM SIMBA-25 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 9.097 | 76.1 | 0.518 | 0.612 |
-| CGM TNG100-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 4.783 | 18.6 | 0.869 | 0.790 |
-| CGM TNG50-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 5.255 | 41.3 | 0.667 | 0.554 |
-| ICM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 10 | 0.019 | 63.5 | 0.436 | 0.546 |
-| ICM TNG-Cluster | `sh03_eeos`, 1000 K | n_H >= 0.10 | 11 | 0.043 | 89.9 | 0.118 | 0.113 |
-| ICM TNG300-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 0.067 | 1.9 | 0.987 | 0.979 |
-| ISM CosmicGrainII-GADGET4-CG10 | `sh03_eeos`, 1000 K | SFR > 0 | 1 | 30.752 | 42.6 | 0.713 | 0.440 |
+| CGM Illustris-1 | `sh03_eeos`, 1000 K | n_H >= 0.13 | 3 | 17.549 | 30.9 | 0.708 | 0.471 |
+| CGM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 11.777 | 71.7 | 0.597 | 0.607 |
+| CGM SIMBA-25 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 3 | 9.097 | 76.1 | 0.531 | 0.624 |
+| CGM TNG100-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 4.783 | 18.6 | 0.871 | 0.798 |
+| CGM TNG50-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 4 | 5.255 | 41.3 | 0.671 | 0.566 |
+| ICM SIMBA-100 | `simba_pressurized_ism`, 10^4 K | n_H >= 0.13, near the floor | 10 | 0.019 | 63.5 | 0.440 | 0.563 |
+| ICM TNG-Cluster | `sh03_eeos`, 1000 K | n_H >= 0.10 | 11 | 0.043 | 89.9 | 0.119 | 0.118 |
+| ICM TNG300-1 | `sh03_eeos`, 1000 K | n_H >= 0.10 | 3 | 0.067 | 1.9 | 0.987 | 0.980 |
+| ISM CosmicGrainII-GADGET4-CG10 | `sh03_eeos`, 1000 K | SFR > 0 | 1 | 30.752 | 42.0 | 0.719 | 0.446 |
 | ISM Dhandha2024-AREPO-M57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
 | ISM Dhandha2024-AREPO-S57 | none | - | 1 | 0.000 | 0.0 | 1.000 | - |
 | ISM FIRE-2 | none | - | 2 | 0.000 | 0.0 | 1.000 | - |
@@ -173,8 +186,46 @@ steps of 0.8 (6); log T from 3 to 9 in steps of 0.1 (61). 102,480 models, 453.97
 The all-stage table comes from a second run of the same deck that kept all 30 elements (580.67 hours);
 it gave the same bytes for every stage of the first ten
 (`stage_table.rs::the_first_ten_elements_are_byte_identical_to_the_table_they_shipped_in`).
-Stored as log10 f in one byte over 12 dex (0.047 dex per step, floor at -12) and interpolated
-linearly in log f along all four axes; queries outside an axis take the edge value.
+Stored as log10 f in one byte over 12 dex (0.047 dex per step, floor at -12); queries outside an
+axis take the edge value.
+
+**The rule** (`cubic_weights`, `redshift_nodes` in `ionization.rs`; the Python copy is
+`scripts/ion_table_interp.py`). Rays, maps, cubes, surveys, the lines beyond the 16 ions and the
+validation scripts all read the table through it.
+
+- log f is cubic along log nH and log T: the two parabolas through three neighboring nodes each,
+  mixed by distance. Along log Z it is linear, because a cubic there changed nothing.
+- Between redshift nodes it is cubic in ln(1 + z) *at constant ionization parameter*: each node is
+  read at the density where its own background gives the ratio Gamma_HI / nH of the gas. The FG20
+  rate rises by 0.82 dex from z = 0 to 0.5, and the fractions of photoionized gas follow that
+  ratio. Collisional fractions do not depend on density, so the shift leaves them alone. The rates
+  of both backgrounds are in `crates/cgs-core/data/uvb_gamma_hi.tsv` in steps of 0.1 in z (FG20
+  within 0.003 dex of its spectrum).
+- At z = 0, 0.5, 1, 2 and 3 the table of that redshift is read alone and unshifted
+  (`ionization.rs::a_tabulated_redshift_is_read_unchanged`).
+
+Up to 0.9.4 all four axes were linear.
+
+**Against CLOUDY itself** (measured: `crates/cgs-core/tests/ion_table_direct_cloudy.rs`, with its data
+in `tests/data/ion_table_direct_cloudy.tsv`). Single CLOUDY models with the grid's deck, at cells that
+carry the columns: for FG20 up to 8 per ion and redshift for each of the 16 ions, drawn by their share
+of the column on rays through TNG50-1 488530 and FIRE-2 m12i; for FG11 40 each of C IV, O VI, Si IV and
+Mg II on published SALSA sightlines. Mean and 95% of table minus CLOUDY, in dex:
+
+| Table | z | Models | Linear, up to 0.9.4 | Present rule |
+| :-- | --: | --: | :-- | :-- |
+| c23.01 / FG20 | 0 | 128 | -0.011, 0.045 | -0.000, 0.019 |
+| c23.01 / FG20 | 0.1 | 128 | -0.030, 0.089 | +0.001, 0.032 |
+| c23.01 / FG20 | 0.25 | 128 | -0.046, 0.135 | +0.003, 0.036 |
+| c23.01 / FG20 | 0.75 | 122 | -0.004, 0.083 | +0.003, 0.019 |
+| c23.01 / FG20 | 1.5 | 116 | +0.059, 0.242 | +0.000, 0.051 |
+| c23.01 / FG20 | 2.5 | 120 | -0.008, 0.090 | -0.002, 0.038 |
+| c17.03 / FG11 | 0.0994 | 160 | -0.032, 0.101 | -0.003, 0.021 |
+
+One storage step allows 0.024 dex by itself. The full set (4,781 models), and the comparison with a
+plain cubic, a monotone cubic and the global spline temet uses, are in pull request #3319 and not
+pinned by a test. The plain cubic moved O I and Fe II further from CLOUDY than the linear rule did,
+and the spline overshoots between z = 0 and 0.5 on these five nodes.
 
 **At the nodes** the table is the CLOUDY result to half a storage step: 18 direct single-model
 runs, 4,770 values above the floor, worst difference 0.0235 dex, every stage outside the 16-ion
@@ -186,7 +237,7 @@ trimming is switched off (`set trim -20`); four nodes that trimming used to chan
 to direct runs, which gave the same digits with `set trim -30`
 (`ionization.rs::test_cloudy23_fg20_shipped_table_is_trim_20_converged`).
 
-**Between the nodes** (measured: `validate_ions_lines.py --cloudy-midpoints`). 24 direct CLOUDY
+**Between the nodes, every stage** (measured: `validate_ions_lines.py --cloudy-midpoints`). 24 direct CLOUDY
 c23.01 models with the grid's own deck, each halfway between nodes in log nH, [Z] and log T
 (log nH = -4.9, -3.9, -2.9, -1.9; log T = 4.25, 5.05, 5.55; [Z] = -0.2), compared with the
 interpolated table for every stage of the first ten elements (H, He, C, N, O, Ne, Mg, Si, S, Fe)
@@ -194,30 +245,40 @@ above 0.1% of its element. The 20 other elements were not run between nodes:
 
 | Models | Values | Median [dex] | 95% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: |
-| 12 at z = 0, a redshift node | 490 | 0.015 | 0.059 | 0.111 |
-| 12 at z = 0.25, halfway between two redshift nodes | 511 | 0.054 | 0.169 | 0.460 |
+| 12 at z = 0, a redshift node | 490 | 0.006 | 0.026 | 0.053 |
+| 12 at z = 0.25, halfway between two redshift nodes | 511 | 0.011 | 0.035 | 0.070 |
 
-At a redshift node the interpolation error is below 0.06 dex for 95% of the stages tested, of
-the order of the storage step. **Between redshift nodes it is about three times larger and
-biased low** (mean -0.06 dex): the largest value is O IV at log nH = -2.9, log T = 4.25, where the table
-gives log f = -1.94 and CLOUDY gives -1.48. The cause is the five redshift nodes: the FG20
-rate rises by 0.82 dex from z = 0 to 0.5, and log f of a photoionized stage is not linear in z
-over that range. The earlier statement of this limit, 0.080 dex in log Gamma_HI at z = 1.46,
-describes the background, not the fractions. Spectra at a node redshift (z = 0, 0.5, 1, 2, 3)
-are unaffected; adding nodes is the remedy and is not part of this table.
+The linear rule gave 95% errors of 0.059 and 0.169 dex on the same models. Between redshift nodes no bias is left
+(mean -0.001 dex); the largest value is Fe IV at log nH = -4.9, log T = 4.25, where the table
+gives log f = -2.96 and CLOUDY gives -2.89.
 
-A second, model-free bound comes from the table alone: predict each interior node from its two
-neighbors along one axis. The neighbors are two intervals apart, so this overstates the error
-inside one interval (by about four on a uniform axis).
+**Where it is still wrong.**
+
+- Very thin gas at 0 < z < 1: below log nH = -6.75 the shifted density leaves the grid. In 240 models
+  at log nH from -7 to -6 the 95% error there is 0.27 dex, as with the linear rule; above it the
+  error is 0.04 to 0.10 dex instead of 0.27 to 0.32. Voids of the intergalactic medium reach this corner.
+- O I and Fe II at z = 0.1 and 0.25 keep a mean of +0.02 to +0.03 dex and 95% of 0.05 to 0.08 dex, H I 95% of 0.05 dex.
+- The electron density and the O II, O III, N II and H II rows follow the same rule. Between nodes 95% lie within 0.02 to
+  0.04 dex, where the linear rule gave 0.05 to 0.22 dex (2,755 further models at 8 other redshifts, on TNG50-1 448830 and FIRE-2
+  m12f, run for the review of pull request #3319 and not pinned by a test).
+- The c17.03 / FG11 table was run with CLOUDY's default trimming and drops from log f of about -4 to
+  the floor within one step where Ne VIII (log T = 5.55) and Fe XVII (6.15) set in. The cubic is up
+  to 0.4 dex too high on that step, at fractions near 1e-3. The default table has no such step.
+- The emission-line table (c17.03, z = 0) stays linear: its storage step is 0.14 dex, a cubic gains
+  nothing (95% 0.065 to 0.061 dex against temet's finer grid) and overshoots by up to 2.5 dex at its floor.
+
+A second bound needs no CLOUDY: predict each interior node from the others along one axis with the
+same rule. The nodes on both sides are two intervals apart, so this overstates the error inside one
+interval.
 
 | Axis | Nodes | Median [dex] | 95% [dex] | 99% [dex] | Largest [dex] |
 | :-- | --: | --: | --: | --: | --: |
-| redshift | 5 | 0.000 | 0.588 | 0.863 | 2.329 |
-| log nH | 56 | 0.000 | 0.094 | 0.188 | 0.424 |
+| redshift | 5 | 0.001 | 0.184 | 0.434 | 1.601 |
+| log nH | 56 | 0.000 | 0.031 | 0.047 | 0.275 |
 | log Z | 6 | 0.000 | 0.024 | 0.047 | 1.129 |
-| log T | 61 | 0.024 | 0.259 | 0.400 | 1.176 |
+| log T | 61 | 0.016 | 0.063 | 0.133 | 1.082 |
 
-Redshift is the coarsest axis by a wide margin; metallicity, with six nodes, is benign because
+Redshift is still the coarsest axis; metallicity, with six nodes, is benign because
 stage fractions depend on it weakly.
 
 ## 5. Abundances: what is tracked per cell and how the rest is scaled
@@ -379,30 +440,30 @@ atomic data, for the 56 lines of arm B; the band is the asserted 2%.*
 
 **Arm A: Trident's own model** (its `hm2012_ss_hr.h5` table, its solar abundances times the
 cell's Z, its line list, its SpectrumGenerator). Differences are physical and are reported, not
-asserted. Over the 53 metal comparisons with log N above 11: median |difference| 0.15 dex,
+asserted. Over the 53 metal comparisons with log N above 11: median |difference| 0.16 dex,
 largest 0.67 dex, 46 of 53 within 0.3 dex.
 
-- O IV, O VI and Mg X agree to hundredths of a dex: Mg X -0.02, -0.02, -0.03;
-  O IV 0.00, -0.01, -0.03; O VI +0.04, +0.01, +0.02 (b = 20, 100, 150 kpc).
+- O IV, O VI and Mg X agree to hundredths of a dex: Mg X 0.00, -0.01, 0.00;
+  O IV +0.02, 0.00, -0.02; O VI +0.05, +0.03, +0.02 (b = 20, 100, 150 kpc).
 - The script splits each metal offset in two (`dlogN_abundance` in the JSON): what the different
   abundances alone do to the column at HaloSight's ion fractions, and the rest, which is
   ionization.
-- Offsets that are nearly the same on all three rays are mostly abundance. Sulfur is 0.18 to 0.21 dex
+- Offsets that are nearly the same on all three rays are mostly abundance. Sulfur is 0.16 to 0.17 dex
   lower in S VI, of which 0.145 dex is the solar ratio (Trident S/H = 1.84e-5, GASS10
-  1.32e-5). N V is 0.36 to 0.38 dex lower, of which 0.31 dex is abundance, and Ne VII and
-  Ne VIII 0.13 to 0.16 dex higher, where abundance alone gives 0.17 dex: HaloSight uses
+  1.32e-5). N V is 0.32 to 0.36 dex lower, of which 0.31 dex is abundance, and Ne VII and
+  Ne VIII 0.16 to 0.19 dex higher, where abundance alone gives 0.17 dex: HaloSight uses
   the cell's own N/H and Ne/H, Trident a solar ratio (N/H = 8.51e-5 against GASS10 6.76e-5)
   times Z.
 - Offsets that change from ray to ray carry an ionization part as well. On the b = 20 kpc ray
-  through log N_H = 21 gas: Si III -0.67, N II -0.58 and C III -0.42 dex, of which ionization
-  is -0.57, -0.28 and -0.24 dex. O I +0.48 dex at 100 kpc, of which ionization is +0.44 dex.
+  through log N_H = 21 gas: Si III -0.67, N II -0.58 and C III -0.41 dex, of which ionization
+  is -0.57, -0.28 and -0.22 dex. O I +0.49 dex at 100 kpc, of which ionization is +0.45 dex.
   These are low and intermediate ions in partly shielded gas, where the background (FG20
   against HM2012) and the shielding recipe differ.
-- H I, table against table: log N = 20.86, 17.25, 15.71 from the FG20 table and 20.65, 16.90,
+- H I, table against table: log N = 20.87, 17.25, 15.72 from the FG20 table and 20.65, 16.90,
   15.84 from Trident's. The default (snapshot neutral fraction) gives 20.93, 18.10, 16.09.
 - Two differences in equivalent width come from atomic data, not from the column. Ne VII 465 is
-  8.1 to 8.9 times stronger in HaloSight (190 against 23 mA at 20 kpc): a factor of 6.9 in f and
-  0.15 dex in column. Ly-beta at 20 kpc is 2812 against 1649 mA for +0.27 dex: the line is
+  8.5 to 9.4 times stronger in HaloSight (198 against 23 mA at 20 kpc): a factor of 6.9 in f and
+  0.17 dex in column. Ly-beta at 20 kpc is 2812 against 1649 mA for +0.27 dex: the line is
   damped, and its damping constant is 1.897e8 s^-1 in `halosight-v1` (the total for the upper
   level, Morton 2003) and 5.57e7 s^-1 in Trident's list.
 - Equivalent widths are integrals over the 1200 km/s window, not of the whole line. From the
@@ -430,8 +491,8 @@ Cr II, Mn II or Zn II; for those the HM2012 equivalent width uses its densities 
 atomic data.
 
 - HaloSight against Trident's own model, 17 comparisons with log N above 11: median |difference|
-  0.15 dex, largest 0.82 dex, 12 within 0.3 dex. At 20, 100 and 150 kpc: Al II -0.03, +0.20, +0.40,
-  Al III +0.10, +0.06, +0.26, Ca II -0.32, -0.15, -0.05, Zn II +0.06, +0.31, +0.55.
+  0.13 dex, largest 0.82 dex, 12 within 0.3 dex. At 20, 100 and 150 kpc: Al II -0.03, +0.21, +0.41,
+  Al III +0.11, +0.08, +0.25, Ca II -0.32, -0.13, -0.04, Zn II +0.06, +0.32, +0.56.
 - The largest, Na I at 20 kpc is -0.82 dex, of which -0.09 dex is abundance (Trident
   Na/H = 2.14e-6, GASS10 1.74e-6); the rest is ionization in shielded gas.
 - Synthesis alone: 19 of the 33 line and ray pairs are above 1 mA (11, 5 and 3 on the three rays), median
@@ -466,7 +527,7 @@ interpolation error along one axis (section 4) is of all 30 elements.
 | Solar ratios for ten elements | Gas with a non-solar mix has other columns of S, Na, Al, P, Ar, Ca, Ti, Cr, Mn and Zn (section 5) | label `solar_scaled` |
 | No local sources: a uniform metagalactic background only | Gas near young stars or an AGN is more ionized than modeled | `USEOFDATA.md`, "Ionization Equilibrium" |
 | Equilibrium: steady-state collisional and photoionization | Rapidly cooling or shocked gas is not followed | same |
-| Five redshift nodes | Between nodes, stage fractions err by 0.17 dex (95%) and up to 0.46 dex, biased low (section 4) | this page; `ionization.rs` module comment |
+| Five redshift nodes | Between nodes 95% of the fractions of the 16 ions that carry columns are within 0.02 to 0.05 dex, but thinner gas than log nH = -6.75 errs by 0.27 dex (section 4) | this page; `ionization.rs` module comment |
 | Temperature floor 10^3 K | Colder gas is evaluated at the grid edge | note `below_grid_T` |
 | Molecules | At log nH >= 1.0 and log T <= 4.0 the stages of C, N, O, F, Si, S and Cl sum to less than one (carbon 0.020 at the densest, coolest, most metal-rich node; fluorine and chlorine below 0.001): the rest is in molecules the table does not list | `stage_table.rs` module comment |
 | Ti II, Cr II, Zn II in warm gas | Fractions 0.7 to 2.2 dex below CHIANTI at log T = 4.5 in dense gas, cause not traced (section 5). On the validation rays gas above 2e4 K carries none of these columns at 20 kpc, at most 7% at 100 kpc and all of them at 150 kpc | note `below_chianti_warm_gas` |

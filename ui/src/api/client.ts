@@ -1512,6 +1512,8 @@ export interface HiH2AnalysisResponse {
   pixel_kpc: number;
   max_radius_kpc: number;
   has_explicit_sfr: boolean;
+  /** What to call the rates when the file records none and they come from gas density. */
+  sfr_estimate?: string;
   m_hi_msun: number;
   m_h2_msun: number;
   m_neutral_h_msun: number;
@@ -1693,12 +1695,13 @@ export async function fetchRadialProfiles(
     body: JSON.stringify(req),
     signal,
   });
+  if (res.status === 404 || res.status === 409) throw new NoGasCellsError();
   if (!res.ok) throw new Error(await readApiErrorMessage(res));
   const json = (await res.json()) as RadialProfilesResponse | null;
   if (!json || typeof json !== 'object' || !Array.isArray(json.bins) || !json.scorecard) {
     throw new Error('Malformed radial profile response');
   }
-  // Without gas cells the server answers with an analytic halo, which is not this object's gas.
+  // Servers up to 0.9.4 answer an object without gas cells with a model halo.
   if (/reference/i.test(json.source_kind ?? '')) throw new NoGasCellsError();
   return json;
 }

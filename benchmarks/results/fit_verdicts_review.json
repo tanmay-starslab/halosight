@@ -1,0 +1,1265 @@
+{
+ "about": "Independent review of PR #3313. before: #3305; now: the final verdict. missed: called measured but more than 0.3 dex off; needless: not called measured but within 0.3 dex. Mocks: scipy Voigt profiles, 12 ions (metal: 7), S/N 8 to 60, R 2,000 to 45,000. S/N is 30 on rays unless given.",
+ "mocks": {
+  "one line": {
+   "R < 7,500": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1212,
+      "measured": 214,
+      "missed": 108,
+      "missed_1_dex": 46,
+      "near": 349,
+      "needless": 243
+     },
+     "now": {
+      "fits": 1288,
+      "measured": 40,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 363,
+      "needless": 323
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1150,
+      "measured": 155,
+      "missed": 75,
+      "missed_1_dex": 32,
+      "near": 315,
+      "needless": 235
+     },
+     "now": {
+      "fits": 1288,
+      "measured": 40,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 363,
+      "needless": 323
+     }
+    }
+   },
+   "R 8,000 to 15,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1703,
+      "measured": 307,
+      "missed": 33,
+      "missed_1_dex": 8,
+      "near": 793,
+      "needless": 519
+     },
+     "now": {
+      "fits": 1726,
+      "measured": 199,
+      "missed": 1,
+      "missed_1_dex": 1,
+      "near": 805,
+      "needless": 607
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1665,
+      "measured": 270,
+      "missed": 29,
+      "missed_1_dex": 8,
+      "near": 751,
+      "needless": 510
+     },
+     "now": {
+      "fits": 1726,
+      "measured": 199,
+      "missed": 1,
+      "missed_1_dex": 1,
+      "near": 805,
+      "needless": 607
+     }
+    }
+   },
+   "R >= 18,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1914,
+      "measured": 523,
+      "missed": 4,
+      "missed_1_dex": 1,
+      "near": 1380,
+      "needless": 861
+     },
+     "now": {
+      "fits": 1919,
+      "measured": 495,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 1385,
+      "needless": 890
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1896,
+      "measured": 499,
+      "missed": 5,
+      "missed_1_dex": 2,
+      "near": 1263,
+      "needless": 769
+     },
+     "now": {
+      "fits": 1919,
+      "measured": 495,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 1382,
+      "needless": 887
+     }
+    }
+   }
+  },
+  "2 to 8 clouds of different column": {
+   "R < 7,500": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1457,
+      "measured": 492,
+      "missed": 240,
+      "missed_1_dex": 32,
+      "near": 522,
+      "needless": 270
+     },
+     "now": {
+      "fits": 1532,
+      "measured": 62,
+      "missed": 5,
+      "missed_1_dex": 0,
+      "near": 546,
+      "needless": 489
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1384,
+      "measured": 360,
+      "missed": 171,
+      "missed_1_dex": 22,
+      "near": 505,
+      "needless": 316
+     },
+     "now": {
+      "fits": 1532,
+      "measured": 58,
+      "missed": 5,
+      "missed_1_dex": 0,
+      "near": 536,
+      "needless": 483
+     }
+    }
+   },
+   "R 8,000 to 15,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1807,
+      "measured": 472,
+      "missed": 76,
+      "missed_1_dex": 4,
+      "near": 873,
+      "needless": 477
+     },
+     "now": {
+      "fits": 1835,
+      "measured": 391,
+      "missed": 43,
+      "missed_1_dex": 2,
+      "near": 892,
+      "needless": 544
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1783,
+      "measured": 445,
+      "missed": 81,
+      "missed_1_dex": 5,
+      "near": 867,
+      "needless": 503
+     },
+     "now": {
+      "fits": 1835,
+      "measured": 438,
+      "missed": 67,
+      "missed_1_dex": 4,
+      "near": 924,
+      "needless": 553
+     }
+    }
+   },
+   "R >= 18,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1971,
+      "measured": 498,
+      "missed": 6,
+      "missed_1_dex": 0,
+      "near": 1252,
+      "needless": 760
+     },
+     "now": {
+      "fits": 1974,
+      "measured": 464,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 1254,
+      "needless": 791
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1957,
+      "measured": 494,
+      "missed": 13,
+      "missed_1_dex": 0,
+      "near": 1315,
+      "needless": 834
+     },
+     "now": {
+      "fits": 1974,
+      "measured": 488,
+      "missed": 5,
+      "missed_1_dex": 0,
+      "near": 1322,
+      "needless": 839
+     }
+    }
+   }
+  },
+  "3 to 7 narrow saturated lines side by side": {
+   "R < 7,500": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1140,
+      "measured": 344,
+      "missed": 259,
+      "missed_1_dex": 49,
+      "near": 221,
+      "needless": 136
+     },
+     "now": {
+      "fits": 1203,
+      "measured": 12,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 238,
+      "needless": 227
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1100,
+      "measured": 223,
+      "missed": 164,
+      "missed_1_dex": 30,
+      "near": 273,
+      "needless": 214
+     },
+     "now": {
+      "fits": 1203,
+      "measured": 12,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 233,
+      "needless": 222
+     }
+    }
+   },
+   "R 8,000 to 15,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1315,
+      "measured": 316,
+      "missed": 149,
+      "missed_1_dex": 26,
+      "near": 375,
+      "needless": 208
+     },
+     "now": {
+      "fits": 1330,
+      "measured": 288,
+      "missed": 126,
+      "missed_1_dex": 21,
+      "near": 380,
+      "needless": 218
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1303,
+      "measured": 209,
+      "missed": 92,
+      "missed_1_dex": 14,
+      "near": 437,
+      "needless": 320
+     },
+     "now": {
+      "fits": 1330,
+      "measured": 301,
+      "missed": 138,
+      "missed_1_dex": 26,
+      "near": 396,
+      "needless": 233
+     }
+    }
+   },
+   "R >= 18,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1332,
+      "measured": 118,
+      "missed": 32,
+      "missed_1_dex": 0,
+      "near": 524,
+      "needless": 438
+     },
+     "now": {
+      "fits": 1333,
+      "measured": 110,
+      "missed": 28,
+      "missed_1_dex": 0,
+      "near": 525,
+      "needless": 443
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1330,
+      "measured": 91,
+      "missed": 19,
+      "missed_1_dex": 0,
+      "near": 520,
+      "needless": 448
+     },
+     "now": {
+      "fits": 1333,
+      "measured": 115,
+      "missed": 28,
+      "missed_1_dex": 1,
+      "near": 496,
+      "needless": 409
+     }
+    }
+   }
+  },
+  "a cold cloud below 1,000 K inside a warm one": {
+   "R < 7,500": {
+    "spectra_pane": {
+     "before": {
+      "fits": 271,
+      "measured": 100,
+      "missed": 99,
+      "missed_1_dex": 61,
+      "near": 39,
+      "needless": 38
+     },
+     "now": {
+      "fits": 287,
+      "measured": 4,
+      "missed": 4,
+      "missed_1_dex": 0,
+      "near": 44,
+      "needless": 44
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 236,
+      "measured": 81,
+      "missed": 79,
+      "missed_1_dex": 49,
+      "near": 38,
+      "needless": 36
+     },
+     "now": {
+      "fits": 287,
+      "measured": 4,
+      "missed": 4,
+      "missed_1_dex": 0,
+      "near": 44,
+      "needless": 44
+     }
+    }
+   },
+   "R 8,000 to 15,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 635,
+      "measured": 192,
+      "missed": 171,
+      "missed_1_dex": 116,
+      "near": 102,
+      "needless": 81
+     },
+     "now": {
+      "fits": 654,
+      "measured": 59,
+      "missed": 43,
+      "missed_1_dex": 22,
+      "near": 106,
+      "needless": 90
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 594,
+      "measured": 167,
+      "missed": 150,
+      "missed_1_dex": 100,
+      "near": 101,
+      "needless": 84
+     },
+     "now": {
+      "fits": 654,
+      "measured": 59,
+      "missed": 43,
+      "missed_1_dex": 22,
+      "near": 106,
+      "needless": 90
+     }
+    }
+   },
+   "R >= 18,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 728,
+      "measured": 271,
+      "missed": 223,
+      "missed_1_dex": 135,
+      "near": 118,
+      "needless": 70
+     },
+     "now": {
+      "fits": 734,
+      "measured": 185,
+      "missed": 138,
+      "missed_1_dex": 72,
+      "near": 120,
+      "needless": 73
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 723,
+      "measured": 269,
+      "missed": 222,
+      "missed_1_dex": 135,
+      "near": 114,
+      "needless": 67
+     },
+     "now": {
+      "fits": 734,
+      "measured": 187,
+      "missed": 140,
+      "missed_1_dex": 74,
+      "near": 118,
+      "needless": 71
+     }
+    }
+   }
+  },
+  "a damped metal line of cold gas, half of them inside a warm envelope (run once, after the rule was final)": {
+   "R < 7,500": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1225,
+      "measured": 236,
+      "missed": 236,
+      "missed_1_dex": 236,
+      "near": 28,
+      "needless": 28
+     },
+     "now": {
+      "fits": 1280,
+      "measured": 8,
+      "missed": 8,
+      "missed_1_dex": 8,
+      "near": 28,
+      "needless": 28
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1201,
+      "measured": 157,
+      "missed": 157,
+      "missed_1_dex": 157,
+      "near": 63,
+      "needless": 63
+     },
+     "now": {
+      "fits": 1280,
+      "measured": 8,
+      "missed": 8,
+      "missed_1_dex": 8,
+      "near": 24,
+      "needless": 24
+     }
+    }
+   },
+   "R 8,000 to 15,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1291,
+      "measured": 118,
+      "missed": 118,
+      "missed_1_dex": 118,
+      "near": 35,
+      "needless": 35
+     },
+     "now": {
+      "fits": 1300,
+      "measured": 12,
+      "missed": 11,
+      "missed_1_dex": 11,
+      "near": 35,
+      "needless": 34
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1293,
+      "measured": 85,
+      "missed": 85,
+      "missed_1_dex": 85,
+      "near": 67,
+      "needless": 67
+     },
+     "now": {
+      "fits": 1300,
+      "measured": 29,
+      "missed": 11,
+      "missed_1_dex": 11,
+      "near": 45,
+      "needless": 27
+     }
+    }
+   },
+   "R >= 18,000": {
+    "spectra_pane": {
+     "before": {
+      "fits": 1327,
+      "measured": 74,
+      "missed": 60,
+      "missed_1_dex": 59,
+      "near": 84,
+      "needless": 70
+     },
+     "now": {
+      "fits": 1327,
+      "measured": 30,
+      "missed": 5,
+      "missed_1_dex": 4,
+      "near": 84,
+      "needless": 59
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 1327,
+      "measured": 77,
+      "missed": 52,
+      "missed_1_dex": 44,
+      "near": 57,
+      "needless": 32
+     },
+     "now": {
+      "fits": 1327,
+      "measured": 48,
+      "missed": 6,
+      "missed_1_dex": 4,
+      "near": 50,
+      "needless": 8
+     }
+    }
+   }
+  }
+ },
+ "rays": {
+  "12 objects seen while the damped test was tuned": {
+   "R_2000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 533,
+      "measured": 112,
+      "missed": 64,
+      "missed_1_dex": 30,
+      "near": 87,
+      "needless": 39
+     },
+     "now": {
+      "fits": 572,
+      "measured": 12,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 128,
+      "needless": 117
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 524,
+      "measured": 73,
+      "missed": 36,
+      "missed_1_dex": 12,
+      "near": 130,
+      "needless": 93
+     },
+     "now": {
+      "fits": 572,
+      "measured": 12,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 123,
+      "needless": 112
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      108,
+      734
+     ],
+     "now": [
+      0,
+      734
+     ]
+    }
+   },
+   "R_5000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 645,
+      "measured": 149,
+      "missed": 28,
+      "missed_1_dex": 9,
+      "near": 227,
+      "needless": 106
+     },
+     "now": {
+      "fits": 659,
+      "measured": 51,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 252,
+      "needless": 203
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 622,
+      "measured": 81,
+      "missed": 10,
+      "missed_1_dex": 1,
+      "near": 216,
+      "needless": 145
+     },
+     "now": {
+      "fits": 659,
+      "measured": 51,
+      "missed": 3,
+      "missed_1_dex": 0,
+      "near": 260,
+      "needless": 212
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      92,
+      734
+     ],
+     "now": [
+      2,
+      734
+     ]
+    }
+   },
+   "R_8000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 678,
+      "measured": 150,
+      "missed": 12,
+      "missed_1_dex": 4,
+      "near": 286,
+      "needless": 148
+     },
+     "now": {
+      "fits": 687,
+      "measured": 137,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 310,
+      "needless": 175
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 660,
+      "measured": 117,
+      "missed": 16,
+      "missed_1_dex": 6,
+      "near": 278,
+      "needless": 177
+     },
+     "now": {
+      "fits": 687,
+      "measured": 142,
+      "missed": 5,
+      "missed_1_dex": 0,
+      "near": 318,
+      "needless": 181
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      66,
+      734
+     ],
+     "now": [
+      25,
+      734
+     ]
+    }
+   },
+   "R_10000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 685,
+      "measured": 162,
+      "missed": 10,
+      "missed_1_dex": 4,
+      "near": 319,
+      "needless": 167
+     },
+     "now": {
+      "fits": 700,
+      "measured": 163,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 346,
+      "needless": 185
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 674,
+      "measured": 128,
+      "missed": 11,
+      "missed_1_dex": 3,
+      "near": 317,
+      "needless": 200
+     },
+     "now": {
+      "fits": 700,
+      "measured": 165,
+      "missed": 3,
+      "missed_1_dex": 0,
+      "near": 352,
+      "needless": 190
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      58,
+      734
+     ],
+     "now": [
+      26,
+      734
+     ]
+    }
+   },
+   "R_15000 S/N 15": {
+    "spectra_pane": {
+     "before": {
+      "fits": 658,
+      "measured": 148,
+      "missed": 11,
+      "missed_1_dex": 3,
+      "near": 276,
+      "needless": 139
+     },
+     "now": {
+      "fits": 668,
+      "measured": 133,
+      "missed": 4,
+      "missed_1_dex": 0,
+      "near": 305,
+      "needless": 176
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 637,
+      "measured": 117,
+      "missed": 15,
+      "missed_1_dex": 7,
+      "near": 280,
+      "needless": 178
+     },
+     "now": {
+      "fits": 668,
+      "measured": 141,
+      "missed": 6,
+      "missed_1_dex": 0,
+      "near": 311,
+      "needless": 176
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      61,
+      734
+     ],
+     "now": [
+      28,
+      734
+     ]
+    }
+   },
+   "R_20000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 720,
+      "measured": 199,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 410,
+      "needless": 212
+     },
+     "now": {
+      "fits": 727,
+      "measured": 202,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 427,
+      "needless": 227
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 704,
+      "measured": 186,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 404,
+      "needless": 218
+     },
+     "now": {
+      "fits": 727,
+      "measured": 210,
+      "missed": 3,
+      "missed_1_dex": 0,
+      "near": 425,
+      "needless": 218
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      51,
+      734
+     ],
+     "now": [
+      32,
+      734
+     ]
+    }
+   }
+  },
+  "10 objects first run on an earlier version of it": {
+   "R_2000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 488,
+      "measured": 116,
+      "missed": 59,
+      "missed_1_dex": 30,
+      "near": 109,
+      "needless": 52
+     },
+     "now": {
+      "fits": 512,
+      "measured": 14,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 138,
+      "needless": 124
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 454,
+      "measured": 48,
+      "missed": 18,
+      "missed_1_dex": 12,
+      "near": 131,
+      "needless": 101
+     },
+     "now": {
+      "fits": 512,
+      "measured": 15,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 131,
+      "needless": 116
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      112,
+      673
+     ],
+     "now": [
+      1,
+      673
+     ]
+    }
+   },
+   "R_5000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 571,
+      "measured": 129,
+      "missed": 23,
+      "missed_1_dex": 10,
+      "near": 204,
+      "needless": 98
+     },
+     "now": {
+      "fits": 593,
+      "measured": 65,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 236,
+      "needless": 172
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 554,
+      "measured": 64,
+      "missed": 15,
+      "missed_1_dex": 5,
+      "near": 187,
+      "needless": 138
+     },
+     "now": {
+      "fits": 593,
+      "measured": 62,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 235,
+      "needless": 174
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      91,
+      673
+     ],
+     "now": [
+      7,
+      673
+     ]
+    }
+   },
+   "R_8000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 618,
+      "measured": 152,
+      "missed": 14,
+      "missed_1_dex": 3,
+      "near": 273,
+      "needless": 135
+     },
+     "now": {
+      "fits": 624,
+      "measured": 132,
+      "missed": 5,
+      "missed_1_dex": 0,
+      "near": 291,
+      "needless": 164
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 594,
+      "measured": 87,
+      "missed": 15,
+      "missed_1_dex": 6,
+      "near": 220,
+      "needless": 148
+     },
+     "now": {
+      "fits": 624,
+      "measured": 133,
+      "missed": 3,
+      "missed_1_dex": 1,
+      "near": 290,
+      "needless": 160
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      85,
+      673
+     ],
+     "now": [
+      21,
+      673
+     ]
+    }
+   },
+   "R_20000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 656,
+      "measured": 172,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 357,
+      "needless": 187
+     },
+     "now": {
+      "fits": 660,
+      "measured": 170,
+      "missed": 2,
+      "missed_1_dex": 0,
+      "near": 375,
+      "needless": 207
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 643,
+      "measured": 150,
+      "missed": 7,
+      "missed_1_dex": 0,
+      "near": 326,
+      "needless": 183
+     },
+     "now": {
+      "fits": 660,
+      "measured": 165,
+      "missed": 7,
+      "missed_1_dex": 0,
+      "near": 349,
+      "needless": 191
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      54,
+      673
+     ],
+     "now": [
+      37,
+      673
+     ]
+    }
+   }
+  },
+  "3 STARFORGE snapshots, run once after the rule was final": {
+   "R_2000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 233,
+      "measured": 57,
+      "missed": 53,
+      "missed_1_dex": 40,
+      "near": 23,
+      "needless": 19
+     },
+     "now": {
+      "fits": 265,
+      "measured": 0,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 30,
+      "needless": 30
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 203,
+      "measured": 41,
+      "missed": 38,
+      "missed_1_dex": 27,
+      "near": 30,
+      "needless": 27
+     },
+     "now": {
+      "fits": 265,
+      "measured": 0,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 34,
+      "needless": 34
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      67,
+      385
+     ],
+     "now": [
+      0,
+      385
+     ]
+    }
+   },
+   "R_5000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 362,
+      "measured": 31,
+      "missed": 25,
+      "missed_1_dex": 15,
+      "near": 74,
+      "needless": 68
+     },
+     "now": {
+      "fits": 369,
+      "measured": 1,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 83,
+      "needless": 82
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 345,
+      "measured": 24,
+      "missed": 19,
+      "missed_1_dex": 10,
+      "near": 93,
+      "needless": 88
+     },
+     "now": {
+      "fits": 369,
+      "measured": 1,
+      "missed": 0,
+      "missed_1_dex": 0,
+      "near": 89,
+      "needless": 88
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      41,
+      385
+     ],
+     "now": [
+      0,
+      385
+     ]
+    }
+   },
+   "R_10000 S/N 30": {
+    "spectra_pane": {
+     "before": {
+      "fits": 381,
+      "measured": 25,
+      "missed": 8,
+      "missed_1_dex": 5,
+      "near": 105,
+      "needless": 88
+     },
+     "now": {
+      "fits": 382,
+      "measured": 15,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 110,
+      "needless": 96
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 378,
+      "measured": 21,
+      "missed": 8,
+      "missed_1_dex": 6,
+      "near": 108,
+      "needless": 95
+     },
+     "now": {
+      "fits": 382,
+      "measured": 16,
+      "missed": 1,
+      "missed_1_dex": 0,
+      "near": 115,
+      "needless": 100
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      12,
+      385
+     ],
+     "now": [
+      1,
+      385
+     ]
+    }
+   },
+   "R_20000 S/N 10": {
+    "spectra_pane": {
+     "before": {
+      "fits": 373,
+      "measured": 29,
+      "missed": 17,
+      "missed_1_dex": 9,
+      "near": 109,
+      "needless": 97
+     },
+     "now": {
+      "fits": 376,
+      "measured": 12,
+      "missed": 2,
+      "missed_1_dex": 1,
+      "near": 118,
+      "needless": 108
+     }
+    },
+    "ray_request": {
+     "before": {
+      "fits": 370,
+      "measured": 25,
+      "missed": 13,
+      "missed_1_dex": 6,
+      "near": 121,
+      "needless": 109
+     },
+     "now": {
+      "fits": 376,
+      "measured": 14,
+      "missed": 2,
+      "missed_1_dex": 1,
+      "near": 123,
+      "needless": 111
+     }
+    },
+    "verdicts_differ": {
+     "before": [
+      14,
+      385
+     ],
+     "now": [
+      4,
+      385
+     ]
+    }
+   }
+  }
+ }
+}

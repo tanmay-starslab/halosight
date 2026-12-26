@@ -1,6 +1,8 @@
 import '../styles/chem-evo-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1097,6 +1099,7 @@ export class ChemEvoModal {
     if (this.statusEl) this.statusEl.textContent = 'Integrating RK4...';
     this.kpiStripEl?.setAttribute('aria-busy', 'true');
 
+    let failure = 'Backend offline';
     try {
       const resp = await fetch(`${API_BASE}/api/chem/evolve`, {
         method: 'POST',
@@ -1105,13 +1108,17 @@ export class ChemEvoModal {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        failure = await readApiErrorMessage(resp);
+        throw new Error(failure);
+      }
       const json = (await resp.json()) as unknown;
       if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!isValidChemEvoResult(json)) {
         throw new Error('Malformed chemical evolution payload');
       }
       this.evo = json;
+      setLabRefusal(this.el, '.ce-kpi-strip, .ce-body', null);
       const ms = Number.isFinite(json.elapsed_ms) ? json.elapsed_ms.toFixed(1) : '--';
       if (this.statusEl) this.statusEl.textContent = `${json.steps.length} steps\u2003${ms} ms`;
       this.renderKpis();
@@ -1121,7 +1128,12 @@ export class ChemEvoModal {
       if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.isInactive()) {
         return;
       }
-      if (this.statusEl) this.statusEl.textContent = 'Backend offline';
+      if (this.statusEl) {
+        this.statusEl.textContent = failure;
+        this.statusEl.dataset.tooltip = failure;
+      }
+      this.evo = null;
+      setLabRefusal(this.el, '.ce-kpi-strip, .ce-body', failure);
     } finally {
       if (this.abortCtrl === ctrl) {
         this.abortCtrl = null;
@@ -1146,7 +1158,7 @@ export class ChemEvoModal {
         }),
       });
       if (ctrl.signal.aborted || this.isInactive()) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const raw = (await resp.json()) as unknown;
       if (ctrl.signal.aborted || this.isInactive()) return;
       if (!isRecord(raw)) {

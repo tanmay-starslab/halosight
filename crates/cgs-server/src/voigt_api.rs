@@ -236,7 +236,7 @@ pub async fn voigt_parse_spectrum_handler(Json(req): Json<ParseSpectrumApiReques
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         if let Some(ref preset) = req.preset {
             if !preset.trim().is_empty() {
-                let mut demo = build_demo_spectrum(preset);
+                let mut demo = build_demo_spectrum(preset)?;
                 if let Some(ref nodes) = req.continuum_nodes {
                     if !nodes.is_empty() {
                         let norm = normalize_continuum_nodes(

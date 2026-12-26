@@ -1,6 +1,8 @@
 import '../styles/outflows-lab-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
@@ -570,9 +572,9 @@ export class OutflowsLabModal {
 
           <div class="of-header-controls">
             <select class="of-select" data-slot="of-source" aria-label="Target outflow preset or snapshot">
-              <option value="demo_starburst_wind" selected>Starburst Wind</option>
-              <option value="demo_milkyway_fountain">MW Fountain</option>
-              <option value="demo_dwarf_blowout">Dwarf Blowout</option>
+              <option value="demo_starburst_wind" selected>Demo Starburst Wind</option>
+              <option value="demo_milkyway_fountain">Demo MW Fountain</option>
+              <option value="demo_dwarf_blowout">Demo Dwarf Blowout</option>
               <option value="active">Active Snap</option>
             </select>
 
@@ -1198,7 +1200,7 @@ export class OutflowsLabModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(await readApiErrorMessage(resp));
       }
       const payload: unknown = await resp.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
@@ -1206,6 +1208,7 @@ export class OutflowsLabModal {
         throw new Error('Invalid outflows analysis response');
       }
       this.data = payload;
+      setLabRefusal(this.el, '.of-kpi-strip, .of-grid', null);
       this.cachedMapKey = '';
       if (this.statusEl) this.statusEl.textContent = `${safeFixed(payload.elapsed_ms, 0, '0')} ms`;
       this.renderKpiStrip();
@@ -1216,6 +1219,7 @@ export class OutflowsLabModal {
       if ((err as Error)?.name === 'AbortError') return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.data = null;
+      setLabRefusal(this.el, '.of-kpi-strip, .of-grid', this.errorMsg);
       this.cachedMapKey = '';
       if (this.statusEl) this.statusEl.textContent = 'Error';
       this.renderKpiStrip();
@@ -1260,7 +1264,7 @@ export class OutflowsLabModal {
         }),
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.dtbReqSeq) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const dtbResp: unknown = await resp.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.dtbReqSeq || !this.data) return;
       if (!isValidDtbResult(dtbResp)) {

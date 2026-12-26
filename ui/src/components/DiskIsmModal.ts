@@ -22,7 +22,7 @@ export interface DiskIsmCsvExportItem {
 
 export function buildDiskIsmCsvExports(
   kinematics: Pick<GalaxyKinematicsResponse, 'snapshot_name' | 'csv'> | null,
-  hih2: Pick<HiH2AnalysisResponse, 'csv'> | null,
+  hih2: Pick<HiH2AnalysisResponse, 'csv' | 'sfr_estimate'> | null,
   model: string,
 ): DiskIsmCsvExportItem[] {
   const snapRaw = typeof kinematics?.snapshot_name === 'string' ? kinematics.snapshot_name : 'galaxy';
@@ -51,12 +51,15 @@ export function buildDiskIsmCsvExports(
   if (hih2Csv) {
     items.push({
       kind: 'hih2',
-      filename: `${slug}_disk_hih2_${modelSlug}.csv`,
+      filename: `${slug}_disk_hih2_${modelSlug}${hih2?.sfr_estimate ? SFR_ESTIMATE_FILE : ''}.csv`,
       content: `${hih2Csv}\n`,
     });
   }
   return items;
 }
+
+/** Same words as the server puts in the names of its files. */
+const SFR_ESTIMATE_FILE = '_SFR_estimated_from_gas_density';
 
 export interface DiskIsmModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -832,22 +835,28 @@ export class DiskIsmModal {
 
     const subhaloId = this.inferActiveSubhaloId();
     try {
+      // a file without stars has no kinematics, and its H I and H2 are still shown
+      let noKinematics: string | null = null;
       const [kin, h2] = await Promise.all([
-        fetchGalaxyKinematics({ subhalo_id: subhaloId, fallback_preset: 'demo-cgm' }, { signal: ctrl.signal }),
+        fetchGalaxyKinematics({ subhalo_id: subhaloId }, { signal: ctrl.signal }).catch((err: unknown) => {
+          if (isAbortError(err)) throw err;
+          noKinematics = (err instanceof Error ? err.message : String(err)) || 'Unknown error';
+          return null;
+        }),
         fetchHiH2Analysis(
           {
             model: this.model,
             pixel_kpc: 1.0,
             subhalo_id: subhaloId,
-            fallback_preset: 'demo-cgm',
           },
           { signal: ctrl.signal },
         ),
       ]);
       if (ctrl.signal.aborted || this.disposed || !this.isOpen || seq !== this.reqSeq) return;
-      if (!isValidKinematics(kin) || !isValidHiH2(h2)) {
+      if ((kin && !isValidKinematics(kin)) || !isValidHiH2(h2)) {
         throw new Error('Invalid Disk ISM analysis response');
       }
+      this.errorMsg = noKinematics;
       this.kinematics = kin;
       this.hih2 = h2;
       this.loading = false;
@@ -858,6 +867,7 @@ export class DiskIsmModal {
       if (ctrl.signal.aborted || this.disposed || !this.isOpen || isAbortError(err) || seq !== this.reqSeq) return;
       this.loading = false;
       this.errorMsg = (err instanceof Error ? err.message : String(err)) || 'Unknown error';
+      if (this.snapBadgeEl && !this.hih2) this.snapBadgeEl.textContent = 'No data';
       this.updateStatusBar();
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -880,7 +890,6 @@ export class DiskIsmModal {
           model: this.model,
           pixel_kpc: 1.0,
           subhalo_id: subhaloId,
-          fallback_preset: 'demo-cgm',
         },
         { signal: ctrl.signal },
       );
@@ -934,17 +943,17 @@ export class DiskIsmModal {
   private syncHeaderAndPills(): void {
     const kin = this.kinematics;
     const h2 = this.hih2;
-    if (!kin || !h2) return;
+    if (!h2) return;
 
     if (this.snapBadgeEl) {
-      const snapName = typeof kin.snapshot_name === 'string' && kin.snapshot_name ? kin.snapshot_name : 'Snapshot';
-      this.snapBadgeEl.textContent = kin.is_demo_fallback
-        ? `Demo Fallback: ${snapName}`
-        : `${snapName} (z=${formatNum(kin.redshift, 2)})`;
-      this.snapBadgeEl.classList.toggle('is-demo', Boolean(kin.is_demo_fallback));
+      const snapName = typeof h2.snapshot_name === 'string' && h2.snapshot_name ? h2.snapshot_name : 'Snapshot';
+      this.snapBadgeEl.textContent = h2.is_demo_fallback
+        ? `Demo: ${snapName}`
+        : `${snapName} (z=${formatNum(h2.redshift, 2)})`;
+      this.snapBadgeEl.classList.toggle('is-demo', Boolean(h2.is_demo_fallback));
     }
 
-    const cKin = isRecord(kin.catalog_comparison) ? kin.catalog_comparison : null;
+    const cKin = kin && isRecord(kin.catalog_comparison) ? kin.catalog_comparison : null;
     const cH2 = isRecord(h2.catalog_comparison) ? h2.catalog_comparison : null;
     const catParts: string[] = [];
     if (cKin) {
@@ -970,44 +979,49 @@ export class DiskIsmModal {
         catVal ? `<span class="diskism-pill-cat">(TNG ${formatMathHtml(catVal)})</span>` : ''
       }</span>`;
 
-    if (this.circSubEl) {
-      this.circSubEl.innerHTML = formatMathHtml(
-        `R_ap = ${formatNum(kin.aperture_kpc, 1)} kpc\u2003R_1/2,* = ${formatNum(kin.r_half_star_kpc, 1)} kpc`,
-      );
-    }
-    if (this.circPillsEl) {
-      this.circPillsEl.innerHTML = [
-        pill('f_disk', formatNum(kin.circ_above_07_frac, 2), Number.isFinite(cKin?.circ_above_07_frac) ? formatNum(cKin?.circ_above_07_frac, 2) : null),
-        pill('f_bulge', formatNum(kin.circ_twice_below_0_frac, 2), Number.isFinite(cKin?.circ_twice_below_0_frac) ? formatNum(cKin?.circ_twice_below_0_frac, 2) : null),
-        pill('κ_rot', formatNum(kin.kappa_rot, 2)),
-        pill('j*', `${formatInt(kin.j_star_kpc_kms)} kpc km/s`, Number.isFinite(cKin?.j_star_kpc_kms) ? formatInt(cKin?.j_star_kpc_kms) : null),
-        pill('b/a', formatNum(kin.b_over_a, 2), Number.isFinite(cKin?.b_over_a) ? formatNum(cKin?.b_over_a, 2) : null),
-        pill('c/a', formatNum(kin.c_over_a, 2), Number.isFinite(cKin?.c_over_a) ? formatNum(cKin?.c_over_a, 2) : null),
-        pill('T', formatNum(kin.triaxiality, 2)),
-      ].join('');
-    }
+    if (!kin) {
+      // no stars, no stellar numbers: none of an earlier file stay either
+      for (const el of [this.circSubEl, this.circPillsEl, this.rotSubEl, this.rotPillsEl]) el?.replaceChildren();
+    } else {
+      if (this.circSubEl) {
+        this.circSubEl.innerHTML = formatMathHtml(
+          `R_ap = ${formatNum(kin.aperture_kpc, 1)} kpc\u2003R_1/2,* = ${formatNum(kin.r_half_star_kpc, 1)} kpc`,
+        );
+      }
+      if (this.circPillsEl) {
+        this.circPillsEl.innerHTML = [
+          pill('f_disk', formatNum(kin.circ_above_07_frac, 2), Number.isFinite(cKin?.circ_above_07_frac) ? formatNum(cKin?.circ_above_07_frac, 2) : null),
+          pill('f_bulge', formatNum(kin.circ_twice_below_0_frac, 2), Number.isFinite(cKin?.circ_twice_below_0_frac) ? formatNum(cKin?.circ_twice_below_0_frac, 2) : null),
+          pill('κ_rot', formatNum(kin.kappa_rot, 2)),
+          pill('j*', `${formatInt(kin.j_star_kpc_kms)} kpc km/s`, Number.isFinite(cKin?.j_star_kpc_kms) ? formatInt(cKin?.j_star_kpc_kms) : null),
+          pill('b/a', formatNum(kin.b_over_a, 2), Number.isFinite(cKin?.b_over_a) ? formatNum(cKin?.b_over_a, 2) : null),
+          pill('c/a', formatNum(kin.c_over_a, 2), Number.isFinite(cKin?.c_over_a) ? formatNum(cKin?.c_over_a, 2) : null),
+          pill('T', formatNum(kin.triaxiality, 2)),
+        ].join('');
+      }
 
-    const rotBins = (Array.isArray(kin.rotation_curve) ? kin.rotation_curve : []).filter(isRecord);
-    const starVsRange = finiteMinMax(rotBins.map((b) => b.star_v_over_sigma ?? Number.NaN));
-    const peakVs = starVsRange ? starVsRange[1] : null;
-    const gasVsRange = finiteMinMax(rotBins.map((b) => b.gas_v_over_sigma ?? Number.NaN));
-    const peakGasVs = gasVsRange ? gasVsRange[1] : null;
+      const rotBins = (Array.isArray(kin.rotation_curve) ? kin.rotation_curve : []).filter(isRecord);
+      const starVsRange = finiteMinMax(rotBins.map((b) => b.star_v_over_sigma ?? Number.NaN));
+      const peakVs = starVsRange ? starVsRange[1] : null;
+      const gasVsRange = finiteMinMax(rotBins.map((b) => b.gas_v_over_sigma ?? Number.NaN));
+      const peakGasVs = gasVsRange ? gasVsRange[1] : null;
 
-    if (this.rotSubEl) {
-      this.rotSubEl.innerHTML = formatMathHtml(
-        `M* = ${formatMassLog(kin.stellar_mass_msun)}\u2003v_max = ${formatInt(kin.v_max_kms)} km/s`,
-      );
-    }
-    if (this.rotPillsEl) {
-      const lHatText = Array.isArray(kin.l_hat)
-        ? `(${kin.l_hat.map((x) => formatNum(x, 2)).join(', ')})`
-        : 'N/A';
-      this.rotPillsEl.innerHTML = [
-        pill('v_max', `${formatNum(kin.v_max_kms, 0)} km/s`),
-        pill('Peak (v/σ)*', peakVs != null ? peakVs.toFixed(2) : 'N/A'),
-        pill('Peak (v/σ)_gas', peakGasVs != null ? peakGasVs.toFixed(2) : 'N/A'),
-        pill('L_hat', lHatText),
-      ].join('');
+      if (this.rotSubEl) {
+        this.rotSubEl.innerHTML = formatMathHtml(
+          `M* = ${formatMassLog(kin.stellar_mass_msun)}\u2003v_max = ${formatInt(kin.v_max_kms)} km/s`,
+        );
+      }
+      if (this.rotPillsEl) {
+        const lHatText = Array.isArray(kin.l_hat)
+          ? `(${kin.l_hat.map((x) => formatNum(x, 2)).join(', ')})`
+          : 'N/A';
+        this.rotPillsEl.innerHTML = [
+          pill('v_max', `${formatNum(kin.v_max_kms, 0)} km/s`),
+          pill('Peak (v/σ)*', peakVs != null ? peakVs.toFixed(2) : 'N/A'),
+          pill('Peak (v/σ)_gas', peakGasVs != null ? peakGasVs.toFixed(2) : 'N/A'),
+          pill('L_hat', lHatText),
+        ].join('');
+      }
     }
 
     const hasRMol = typeof h2.r_mol_transition_kpc === 'number' && Number.isFinite(h2.r_mol_transition_kpc);
@@ -1030,7 +1044,7 @@ export class DiskIsmModal {
       const hasTauDep = typeof h2.tau_dep_h2_gyr === 'number' && Number.isFinite(h2.tau_dep_h2_gyr);
       const ksLen = Array.isArray(h2.ks_pixels) ? h2.ks_pixels.length : 0;
       this.ksPillsEl.innerHTML = [
-        pill('SFR', `${formatNum(h2.total_sfr_msun_yr, 2)} M☉/yr`),
+        pill(h2.sfr_estimate || 'SFR', `${formatNum(h2.total_sfr_msun_yr, 2)} M☉/yr`),
         pill('τ_dep,H2', hasTauDep ? `${formatNum(h2.tau_dep_h2_gyr, 2)} Gyr` : 'N/A'),
         pill('Pixels', `${ksLen}`),
         pill('Pixel Size', `${formatNum(h2.pixel_kpc, 2)} kpc`),
@@ -1619,6 +1633,12 @@ export class DiskIsmModal {
       ctx.fill();
     }
     ctx.restore();
+    if (h2.sfr_estimate) {
+      ctx.fillStyle = c.text;
+      ctx.font = '500 10px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(h2.sfr_estimate, pad.l, pad.t - 5);
+    }
 
     // Vertical radius colorbar on right margin
     const cbX = pad.l + pw + 8;
@@ -1747,7 +1767,7 @@ export class DiskIsmModal {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_|_$/g, '');
-      downloadBlob(`${slug || 'galaxy'}_disk_ism_${modelSnap}.png`, blob);
+      downloadBlob(`${slug || 'galaxy'}_disk_ism_${modelSnap}${h2Snap.sfr_estimate ? SFR_ESTIMATE_FILE : ''}.png`, blob);
       this.opts?.onNotify?.('Exported 4-Panel PNG', `${modelSnap.toUpperCase()} publication figure`);
     }, 'image/png');
   }

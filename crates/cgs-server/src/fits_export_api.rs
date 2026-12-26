@@ -10,7 +10,7 @@
 //!   on the active `GasSnapshot`, serializes a standards-compliant 3D FITS 4.0 (`NAXIS = 3`) cube
 //!   with physical kpc WCS headers, and streams `application/fits`.
 
-use crate::{routes_spectra::resolve_snapshot_or_default, AppState};
+use crate::{api_helpers::demo_prefix, routes_spectra::resolve_snapshot_for_request, AppState};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -829,7 +829,7 @@ pub async fn export_fits_2d_handler(
     let nx = req.nx.unwrap_or(default_n);
     let ny = req.ny.unwrap_or(default_n);
 
-    let (loaded, source) = match resolve_snapshot_or_default(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -841,13 +841,20 @@ pub async fn export_fits_2d_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if let Fits2DField::Derived(f) = field {
+        if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, f) {
+            return e.into_response();
+        }
+    }
+    let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
+    let sfr_estimate = if let Fits2DField::Derived(f) = field { f.sfr_estimate(&loaded.snapshot) } else { None };
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
     let redshift_req = req.redshift;
     let layer_name = field.layer_name();
-    let slug = sanitize_slug(&layer_name);
+    let slug = sanitize_slug(&layer_name) + sfr_estimate.map_or("", |_| cgs_core::SFR_ESTIMATE_FILE);
 
     let res = tokio::task::spawn_blocking(move || {
         let snap = &loaded.snapshot;
@@ -888,11 +895,14 @@ pub async fn export_fits_2d_handler(
             axis.ctypes(),
             redshift,
         );
-        meta.comments.push(format!(
-            "2D M4 cubic-spline projection along {}-axis (source: {source})",
-            axis.label()
-        ));
+        let how = if snap.meta.gas_kernel.as_ref().is_some_and(|g| g.has_map_boxes()) {
+            "projection of grid cells as their own boxes (grid_cells_exact)"
+        } else {
+            "M4 cubic-spline projection"
+        };
+        meta.comments.push(format!("2D {how} along {}-axis (source: {source})", axis.label()));
         meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
+        meta.comments.extend(sfr_estimate.map(String::from));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
@@ -911,7 +921,7 @@ pub async fn export_fits_2d_handler(
 
     match res {
         Ok(Ok(bytes)) => {
-            build_fits_response(bytes, &format!("cgs_{slug}_2d.fits"), &format!("{nx}x{ny}"))
+            build_fits_response(bytes, &format!("{demo}cgs_{slug}_2d.fits"), &format!("{nx}x{ny}"))
         }
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
@@ -1018,7 +1028,7 @@ pub async fn export_fits_cube_handler(
     }
 
     let grid_n = req.grid_n.unwrap_or(48);
-    let (loaded, source) = match resolve_snapshot_or_default(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -1030,12 +1040,17 @@ pub async fn export_fits_cube_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if let Err(e) = crate::api_helpers::need_field(&loaded.snapshot, vfield) {
+        return e.into_response();
+    }
+    let demo = demo_prefix(&loaded.snapshot);
     let load_sampling = state.load_sampling_of(&loaded, false);
+    let sfr_estimate = vfield.sfr_estimate(&loaded.snapshot);
 
     let half_req = req.half_extent_kpc;
     let center_req = req.center_kpc;
     let redshift_req = req.redshift;
-    let slug = sanitize_slug(&layer_name);
+    let slug = sanitize_slug(&layer_name) + sfr_estimate.map_or("", |_| cgs_core::SFR_ESTIMATE_FILE);
 
     let res = tokio::task::spawn_blocking(move || {
         let snap = &loaded.snapshot;
@@ -1074,6 +1089,7 @@ pub async fn export_fits_cube_handler(
             cube.active_cells_used
         ));
         meta.comments.extend(load_sampling.iter().map(crate::LoadSampling::comment));
+        meta.comments.extend(sfr_estimate.map(String::from));
         let box_center = snap.meta.center_kpc;
         if box_center.iter().all(|v| v.is_finite())
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
@@ -1099,7 +1115,7 @@ pub async fn export_fits_cube_handler(
     match res {
         Ok(Ok(bytes)) => build_fits_response(
             bytes,
-            &format!("cgs_{slug}_3d.fits"),
+            &format!("{demo}cgs_{slug}_3d.fits"),
             &format!("{grid_n}x{grid_n}x{grid_n}"),
         ),
         Ok(Err(msg)) => (
@@ -1124,17 +1140,20 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_router() -> axum::Router {
-        let state = AppState::new(
+    fn test_state() -> AppState {
+        AppState::new(
             "nonexistent-ui-dir",
             crate::test_temp::unique_test_dir("cgs-w65a-fits-test"),
-        );
-        build_router(state)
+        )
+    }
+
+    fn test_router() -> axum::Router {
+        build_router(test_state())
     }
 
     #[tokio::test]
     async fn test_api_export_fits_2d_roundtrip() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
         let body = serde_json::json!({
             "field": "OVI",
             "axis": "z",
@@ -1225,7 +1244,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_fits_cube_roundtrip() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
         let body = serde_json::json!({
             "field": "nH",
             "grid_n": 24
@@ -1893,7 +1912,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_fits_cube_small_grid_n_8_to_16_and_mach_xray_sb() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
 
         // 1. Regression for issue #1985: grid_n in 8..=15 must succeed with matching NAXIS1..3.
         for grid_n in [8usize, 15, 16] {
@@ -1973,7 +1992,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_fits_cube_validation_errors_and_2d_mach_xray_invalid_axis() {
-        let app = test_router();
+        let app = build_router(test_state().with_demo());
 
         // Cube 400 validation paths
         for bad_body in [

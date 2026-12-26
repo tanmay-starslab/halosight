@@ -22,7 +22,6 @@ use cgs_core::multisim_compare::{
     compare_two_snapshots, meta_from_loaded_snapshot, CompareScaleMode, MultiSimCompareRequest,
     ResolvedSimMeta, SimTargetSpec,
 };
-use cgs_core::SimFormat;
 use std::sync::Arc;
 
 const MAX_COMPARE_ID_BYTES: usize = 256;
@@ -189,14 +188,11 @@ async fn load_side(
     ask: &MultiSimCompareRequest,
 ) -> Result<(Arc<LoadedSnapshot>, ResolvedSimMeta), Box<Response>> {
     if spec.use_active_snapshot || spec.id.eq_ignore_ascii_case("active") {
-        let Some(active) = state.loaded.read().ok().and_then(|g| g.clone()) else {
-            let body = serde_json::json!({ "error": "No snapshot is open", "code": "no_snapshot" });
-            return Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()));
-        };
+        let active = state.active_snapshot().map_err(|e| Box::new(e.into_response()))?;
         let mut meta = meta_from_loaded_snapshot(&active.snapshot, &active.source, spec);
         // what this server holds, not what the page thinks is open
         meta.name = active_name(&active);
-        let demo = active.snapshot.meta.format == SimFormat::Synthetic;
+        let demo = crate::api_helpers::is_demo(&active.snapshot);
         let (suite, cells) = if demo { ("Demo", "made-up cells of a demo") } else { ("Opened File", "gas cells from the opened file") };
         meta.suite = suite.into();
         meta.physics_summary = format!("{} {cells}", meta.num_cells);

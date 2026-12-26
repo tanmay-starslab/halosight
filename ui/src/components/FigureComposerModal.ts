@@ -1,3 +1,4 @@
+import { noteLines } from '../lib/ionCubeModel';
 import { lut } from '../engine/colormaps';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeLatex, sanitizeExportFilename, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
@@ -34,6 +35,8 @@ export interface FigureComposerContext {
   theme: 'dark' | 'light';
   topIons: Array<{ label: string; logN: number; ewMa?: number }>;
   capture3dDataUrl: () => Promise<string | null>;
+  /** What the reader must know about the ions of the last 3D capture; '' for none. */
+  note3d?: () => string;
   captureSpectraCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
   captureAnalysisCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
 }
@@ -1289,6 +1292,10 @@ export class FigureComposerModal {
       g.textAlign = 'right';
       g.fillText(cbMeta.maxLabel, cbX + cbW, cbY + cbH + Math.round(2 * scale));
       g.textAlign = 'left';
+      g.fillStyle = '#e5e7eb';
+      noteLines(ctx.note3d?.()).forEach((line, k) => {
+        g.fillText(line, r.x + innerPad, r.y + topClear + Math.round((2 + 12 * k) * scale), r.w - 2 * innerPad);
+      });
       return;
     }
 
@@ -1467,7 +1474,7 @@ export class FigureComposerModal {
     const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}`);
     const env = spec.latexEnv;
     const widthSpec = env === 'figure*' ? '\\textwidth' : '\\columnwidth';
-    const captionEsc = escapeLatexText(this.figureCaption.trim() || this.figureTitle);
+    const captionEsc = escapeLatexText([this.figureCaption.trim() || this.figureTitle, ctx.note3d?.()].filter(Boolean).join(' '));
 
     return [
       `\\begin{${env}}[htbp]`,
@@ -1561,6 +1568,11 @@ export class FigureComposerModal {
         parts.push(
           `<text x="${cbX + cbW}" y="${cbY + 18}" text-anchor="end" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.maxLabel)}</text>`,
         );
+        noteLines(ctx.note3d?.()).forEach((line, k) => {
+          parts.push(
+            `<text x="${r.x + 12}" y="${r.y + 42 + 12 * k}" fill="#e5e7eb" font-size="8.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(line)}</text>`,
+          );
+        });
       }
 
       const tagText = `${slot.tag} ${slot.title}`;

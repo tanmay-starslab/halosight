@@ -284,8 +284,8 @@ use std::io::Read;
         assert!(upd["status"].is_string());
 
         // 2. GET /api/volume for two distinct catalog objects -> distinct & deterministic
-        let uri_a = "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=16";
-        let uri_b = "/api/volume?object_id=cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&field=nH&resolution=16";
+        let uri_a = "/api/volume?object_id=demo-cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=16";
+        let uri_b = "/api/volume?object_id=demo-cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&field=nH&resolution=16";
 
         let resp_a1 = app
             .clone()
@@ -295,7 +295,7 @@ use std::io::Read;
         assert_eq!(resp_a1.status(), StatusCode::OK);
         assert_eq!(
             resp_a1.headers().get("x-cgs-object-id").unwrap().to_str().unwrap(),
-            "cgm-488530"
+            "demo-cgm-488530"
         );
         let bytes_a1 = resp_a1.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes_a1.len(), 16 * 16 * 16 * 4);
@@ -321,7 +321,7 @@ use std::io::Read;
 
         // 3. POST /api/volume with ISM object & box_size scaling
         let vol_ism = serde_json::json!({
-            "object_id": "ism-supernova_explosion_64_t29",
+            "object_id": "demo-ism-supernova_explosion_64_t29",
             "scale": "ISM",
             "suite": "TheWell-supernova_explosion_64",
             "box_size": 0.05,
@@ -347,8 +347,8 @@ use std::io::Read;
         );
 
         // 4. GET /api/spectrum for two distinct catalog objects -> distinct & deterministic 16-ion spectra
-        let spec_a_uri = "/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false";
-        let spec_b_uri = "/api/spectrum?object_id=cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&include_samples=false";
+        let spec_a_uri = "/api/spectrum?object_id=demo-cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false";
+        let spec_b_uri = "/api/spectrum?object_id=demo-cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&include_samples=false";
 
         let resp_sa1 = app
             .clone()
@@ -359,7 +359,7 @@ use std::io::Read;
         let sa1: serde_json::Value =
             serde_json::from_slice(&resp_sa1.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(sa1["object_id"], "cgm-488530");
+        assert_eq!(sa1["object_id"], "demo-cgm-488530");
         assert_eq!(sa1["spectra"].as_array().unwrap().len(), 16);
 
         let resp_sa2 = app
@@ -392,7 +392,7 @@ use std::io::Read;
 
         // 5. POST /api/spectrum with ICM object
         let spec_icm = serde_json::json!({
-            "object_id": "icm-cluster-0",
+            "object_id": "demo-icm-cluster-0",
             "scale": "ICM",
             "suite": "TNG-Cluster",
             "box_size": 3200.0,
@@ -423,7 +423,7 @@ use std::io::Read;
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-tau-attr");
         let app = build_router(state);
         let body = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM",
             "suite": "TNG50-1",
             "box_size": 492.8,
@@ -453,7 +453,7 @@ use std::io::Read;
         let v: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         // The UI re-convolves with this seed, so it must be the per-object one actually used.
-        let seed = GasSnapshot::hash_object_seed("cgm-488530", "CGM", "TNG50-1");
+        let seed = GasSnapshot::hash_object_seed("demo-cgm-488530", "CGM", "TNG50-1");
         assert_eq!(v["noise_seed"], seed.to_string());
         let a = &v["attribution"];
         assert_eq!(a["ion"], "HI");
@@ -571,7 +571,7 @@ use std::io::Read;
     #[tokio::test]
     async fn test_spectrum_tabulated_cos_lsf() {
         let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-coslsf"));
-        let base = "/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false&snr=0";
+        let base = "/api/spectrum?object_id=demo-cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false&snr=0";
         let get = |uri: String| {
             let app = app.clone();
             async move {
@@ -944,7 +944,7 @@ use std::io::Read;
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=ism-supernova_explosion_64_t29&scale=ISM&suite=TheWell-supernova_explosion_64&box_size=0.06")
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=demo-ism-supernova_explosion_64_t29&scale=ISM&suite=TheWell-supernova_explosion_64&box_size=0.06")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -959,7 +959,7 @@ use std::io::Read;
             .unwrap()
             .to_string();
         assert!(
-            ism_cube_path.contains("object_id=ism-supernova_explosion_64_t29") && ism_cube_path.contains("scale=ISM"),
+            ism_cube_path.contains("object_id=demo-ism-supernova_explosion_64_t29") && ism_cube_path.contains("scale=ISM"),
             "cube URL must stay self-contained for rapid scale switching: {ism_cube_path}"
         );
 
@@ -968,7 +968,7 @@ use std::io::Read;
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=icm-cluster-0&scale=ICM&suite=TNG-Cluster&box_size=3200")
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=demo-icm-cluster-0&scale=ICM&suite=TNG-Cluster&box_size=3200")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2426,7 +2426,7 @@ use std::io::Read;
             "cgs-server-live-rpc-bounds-{}",
             std::process::id()
         ));
-        let state = AppState::new("ui/dist", &tmp_cache);
+        let state = AppState::new("ui/dist", &tmp_cache).with_demo();
         let mut rx = state.live_rpc.subscribe();
 
         // Advance sequence to 5 with valid bounds
@@ -2580,7 +2580,7 @@ use std::io::Read;
                 "depth_end_frac": 1.0
             },
             "n_bins": 24,
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM"
         });
         let resp_hist = app
@@ -2615,7 +2615,7 @@ use std::io::Read;
                 "depth_end_frac": 1.0
             },
             "n_bins": 24,
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM"
         });
         let resp_bad_hist = app
@@ -2645,7 +2645,7 @@ use std::io::Read;
             "grid_n": 2,
             "ion": "OVI",
             "log_n_thresh": 13.5,
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM"
         });
         let resp_bundle = app
@@ -2667,10 +2667,10 @@ use std::io::Read;
         assert_eq!(bundle.summary.ion_name, "OVI");
         assert!(!bundle.summary.v_kms.is_empty());
         assert_eq!(bundle.ray_fluxes.len(), 4);
-        // A catalog object_id is served from a synthesized snapshot and must say so.
+        // A demo id is served from generated gas and must say so.
         let bundle_json: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
         assert_eq!(bundle_json["synthetic"], true);
-        assert_eq!(bundle_json["snapshot_source"], "rust-object:cgm-488530");
+        assert_eq!(bundle_json["snapshot_source"], "demo-cgm-488530");
         let hist_json: serde_json::Value = serde_json::from_slice(&bytes_h).unwrap();
         assert_eq!(hist_json["synthetic"], true);
     }
@@ -3202,7 +3202,7 @@ use std::io::Read;
             "cgs-server-clipmap-{}",
             std::process::id()
         ));
-        let state = AppState::new("ui/dist", &tmp_cache);
+        let state = AppState::new("ui/dist", &tmp_cache).with_demo();
         let app = build_router(state);
 
         // 1. Coarse halo clipmap brick (half_size = 100 kpc, dim = 32 -> 6250 pc voxels)
@@ -3235,7 +3235,7 @@ use std::io::Read;
         assert_eq!(wide.vram_bytes, 32 * 32 * 32);
         assert!(wide.quantized_u8_b64.is_none());
         // No snapshot is loaded, so the brick comes from the tagged synthetic demo.
-        assert_eq!(wide.source, "demo-voronoi-cgm");
+        assert_eq!(wide.source, "demo-cgm");
 
         // 2. 10x deeper camera-locked zoom brick around off-center focus (half_size = 10 kpc, dim = 32 -> 625 pc)
         let resp_zoom = app
@@ -4736,8 +4736,8 @@ with h5py.File(path, "w") as f:
             .with_circuit_breaker(cb);
 
         // Also exercise object_cache miss + hit
-        let _o1 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
-        let _o2 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+        let _o1 = state.get_or_build_object_snapshot("demo-cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+        let _o2 = state.get_or_build_object_snapshot("demo-cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
 
         let app = build_router(state);
 
@@ -5266,7 +5266,7 @@ with h5py.File(path, "w") as f:
 
         for stretch in ["manifest", "minmax", "zscale", "asinh", "percentile"] {
             let uri = format!(
-                "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=12&encoding=u8&stretch={stretch}"
+                "/api/volume?object_id=demo-cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=12&encoding=u8&stretch={stretch}"
             );
             let resp = app
                 .clone()
@@ -5300,7 +5300,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=OVI&resolution=16&encoding=u8&stretch=zscale")
+                    .uri("/api/volume/multilevel?object_id=demo-cgm-488530&field=OVI&resolution=16&encoding=u8&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5322,7 +5322,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?object_id=cgm-488530&n=16&stretch=asinh")
+                    .uri("/api/local-viz/manifest_v2.json?object_id=demo-cgm-488530&n=16&stretch=asinh")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5343,7 +5343,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16&stretch=asinh")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=demo-cgm-488530&n=16&stretch=asinh")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5365,7 +5365,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?object_id=cgm-488530&n=16&stretch=zscale")
+                    .uri("/api/local-viz/manifest_v2.json?object_id=demo-cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5375,7 +5375,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=demo-cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5385,7 +5385,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L1/nH.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?object_id=demo-cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5404,7 +5404,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=vx&resolution=16&encoding=u8&stretch=zscale")
+                    .uri("/api/volume/multilevel?object_id=demo-cgm-488530&field=vx&resolution=16&encoding=u8&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5423,7 +5423,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/vx.u8.gz?object_id=cgm-488530&n=16&stretch=zscale")
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?object_id=demo-cgm-488530&n=16&stretch=zscale")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5442,7 +5442,7 @@ with h5py.File(path, "w") as f:
         let resp_sb = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/volume?object_id=cgm-488530&field=SB_Ha_6563&resolution=16&encoding=u8")
+                    .uri("/api/volume?object_id=demo-cgm-488530&field=SB_Ha_6563&resolution=16&encoding=u8")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5471,7 +5471,7 @@ with h5py.File(path, "w") as f:
         // 1. POST /api/volume/voxelize for SB_Ha_6563 at z=0.5 with model=c23-fg20
         //    must report c17-fg11 honestly, include x-cgs-eps-ref=-25, and emit x-cgs-uvb-warning.
         let req_body = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "field": "SB_Ha_6563",
             "resolution": 16,
             "redshift": 0.5,
@@ -5547,7 +5547,7 @@ with h5py.File(path, "w") as f:
         let req_body = serde_json::json!({
             "field_a": "HI",
             "field_b": "OVII",
-            "object_id_a": "cgm-488530",
+            "object_id_a": "demo-cgm-488530",
             "scale_a": "CGM",
             "suite_a": "TNG50-1",
             "box_size_a": 492.8,
@@ -5593,7 +5593,7 @@ with h5py.File(path, "w") as f:
         let cross_req = serde_json::json!({
             "field_a": "nH",
             "field_b": "T",
-            "object_id_a": "cgm-488530",
+            "object_id_a": "demo-cgm-488530",
             "scale_a": "CGM",
             "suite_a": "TNG50-1",
             "box_size_a": 492.8,
@@ -5647,7 +5647,7 @@ with h5py.File(path, "w") as f:
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false")
+                    .uri("/api/spectrum?object_id=demo-cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5669,7 +5669,7 @@ with h5py.File(path, "w") as f:
         assert!(prov["lut_clamped_fraction"].is_number());
 
         let ray_body = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM",
             "suite": "TNG50-1",
             "box_size": 492.8,
@@ -5845,13 +5845,13 @@ with h5py.File(path, "w") as f:
         ));
         let _ = std::fs::remove_dir_all(&tmp_cache);
 
-        // 1. /api/spectrum for catalog / unknown object -> synthetic: true, rust-object-local, snapshot_format=Synthetic
+        // 1. /api/spectrum for a demo object -> synthetic: true, rust-object-local, snapshot_format=Synthetic
         let app = build_router(AppState::new("ui/dist", &tmp_cache));
         let resp_spec = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/spectrum?object_id=cgm-doesnotexist&scale=NOPE&suite=NOPE&box_size=300&remote_hf=true&include_samples=false")
+                    .uri("/api/spectrum?object_id=demo-cgm-doesnotexist&scale=NOPE&suite=NOPE&box_size=300&remote_hf=true&include_samples=false")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5861,7 +5861,7 @@ with h5py.File(path, "w") as f:
         let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
         let spec_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(spec_json["source"], "rust-object-local");
-        assert_eq!(spec_json["snapshot_source"], "rust-object:cgm-doesnotexist");
+        assert_eq!(spec_json["snapshot_source"], "demo-cgm-doesnotexist");
         assert_eq!(spec_json["synthetic"], true);
         assert_eq!(spec_json["remote_hf_fallback"], true);
         assert_eq!(spec_json["provenance"]["snapshot_format"], "Synthetic");
@@ -5869,7 +5869,7 @@ with h5py.File(path, "w") as f:
 
         // 2. /api/ray/cast with object_id -> also synthetic: true and rust-object-local
         let ray_body = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM",
             "suite": "TNG50-1",
             "box_size": 492.8,
@@ -5896,7 +5896,7 @@ with h5py.File(path, "w") as f:
         let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
         let rjson: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
         assert_eq!(rjson["source"], "rust-object-local");
-        assert_eq!(rjson["snapshot_source"], "rust-object:cgm-488530");
+        assert_eq!(rjson["snapshot_source"], "demo-cgm-488530");
         assert_eq!(rjson["synthetic"], true);
         assert_eq!(rjson["provenance"]["snapshot_format"], "Synthetic");
         assert_eq!(rjson["data_provenance"], "procedural_stand_in");
@@ -5951,7 +5951,7 @@ with h5py.File(path, "w") as f:
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-raycast-abort");
         let app = build_router(state.clone());
         let body = serde_json::json!({
-            "object_id": "cgm-488530",
+            "object_id": "demo-cgm-488530",
             "scale": "CGM",
             "suite": "TNG50-1",
             "box_size": 492.8,
@@ -6097,7 +6097,7 @@ with h5py.File(path, "w") as f:
         let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-spice-spec"));
         let post = |extra: serde_json::Value| {
             let mut body = serde_json::json!({
-                "object_id": "cgm-488530",
+                "object_id": "demo-cgm-488530",
                 "scale": "CGM",
                 "suite": "TNG50-1",
                 "box_size": 492.8,
@@ -7370,7 +7370,7 @@ with h5py.File(path, "w") as f:
         assert!(ct.starts_with("text/csv"), "expected text/csv, got {ct}");
         let csv_bytes = resp_csv.into_body().collect().await.unwrap().to_bytes();
         let csv_text = std::str::from_utf8(&csv_bytes).unwrap();
-        let lines: Vec<&str> = csv_text.lines().collect();
+        let lines: Vec<&str> = csv_text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
             lines[0],
             "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc,estimator,cold_phase"
@@ -7477,7 +7477,7 @@ with h5py.File(path, "w") as f:
         assert_eq!(json["estimator"]["id"], "nearest_cell");
         assert_eq!(json["provenance"]["column_estimator"], "nearest_cell");
         let csv = post(particles.clone(), "/api/survey/absorber-catalog?format=csv", serde_json::json!({"num_rays": 16})).await.1;
-        let mut lines = csv.lines();
+        let mut lines = csv.lines().skip_while(|l| l.starts_with('#'));
         assert!(lines.next().unwrap().ends_with(",estimator,cold_phase"));
         assert!(lines.all(|l| l.contains(",kernel_integral,")));
     }
@@ -7725,7 +7725,7 @@ with h5py.File(path, "w") as f:
         assert_eq!(resp_cddf_csv.status(), StatusCode::OK);
         let csv_bytes = resp_cddf_csv.into_body().collect().await.unwrap().to_bytes();
         let csv_text = std::str::from_utf8(&csv_bytes).unwrap();
-        let first_line = csv_text.lines().next().unwrap();
+        let first_line = csv_text.lines().find(|l| !l.starts_with('#')).unwrap();
         assert!(first_line.starts_with("ion,log10_n_mid,delta_log10_n,count,"));
     }
 
@@ -7794,7 +7794,7 @@ with h5py.File(path, "w") as f:
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
         let app = build_router(state);
 
-        // 1. Hosted Virial NFW+Beta Reference when no local snapshot is loaded
+        // 1. A hosted object without cells is an error, not a model halo
         let resp_ref = app
             .clone()
             .oneshot(
@@ -7820,16 +7820,13 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(resp_ref.status(), StatusCode::OK);
+        assert_eq!(resp_ref.status(), StatusCode::NOT_FOUND);
         let j_ref: serde_json::Value = serde_json::from_slice(
             &resp_ref.into_body().collect().await.unwrap().to_bytes(),
         )
         .unwrap();
-        assert_eq!(j_ref["source_kind"].as_str().unwrap(), "Virial NFW+Beta Reference");
-        assert_eq!(j_ref["bins"].as_array().unwrap().len(), 20);
-        assert!(j_ref["csv"].as_str().unwrap().starts_with("r_inner_kpc,"));
-        assert!(j_ref["latex"].as_str().unwrap().contains("\\begin{deluxetable}"));
-        assert!(j_ref["scorecard"]["min_tcool_tff"].as_f64().unwrap() > 0.0);
+        assert_eq!(j_ref["code"], "no_object_cells");
+        assert!(j_ref["error"].as_str().unwrap().contains("TNG-Cluster-001"), "{j_ref}");
 
         // 2. Open built-in demo-cgm snapshot and verify 3D Voronoi radial profiles + sector toggle
         let resp_open = app
@@ -10490,7 +10487,7 @@ EOF
         let resp_obj = app
             .clone()
             .oneshot(compound(serde_json::json!({
-                "object_id": "cgm-488530",
+                "object_id": "demo-cgm-488530",
                 "origin_kpc": [0.0, 0.0, 0.0],
                 "direction": [1.0, 0.0, 0.0],
                 "total_length_kpc": 500_000.0,
@@ -10510,7 +10507,7 @@ EOF
         let resp_miss = app
             .clone()
             .oneshot(compound(serde_json::json!({
-                "object_id": "cgm-488530",
+                "object_id": "demo-cgm-488530",
                 "origin_kpc": [0.0, 1.0e5, 0.0],
                 "direction": [1.0, 0.0, 0.0],
                 "total_length_kpc": 5_000.0,
@@ -10535,7 +10532,7 @@ EOF
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "object_id": "cgm-488530",
+                            "object_id": "demo-cgm-488530",
                             "origin_kpc": [0.0, 0.0, 0.0],
                             "direction": [1.0, 0.0, 0.0],
                             "total_length_kpc": 500_000.0,
@@ -10669,7 +10666,7 @@ EOF
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=demo-cgm-488530&n=16")
                     .header(header::ACCEPT_ENCODING, "gzip")
                     .body(Body::empty())
                     .unwrap(),
@@ -10721,7 +10718,7 @@ EOF
             let st = state.clone();
             handles.push(tokio::spawn(async move {
                 st.get_or_build_object_snapshot_async(
-                    "w60-singleflight-halo",
+                    "demo-w60-singleflight-halo",
                     Some("CGM"),
                     Some("TNG50-1"),
                     Some(320.0),
@@ -10732,7 +10729,7 @@ EOF
 
         let mut results = Vec::new();
         for h in handles {
-            results.push(h.await.unwrap());
+            results.push(h.await.unwrap().unwrap());
         }
         for r in &results[1..] {
             assert!(
@@ -10755,7 +10752,7 @@ EOF
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=demo-cgm-488530&n=16")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -10774,7 +10771,7 @@ EOF
         let r2 = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=demo-cgm-488530&n=16")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -12725,6 +12722,9 @@ EOF
 
         let key_dir_before = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
         let key_s0_before = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+        // Ion cubes and profiles on disk belong to one interpolation rule of the ion tables.
+        let rule = format!("|ion_rule={}", cgs_core::ionization::ION_INTERPOLATION_RULE);
+        assert!(key_dir_before.query_params.ends_with(&rule), "{}", key_dir_before.query_params);
 
         // Mutate shard 1 in-place (same byte length, bumped mtime)
         std::fs::write(&shard1, b"SHARD_ONE__V2").unwrap();

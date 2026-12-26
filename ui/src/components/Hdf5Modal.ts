@@ -3332,7 +3332,7 @@ export class Hdf5Modal {
       const colCount = Array.isArray(ov.columns) ? ov.columns.length : 0;
       this.catFeedbackEl.textContent = `Loaded TNG50-1 Demo Bundle: ${loadedCount} joined tables, ${formatFiniteCount(ov.row_count)} subhalos, ${colCount} columns (${formatFiniteFixed(ov.join_elapsed_ms, 1)} ms)`;
       this.opts.onNotify?.(
-        'Loaded TNG50-1 Supplementary Bundle',
+        'Loaded demo catalogues',
         `${loadedCount} catalogs, ${formatFiniteCount(ov.row_count)} subhalos`,
       );
     } catch (err) {

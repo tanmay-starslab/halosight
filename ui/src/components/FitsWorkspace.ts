@@ -130,6 +130,7 @@ import {
 import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
 import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
+import { ionModelNote } from '../lib/ionCubeModel';
 import { mapSamplingLabel } from '../lib/loadSampling';
 import { FIELDS } from '../data/catalog';
 import {
@@ -177,6 +178,7 @@ import {
   errorCodeOf,
   hostedErrorInfo,
   HOSTED_CONFIRM_BYTES,
+  HOSTED_GAS_ONLY_LIMIT,
   cellWarning,
   NO_SERVER_NOTE,
   parsePreflight,
@@ -640,6 +642,10 @@ interface BackendFieldMapResponse {
   smoothing_preset?: string;
   hsml_fac?: number;
   cell_set_label?: string;
+  /** `fast`, `exact_cubic`, `exact_wendland`, `nearest`, or `grid_cells_*` for grid cells drawn as their boxes. */
+  deposition?: string;
+  /** Why grid cells were drawn with round kernels all the same. */
+  deposition_reason?: string;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */
@@ -675,7 +681,7 @@ function serverMapSettings(b: MapRenderBody, r: BackendFieldMapResponse, method:
     half > 0 ? `Width ${sig4(2 * half)} kpc` : `Projection ${r.projection}`,
     r.depth_kpc ? `Depth ${sig4(r.depth_kpc)} kpc` : 'Depth all loaded cells',
     `Pixels ${r.width} by ${r.height}`,
-    b.deposition ? `Kernel ${b.deposition.replace('_', ' ')}` : '',
+    r.deposition?.startsWith('grid_cells') ? 'Grid cells as boxes' : b.deposition ? `Kernel ${b.deposition.replace('_', ' ')}` : '',
     b.smooth_fwhm_kpc ? `Smoothed ${sig4(b.smooth_fwhm_kpc)} kpc FWHM` : '',
     b.inclination_deg || b.azimuth_deg ? `Tilt ${b.inclination_deg ?? 0} turn ${b.azimuth_deg ?? 0} deg` : '',
     b.center_shift_kpc ? `Centre moved ${b.center_shift_kpc.join(' ')} kpc` : '',
@@ -2768,12 +2774,13 @@ export class FitsWorkspace {
         ctx.fillStyle = muted;
         ctx.font = '11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
         ctx.fillText(desc.settings.join(', '), 24, 36, baseW - 48);
+        if (desc.note) ctx.fillText(desc.note, 24, 50, baseW - 48);
       }
 
       // Plot geometry (leaving margins for coordinate axes and right colorbar)
       const padL = 76;
       const padR = 112;
-      const padT = 52;
+      const padT = desc.note ? 66 : 52;
       const padB = 64;
       const availW = baseW - padL - padR;
       const availH = baseH - padT - padB;
@@ -4078,6 +4085,7 @@ export class FitsWorkspace {
       cube.source === 'hf-cloud',
     );
     const provenance = joinInlineParts([baseProvenance, ionTag]);
+    const ionNote = ionTag && hasHostedVizPack(obj) ? ionModelNote(cube.ionizationModel ?? 'not recorded') : '';
     const unitLabel = getVolume2DUnit(field, this.ytMode);
     const fieldName = mapQuantityLabel(meta.label, unitLabel);
     const modeTag =
@@ -4175,6 +4183,7 @@ export class FitsWorkspace {
       volumeMode: this.ytMode,
       sliceIndex: this.ytMode === 'slice' ? res.sliceIndex : undefined,
       volumeProvenance: provenance,
+      ...(ionNote ? { note: ionNote } : {}),
       ...pvFields,
     }, this.mapKey(obj, field, axis));
     this.syncToolbarUi();
@@ -4269,8 +4278,6 @@ export class FitsWorkspace {
     this.fetching = true;
     this.syncLoading();
 
-    // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
-    // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
@@ -4285,6 +4292,13 @@ export class FitsWorkspace {
     if (hostedOn || hadMapError) this.syncSettingsColumn();
 
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
+      if (!hostedBody && !isLocalSnapshot && !this.prefs.serverDemo) {
+        // The server draws a catalogue object from its hosted cells or as the chosen demo, nothing else.
+        if (starMap && hasHostedVizPack(obj)) this.mapError = HOSTED_GAS_ONLY_LIMIT;
+        this.showNoMap(obj, meta.label);
+        this.syncSettingsColumn();
+        return;
+      }
       const reqBody = hostedBody ?? applyMapOptions(
         buildLive2DMapRequest(
           field,
@@ -6275,18 +6289,18 @@ export class FitsWorkspace {
       // Collapse out of flex flow when idle without hidden/aria-hidden so status-note remains exposed in the accessibility tree.
       statusBox.classList.toggle('is-on', statusOn);
     }
-    // The line under the map: what it is drawn from. Its space is kept whenever real cells are on offer, so nothing moves.
-    this.canvasStageEl.classList.toggle('has-cell-note', hostedOn);
+    // The line under the map: what it is drawn from. Its space is kept for every hosted object, so nothing moves.
+    this.canvasStageEl.classList.toggle('has-cell-note', hostedOn || (!fits && hasHostedVizPack(obj)));
     const cn = this.el.querySelector<HTMLElement>('[data-slot="cell-note"]');
     if (cn) {
       const cell = this.cellMap && this.cellMap.objId === store.get().activeObject.id ? this.cellMap.prov : null;
       const main = !hostedOn ? '' : cell ? provenanceLine(cell) : this.cubePreview && this.activeVolumeCube ? previewLabel(this.cubePreview.dim, this.cubePreview.voxelKpc) : '';
-      const warn = hostedOn && cell ? cellWarning(cell) : '';
+      const warn = hostedOn && cell ? cellWarning(cell) : (this.currentMap?.note ?? '');
       const m = cn.querySelector<HTMLElement>('[data-slot="cell-note-main"]');
       const w = cn.querySelector<HTMLElement>('[data-slot="cell-note-warn"]');
       if (m) m.textContent = main;
       if (w) w.textContent = warn;
-      cn.hidden = main === '';
+      cn.hidden = main === '' && warn === '';
     }
     const bar = q<HTMLElement>('job-bar');
     if (bar) {

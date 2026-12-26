@@ -1,0 +1,243 @@
+{
+ "about": "40 random oblique rays through ten objects not used to choose the rule (STARFORGE s0600, SIMBA simba25_g13, Illustris-1 402801, TNG300-1 1379575, TNG100-1 442637, Auriga AuD2, CAMELS gz28_0, FIRE-2 m11i, TIGRESS s0240, SILCC clus_mag3 s0500); numpy seed 20261225, 0 km/s, noise seed 1. missed: called measured and more than 0.3 dex off the gas.",
+ "R_5000 S/N 30": {
+  "spectra_pane": {
+   "before": {
+    "fits": 243,
+    "measured": 65,
+    "missed": 21,
+    "missed_1_dex": 12,
+    "near": 83,
+    "needless": 39
+   },
+   "now": {
+    "fits": 247,
+    "measured": 13,
+    "missed": 1,
+    "missed_1_dex": 0,
+    "near": 97,
+    "needless": 85
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 225,
+    "measured": 24,
+    "missed": 5,
+    "missed_1_dex": 0,
+    "near": 73,
+    "needless": 54
+   },
+   "now": {
+    "fits": 247,
+    "measured": 11,
+    "missed": 1,
+    "missed_1_dex": 0,
+    "near": 96,
+    "needless": 86
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    46,
+    280
+   ],
+   "now": [
+    4,
+    280
+   ]
+  }
+ },
+ "R_10000 S/N 30": {
+  "spectra_pane": {
+   "before": {
+    "fits": 261,
+    "measured": 73,
+    "missed": 6,
+    "missed_1_dex": 2,
+    "near": 125,
+    "needless": 58
+   },
+   "now": {
+    "fits": 262,
+    "measured": 67,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 136,
+    "needless": 71
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 245,
+    "measured": 51,
+    "missed": 6,
+    "missed_1_dex": 2,
+    "near": 123,
+    "needless": 78
+   },
+   "now": {
+    "fits": 262,
+    "measured": 69,
+    "missed": 3,
+    "missed_1_dex": 0,
+    "near": 141,
+    "needless": 75
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    36,
+    280
+   ],
+   "now": [
+    10,
+    280
+   ]
+  }
+ },
+ "R_20000 S/N 10": {
+  "spectra_pane": {
+   "before": {
+    "fits": 239,
+    "measured": 53,
+    "missed": 13,
+    "missed_1_dex": 9,
+    "near": 102,
+    "needless": 62
+   },
+   "now": {
+    "fits": 240,
+    "measured": 36,
+    "missed": 1,
+    "missed_1_dex": 0,
+    "near": 115,
+    "needless": 80
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 229,
+    "measured": 36,
+    "missed": 7,
+    "missed_1_dex": 3,
+    "near": 104,
+    "needless": 75
+   },
+   "now": {
+    "fits": 240,
+    "measured": 37,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 113,
+    "needless": 78
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    22,
+    280
+   ],
+   "now": [
+    9,
+    280
+   ]
+  }
+ },
+ "R_20000 S/N 30": {
+  "spectra_pane": {
+   "before": {
+    "fits": 272,
+    "measured": 82,
+    "missed": 3,
+    "missed_1_dex": 1,
+    "near": 153,
+    "needless": 74
+   },
+   "now": {
+    "fits": 273,
+    "measured": 78,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 164,
+    "needless": 88
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 263,
+    "measured": 74,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 154,
+    "needless": 82
+   },
+   "now": {
+    "fits": 273,
+    "measured": 82,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 167,
+    "needless": 87
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    20,
+    280
+   ],
+   "now": [
+    8,
+    280
+   ]
+  }
+ },
+ "R_45000 S/N 30": {
+  "spectra_pane": {
+   "before": {
+    "fits": 276,
+    "measured": 87,
+    "missed": 1,
+    "missed_1_dex": 0,
+    "near": 177,
+    "needless": 91
+   },
+   "now": {
+    "fits": 277,
+    "measured": 84,
+    "missed": 2,
+    "missed_1_dex": 0,
+    "near": 188,
+    "needless": 106
+   }
+  },
+  "ray_request": {
+   "before": {
+    "fits": 273,
+    "measured": 84,
+    "missed": 3,
+    "missed_1_dex": 0,
+    "near": 179,
+    "needless": 98
+   },
+   "now": {
+    "fits": 277,
+    "measured": 87,
+    "missed": 3,
+    "missed_1_dex": 0,
+    "near": 185,
+    "needless": 101
+   }
+  },
+  "verdicts_differ": {
+   "before": [
+    17,
+    280
+   ],
+   "now": [
+    7,
+    280
+   ]
+  }
+ }
+}

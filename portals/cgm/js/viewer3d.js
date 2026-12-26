@@ -54,6 +54,7 @@ import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms,
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {installUnifiedTooltip} from "./unifiedTooltip.js";
 import {sfx} from "./uisound.js";
+import {ION_CUBE_NOTE, showIonNote} from "../../shared/js/ion_cube_model.js";
 import {buildExportCube} from "./renderStudioCompat.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, velocityList, TEMET_KEYS, temetList, computeTemetCube,
@@ -329,6 +330,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3c-seg span{display:flex;align-items:center;justify-content:center;height:26px;padding:0 8px;font:500 11.5px var(--mono,ui-monospace,monospace);color:var(--muted,#98a0b8);border-radius:7px;white-space:nowrap}
 .v3c-seg label:hover input:not(:checked):not(:disabled)+span{background:var(--cg-tint)}
 .v3c-seg input:checked+span{background:var(--cg-raised);color:var(--ink,#eef0f7);box-shadow:var(--cg-hi),inset 0 0 0 1px var(--accent,#8fa8ff),0 2px 8px rgba(0,0,0,.18)}
+.v3c-ion-note{margin:-2px 0 8px;font-size:11px;line-height:1.35;color:var(--muted,#9aa3bf)}.v3c-ion-note[hidden]{display:none}
 .v3c-ions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin-bottom:8px}
 .v3c-ion{--c:var(--icd)}
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]) .v3c-ion{--c:var(--ic)}}
@@ -625,7 +627,7 @@ async function create(app, opts = {}) {
     SFR: "Star formation rate volume density SFR/V in Msun yr^-1 kpc^-3"};
   const fieldTip = (x, m, u) => { if (!x.available) return x.reason || "not available";
     if (x.group === "vel") return VEL_TIP[x.key] || x.long;
-    if (x.group === "mm" || x.group === "ism") { const base = MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
+    if (x.group === "mm" || x.group === "ism") { const base = x.estimate || MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
     if (x.group === "temet") {
       if (!u) return TEMET_TIP[x.key] || x.long;
       const nm = m === "integral" ? (TEMET_COL[x.key] || x.long) : m === "emission" ? `${x.spoken} surface brightness` : (TEMET_TIP[x.key] || x.long);
@@ -654,7 +656,7 @@ async function create(app, opts = {}) {
       `<label><input type="radio" name="v3-tab" value="${k}" data-tab="${k}" data-tooltip="Show ${t.toLowerCase()} controls"${i ? "" : " checked"}><span>${t}</span></label>`).join("")}</div></div>
     <div class="v3c-body"><div class="v3c-col" data-col="a"><section class="v3c-card" data-group="field" data-tab="field"><h2>Field</h2>
       <div id="v3-species" role="radiogroup" aria-label="Field"><span class="k">Gas</span><div class="v3c-seg">${SPEC.filter(x => x.group === "gas").map(x => radio(x, "v3-species")).join("")}</div>
-        <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div>
+        <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div><p class="v3c-ion-note" id="v3-ion-note" hidden>${ION_CUBE_NOTE}</p>
         <span class="k">TEMET</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "temet").map(x => radio(x, "v3-species")).join("")}</div>${MM_SPEC.length ? `
         <span class="k">Multi-messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}${ISM_SPEC.length ? `
         <span class="k">Molecular &amp; SFR</span><div class="v3c-seg two">${ISM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}
@@ -2116,7 +2118,9 @@ void main() {
     else { if (!isVel(species)) boundW = k;   // a velocity view still shown while another field loads keeps boundW until setSpecies switches it
       if (q("#v3-weight")) q("#v3-weight").value = k; }
     return true; }
-  function legend() { const L = q(".v3d-leg"); if (!manifest || (!species && mode !== "emission")) { L.hidden = true; return; }
+  function legend() { const L = q(".v3d-leg");
+    showIonNote(q("#v3-ion-note"), manifest, mode === "emission" ? "" : isVel(species) ? boundW : species);
+    if (!manifest || (!species && mode !== "emission")) { L.hidden = true; return; }
     if (mode !== "emission" && isVel(species)) { L.hidden = false; velLegend(L); legendTail(L); return; }
     L.querySelector(".ends").hidden = true;
     const f = fld(species), s = fieldTf(species); L.hidden = false;
@@ -2124,10 +2128,10 @@ void main() {
     const units = emis ? "erg s^-1 cm^-2 arcsec^-2" : integ ? (weighted(species) ? f.units : (f.proj.units || "cm^-2")) : f.units;
     const esc = t => String(t).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"})[c]);
     const uStr = units ? ` [${esc(pretty(units))}]` : "";
-    const ln = emis ? cloudyLineMeta(emisLine) : null;
+    const ln = emis ? cloudyLineMeta(emisLine) : null, est = specOf(species)?.estimate, name = est ? `${esc(est)}, ` : "";
     L.querySelector(".ttl").innerHTML = emis ? `${esc(ln.label)} log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²] <span class="v3d-tag">CLOUDY c17.03</span>`
-      : integ ? `log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}`
-      : `log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume`;
+      : integ ? `${name}log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}`
+      : `${name}log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume`;
     L.querySelector(".bar").style.background = cssGradient(s.cmap);
     /* tf3d: in TF mode the bar is the transfer function itself (colour at its opacity over the stage) over the TF window */
     let lo = s.lo, hi = s.hi;

@@ -25,7 +25,8 @@ import {
   type CameraSnapshot,
 } from '../lib/cameraHistory';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { hasHostedVizPack, hostedIonModel } from '../lib/hostedVizCube';
+import { ION_CUBE_NOTE, ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
@@ -993,6 +994,8 @@ export class Viewport3D {
   private lodHudBarFillEl: HTMLElement | null = null;
   private lodHudSettleTimer: number | null = null;
   private cloudyGridBadgeEl: HTMLElement | null = null;
+  /** Ion model of the hosted cube on show, by manifest and field; '' until its manifest has answered. */
+  private hostedIon: { key: string; model: string } | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private undoBtnEl: HTMLButtonElement | null = null;
   private redoBtnEl: HTMLButtonElement | null = null;
@@ -1026,6 +1029,7 @@ export class Viewport3D {
   private disposed = false;
   private captureSeq = 0;
   private lastColorbarRange: [number, number] | null = null;
+  private lastFrameIonNote = '';
   private pendingCaptures = new Map<
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
@@ -2139,7 +2143,12 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
-  /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes with the selected grid. */
+  /** The ion model line of the last captured frame (the 3D page's own field, which the app's may not follow), else ''. */
+  capturedIonNote(): string {
+    return this.lastFrameIonNote;
+  }
+
+  /** Label hosted ion cubes with the model their manifest records and local cubes with the selected grid. */
   private syncCloudyGridBadge(state: StudioState): void {
     if (this.disposed || this.destroyed) return;
     if (this.emptyStateReason !== null) {
@@ -2160,14 +2169,24 @@ export class Viewport3D {
 
     let label: string[] = [];
     let tooltip = '';
-    let gridId = 'c17-fg11';
+    let gridId: string = 'c17-fg11';
     let sourceTag: 'hosted' | 'local' = isLocal ? 'local' : 'hosted';
     if (!isLocal) {
-      label = ['Hosted cube', 'c17.03 FG11'];
-      tooltip =
-        state.cloudyModel === 'c23-fg20'
-          ? 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11 (sightlines use c23.01 / FG20).'
-          : 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11.';
+      const key = `${obj.vizManifestUrl} ${state.activeField}`;
+      if (this.hostedIon?.key !== key) {
+        // Named once the manifest has answered; until then the badge says only that the cube is hosted.
+        this.hostedIon = { key, model: '' };
+        void hostedIonModel(obj, state.activeField, new AbortController().signal)
+          .then((model) => {
+            if (this.hostedIon?.key !== key) return;
+            this.hostedIon.model = model;
+            this.syncCloudyGridBadge(store.get());
+          })
+          .catch(() => {});
+      }
+      gridId = this.hostedIon.model;
+      label = ['Hosted cube', ionModelLabel(gridId)].filter(Boolean);
+      tooltip = ionModelNote(gridId) || 'Precomputed ion cube';
     } else if (state.cloudyModel === 'c17-fg11') {
       // c17.03 FG11 is no longer the default, so it is named too.
       label = ['CLOUDY c17.03 FG11'];
@@ -3330,6 +3349,8 @@ export class Viewport3D {
         store.updateLayers(layerPatch);
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
+      // a failed capture leaves the picture before it, and that picture's line
+      if (typeof msg.dataUrl === 'string') this.lastFrameIonNote = msg.ionNote === ION_CUBE_NOTE ? ION_CUBE_NOTE : '';
       if (
         Array.isArray(msg.fieldRange) &&
         msg.fieldRange.length === 2 &&

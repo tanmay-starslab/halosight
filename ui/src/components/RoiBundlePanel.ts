@@ -52,7 +52,7 @@ export interface RoiHistogramResponse {
   p16: number;
   p84: number;
   sigma_clipped_mean: number;
-  /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
+  /** Server `LoadedSnapshot.source`; `demo-*` means demo gas. */
   snapshot_source?: string;
   synthetic?: boolean;
 }
@@ -83,7 +83,7 @@ export interface RoiBundleResponse {
   ray_fluxes: NumericSeries[];
   ray_taus?: NumericSeries[];
   ray_log_ns: NumericSeries;
-  /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
+  /** Server `LoadedSnapshot.source`; `demo-*` means demo gas. */
   snapshot_source?: string;
   synthetic?: boolean;
   /** Ionization model id of the ion densities. */
@@ -1382,13 +1382,15 @@ export class RoiBundlePanel {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         signal: this.abortController?.signal,
-        // No object_id: the server would synthesize a stand-in snapshot for it.
+        // No object_id: the opened file is meant.
         body: JSON.stringify({ roi: roiRequestBox(this.roiBox), ...extra }),
       });
+      if (res.status === 412) return NO_SNAPSHOT_NOTE;
       if (!res.ok) return SERVER_FAILED_NOTE;
       const json = await readPayload<T>(res);
       // Fail closed: a payload without provenance (older server) is not shown as a ray cast.
       if (!json || typeof json !== 'object' || typeof json.snapshot_source !== 'string') return SERVER_FAILED_NOTE;
+      // an older server's stand-in for a catalog id
       if (json.snapshot_source.startsWith('rust-object:')) return NO_SNAPSHOT_NOTE;
       return json;
     } catch {

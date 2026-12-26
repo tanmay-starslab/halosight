@@ -9,7 +9,7 @@
 //!
 //! All heavy numerical compute executes inside `tokio::task::spawn_blocking`.
 
-use crate::{AppState, LoadedSnapshot};
+use crate::{AppState, LoadedSnapshot, NoData};
 use axum::{
     extract::State,
     http::{header, HeaderValue, StatusCode},
@@ -24,64 +24,43 @@ use cgs_core::ml_phase_space::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-async fn pre_resolve_ml_object_snapshot(
+/// The cells an `active_snapshot` request reads, with their label; `None` for the generated sample sets.
+async fn ml_snapshot(
     state: &AppState,
-    loaded_active: &Option<Arc<LoadedSnapshot>>,
     preset: MlDatasetPreset,
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
-) -> Option<Arc<LoadedSnapshot>> {
-    if preset != MlDatasetPreset::ActiveSnapshot || loaded_active.is_some() {
-        return None;
+) -> Result<Option<(Arc<LoadedSnapshot>, String)>, NoData> {
+    if preset != MlDatasetPreset::ActiveSnapshot {
+        return Ok(None);
     }
-    let oid = object_id.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(
-        state
-            .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
-            .await,
-    )
+    match state.active_snapshot() {
+        Ok(active) => {
+            let label = format!("Active Snapshot ({})", active.source);
+            return Ok(Some((active, label)));
+        }
+        Err(NoData::Snapshot) => {}
+        Err(e) => return Err(e),
+    }
+    let oid = object_id.map(str::trim).filter(|s| !s.is_empty()).ok_or(NoData::Snapshot)?;
+    let demo = state.get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc).await?;
+    Ok(Some((demo, format!("Active Object ({oid})"))))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_samples_for_ml(
-    loaded_active: Option<Arc<LoadedSnapshot>>,
-    object_snap: Option<Arc<LoadedSnapshot>>,
+    cells: Option<(Arc<LoadedSnapshot>, String)>,
     preset: MlDatasetPreset,
     max_samples: usize,
     seed: u64,
-    object_id: Option<&str>,
 ) -> (Vec<GasFeatureSample>, f64, String) {
-    if preset == MlDatasetPreset::ActiveSnapshot {
-        if let Some(active) = loaded_active {
-            let snap = &active.snapshot;
-            let samples = extract_samples_from_snapshot(snap, max_samples, seed);
-            let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
-            let label = format!("Active Snapshot ({})", active.source);
-            if samples.len() >= 12 {
-                return (samples, rvir, label);
-            }
-        }
-        if let Some(cached) = object_snap {
-            let oid = object_id.map(str::trim).unwrap_or("object");
-            let snap = &cached.snapshot;
-            let samples = extract_samples_from_snapshot(snap, max_samples, seed);
-            let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
-            let label = format!("Active Object ({oid})");
-            if samples.len() >= 12 {
-                return (samples, rvir, label);
-            }
-        }
-        return generate_synthetic_ml_dataset(
-            MlDatasetPreset::CgmMultiphase,
-            max_samples,
-            0.035,
-            seed,
-        );
-    }
-
-    generate_synthetic_ml_dataset(preset, max_samples, 0.035, seed)
+    let Some((loaded, label)) = cells else {
+        return generate_synthetic_ml_dataset(preset, max_samples, 0.035, seed);
+    };
+    let snap = &loaded.snapshot;
+    let rvir = snap.meta.rvir_kpc.max(snap.meta.view_extent_kpc() * 0.25).max(1.0);
+    (extract_samples_from_snapshot(snap, max_samples, seed), rvir, label)
 }
 
 /// `POST /api/ml/cluster`
@@ -89,27 +68,22 @@ pub async fn ml_cluster_handler(
     State(state): State<AppState>,
     Json(req): Json<MlClusterRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = pre_resolve_ml_object_snapshot(
+    let cells = match ml_snapshot(
         &state,
-        &loaded,
         req.preset,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
     )
-    .await;
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
-        let (samples, rvir, source_label) = resolve_samples_for_ml(
-            loaded,
-            object_snap,
-            req.preset,
-            req.max_samples,
-            req.seed,
-            req.object_id.as_deref(),
-        );
+        let (samples, rvir, source_label) = resolve_samples_for_ml(cells, req.preset, req.max_samples, req.seed);
         run_ml_cluster_analysis(&samples, source_label, rvir, &req)
     })
     .await;
@@ -134,27 +108,22 @@ pub async fn ml_anomalies_handler(
     State(state): State<AppState>,
     Json(req): Json<MlAnomalyRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = pre_resolve_ml_object_snapshot(
+    let cells = match ml_snapshot(
         &state,
-        &loaded,
         req.preset,
         req.object_id.as_deref(),
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
     )
-    .await;
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
-        let (samples, _rvir, source_label) = resolve_samples_for_ml(
-            loaded,
-            object_snap,
-            req.preset,
-            req.max_samples,
-            req.seed,
-            req.object_id.as_deref(),
-        );
+        let (samples, _rvir, source_label) = resolve_samples_for_ml(cells, req.preset, req.max_samples, req.seed);
         run_ml_anomaly_detection(&samples, source_label, &req)
     })
     .await;
@@ -196,21 +165,21 @@ pub async fn ml_export_handler(
     State(state): State<AppState>,
     Json(req): Json<MlExportRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let object_snap = if req.result.is_none() {
-        if let Some(ref cr) = req.cluster_request {
-            pre_resolve_ml_object_snapshot(
-                &state,
-                &loaded,
-                cr.preset,
-                cr.object_id.as_deref(),
-                cr.scale.as_deref(),
-                cr.suite.as_deref(),
-                cr.box_size_kpc,
-            )
-            .await
-        } else {
-            None
+    let cluster_request = req.cluster_request.unwrap_or_default();
+    let cells = if req.result.is_none() {
+        let cr = &cluster_request;
+        let found = ml_snapshot(
+            &state,
+            cr.preset,
+            cr.object_id.as_deref(),
+            cr.scale.as_deref(),
+            cr.suite.as_deref(),
+            cr.box_size_kpc,
+        )
+        .await;
+        match found {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
         }
     } else {
         None
@@ -218,41 +187,28 @@ pub async fn ml_export_handler(
     let format = req.format.trim().to_ascii_lowercase();
 
     let res = tokio::task::spawn_blocking(
-        move || -> Result<(String, &'static str, &'static str), String> {
-            let computed = match (req.result, req.cluster_request) {
-                (Some(r), _) => r,
-                (None, Some(cr)) => {
-                    let (samples, rvir, source_label) = resolve_samples_for_ml(
-                        loaded,
-                        object_snap,
-                        cr.preset,
-                        cr.max_samples,
-                        cr.seed,
-                        cr.object_id.as_deref(),
-                    );
-                    run_ml_cluster_analysis(&samples, source_label, rvir, &cr)?
-                }
-                (None, None) => {
-                    let cr = MlClusterRequest::default();
-                    let (samples, rvir, source_label) = resolve_samples_for_ml(
-                        loaded,
-                        None,
-                        cr.preset,
-                        cr.max_samples,
-                        cr.seed,
-                        None,
-                    );
+        move || -> Result<(&'static str, String, &'static str, &'static str), String> {
+            let demo_cells = cells.as_ref().is_some_and(|(l, _)| crate::api_helpers::is_demo(&l.snapshot));
+            let computed = match req.result {
+                Some(r) => r,
+                None => {
+                    let cr = cluster_request;
+                    let (samples, rvir, source_label) =
+                        resolve_samples_for_ml(cells, cr.preset, cr.max_samples, cr.seed);
                     run_ml_cluster_analysis(&samples, source_label, rvir, &cr)?
                 }
             };
 
+            let demo = if demo_cells || computed.source_label.starts_with("Demo") { "demo-" } else { "" };
             match format.as_str() {
                 "csv" => Ok((
+                    demo,
                     format_ml_csv(&computed),
                     "text/csv; charset=utf-8",
                     "cgs_ml_phase_space_clusters.csv",
                 )),
                 "latex" | "tex" | "apj" => Ok((
+                    demo,
                     format_ml_apj_latex(&computed),
                     "text/plain; charset=utf-8",
                     "cgs_ml_phase_space_clusters.tex",
@@ -266,11 +222,11 @@ pub async fn ml_export_handler(
     .await;
 
     match res {
-        Ok(Ok((body, content_type, filename))) => {
+        Ok(Ok((demo, body, content_type, filename))) => {
             let mut resp = (StatusCode::OK, body).into_response();
             let headers = resp.headers_mut();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{demo}{filename}\"")) {
                 headers.insert(header::CONTENT_DISPOSITION, cd);
             }
             resp

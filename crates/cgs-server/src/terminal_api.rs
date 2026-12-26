@@ -320,7 +320,7 @@ pub fn validate_confined_cwd(
     };
     let canonical = crate::security::validate_confined_local_path(raw, allowed_roots, false)
         .map_err(|msg| {
-            if msg.contains("not found or inaccessible") {
+            if crate::security::is_path_error(&msg) {
                 CwdConfinementError::NotFound(msg)
             } else {
                 CwdConfinementError::OutsideAllowedRoots(msg)

@@ -1711,6 +1711,48 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     flux
 }
 
+/// Smallest H I column [log10 cm^-2] a damped start is tried for: below it the wings hide in the Doppler core.
+const DAMPED_LOG_N: f64 = 18.5;
+
+/// Start of a fit from the damping wings of an H I trough, where tau = K / v^2 and K gives N whatever b is. `None`
+/// unless the line is hydrogen's and its widest trough is as wide as [`DAMPED_LOG_N`] makes it. A start from the
+/// apparent optical depth is 5 dex too low there, and a fit from it fills the trough with saturated lines.
+pub(crate) fn damped_start(t: &TransitionSpectrumInput) -> Option<VoigtComponentGuess> {
+    let (lambda, f_osc, gamma) = (t.lambda_rest_a?, t.f_osc?, t.gamma_s?);
+    if fit_check::listed_line(lambda)?.element != "H" {
+        return None;
+    }
+    let px = fit_check::usable(t);
+    let k = ((fit_check::fwhm_kms(t) / fit_check::pixel_kms(t)).round() as usize).max(5);
+    if px.len() < 2 * k {
+        return None;
+    }
+    // widest run of pixels whose running mean is below one half
+    let deep = |w: &[usize]| w.iter().map(|&i| t.flux[i]).sum::<f64>() < 0.5 * k as f64;
+    let (mut widest, mut run) = (0..0, 0..0);
+    for (j, w) in px.windows(k).enumerate() {
+        run = if deep(w) { if run.is_empty() { j..j + 1 } else { run.start..j + 1 } } else { 0..0 };
+        if run.len() > widest.len() {
+            widest = run.clone();
+        }
+    }
+    if widest.is_empty() {
+        return None;
+    }
+    let (v0, v1) = (t.vel_kms[px[widest.start + k / 2]], t.vel_kms[px[widest.end - 1 + k / 2]]);
+    let wing_k = std::f64::consts::LN_2 * (0.5 * (v1 - v0)).powi(2);
+    // K = tau_0 b a b / sqrt(pi) of the wing tau = tau_0 a / (sqrt(pi) u^2)
+    let lambda_cm = lambda * 1e-8;
+    let k_per_n = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * 1e-5 * gamma * lambda_cm * 1e-5 / (4.0 * PI * PI.sqrt());
+    let log_n = (wing_k / k_per_n).log10();
+    (log_n >= DAMPED_LOG_N).then_some(VoigtComponentGuess {
+        v_center_kms: 0.5 * (v0 + v1),
+        log10_n_cm2: log_n,
+        b_kms: 20.0,
+        ..FREE_COMPONENT
+    })
+}
+
 /// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
 fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtComponentGuess> {
     let n = tr.vel_kms.len();
@@ -2072,7 +2114,7 @@ pub fn fit_voigt_lm_with_max_components(
     Ok(res)
 }
 
-const FREE_COMPONENT: VoigtComponentGuess = VoigtComponentGuess {
+pub(crate) const FREE_COMPONENT: VoigtComponentGuess = VoigtComponentGuess {
     v_center_kms: 0.0,
     log10_n_cm2: 0.0,
     b_kms: 0.0,
@@ -4616,11 +4658,12 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 // 5. Built-In Synthetic HST/COS O VI & Keck/HIRES Mg II Doublet Benchmarks
 // ============================================================================
 
-/// Generate a realistic built-in benchmark doublet spectrum (`"demo_cos_ovi"` or `"demo_hires_mgii"`).
-pub fn build_demo_spectrum(preset: &str) -> ParsedObservedSpectrum {
+/// Built-in demo doublet spectrum: `"demo_cos_ovi"` or `"demo_hires_mgii"`.
+pub fn build_demo_spectrum(preset: &str) -> Result<ParsedObservedSpectrum, String> {
     match preset.trim().to_ascii_lowercase().as_str() {
-        "demo_hires_mgii" | "mgii" | "hires_mgii" => build_demo_hires_mgii(),
-        _ => build_demo_cos_ovi(),
+        "demo_hires_mgii" | "mgii" | "hires_mgii" => Ok(build_demo_hires_mgii()),
+        "demo_cos_ovi" | "ovi" | "cos_ovi" => Ok(build_demo_cos_ovi()),
+        _ => Err("Unknown demo spectrum. Use demo_cos_ovi or demo_hires_mgii".to_string()),
     }
 }
 

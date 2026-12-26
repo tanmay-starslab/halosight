@@ -12,6 +12,9 @@ in the 2D Maps toolbar:
 | `exact_cubic` | cubic spline M4 kernel integrated over each pixel or voxel |
 | `exact_wendland` | Wendland C2 kernel integrated over each pixel or voxel |
 
+2D maps of recorded grid cells (RAMSES, Enzo, FLASH, Athena++) use none of these: each cell is drawn as its own box
+([MAPS_API.md](MAPS_API.md#grid-cells)).
+
 The default is unchanged, so existing maps, cubes, hosted volumes and tests give the same result.
 Spectra never use either path: they are cast through the native cells.
 

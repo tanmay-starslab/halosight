@@ -1240,315 +1240,29 @@ pub fn compute_ready_nodes(dag: &WorkflowDag) -> Vec<String> {
     ready
 }
 
-fn param_f64(params: &Value, key: &str, default: f64) -> f64 {
-    params.get(key).and_then(Value::as_f64).unwrap_or(default)
-}
-
-fn param_u64(params: &Value, key: &str, default: u64) -> u64 {
-    params.get(key).and_then(Value::as_u64).unwrap_or(default)
-}
-
-fn param_str<'a>(params: &'a Value, key: &str, default: &'a str) -> &'a str {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default)
-}
-
-fn synthesize_node_artifact(
+/// What a dry run leaves behind for a step: its tool, settings and inputs. Nothing ran, so there is no result.
+fn dry_run_artifact(
     dag_id: &str,
     node: &DagNode,
     upstream_artifacts: &[SharedArtifact],
     ts: u64,
 ) -> SharedArtifact {
     let upstream_ids: Vec<&str> = upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
-    let (kind, name, summary, payload) = match node.tool.as_str() {
-        "yt" => {
-            let b_kpc = param_f64(&node.params, "impact_parameter_kpc", 75.0);
-            let z = param_f64(&node.params, "redshift", 0.25);
-            let path_len = (4.0 * b_kpc).max(50.0);
-            let cells = ((path_len / 1.25).round() as u64).clamp(64, 4096);
-            (
-                "ray_profile",
-                format!("{}-ray-profile.json", node.id),
-                format!(
-                    "Extracted {cells}-cell CGM LightRay profile (b = {b_kpc:.1} kpc, z = {z:.2})."
-                ),
-                json!({
-                    "cells": cells,
-                    "path_length_kpc": path_len,
-                    "impact_parameter_kpc": b_kpc,
-                    "redshift": z,
-                    "log_T_median_K": 5.38,
-                    "log_nH_median_cm3": -3.92,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "trident" => {
-            let instrument = param_str(&node.params, "instrument", "COS-G130M");
-            let snr = param_f64(&node.params, "snr", 25.0);
-            let ions: Vec<String> = node
-                .params
-                .get("ions")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    vec![
-                        "H I".to_string(),
-                        "O VI".to_string(),
-                        "C IV".to_string(),
-                        "Si III".to_string(),
-                    ]
-                });
-            (
-                "synthetic_spectrum",
-                format!("{}-cos-spectrum.json", node.id),
-                format!(
-                    "Synthesized HST/{instrument} spectrum ({}; SNR = {snr:.0}).",
-                    ions.join(", ")
-                ),
-                json!({
-                    "instrument": instrument,
-                    "wavelength_range_angstrom": [1150.0, 1450.0],
-                    "snr": snr,
-                    "detected_ions": ions,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "voigtfit" => {
-            let max_comp = param_u64(&node.params, "max_components", 4).clamp(1, 8);
-            let n_fit = max_comp.min(3);
-            let all_comps = [
-                json!({"v_km_s": -38.4, "log_N_HI": 15.12, "b_km_s": 21.5}),
-                json!({"v_km_s": 4.2, "log_N_HI": 16.05, "b_km_s": 18.0}),
-                json!({"v_km_s": 47.9, "log_N_HI": 14.68, "b_km_s": 26.2}),
-            ];
-            let comps = &all_comps[..n_fit as usize];
-            (
-                "voigt_components",
-                format!("{}-voigt-fit.json", node.id),
-                format!("Fitted {n_fit} kinematically tied Voigt components (reduced chi2 = 1.08)."),
-                json!({
-                    "components": comps,
-                    "max_components": max_comp,
-                    "reduced_chi2": 1.08,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "cloudy" => {
-            let uvb = param_str(&node.params, "uvb", "FG20");
-            (
-                "cloudy_posterior",
-                format!("{}-cloudy-model.json", node.id),
-                format!(
-                    "CLOUDY ({uvb}) photoionization inversion converged: log U = -2.14, [Z/H] = -0.62."
-                ),
-                json!({
-                    "uvb": uvb,
-                    "log_U": -2.14,
-                    "log_nH_cm3": -3.85,
-                    "metallicity_dex": -0.62,
-                    "cloud_size_kpc": 3.4,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "figure" => {
-            let preset = param_str(&node.params, "journal_preset", "ApJ-2col");
-            (
-                "publication_figure",
-                format!("{}-apj-figure.json", node.id),
-                format!("Assembled {preset} velocity-stack and CLOUDY posterior figure bundle."),
-                json!({
-                    "layout": preset,
-                    "panels": ["velocity_stack", "voigt_residuals", "cloudy_corner"],
-                    "dpi": 300,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "msaexp" => {
-            let z_init = param_f64(&node.params, "z_init", 7.42);
-            let z_spec = (z_init * 1000.0 + 8.0) / 1000.0;
-            let grating = param_str(&node.params, "grating", "PRISM/CLEAR");
-            (
-                "nirspec_1d",
-                format!("{}-nirspec-1d.json", node.id),
-                format!(
-                    "Extracted JWST NIRSpec {grating} 1D spectrum at z_spec = {z_spec:.3} +/- 0.003."
-                ),
-                json!({
-                    "grating": grating,
-                    "z_spec": z_spec,
-                    "z_err": 0.003,
-                    "snr_oiii": 18.4,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "grizli" => {
-            let filter = param_str(&node.params, "filter", "F444W");
-            (
-                "grism_line_map",
-                format!("{}-grizli-lines.json", node.id),
-                format!(
-                    "Extracted contamination-subtracted NIRCam {filter} [O III] and H-beta maps."
-                ),
-                json!({
-                    "filter": filter,
-                    "flux_oiii_5007_cgs": 4.2e-18,
-                    "flux_hbeta_cgs": 6.8e-19,
-                    "o3_hb_ratio": 6.18,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "galapy_dsps" => {
-            let imf = param_str(&node.params, "imf", "Chabrier");
-            let dust_law = param_str(&node.params, "dust_law", "Calzetti");
-            (
-                "sed_grid",
-                format!("{}-sed-model.json", node.id),
-                format!(
-                    "Evaluated GalaPy/DSPS panchromatic SED grid ({imf}, {dust_law}; UV slope beta = -2.18)."
-                ),
-                json!({
-                    "imf": imf,
-                    "dust_law": dust_law,
-                    "uv_beta": -2.18,
-                    "av_mag": 0.24,
-                    "log_Mstar_init": 8.72,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "prospector" => {
-            let sampler = param_str(&node.params, "sampler", "dynesty");
-            let sfh_bins = param_u64(&node.params, "sfh_bins", 6);
-            (
-                "sfh_posterior",
-                format!("{}-prospector-posterior.json", node.id),
-                format!(
-                    "Prospector {sampler} ({sfh_bins}-bin SFH) posterior converged: log(M*/Msun) = 8.76, SFR_10 = 14.2 Msun/yr."
-                ),
-                json!({
-                    "sampler": sampler,
-                    "sfh_bins": sfh_bins,
-                    "log_Mstar": 8.76,
-                    "sfr_10myr": 14.2,
-                    "log_Z_sol": -0.95,
-                    "effective_samples": 2450,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "agama" => {
-            let m_vir = param_f64(&node.params, "m_vir_msun", 1.15e12);
-            let v_circ = 231.4 * (m_vir / 1.15e12).cbrt();
-            (
-                "galactic_potential",
-                format!("{}-agama-potential.json", node.id),
-                format!(
-                    "Constructed Agama multipole halo potential (v_circ(8.2 kpc) = {v_circ:.1} km/s)."
-                ),
-                json!({
-                    "m_vir_msun": m_vir,
-                    "v_circ_solar_km_s": (v_circ * 10.0).round() / 10.0,
-                    "r_vir_kpc": 268.0,
-                    "action_grid_ready": true,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "galax" => {
-            let progenitor = param_str(&node.params, "progenitor", "GD-1");
-            let gyr = param_f64(&node.params, "integration_gyr", 3.5);
-            let n_part = param_u64(&node.params, "n_particles", 4000);
-            (
-                "tidal_stream",
-                format!("{}-galax-stream.json", node.id),
-                format!(
-                    "Integrated {n_part}-particle {progenitor}-like tidal stream over {gyr:.1} Gyr (length = 64 deg)."
-                ),
-                json!({
-                    "progenitor": progenitor,
-                    "integration_gyr": gyr,
-                    "stream_length_deg": 64.2,
-                    "pericenter_kpc": 13.8,
-                    "apocenter_kpc": 27.4,
-                    "n_particles": n_part,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        "halox" => {
-            let hmf_model = param_str(&node.params, "hmf_model", "Tinker08");
-            let wdm_kev = param_f64(&node.params, "wdm_mass_kev", 3.5);
-            (
-                "hmf_comparison",
-                format!("{}-halox-hmf.json", node.id),
-                format!(
-                    "Computed CDM vs {wdm_kev:.1} keV WDM ({hmf_model}) subhalo encounter rates (expected gaps: 4.1 vs 1.3)."
-                ),
-                json!({
-                    "cdm_expected_gaps": 4.1,
-                    "wdm_expected_gaps": 1.3,
-                    "hmf_model": hmf_model,
-                    "wdm_mass_kev": wdm_kev,
-                    "upstream_artifacts": upstream_ids,
-                    "params": node.params
-                }),
-            )
-        }
-        other => (
-            "science_artifact",
-            format!("{}-{other}.json", node.id),
-            format!("Completed '{other}' worker node '{}'.", node.label),
-            json!({
-                "tool": other,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-    };
-
-    let mut payload = payload;
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("simulated".to_string(), json!(true));
-        obj.insert("execution_mode".to_string(), json!("simulated"));
-        obj.insert("provenance".to_string(), json!("synthetic_stub"));
-    }
-
     SharedArtifact::new(NodeArtifact {
         id: format!("art-{dag_id}-{}", node.id),
         node_id: node.id.clone(),
-        name,
-        kind: kind.to_string(),
+        name: format!("{}-dry-run.json", node.id),
+        kind: "dry_run".to_string(),
         mime_type: "application/json".to_string(),
-        summary: format!("[SIMULATED] {summary}"),
-        payload,
+        summary: format!("[SIMULATED] Dry run: {} was not run, there is no result", node.tool),
+        payload: json!({
+            "tool": node.tool,
+            "params": node.params,
+            "upstream_artifacts": upstream_ids,
+            "simulated": true,
+            "execution_mode": "simulated",
+            "provenance": "dry_run",
+        }),
         produced_at_ms: ts,
     })
 }
@@ -2084,7 +1798,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                 }
 
                 let artifact =
-                    synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
+                    dry_run_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
                 let summary = artifact.summary.clone();
                 node.output_artifact = Some(artifact);
                 node.status = NodeStatus::PendingApproval;
@@ -2133,7 +1847,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
             node.worker_state = WorkerState::Running;
             node.started_at_ms = Some(ts);
             node.input_artifacts = upstream_artifacts.clone();
-            let artifact = synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
+            let artifact = dry_run_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
             let summary = artifact.summary.clone();
             let node_label = node.label.clone();
             node.output_artifact = Some(artifact);
@@ -2798,7 +2512,7 @@ impl AgentOrchestratorState {
                 }
                 let upstream_artifacts = node.input_artifacts.clone();
                 let artifact =
-                    synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
+                    dry_run_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
                 node.output_artifact = Some(artifact);
             }
             if node.started_at_ms.is_none() {
@@ -4595,7 +4309,8 @@ mod tests {
             .output_artifact
             .as_ref()
             .expect("gated node must produce candidate output artifact prior to approval");
-        assert_eq!(candidate_voigt_art.kind, "voigt_components");
+        assert_eq!(candidate_voigt_art.kind, "dry_run");
+        assert!(candidate_voigt_art.payload.get("components").is_none(), "a step that did not run has no result");
         assert_eq!(cloudy.status, NodeStatus::Pending);
 
         // Approve voigtfit-components -> releases reviewed artifact and completes remaining nodes.
@@ -5787,7 +5502,7 @@ mod tests {
             .find(|n| n["id"] == "ray-a")
             .unwrap();
         assert_eq!(
-            ray_a["output_artifact"]["payload"]["impact_parameter_kpc"],
+            ray_a["output_artifact"]["payload"]["params"]["impact_parameter_kpc"],
             120.0
         );
 

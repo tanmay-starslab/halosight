@@ -1,5 +1,6 @@
 import '../styles/mock-sps-modal.css';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -537,10 +538,10 @@ export class MockSpsModal {
             <label class="sps-select-wrap" data-tip-title="Galaxy Model / Snapshot" data-tip="Switch between 4 calibrated galaxy models or active simulation PartType4 star particles.">
               <span class="sps-ctrl-label">Galaxy</span>
               <select class="sps-select" data-slot="preset-select" aria-label="Galaxy Preset">
-                <option value="fire2_spiral">FIRE-2 Spiral (z = 0.05)</option>
-                <option value="tng50_elliptical">TNG50 Elliptical (z = 0.10)</option>
-                <option value="jwst_highz_clumpy">JWST Clumpy Disk (z = 2.50)</option>
-                <option value="post_starburst_ea">Post-Starburst E+A (z = 0.30)</option>
+                <option value="fire2_spiral">Model: FIRE-2 Spiral (z = 0.05)</option>
+                <option value="tng50_elliptical">Model: TNG50 Elliptical (z = 0.10)</option>
+                <option value="jwst_highz_clumpy">Model: JWST Clumpy Disk (z = 2.50)</option>
+                <option value="post_starburst_ea">Model: Post-Starburst E+A (z = 0.30)</option>
                 <option value="active">Active Snapshot PartType4</option>
               </select>
             </label>
@@ -1147,6 +1148,7 @@ export class MockSpsModal {
       }
       const result = raw as unknown as MockSpsResult;
       this.data = result;
+      setLabRefusal(this.el, '.sps-main', null);
       if (this.statusEl) {
         const telName = typeof result.telescope?.name === 'string' ? result.telescope.name : 'SPS';
         this.statusEl.textContent = `${telName}, ${safeFixed(result.elapsed_ms, 1, '--')} ms`;
@@ -1158,6 +1160,8 @@ export class MockSpsModal {
       this.scheduleRedraw();
     } catch (err) {
       if (!isCurrent() || isAbortError(err)) return;
+      this.data = null;
+      setLabRefusal(this.el, '.sps-main', fmtErrorMessage(err));
       if (this.statusEl) {
         this.statusEl.textContent = `Error: ${fmtErrorMessage(err)}`;
       }

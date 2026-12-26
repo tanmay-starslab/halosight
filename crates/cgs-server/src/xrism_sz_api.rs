@@ -161,19 +161,21 @@ pub struct XrismExportApiResponse {
     pub content: String,
 }
 
+/// The cluster temperature, density and velocities come from hot gas near the centre, and the maps from at least 128
+/// cells; without them they would be a preset's.
+fn with_hot_gas(state: &AppState, wanted: bool) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    let active = state.active_if(wanted)?;
+    match &active {
+        Some(l) if l.snapshot.len() < 128 || !cgs_core::xrism_sz::snapshot_is_cluster(&l.snapshot) => Err(crate::NoData::HotGas),
+        _ => Ok(active),
+    }
+}
+
 fn active_snapshot_if_needed(
     state: &AppState,
     preset: XrismClusterPreset,
-) -> Option<Arc<crate::LoadedSnapshot>> {
-    if preset == XrismClusterPreset::ActiveSnapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
-    }
+) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    with_hot_gas(state, preset == XrismClusterPreset::ActiveSnapshot)
 }
 
 /// `POST /api/xrism/spectrum`
@@ -191,7 +193,10 @@ pub async fn xrism_spectrum_handler(
                 .into_response();
         }
     };
-    let loaded_opt = active_snapshot_if_needed(&state, core_req.preset);
+    let loaded_opt = match active_snapshot_if_needed(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = loaded_opt.as_ref().map(|l| &l.snapshot);
@@ -224,7 +229,10 @@ pub async fn xrism_sz_hydrostatic_handler(
                 .into_response();
         }
     };
-    let loaded_opt = active_snapshot_if_needed(&state, core_req.preset);
+    let loaded_opt = match active_snapshot_if_needed(&state, core_req.preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let snap_ref = loaded_opt.as_ref().map(|l| &l.snapshot);
@@ -315,15 +323,13 @@ pub async fn xrism_export_handler(
         }
     };
 
-    let loaded_spec = if include_spec {
-        active_snapshot_if_needed(&state, spec_req.preset)
-    } else {
-        None
+    let loaded_spec = match with_hot_gas(&state, include_spec && spec_req.preset == XrismClusterPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
-    let loaded_sz = if include_sz {
-        active_snapshot_if_needed(&state, sz_req.preset)
-    } else {
-        None
+    let loaded_sz = match with_hot_gas(&state, include_sz && sz_req.preset == XrismClusterPreset::ActiveSnapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -704,9 +710,7 @@ mod tests {
         let json_sz: serde_json::Value = serde_json::from_slice(&body_sz).unwrap();
         assert_json_all_finite(&json_sz, "xrism-active-snap-sz");
         assert!(json_sz["y500_mpc2"].as_f64().unwrap() > 0.0);
-        assert_eq!(
-            json_sz["source_note"].as_str().unwrap(),
-            "Projected directly from active 3D GasSnapshot"
-        );
+        let note = json_sz["source_note"].as_str().unwrap();
+        assert!(note.starts_with("Projected directly from active 3D GasSnapshot; beta-model comparison assumes"), "{note}");
     }
 }

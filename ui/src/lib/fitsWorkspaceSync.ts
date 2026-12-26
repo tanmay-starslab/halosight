@@ -1,3 +1,4 @@
+import { ionModelLabel } from './ionCubeModel';
 import type { MapRenderBody } from './mapRequest';
 import type { Volume2DDisplayMode } from './volume2dProjection';
 import type { FieldId, RayGeometry, ScaleId } from '../types';
@@ -200,7 +201,8 @@ export function formatIon2DProvenanceTag(
     return 'snapshot x(H I)';
   }
   if (hostedCube) {
-    return model === 'c23-fg20' ? 'Hosted c23.01 FG20' : 'Hosted c17.03 FG11';
+    const label = ionModelLabel(model);
+    return label ? `Hosted ${label}` : 'Hosted, ion model not recorded';
   }
   if (model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
   return model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';

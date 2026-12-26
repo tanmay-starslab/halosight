@@ -7,7 +7,7 @@
 //! - `GET /api/agn/benchmarks`: Curated EHT M87*/Sgr A*, GRAVITY 3C 273, Bentz+13 RM, KH13, and JWST LRD benchmarks.
 //! - `POST /api/agn/export`: Export CSV or ApJ `deluxetable*` LaTeX summary tables.
 
-use crate::AppState;
+use crate::{api_helpers::{is_demo, need_stars}, AppState, NoData};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -20,7 +20,6 @@ use cgs_core::agn_smbh::{
     BlrGeometry, ReverberationRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct AgnSedApiRequest {
@@ -213,20 +212,28 @@ pub async fn agn_reverberation_handler(Json(req): Json<AgnReverberationApiReques
     }
 }
 
+/// The opened snapshot, with the black hole and the stars the scaling reads from it: the lab puts scaling
+/// relations in the place of missing ones, and would show those as the snapshot's own.
+fn scaling_snapshot(state: &AppState, wanted: bool) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, NoData> {
+    let loaded = state.active_if(wanted)?;
+    if let Some(l) = &loaded {
+        need_stars(&l.snapshot, 1)?;
+        if !is_demo(&l.snapshot) && l.snapshot.black_holes.as_ref().is_none_or(|b| b.is_empty()) {
+            return Err(NoData::BlackHoles);
+        }
+    }
+    Ok(loaded)
+}
+
 /// `POST /api/agn/scaling`
 pub async fn agn_scaling_handler(
     State(state): State<AppState>,
     Json(req): Json<AgnScalingApiRequest>,
 ) -> Response {
     let core_req = req.into_core();
-    let loaded_opt = if core_req.use_active_snapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let loaded_opt = match scaling_snapshot(&state, core_req.use_active_snapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -288,14 +295,9 @@ pub async fn agn_export_handler(
     };
     let sc_req = req.scaling.unwrap_or_default().into_core();
 
-    let loaded_opt = if include_sc && sc_req.use_active_snapshot {
-        state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
-    } else {
-        None
+    let loaded_opt = match scaling_snapshot(&state, include_sc && sc_req.use_active_snapshot) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
     };
 
     let res = tokio::task::spawn_blocking(move || {

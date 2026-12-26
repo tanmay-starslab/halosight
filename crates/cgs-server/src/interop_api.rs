@@ -379,6 +379,14 @@ pub async fn ifu_load_handler(
     State(state): State<AppState>,
     Json(req): Json<IfuLoadRequest>,
 ) -> Response {
+    let named = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if req.synthetic.is_none() && req.ppv.is_none() && !named(&req.path) && !named(&req.demo) {
+        return crate::NoData::Ifu.into_response();
+    }
+    let ppv_snapshot = match state.active_if(req.synthetic.is_none() && req.ppv.is_some()) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let state_clone = state.clone();
     let load_gen = state
         .active_ifu_gen
@@ -403,8 +411,8 @@ pub async fn ifu_load_handler(
         let _synth_permit = synth_permit;
         let cube = if let Some(synth) = req.synthetic.as_ref() {
             cgs_core::synthetic_ifu::synthesize_ifu_viewer_cube(synth)?
-        } else if let Some(ppv) = req.ppv.as_ref() {
-            let (loaded, ppv) = ppv.resolve(&state_clone)?;
+        } else if let (Some(ppv), Some(loaded)) = (req.ppv.as_ref(), &ppv_snapshot) {
+            let ppv = ppv.resolve(&loaded.snapshot)?;
             cgs_core::ppv::ppv_viewer_cube(&loaded.snapshot, &ppv)?
         } else if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canonical = validate_local_file_path(
@@ -420,12 +428,7 @@ pub async fn ifu_load_handler(
                 )
             })?
         } else {
-            let demo_id = req
-                .demo
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("muse_halpha");
+            let demo_id = req.demo.as_deref().unwrap_or_default().trim();
             match demo_id.to_ascii_lowercase().as_str() {
                 "muse_halpha" | "muse" | "imanga" | "demo" => IfuCube::demo_muse_halpha(),
                 other => {
@@ -504,9 +507,7 @@ pub async fn ifu_moments_handler(
     let Some(cube) = cube_opt else {
         return (
             StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No IFU datacube loaded. Call POST /api/ifu/load first."
-            })),
+            Json(crate::NoData::Ifu.body()),
         )
             .into_response();
     };
@@ -550,9 +551,7 @@ pub async fn ifu_spaxel_handler(
     let Some(cube) = cube_opt else {
         return (
             StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({
-                "error": "No IFU datacube loaded. Call POST /api/ifu/load first."
-            })),
+            Json(crate::NoData::Ifu.body()),
         )
             .into_response();
     };

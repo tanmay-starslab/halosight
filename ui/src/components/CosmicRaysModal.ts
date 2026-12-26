@@ -1,5 +1,7 @@
 import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -320,10 +322,10 @@ function isAbortError(err: unknown): boolean {
 }
 
 const FALLBACK_PRESETS: Array<{ id: string; name: string; sfr: number; logK: number; eps: number; mode: CrTransportMode }> = [
-  { id: 'fire2_m12i', name: 'FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
-  { id: 'm82_starburst', name: 'M82 Nuclear Starburst Calorimeter', sfr: 10.0, logK: 28.48, eps: 0.1, mode: 'combined' },
-  { id: 'dwarf_m11', name: 'Dwarf Galaxy CR-Dominated CGM (m11)', sfr: 0.22, logK: 29.0, eps: 0.12, mode: 'combined' },
-  { id: 'thermal_control', name: 'Thermal-Only Control (No CR)', sfr: 2.5, logK: 29.48, eps: 0.0, mode: 'combined' },
+  { id: 'fire2_m12i', name: 'Model: FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
+  { id: 'm82_starburst', name: 'Model: M82 Nuclear Starburst Calorimeter', sfr: 10.0, logK: 28.48, eps: 0.1, mode: 'combined' },
+  { id: 'dwarf_m11', name: 'Model: Dwarf Galaxy CR-Dominated CGM (m11)', sfr: 0.22, logK: 29.0, eps: 0.12, mode: 'combined' },
+  { id: 'thermal_control', name: 'Model: Thermal-Only Control (No CR)', sfr: 2.5, logK: 29.48, eps: 0.0, mode: 'combined' },
 ];
 
 function ensureCosmicRaysStyles(): void {
@@ -775,6 +777,8 @@ export class CosmicRaysModal {
   private log10Kappa = 29.48;
   private epsilonCr = 0.1;
   private sfrMsunYr = 2.5;
+  /** The user moved the slider since the source was chosen; before that an opened file gives its own rate. */
+  private sfrGiven = false;
   private presets: CrHaloPresetSpec[] = [];
   private result: CosmicRayTransportResult | null = null;
   private latexCache = '';
@@ -1158,6 +1162,8 @@ export class CosmicRaysModal {
       () => {
         uisfx.play('select');
         this.presetId = this.presetSelectEl.value || 'active';
+        this.sfrGiven = false;
+        if (this.presetId === 'active' && this.sfrValEl) this.sfrValEl.textContent = 'file';
         const matched = this.presets.find((p) => p.id === this.presetId);
         if (matched) {
           this.log10Kappa = clampFinite(matched.log10_kappa_par, KAPPA_MIN, KAPPA_MAX, this.log10Kappa);
@@ -1218,6 +1224,7 @@ export class CosmicRaysModal {
         if (!raw || !Number.isFinite(parsed)) return;
         const logSfr = clampFinite(parsed, LOG_SFR_MIN, LOG_SFR_MAX, Math.log10(clampFinite(this.sfrMsunYr, SFR_MIN, SFR_MAX, 2.5)));
         this.sfrMsunYr = clampFinite(Math.pow(10, logSfr), SFR_MIN, SFR_MAX, this.sfrMsunYr);
+        this.sfrGiven = true;
         const label = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
         if (this.sfrValEl) this.sfrValEl.textContent = label;
         this.sfrSliderEl.setAttribute('aria-valuetext', `${label} Msun/yr`);
@@ -1328,11 +1335,11 @@ export class CosmicRaysModal {
           transport_mode: safeMode,
           log10_kappa_par: safeKappa,
           epsilon_cr: safeEps,
-          sfr_msun_yr: safeSfr,
+          ...(this.presetId === 'active' && !this.sfrGiven ? {} : { sfr_msun_yr: safeSfr }),
         }),
       });
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        throw new Error(await readApiErrorMessage(resp));
       }
       const data: unknown = await resp.json();
       if (ctrl.signal.aborted || this.disposed || seq !== this.fetchSeq) return;
@@ -1341,6 +1348,7 @@ export class CosmicRaysModal {
       }
       const clean = sanitizeTransportResult(data);
       this.result = clean;
+      setLabRefusal(this.el, '.cr-canvas-pane', null);
       this.latexCache = '';
       if (this.statusPillEl) {
         const regime = typeof clean.summary.dominant_support_regime === 'string' ? clean.summary.dominant_support_regime : 'Ready';
@@ -1352,6 +1360,8 @@ export class CosmicRaysModal {
       if (ctrl.signal.aborted || this.disposed || isAbortError(err) || seq !== this.fetchSeq) return;
       const errMsg = (err instanceof Error ? err.message : String(err)) || 'Unknown error';
       if (this.statusPillEl) this.statusPillEl.textContent = 'Server Error';
+      this.result = null;
+      setLabRefusal(this.el, '.cr-canvas-pane', errMsg);
       if (this.captionEl) this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
       if (!this.result && this.sidePaneEl) {
         this.sidePaneEl.innerHTML = `<div class="cr-section-box" role="alert">Failed to run Cosmic Ray solver: ${escapeHtml(errMsg)}</div>`;
@@ -1374,7 +1384,7 @@ export class CosmicRaysModal {
         signal: ctrl.signal,
         body: JSON.stringify({ format, result: sourceResult }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const text = await resp.text();
       if (ctrl.signal.aborted || this.disposed) return;
       if (!text) throw new Error('Empty export payload');

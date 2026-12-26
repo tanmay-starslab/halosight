@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { ION_CUBE_NOTE, noteLines } from '../lib/ionCubeModel';
 import { withDom } from '../test/domHarness';
 import {
   ArchiveCollectorModal,
@@ -516,6 +517,23 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
         assert.equal(modal.isOpen(), false);
       } finally {
         modal.destroy();
+      }
+    });
+  });
+
+  it('says under the 3D view that its ions use an older model, only when they do', async () => {
+    await withDom(async ({ document }) => {
+      for (const note3d of [ION_CUBE_NOTE, '', undefined]) {
+        const modal = new FigureComposerModal({ getContext: () => makeComposerContext({ note3d: note3d === undefined ? undefined : () => note3d }) });
+        document.body.appendChild(modal.el);
+        try {
+          modal.open();
+          assert.equal(modal.buildLatexSnippet().includes(ION_CUBE_NOTE), Boolean(note3d), 'caption');
+          const svg = modal.buildVectorSvg();
+          for (const line of noteLines(ION_CUBE_NOTE)) assert.equal(svg.includes(`>${line}</text>`), Boolean(note3d), line);
+        } finally {
+          modal.destroy();
+        }
       }
     });
   });

@@ -124,8 +124,29 @@ fn validate_rotation_curve_points(pts: &[RotationCurvePoint]) -> Result<(), Stri
     Ok(())
 }
 
+fn dm_source_key(req: &DmHaloApiRequest) -> String {
+    req.source
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+        .unwrap_or_else(|| "tng50_mw_nfw".into())
+}
+
+fn resolve_dm(state: &AppState, req: &DmHaloApiRequest) -> Result<DmHaloAnalysisRequest, Response> {
+    let sent = req.sparc_table_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        || req.points.as_ref().is_some_and(|p| p.len() >= 5);
+    let active = if !sent && matches!(dm_source_key(req).as_str(), "active" | "active_snapshot") {
+        let loaded = state.active_snapshot().map_err(IntoResponse::into_response)?;
+        // `extract_rotation_curve_from_snapshot` draws stand-in stars below this count
+        crate::api_helpers::need_stars(&loaded.snapshot, 100).map_err(IntoResponse::into_response)?;
+        Some(loaded)
+    } else {
+        None
+    };
+    resolve_dm_request(active, req).map_err(crate::api_helpers::bad_request)
+}
+
 fn resolve_dm_request(
-    state: &AppState,
+    active: Option<Arc<crate::LoadedSnapshot>>,
     req: &DmHaloApiRequest,
 ) -> Result<DmHaloAnalysisRequest, String> {
     if let Some(v) = req.upsilon_disk {
@@ -212,53 +233,24 @@ fn resolve_dm_request(
         }
     }
 
-    let key = req
-        .source
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
-        .unwrap_or_else(|| "tng50_mw_nfw".into());
-
     // 3. Active loaded simulation snapshot
-    if key == "active" || key == "active_snapshot" {
-        let maybe_loaded = state
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone));
-        if let Some(loaded) = maybe_loaded {
-            let (pts, r_eff, m_star, _) = extract_rotation_curve_from_snapshot(&loaded.snapshot, 24);
-            return Ok(DmHaloAnalysisRequest {
-                source_id: "active".into(),
-                name: format!("Active: {}", loaded.snapshot.meta.name),
-                redshift: req
-                    .redshift
-                    .unwrap_or(loaded.snapshot.meta.redshift)
-                    .clamp(0.0, 6.0),
-                upsilon_disk: ud,
-                upsilon_bulge: ub,
-                r_eff_kpc: req.r_eff_kpc.unwrap_or(r_eff),
-                m_star_msun: req.m_star_msun.or(Some(m_star)),
-                points: pts,
-            });
-        }
-        // Fall back gracefully to TNG50 MW preset if no snapshot is loaded
-        let tmpl = find_dm_template("tng50_mw_nfw")
-            .ok_or_else(|| "Built-in DM halo fallback template 'tng50_mw_nfw' unavailable".to_string())?;
+    if let Some(loaded) = active {
+        let (pts, r_eff, m_star, _) = extract_rotation_curve_from_snapshot(&loaded.snapshot, 24);
         return Ok(DmHaloAnalysisRequest {
-            source_id: "tng50_mw_nfw".into(),
-            name: format!("{} (fallback)", tmpl.name),
-            redshift: req.redshift.unwrap_or(tmpl.redshift).clamp(0.0, 6.0),
+            source_id: "active".into(),
+            name: format!("Active: {}", loaded.snapshot.meta.name),
+            redshift: req.redshift.unwrap_or(loaded.snapshot.meta.redshift).clamp(0.0, 6.0),
             upsilon_disk: ud,
             upsilon_bulge: ub,
-            r_eff_kpc: req.r_eff_kpc.unwrap_or(tmpl.r_eff_kpc),
-            m_star_msun: req.m_star_msun.or(Some(tmpl.m_star_msun)),
-            points: tmpl.points,
+            r_eff_kpc: req.r_eff_kpc.unwrap_or(r_eff),
+            m_star_msun: req.m_star_msun.or(Some(m_star)),
+            points: pts,
         });
     }
 
+    let key = dm_source_key(req);
     // 4. Built-in presets & SPARC templates
     let tmpl = find_dm_template(&key)
-        .or_else(|| find_dm_template("tng50_mw_nfw"))
         .ok_or_else(|| format!("Unknown DM halo source preset '{key}'"))?;
 
     Ok(DmHaloAnalysisRequest {
@@ -278,12 +270,9 @@ pub async fn dm_halos_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<DmHaloApiRequest>,
 ) -> Response {
-    let core_req = match resolve_dm_request(&state, &req) {
+    let core_req = match resolve_dm(&state, &req) {
         Ok(r) => r,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -321,12 +310,9 @@ pub async fn dm_decompose_handler(
     State(state): State<AppState>,
     Json(req): Json<DmHaloApiRequest>,
 ) -> Response {
-    let core_req = match resolve_dm_request(&state, &req) {
+    let core_req = match resolve_dm(&state, &req) {
         Ok(r) => r,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
 
     let res = tokio::task::spawn_blocking(move || {
@@ -358,12 +344,9 @@ pub async fn dm_rar_handler(
     State(state): State<AppState>,
     Json(req): Json<DmHaloApiRequest>,
 ) -> Response {
-    let core_req = match resolve_dm_request(&state, &req) {
+    let core_req = match resolve_dm(&state, &req) {
         Ok(r) => r,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
 
     let res = tokio::task::spawn_blocking(move || {

@@ -1,5 +1,6 @@
 // Shared Render Studio, Post-FX shader, clip-plane, and star/dust parity helper
 // for hosted ICM, IGM, and ISM viewer3d.js modules (A55B-02).
+import {ionCubeModel, ionModelNote} from "../../shared/js/ion_cube_model.js";
 
 export const POSTFX_BLIT_FRAGMENT = `uniform sampler2D uTex;
 uniform float uExposure, uContrast, uSaturation, uBloomStr, uBloomThr;
@@ -827,6 +828,7 @@ export function buildExportCube({
       up: toDisk(camera.up),
       fov: fovDeg,
     },
+    note: ionModelNote(ionCubeModel(manifest, species)),
     galaxy: {
       sim: galaxy?.sim || "",
       id: galaxy?.id ?? "",

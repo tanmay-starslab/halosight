@@ -47,27 +47,31 @@ def test_stage_table_decode_returns_node_values_and_interpolates_in_log_f():
     m = t.meta
     assert len(t.rows) == m["shape"][0] == 496
     row = t.rows[("O", 6)]
-    # A z = 0 node whose temperature, metallicity and redshift neighbours all hold another value.
+    # A z = 0 node whose temperature, metallicity and redshift neighbours all hold another value,
     a, q = t.logf(row), t.q[row]
     differs = ((a[0, :-1, :-1, :-1] != a[0, :-1, :-1, 1:]) & (a[0, :-1, :-1, :-1] != a[0, :-1, 1:, :-1])
                & (a[0, :-1, :-1, :-1] != a[1, :-1, :-1, :-1]) & (q[0, :-1, :-1, :-1] > 0)
                & (q[0, :-1, :-1, 1:] > 0) & (q[0, :-1, 1:, :-1] > 0) & (q[1, :-1, :-1, :-1] > 0))
-    i_n, i_z, i_t = (int(v) for v in np.argwhere(differs)[0])
+    # and where log f bends with temperature, so that a straight line would miss the midpoint.
+    bends = np.zeros_like(differs)
+    bends[..., 1:-1] = np.abs(a[0, :-1, :-1, :-3] - a[0, :-1, :-1, 1:-2] - a[0, :-1, :-1, 2:-1]
+                              + a[0, :-1, :-1, 3:]) > 0.16
+    i_n, i_z, i_t = (int(v) for v in np.argwhere(differs & bends)[0])
     nh, z, temp = 10.0 ** t.axes["log nH"][i_n], 10.0 ** t.axes["log Z"][i_z], 10.0 ** t.axes["log T"][i_t]
     node = t.logf(row)[0, i_n, i_z, i_t]
     assert t.q[row][0, i_n, i_z, i_t] > 0
     assert np.log10(t.fraction("O", 6, [nh], [temp], [z], 0.0)[0]) == pytest.approx(node, abs=1e-9)
-    # Halfway to the next temperature node, and separately the next metallicity node: the mean of
-    # the two node values in log f. Swapping two axes in the decode breaks one of these.
-    for axis, hi in (("log T", (0, i_n, i_z, i_t + 1)), ("log Z", (0, i_n, i_z + 1, i_t))):
-        mid_t = 10.0 ** (t.axes["log T"][i_t] + (0.05 if axis == "log T" else 0.0))
-        mid_z = 10.0 ** (t.axes["log Z"][i_z] + (0.4 if axis == "log Z" else 0.0))
-        want = 0.5 * (node + t.logf(row)[hi])
-        assert t.logf(row)[hi] != node
-        assert np.log10(t.fraction("O", 6, [nh], [mid_t], [mid_z], 0.0)[0]) == pytest.approx(want, abs=1e-9)
-    # Halfway between the z = 0 and z = 0.5 nodes.
-    want = 0.5 * (node + t.logf(row)[1, i_n, i_z, i_t])
-    assert np.log10(t.fraction("O", 6, [nh], [temp], [z], 0.25)[0]) == pytest.approx(want, abs=1e-9)
+    # Halfway to the next metallicity node: the mean of the two node values in log f. Halfway to the
+    # next temperature node: (-1, 9, 9, -1) / 16 of the four nodes around, written out by hand.
+    # Swapping two axes in the decode breaks one of these.
+    a = t.logf(row)
+    mid_z = 10.0 ** (t.axes["log Z"][i_z] + 0.4)
+    want = 0.5 * (node + a[0, i_n, i_z + 1, i_t])
+    assert np.log10(t.fraction("O", 6, [nh], [temp], [mid_z], 0.0)[0]) == pytest.approx(want, abs=1e-9)
+    mid_t = 10.0 ** (t.axes["log T"][i_t] + 0.05)
+    want = float(np.dot([-1, 9, 9, -1], a[0, i_n, i_z, i_t - 1 : i_t + 3])) / 16
+    assert abs(want - 0.5 * (node + a[0, i_n, i_z, i_t + 1])) >= 0.0099
+    assert np.log10(t.fraction("O", 6, [nh], [mid_t], [z], 0.0)[0]) == pytest.approx(want, abs=1e-9)
     # All oxygen stages of a CGM cell sum to one within the u8 step.
     total = sum(t.fraction("O", s, [nh], [temp], [z], 0.0)[0] for s in range(1, 10))
     assert total == pytest.approx(1.0, abs=0.06)
@@ -76,15 +80,17 @@ def test_stage_table_decode_returns_node_values_and_interpolates_in_log_f():
     assert t.fraction("O", 6, [0.0], [1.0e5], [1.0], 0.0)[0] == 0.0
 
 
-def test_leave_one_out_is_zero_for_a_straight_line_and_h_squared_for_a_parabola():
+def test_leave_one_out_with_the_cubic_and_the_linear_rule():
     x = np.array([0.0, 0.5, 1.0, 2.0, 3.0])  # the redshift nodes: not uniform
     line = np.stack([2.0 - 0.3 * x, -1.0 + 0.1 * x], axis=1)
     live = np.ones_like(line, dtype=bool)
     assert np.allclose(vil.leave_one_out(line, live, x, 0), 0.0, atol=1e-12)
     u = np.arange(7) * 0.2
     parabola = (-0.5 * u**2)[:, None]
-    err = vil.leave_one_out(parabola, np.ones((7, 1), dtype=bool), u, 0)
+    alive = np.ones((7, 1), dtype=bool)
+    err = vil.leave_one_out(parabola, alive, u, 0, vil.linear)
     assert np.allclose(err, -0.5 * 0.2**2) and err.size == 5
+    assert np.allclose(vil.leave_one_out(parabola, alive, u, 0), 0.0, atol=1e-12)
     # A node at the floor, or a stage holding less than the threshold, is left out.
     dead = np.ones((7, 1), dtype=bool)
     dead[3] = False
@@ -385,9 +391,9 @@ def test_the_document_quotes_each_line_and_ray_it_discusses():
     assert left_out == [("HI_1215", 20.0), ("OI_1302", 150.0), ("SII_1259", 150.0), ("FeII_1608", 150.0)]
     mid = json.loads((RESULTS / f"{vil.STEM}_grid_midpoints.json").read_text())["rows"]
     err = [(r["table"] - r["direct"], r) for r in mid if r["redshift"] == 0.25]
-    assert f"(mean {np.mean([e for e, _ in err]):.2f} dex)" in doc
+    assert f"(mean {np.mean([e for e, _ in err]):.3f} dex)" in doc
     worst = max(err, key=lambda x: abs(x[0]))[1]
-    assert (worst["element"], worst["stage"], worst["log_nh"], worst["log_t"]) == ("O", 4, -2.9, 4.25)
+    assert (worst["element"], worst["stage"], worst["log_nh"], worst["log_t"]) == ("Fe", 4, -4.9, 4.25)
     assert f"log f = {worst['table']:.2f} and CLOUDY gives {worst['direct']:.2f}" in doc
 
 
@@ -464,8 +470,8 @@ def test_the_document_states_the_fg20_rates():
             in doc)
     zs = np.arange(0.0, 3.001, 0.02)
     exact = [math.log10(grid.fg20_photoion_params(float(z))[0]) for z in zs]
-    err = np.abs(np.interp(zs, list(rate), [math.log10(v) for v in rate.values()]) - exact)
-    assert f"{err.max():.3f} dex in log Gamma_HI at z = {zs[err.argmax()]:.2f}" in doc
+    err = np.abs(vil.log_gamma_hi("fg20", zs) - exact)
+    assert f"within {err.max():.3f} dex of its spectrum" in doc
 
 
 def test_the_document_quotes_the_saved_numbers():

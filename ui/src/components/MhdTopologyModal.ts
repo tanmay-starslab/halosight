@@ -1,6 +1,8 @@
 import '../styles/mhd-topology-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { setLabRefusal } from '../lib/labRefusal';
+import { readApiErrorMessage } from '../api/coreClient';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
@@ -405,9 +407,9 @@ export class MhdTopologyModal {
           </div>
           <div class="mhd-header-controls">
             <select class="mhd-select" data-mhd-source data-cursor="pointer" aria-label="MHD simulation source">
-              <option value="demo_turbulent_dynamo" selected>Turbulent Dynamo Disk</option>
-              <option value="demo_icm_cluster">Magnetized ICM Cluster</option>
-              <option value="demo_burn_slab">Faraday Burn Slab</option>
+              <option value="demo_turbulent_dynamo" selected>Demo Dynamo Disk</option>
+              <option value="demo_icm_cluster">Demo ICM Cluster</option>
+              <option value="demo_burn_slab">Demo Burn Slab</option>
               <option value="active">Active Snapshot</option>
             </select>
             <select class="mhd-select" data-mhd-band data-cursor="pointer" aria-label="Radio polarimetry band">
@@ -908,7 +910,7 @@ export class MhdTopologyModal {
           sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = (await resp.json()) as MhdAnalyzeResponse;
       if (seq !== this.reqSeq || ctrl.signal.aborted) return;
       if (!json || typeof json !== 'object') {
@@ -916,6 +918,7 @@ export class MhdTopologyModal {
       }
       this.data = json;
       this.rmData = json.rm_synthesis ?? null;
+      setLabRefusal(this.el, '.mhd-kpi-strip, .mhd-grid', null);
       this.licCacheKey = '';
       this.setCanvasSkeletonsVisible(false);
       const gridN =
@@ -939,6 +942,9 @@ export class MhdTopologyModal {
       if (this.statusEl) {
         this.statusEl.textContent = `Analysis failed: ${msg}`;
       }
+      this.data = null;
+      this.rmData = null;
+      setLabRefusal(this.el, '.mhd-kpi-strip, .mhd-grid', msg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
@@ -967,7 +973,7 @@ export class MhdTopologyModal {
           sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) throw new Error(await readApiErrorMessage(resp));
       const json = (await resp.json()) as RmSynthesisPayload & { source: string };
       if (seq !== this.rmSeq || ctrl.signal.aborted) return;
       if (!json || typeof json !== 'object') {

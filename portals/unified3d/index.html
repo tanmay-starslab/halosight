@@ -2364,7 +2364,7 @@
   };
   const urls = [
     ...js("cgm", "vizdata uisound webgpu_engine renderStudioCompat"),
-    ...js("shared", "view3d_rules colormaps displayprefs astroSplatStageController studioHostBridge svo_zoom_ladder picker raymarch unifiedTooltip adaptiveQuality"),
+    ...js("shared", "view3d_rules ion_cube_model colormaps displayprefs astroSplatStageController studioHostBridge svo_zoom_ladder picker raymarch unifiedTooltip adaptiveQuality"),
     ...js(portal, "viewer3d"),
     ...(portal === "cgm"
       ? [...js("cgm", "liquidtabs colormaps temet cloudy_emissivity raymarch hybrid_zoom vizload tf tfeditor state unifiedTooltip"), ...js("cgm", "vizdata", "?v=20261124c"), ...js("shared", "progressive_lod")]
@@ -2538,6 +2538,7 @@
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
 import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { shownIonNote } from "/portals/shared/js/ion_cube_model.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { restoreFrame, installFramePrefs } from "/portals/shared/js/displayprefs.js";
@@ -3954,7 +3955,7 @@ function syncSuperresLegendOverride(frame, lo, hi) {
   } else if (f === "h2") {
     titleHtml = "log₁₀ N<sub>H₂</sub> [cm⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
   } else if (f === "sfr") {
-    titleHtml = "log₁₀ Σ<sub>SFR</sub> [M<sub>☉</sub> yr⁻¹ kpc⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
+    titleHtml = (frame.estimate ? `${escHtmlAttr(frame.estimate)}, ` : "") + "log₁₀ Σ<sub>SFR</sub> [M<sub>☉</sub> yr⁻¹ kpc⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
   }
 
   leg.hidden = false;
@@ -4319,6 +4320,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
       hdrMin,
       hdrMax,
       field: typeof json.field === "string" ? json.field : activeSuperresField(),
+      estimate: json.sfr_estimate || "",
       mode: currentRenderMode,
     };
   }
@@ -4349,6 +4351,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
     hdrMin,
     hdrMax,
     field: resp.headers.get("x-cgs-field") || activeSuperresField(),
+    estimate: resp.headers.get("x-cgs-sfr-estimate") || "",
     mode: currentRenderMode,
   };
 }
@@ -9169,6 +9172,7 @@ function capture3dFrameToParent(requestId) {
         width: canvas.width,
         height: canvas.height,
         fieldRange,
+        ionNote: shownIonNote(document.getElementById("v3-ion-note")),
       });
     } catch (err) {
       console.warn("[unified3d] cgs:capture-frame failed:", err);
@@ -10125,7 +10129,8 @@ window.addEventListener("message", (ev) => {
         });
         const a = document.createElement("a");
         a.href = exportSrc.toDataURL("image/png");
-        a.download = `halosight-3d-${Date.now()}.png`;
+        const estimated = viewer?.mode !== "emission" && viewer?.manifest?.gas?.fields?.[viewer?.species]?.sfr_estimate;
+        a.download = `halosight-3d-${estimated ? "SFR_estimated_from_gas_density-" : ""}${Date.now()}.png`;
         a.click();
       } catch (e) {
         console.warn("PNG export failed:", e);

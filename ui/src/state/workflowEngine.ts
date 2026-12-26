@@ -125,7 +125,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Cast a 3D sightline ray across the active halo and inspect synthetic 16-ion UV/EUV/X-ray Voigt profiles.',
         expectedOutput: 'Normalized multi-ion absorption profiles and column densities log N',
-        pythonSnippet: `ray = client.cast_ray(object_id=OBJECT_ID, origin_kpc=[-200.0, IMPACT_KPC, 0.0], direction=[1.0, 0.0, 0.0], length_kpc=400.0, redshift=REDSHIFT, resolving_power=18000, snr=25)\nprint("Step 1 [Sightline Spectrum]:", len(ray.get("spectra", [])), "ions synthesized")`,
+        pythonSnippet: `ray = client.hosted_raycast(OBJECT_ID, ray={"origin_kpc": [-200.0, IMPACT_KPC, 0.0], "direction": [1.0, 0.0, 0.0], "length_kpc": 400.0, "redshift": REDSHIFT}, snr=25)\nprint("Step 1 [Sightline Spectrum]:", len(ray.get("spectra", [])), "ions synthesized")`,
       },
       {
         id: 'blind-finder',

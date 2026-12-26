@@ -886,7 +886,7 @@ describe('MlPhaseSpaceModal hardening (offline happy-dom)', () => {
     modal.open();
     await new Promise((r) => setTimeout(r, 15));
 
-    assert.match(modal.el.querySelector('[data-slot="status-text"]')?.textContent ?? '', /Error: Cluster API returned HTTP 500/);
+    assert.match(modal.el.querySelector('[data-slot="status-text"]')?.textContent ?? '', /Error: down/);
     assert.match(modal.el.querySelector('[data-slot="cluster-tbody"]')?.textContent ?? '', /Analysis unavailable/);
     assert.match(modal.el.querySelector('[data-slot="anomaly-tbody"]')?.textContent ?? '', /Analysis unavailable/);
 

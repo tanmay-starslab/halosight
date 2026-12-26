@@ -101,6 +101,12 @@ pub struct LensingFitsApiRequest {
     pub source_re_arcsec: Option<f64>,
 }
 
+/// The snapshot when the request asks for it; the other presets are analytic lenses.
+fn lens_snapshot(state: &AppState, preset: Option<&str>) -> Result<Option<Arc<crate::LoadedSnapshot>>, crate::NoData> {
+    let key = preset.unwrap_or_default().trim().to_ascii_lowercase();
+    state.active_if(matches!(key.as_str(), "active" | "snapshot"))
+}
+
 fn default_z_l() -> f64 {
     0.30
 }
@@ -116,7 +122,10 @@ pub async fn lensing_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<LensingAnalysisRequest>,
 ) -> Response {
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match lens_snapshot(&state, req.preset.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<Arc<LensingMapsResult>, String> {
         let snap_ref = loaded
             .as_ref()
@@ -185,7 +194,10 @@ pub async fn lensing_raytrace_handler(
     }
 
     // Cache miss fallback: compute lensing deflection once, cache, and return ray-trace
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match lens_snapshot(&state, req.preset.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<LensedArcResult, String> {
         let analyze_req = LensingAnalysisRequest {
             preset: req.preset.clone(),
@@ -244,7 +256,11 @@ pub async fn lensing_fits_handler(
     };
 
     let cached_opt = req.cache_key.as_deref().and_then(cache_get);
-    let loaded = state.loaded.read().ok().and_then(|g| g.clone());
+    let preset = req.preset.as_deref().filter(|_| cached_opt.is_none());
+    let loaded = match lens_snapshot(&state, preset) {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
 
     let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
         let mut base = if let Some(hit) = cached_opt {
@@ -336,6 +352,9 @@ pub async fn phase_space_analyze_handler(
     Json(req): Json<PhaseSpaceRequest>,
 ) -> Response {
     let catalog_store = state.catalog_store.clone();
+    let wants_catalog = req.preset.as_deref().is_some_and(|p| {
+        matches!(p.trim().to_ascii_lowercase().replace('-', "_").as_str(), "session_catalog" | "catalog" | "active")
+    });
     let res = tokio::task::spawn_blocking(move || -> PhaseSpaceResult {
         let guard = catalog_store.read().ok();
         analyze_phase_space(guard.as_deref(), &req)
@@ -343,6 +362,8 @@ pub async fn phase_space_analyze_handler(
     .await;
 
     match res {
+        // the analysis puts a generated cluster in the place of a catalogue it cannot use
+        Ok(payload) if wants_catalog && !payload.from_catalog => crate::NoData::Catalog.into_response(),
         Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

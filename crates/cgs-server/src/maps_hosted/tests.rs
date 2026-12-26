@@ -446,6 +446,10 @@ async fn hosted_cells_follow_the_cold_phase_rule_of_their_suite() {
             let want_map = direct_map_of(cells, field, "column", "face", 80.0, 48, [0.0; 3], 0.0, None);
             assert!(close_maps(&got.map.values, &want_map), "{raw} {field}");
         }
+        // hosted cells carry no rates either, and the map of them says what it shows
+        let got = run_job(&state, map_body(raw, "SFR")).await.unwrap_or_else(|e| panic!("{raw} SFR: {e:?}"));
+        assert_eq!(got.map.sfr_estimate, Some(cgs_core::SFR_ESTIMATE), "{raw}");
+        assert_eq!(got.settings["sfr_estimate"], json!(cgs_core::SFR_ESTIMATE));
     }
 }
 
@@ -1104,7 +1108,12 @@ async fn request_errors_use_contract_codes() {
     assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap(), "{e}");
     assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
     assert!(e["error"].as_str().unwrap().contains("CGS_MAP_EXACT_BUDGET"), "{e}");
-    // without `source` nothing changes: the demo halo, and no provenance
+    // without `source` the opened snapshot is meant: an error when none is, never a demo halo
+    for ask in [json!({ "n_pix": 32, "object_id": "910012" }), json!({ "n_pix": 32, "source": "cube", "object_id": "910012" })] {
+        let (s, e) = run(&state, ask).await.err().unwrap();
+        assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{e}");
+    }
+    let state = state.with_demo();
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
     assert_ne!(plain.map.snapshot_name, "tng50_sub910012_optionb");
@@ -1491,7 +1500,16 @@ mod kept {
             if let Some(id) = job {
                 b["job"] = id.into();
             }
-            let (s, h, bytes) = call(&self.app, "POST", "/api/maps/export", b).await;
+            // 503: tests running beside this one hold the shared map memory
+            let mut tries = 0;
+            let (s, h, bytes) = loop {
+                let r = call(&self.app, "POST", "/api/maps/export", b.clone()).await;
+                tries += 1;
+                if r.0 != StatusCode::SERVICE_UNAVAILABLE || tries == 600 {
+                    break r;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
             assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
             let header = serde_json::from_str(h["x-cgs-map-settings"].to_str().unwrap()).unwrap();
             (bytes, untimed(header), self.state.kept_map.renders.load(SeqCst) - before)
@@ -1776,6 +1794,7 @@ async fn bricked_map_equals_the_bundle_map_and_reads_only_the_view() {
         ("nH", "maxip", "xz", 150.0, [0.0; 3], 0.0),
         ("T", "histo", "face", 80.0, [0.0, 0.0, 5.0], 0.0),
         ("nH", "column", "face", 300.0, [0.0; 3], 0.0),
+        ("Bmag", "weighted", "face", 40.0, [0.0; 3], 0.0),
     ] {
         // depth window of twice the half width, except the last two maps, which take the whole depth
         let depth = if half < 100.0 { json!(2.0 * half) } else { Value::Null };
@@ -2295,6 +2314,86 @@ async fn r4_maps_hosted_preflight_evicts_corrupt_cached_bundle_and_blocks_symlin
     }
 }
 
+/// `m^3` cells of side `box / m`, each eighth of them split in eight, all at one density, with the
+/// stored centres times `stretch`.
+fn grid_world(m: usize, box_kpc: f64, stretch: f64) -> GasSnapshot {
+    let mut cells = Vec::new();
+    for i in 0..m * m * m {
+        let side = box_kpc / m as f64;
+        let c = [i % m, i / m % m, i / (m * m)].map(|k| (k as f64 + 0.5) * side - 0.5 * box_kpc);
+        if stretch == 1.0 && i % 8 == 3 {
+            cells.extend((0..8).map(|k| ([0, 1, 2].map(|a| c[a] + 0.25 * side * if k >> a & 1 == 1 { 1.0 } else { -1.0 }), 0.5 * side)));
+        } else {
+            cells.push((c.map(|v| v * stretch), side));
+        }
+    }
+    let mut s = GasSnapshot::generate_synthetic_cgm(cells.len(), 7);
+    s.meta.format = SimFormat::AthenaPP;
+    s.meta.box_size_kpc = box_kpc;
+    s.meta.rvir_kpc = 0.5 * box_kpc;
+    (s.meta.redshift, s.meta.periodic, s.meta.vsys_kms) = (0.0, false, Some([0.0; 3]));
+    for (i, (c, side)) in cells.into_iter().enumerate() {
+        (s.x_kpc[i], s.y_kpc[i], s.z_kpc[i], s.hsml_kpc[i]) = (c[0] as f32, c[1] as f32, c[2] as f32, side as f32);
+        s.nh_cm3[i] = 1.0;
+        s.mass_msun[i] = (3.2518e7 * side.powi(3)) as f32;
+    }
+    s
+}
+
+/// Hosted grids take the record of their suite and are drawn as boxes, from a bundle and from a pack,
+/// Fast and Exact, and every export names the method. A box of one density is flat.
+#[tokio::test]
+async fn hosted_grids_are_drawn_as_boxes() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = grid_world(24, 0.512, 1.0);
+    mock.put_shard("ism-tigress-web-0", "tigress_r8_4pc_s0240_midplane", snap.to_cgs1_bytes().unwrap());
+    mock.put_pack_shard("ism-tigress-web-0", "tigress_r8_4pc_s0280_midplane", &snap, 64);
+    mock.put_shard("ism-the-well-web-0", "supernova_explosion_64_t29", grid_world(24, 0.06, 24.0 / 23.0).to_cgs1_bytes().unwrap());
+    mock.put_shard("ism-silcc-web-0", "silcc_s100_swrc_s2000", snap.to_cgs1_bytes().unwrap());
+    let state = mock.state("maps-hosted-grid");
+    let body = |id: &str, half: f64, more: Value| {
+        let mut b = json!({ "source": "hosted_cells", "object_id": format!("ism-{id}"), "n_pix": 77, "half_extent_kpc": half });
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    for more in [json!({}), json!({ "deposition": "exact_cubic" }), json!({ "depth_kpc": 0.1, "center_shift_kpc": [0.01, 0.02, 0.03] })] {
+        for (id, half) in [("tigress_r8_4pc_s0240_midplane", 0.2), ("tigress_r8_4pc_s0280_midplane", 0.05), ("supernova_explosion_64_t29", 0.03)] {
+            let depth: f64 = if id.starts_with("super") { 0.06 } else { 0.512 };
+            let more = if id.starts_with("super") && more["depth_kpc"].is_number() { json!({}) } else { more.clone() };
+            let r = run(&state, body(id, half, more.clone())).await.unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            assert_eq!((r.map.deposition.as_str(), &r.settings["smoothing_preset"]), ("grid_cells_exact", &json!("none")), "{id}");
+            assert!(r.map.max - r.map.min < 1e-6, "{id} {more}: {} {}", r.map.min, r.map.max);
+            let path = more["depth_kpc"].as_f64().unwrap_or(depth);
+            assert!((r.map.max - (path * 3.0856775814913673e21).log10()).abs() < 2e-6, "{id}: {}", r.map.max);
+        }
+    }
+    let p = run(&state, body("tigress_r8_4pc_s0280_midplane", 0.05, json!({ "depth_kpc": 0.05 }))).await.unwrap().provenance.unwrap();
+    assert!(p["route"] == "bricked" && bricks(&p).0 < bricks(&p).1 / 2, "{p}");
+    let tilted = run(&state, body("tigress_r8_4pc_s0280_midplane", 0.05, json!({ "depth_kpc": 0.05, "inclination_deg": 30.0 }))).await.unwrap();
+    assert_eq!(tilted.map.deposition, "grid_cells_tilted");
+    assert!(tilted.map.max - tilted.map.min < 1e-6 && (tilted.map.max - (0.05 * 3.0856775814913673e21_f64).log10()).abs() < 2e-6);
+
+    // the one object whose cells are not cubes, and a preset, keep the kernel and say why
+    let round = run(&state, body("silcc_s100_swrc_s2000", 0.2, json!({}))).await.unwrap();
+    assert!(round.map.deposition == "fast" && round.settings["deposition_reason"].as_str().unwrap().contains("shorter in z"));
+    assert!(round.map.max - round.map.min > 0.05, "round kernels leave dots: {}", round.map.max - round.map.min);
+    let temet = run(&state, body("tigress_r8_4pc_s0240_midplane", 0.2, json!({ "smoothing_preset": "temet" }))).await.unwrap();
+    assert!(temet.map.deposition == "fast" && temet.settings["smoothing_preset"] == "temet" && temet.settings["deposition_reason"].is_string());
+
+    let app = crate::build_router(state);
+    for (id, card) in [("tigress_r8_4pc_s0240_midplane", "DEPOSIT = 'grid_cells_exact'"), ("silcc_s100_swrc_s2000", "DEPWHY  = '")] {
+        let (s, _, bytes) = call(&app, "POST", "/api/maps/fits", body(id, 0.2, json!({}))).await;
+        assert!(s == StatusCode::OK && String::from_utf8_lossy(&bytes[..2880 * 2]).contains(card), "{id}: {card}");
+    }
+    for fmt in ["png", "npy"] {
+        let (s, h, text) = call(&app, "POST", "/api/maps/export", body("tigress_r8_4pc_s0240_midplane", 0.2, json!({ "format": fmt }))).await;
+        assert!(s == StatusCode::OK, "{fmt}: {}", String::from_utf8_lossy(&text[..text.len().min(300)]));
+        let settings: Value = serde_json::from_str(h.get("x-cgs-map-settings").unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(settings["deposition"], "grid_cells_exact", "{fmt}");
+    }
+}
+
 // Multi-Sim Compare: both sides are the hosted cells themselves, and no cells means no comparison
 #[tokio::test]
 async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
@@ -2314,7 +2413,7 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
     let r: MultiSimCompareRequest = serde_json::from_value(ask).unwrap();
     let snaps = bytes.map(|b| {
         let mut snap = GasSnapshot::from_cgs1_bytes(&b, "direct".into()).unwrap();
-        snap.apply_eeos_cold_phase();
+        snap.apply_eeos_cold_phase(); // as the bundles of a hosted object are read
         snap
     });
     let (ma, mb) = (meta_from_loaded_snapshot(&snaps[0], "", &r.sim_a), meta_from_loaded_snapshot(&snaps[1], "", &r.sim_b));

@@ -695,7 +695,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "sim_x": {
                             "type": "array",
                             "items": { "type": "number" },
-                            "description": "Simulated radial impact parameters (in kpc or b/R_vir matching the survey)."
+                            "description": "Simulated radial impact parameters (in kpc or b/R_vir matching the survey). Without sim_x and sim_y the columns are cast through the open snapshot."
                         },
                         "sim_y": {
                             "type": "array",
@@ -703,7 +703,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "description": "Simulated column densities log10(N / cm^-2) corresponding to sim_x."
                         }
                     },
-                    "required": ["survey_id", "sim_x", "sim_y"]
+                    "required": ["survey_id"]
                 }),
             },
             AiToolSpec {
@@ -850,7 +850,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
                         "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
                         "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
-                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "demo_scale": { "type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data." },
                         "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
                         "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
                     }
@@ -880,7 +880,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
                         "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
                         "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
-                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "demo_scale": { "type": "string", "description": "Asks for made-up demo gas (cgm or icm) instead of the opened snapshot. Leave out for real data." },
                         "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
                         "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
                     }
@@ -5320,6 +5320,33 @@ fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastA
     serde_json::from_value(payload).map_err(|e| format!("Invalid raycast arguments: {e}"))
 }
 
+/// Whether the points of a survey carry an impact parameter in kpc. An unknown survey is left to the cross-match itself.
+fn survey_in_kpc(state: &AppState, id: &str) -> bool {
+    let mut all = cgs_core::obs_benchmarks::builtin_obs_surveys();
+    if let Ok(custom) = state.custom_obs_surveys.read() {
+        all.extend(custom.iter().cloned());
+    }
+    all.iter()
+        .find(|s| s.id.eq_ignore_ascii_case(id.trim()))
+        .is_none_or(|s| s.domain == cgs_core::obs_benchmarks::ObsDomain::CgmRadial && s.x_alt_unit.as_deref() == Some("kpc"))
+}
+
+/// log10 columns of `ion` (H I when not given) on sightlines through the open snapshot, by impact parameter in kpc.
+async fn snapshot_columns(state: &AppState, ion: cgs_core::ionization::IonId) -> Result<(Vec<f64>, Vec<f64>), crate::NoData> {
+    let loaded = state.active_snapshot()?;
+    let cast = move || {
+        [25.0, 50.0, 85.0, 125.0, 175.0]
+            .iter()
+            .filter_map(|&b| {
+                let ray = build_raycast_request(&json!({ "impact_kpc": b })).ok()?.ray;
+                let n = loaded.index.cast_ray(&loaded.snapshot, &ray).column_densities_cm2[ion as usize];
+                (n > 0.0).then(|| (b, n.log10()))
+            })
+            .unzip()
+    };
+    tokio::task::spawn_blocking(cast).await.map_err(|_| crate::NoData::Snapshot)
+}
+
 fn parse_raycast_ion_filter(args: &Value) -> Result<Option<Vec<&'static str>>, String> {
     let Some(raw) = args.get("ions").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -5391,7 +5418,7 @@ fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmReque
             .map_err(|e| format!("Invalid voigt_fit payload: {e}"));
     }
     if let Some(preset) = args.get("preset").and_then(Value::as_str) {
-        let demo = cgs_core::voigt_fit::build_demo_spectrum(preset);
+        let demo = cgs_core::voigt_fit::build_demo_spectrum(preset)?;
         return Ok(cgs_core::voigt_fit::VoigtLmRequest {
             transitions: vec![cgs_core::voigt_fit::TransitionSpectrumInput {
                 line_id: Some(demo.line_id),
@@ -5638,7 +5665,34 @@ pub async fn execute_scientific_tool(
             decode_handler_response(resp).await
         }
         "obs_crossmatch" => {
-            match serde_json::from_value::<crate::obs_api::ObsCrossmatchRequest>(args.clone()) {
+            let mut args = args.clone();
+            if args.get("sim_x").is_none() && args.get("sim_y").is_none() {
+                // one ion on both sides, at impact parameters in kpc on both sides
+                let ion = match args.get("ion").and_then(Value::as_str).map(str::trim).filter(|i| !i.is_empty()) {
+                    None => Some(cgs_core::ionization::IonId::HI),
+                    Some(i) => cgs_core::ionization::IonId::from_name(i),
+                };
+                let Some(ion) = ion else {
+                    return (StatusCode::BAD_REQUEST, json!({ "error": "Unknown ion. Use a name such as OVI or MgII" }), None);
+                };
+                if args.get("survey_id").and_then(Value::as_str).is_some_and(|id| !survey_in_kpc(state, id)) {
+                    let error = "This survey has no impact parameters in kpc. Send sim_x and sim_y in its own units";
+                    return (StatusCode::BAD_REQUEST, json!({ "error": error }), None);
+                }
+                args["ion"] = json!(format!("{ion:?}"));
+                args["use_x_alt"] = json!(true);
+                match snapshot_columns(state, ion).await {
+                    Ok((x, y)) => {
+                        args["sim_x"] = json!(x);
+                        args["sim_y"] = json!(y);
+                    }
+                    Err(e) => {
+                        let (st, val) = decode_handler_response(e.into_response()).await;
+                        return (st, val, None);
+                    }
+                }
+            }
+            match serde_json::from_value::<crate::obs_api::ObsCrossmatchRequest>(args) {
                 Ok(obs_req) => {
                     let resp = crate::obs_api::obs_crossmatch_handler(
                         State(state.clone()),
@@ -8039,27 +8093,19 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
         });
     }
 
-    if wants_raycast {
+    // The fit is asked of the ray itself: a `voigt_fit` step has no spectrum of its own to fit.
+    if wants_raycast || wants_voigt {
+        let fit = if wants_voigt { " and fit Voigt profiles to its lines" } else { "" };
         steps.push(AgentPlannedStep {
             tool: "raycast".into(),
             arguments: json!({
                 "impact_kpc": impact_kpc,
                 "azimuth_deg": 0.0,
                 "inclination_deg": 0.0,
-                "snr": 30.0
+                "snr": 30.0,
+                "run_voigt_fit": wants_voigt
             }),
-            rationale: format!("Cast physical CGM sightline at b = {impact_kpc:.1} kpc"),
-        });
-    }
-
-    if wants_voigt {
-        steps.push(AgentPlannedStep {
-            tool: "voigt_fit".into(),
-            arguments: json!({
-                "preset": "hi_lya",
-                "max_iterations": 40
-            }),
-            rationale: format!("Fit multi-component Voigt profile for {ion} absorption"),
+            rationale: format!("Cast physical CGM sightline at b = {impact_kpc:.1} kpc{fit}"),
         });
     }
 
@@ -8083,11 +8129,9 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
             arguments: json!({
                 "survey_id": survey_id,
                 "ion": ion,
-                "use_x_alt": true,
-                "sim_x": [25.0, 50.0, 85.0, 125.0, 175.0],
-                "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
+                "use_x_alt": true
             }),
-            rationale: format!("Cross-match simulated {ion} profile against {survey_id} survey"),
+            rationale: format!("Cross-match {ion} columns of the open snapshot against {survey_id} survey"),
         });
     }
 
@@ -8142,25 +8186,16 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
                 "impact_kpc": impact_kpc,
                 "azimuth_deg": 0.0,
                 "inclination_deg": 0.0,
-                "snr": 30.0
+                "snr": 30.0,
+                "run_voigt_fit": true
             }),
-            rationale: format!("Cast baseline CGM sightline at b = {impact_kpc:.1} kpc"),
-        });
-        steps.push(AgentPlannedStep {
-            tool: "voigt_fit".into(),
-            arguments: json!({
-                "preset": "hi_lya",
-                "max_iterations": 40
-            }),
-            rationale: "Fit Voigt profile to extract column density and Doppler b".into(),
+            rationale: format!("Cast baseline CGM sightline at b = {impact_kpc:.1} kpc and fit its lines"),
         });
         steps.push(AgentPlannedStep {
             tool: "obs_crossmatch".into(),
             arguments: json!({
                 "survey_id": survey_id,
-                "ion": ion,
-                "sim_x": [25.0, 50.0, 85.0, 125.0, 175.0],
-                "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
+                "ion": ion
             }),
             rationale: format!("Cross-match radial profile against {survey_id} observations"),
         });
@@ -13690,7 +13725,7 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["mode"], "offline_planner");
         assert_eq!(body["status"], "completed");
-        assert_eq!(body["steps_executed"], 4);
+        assert_eq!(body["steps_executed"], 3);
 
         let step_tools: Vec<&str> = body["steps"]
             .as_array()
@@ -13700,12 +13735,12 @@ mod tests {
             .collect();
         assert_eq!(
             step_tools,
-            vec!["raycast", "voigt_fit", "obs_crossmatch", "export_citations"]
+            vec!["raycast", "obs_crossmatch", "export_citations"]
         );
         assert!(body["synthesis"].as_str().unwrap().contains("Step 1 (raycast)"));
         assert_eq!(body["task"]["status"], "completed");
         assert_eq!(body["task"]["progress"], 100);
-        assert!(body["task"]["tool_trace"].as_array().unwrap().len() >= 4);
+        assert!(body["task"]["tool_trace"].as_array().unwrap().len() >= 3);
 
         let artifact_id = body["artifact"]["id"].as_str().unwrap().to_string();
         assert_eq!(body["artifact"]["version"], 1);
@@ -13727,6 +13762,45 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| a["id"] == artifact_id));
+    }
+
+    /// The planner knows no column of its own: the crossmatch reads the open snapshot, as a ray cast there does.
+    #[tokio::test]
+    async fn the_crossmatch_step_uses_the_columns_of_the_open_snapshot() {
+        for goal in ["crossmatch against COS-Halos", "look at this galaxy"] {
+            for step in plan_offline_scientific_workflow(goal, 6) {
+                assert!(step.arguments.get("sim_y").is_none(), "{goal}: {}", step.arguments);
+                assert!(step.arguments.get("preset").is_none(), "{goal}: {}", step.arguments);
+            }
+        }
+        let dir = temp_skills_dir("agent-columns");
+        let state = AppState::new(&dir, &dir);
+        let args = json!({ "survey_id": "cos_halos", "ion": "OVI", "use_x_alt": true });
+        let (status, val, _) = execute_scientific_tool(&state, "obs_crossmatch", &args, "t").await;
+        assert_eq!((status, &val["code"]), (StatusCode::CONFLICT, &json!("no_snapshot")), "{val}");
+
+        let state = state.with_demo();
+        // the reply compares one ion in one unit whatever the caller left out
+        let explicit = json!({ "survey_id": "cos_halos", "ion": "OVI", "use_x_alt": true });
+        let (_, want, _) = execute_scientific_tool(&state, "obs_crossmatch", &explicit, "t").await;
+        let (status, got, _) =
+            execute_scientific_tool(&state, "obs_crossmatch", &json!({ "survey_id": "cos_halos", "ion": "O VI" }), "t").await;
+        assert_eq!((status, &got["chi2_red"]), (StatusCode::OK, &want["chi2_red"]), "{got}");
+        let (status, hi, _) = execute_scientific_tool(&state, "obs_crossmatch", &json!({ "survey_id": "cos_halos" }), "t").await;
+        assert_eq!((status, &hi["ion"]), (StatusCode::OK, &json!("HI")), "{hi}");
+        for bad in [json!({ "survey_id": "cos_halos", "ion": "Zz IX" }), json!({ "survey_id": "accept" })] {
+            let (status, val, _) = execute_scientific_tool(&state, "obs_crossmatch", &bad, "t").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} {val}");
+        }
+        let (x, y) = snapshot_columns(&state, cgs_core::ionization::IonId::OVI).await.unwrap();
+        assert!(x.len() >= 3, "{x:?}");
+        let ovi = cgs_core::ionization::IonId::OVI as usize;
+        for (b, log_n) in x.iter().zip(&y) {
+            let (status, ray, _) = execute_scientific_tool(&state, "raycast", &json!({ "impact_kpc": b }), "t").await;
+            assert_eq!(status, StatusCode::OK, "{ray}");
+            let n = ray["column_densities_cm2"][ovi].as_f64().unwrap();
+            assert!((n.log10() - log_n).abs() < 1e-9, "b {b}: {} and {log_n}", n.log10());
+        }
     }
 
     #[tokio::test]
@@ -13820,6 +13894,7 @@ mod tests {
     #[tokio::test]
     async fn agent_plan_and_run_blocks_disallowed_tools_via_allowlist() {
         let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-allow")));
+        load_demo_snapshot(&app).await;
 
         let resp = app
             .oneshot(
@@ -13829,11 +13904,11 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "goal": "Cast a sightline at 40 kpc and fit Voigt profile",
+                            "goal": "Cast a sightline at 40 kpc and crossmatch against COS-Halos",
                             "tool_policy": "auto_readonly",
                             "tool_allowlist": {
                                 "raycast": true,
-                                "voigt_fit": false,
+                                "obs_crossmatch": false,
                                 "survey": true,
                                 "export": true
                             }
@@ -13848,7 +13923,7 @@ mod tests {
         let body = read_json(resp).await;
         assert_eq!(body["ok"], false);
         assert_eq!(body["status"], "blocked");
-        assert_eq!(body["blocked_tool"], "voigt_fit");
+        assert_eq!(body["blocked_tool"], "obs_crossmatch");
         assert_eq!(body["steps_executed"], 1);
         assert_eq!(body["steps"][0]["tool"], "raycast");
     }
@@ -13971,7 +14046,7 @@ mod tests {
                     let turn = c.fetch_add(1, Ordering::SeqCst);
                     let content = match turn {
                         0 => r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0,"snr":25.0},"rationale":"Cast sightline at 45 kpc"}"#,
-                        1 => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"hi_lya","max_iterations":30},"rationale":"Fit H I Ly-alpha Voigt profile"}"#,
+                        1 => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"demo_cos_ovi","max_iterations":30},"rationale":"Fit H I Ly-alpha Voigt profile"}"#,
                         _ => r#"{"action":"final","synthesis":"Measured CGM sightline at 45 kpc and completed Voigt profile fit."}"#,
                     };
                     Json(json!({
@@ -14047,7 +14122,7 @@ mod tests {
                     let turn = c.fetch_add(1, Ordering::SeqCst);
                     let content = match turn {
                         0 => r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0,"snr":25.0},"rationale":"Cast sightline"}"#,
-                        _ => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"hi_lya","max_iterations":30},"rationale":"Fit Voigt"}"#,
+                        _ => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"demo_cos_ovi","max_iterations":30},"rationale":"Fit Voigt"}"#,
                     };
                     Json(json!({
                         "choices": [{
@@ -14120,7 +14195,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "goal": "Cast a sightline at 50 kpc and crossmatch against COS-Halos",
                             "tool_policy": "ask",
                             "confirmed": false
                         })
@@ -14136,7 +14211,7 @@ mod tests {
         assert_eq!(b1["pending_step"]["tool"], "raycast");
         let task_id = b1["task"]["id"].as_str().unwrap().to_string();
 
-        // 2. Confirming step 1 executes ONLY `raycast` and pauses again before step 2 (`voigt_fit`)
+        // 2. Confirming step 1 executes ONLY `raycast` and pauses again before step 2 (`obs_crossmatch`)
         let r2 = app
             .clone()
             .oneshot(
@@ -14146,7 +14221,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "goal": "Cast a sightline at 50 kpc and crossmatch against COS-Halos",
                             "tool_policy": "ask",
                             "task_id": task_id,
                             "confirmed": true,
@@ -14163,9 +14238,9 @@ mod tests {
         assert_eq!(b2["status"], "awaiting_confirmation");
         assert_eq!(b2["steps_executed"], 1);
         assert_eq!(b2["steps"][0]["tool"], "raycast");
-        assert_eq!(b2["pending_step"]["tool"], "voigt_fit");
+        assert_eq!(b2["pending_step"]["tool"], "obs_crossmatch");
 
-        // 3. Passing a mismatched `confirmed_tool` does NOT authorize `voigt_fit`
+        // 3. Passing a mismatched `confirmed_tool` does NOT authorize `obs_crossmatch`
         let r3 = app
             .clone()
             .oneshot(
@@ -14175,7 +14250,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "goal": "Cast a sightline at 50 kpc and crossmatch against COS-Halos",
                             "tool_policy": "ask",
                             "task_id": task_id,
                             "confirmed": true,
@@ -14190,9 +14265,9 @@ mod tests {
         assert_eq!(r3.status(), StatusCode::CONFLICT);
         let b3 = read_json(r3).await;
         assert_eq!(b3["status"], "awaiting_confirmation");
-        assert_eq!(b3["pending_step"]["tool"], "voigt_fit");
+        assert_eq!(b3["pending_step"]["tool"], "obs_crossmatch");
 
-        // 4. Confirming `voigt_fit` resumes the paused task without re-running `raycast`
+        // 4. Confirming `obs_crossmatch` resumes the paused task without re-running `raycast`
         let r4 = app
             .oneshot(
                 Request::builder()
@@ -14201,11 +14276,11 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "goal": "Cast a sightline at 50 kpc and crossmatch against COS-Halos",
                             "tool_policy": "ask",
                             "task_id": task_id,
                             "confirmed": true,
-                            "confirmed_tool": "voigt_fit"
+                            "confirmed_tool": "obs_crossmatch"
                         })
                         .to_string(),
                     ))
@@ -14219,7 +14294,7 @@ mod tests {
         assert_eq!(b4["status"], "completed");
         assert_eq!(b4["steps_executed"], 2);
         assert_eq!(b4["steps"][0]["tool"], "raycast");
-        assert_eq!(b4["steps"][1]["tool"], "voigt_fit");
+        assert_eq!(b4["steps"][1]["tool"], "obs_crossmatch");
         let raycast_completed_traces = b4["task"]["tool_trace"]
             .as_array()
             .unwrap()
@@ -16434,7 +16509,9 @@ mod tests {
         );
         let planned_tools: Vec<&str> = full_plan.iter().map(|s| s.tool.as_str()).collect();
         assert!(planned_tools.contains(&"survey_catalog"));
-        assert!(planned_tools.contains(&"voigt_fit"));
+        // the fit is made on the ray that is cast, never on a demo spectrum
+        assert!(full_plan.iter().any(|s| s.tool == "raycast" && s.arguments["run_voigt_fit"] == true));
+        assert!(!planned_tools.contains(&"voigt_fit"));
         assert!(planned_tools.contains(&"toolkit_run"));
         assert!(planned_tools.contains(&"export_citations"));
         let tk_step = full_plan

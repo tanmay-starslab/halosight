@@ -22,18 +22,56 @@ use cgs_core::cosmic_rays::{
     CosmicRayTransportResult, GammaCalorimetryRequest,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+
+fn asks_active(req: &CosmicRayTransportRequest) -> bool {
+    req.preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("active"))
+}
+
+/// A name that is no halo is an error, not the default halo.
+fn check_preset(req: &CosmicRayTransportRequest) -> Result<(), &'static str> {
+    match req.preset.as_deref().map(str::trim) {
+        Some(p) if !asks_active(req) && !p.is_empty() && cgs_core::cosmic_rays::CrHaloPresetId::from_name(p).is_none() => {
+            Err("Unknown halo. Use active, fire2_m12i, m82_starburst, dwarf_m11 or thermal_control")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The opened snapshot when the request asks for it, with the field and the rate that the request does not give itself.
+fn active_background(
+    state: &AppState,
+    req: Option<&CosmicRayTransportRequest>,
+) -> Result<Option<std::sync::Arc<crate::LoadedSnapshot>>, Box<Response>> {
+    let refuse = |e: crate::NoData| Box::new(e.into_response());
+    let Some(req) = req.filter(|r| asks_active(r)) else {
+        return Ok(None);
+    };
+    let l = state.active_snapshot().map_err(refuse)?;
+    if req.b0_ug.is_none() {
+        crate::api_helpers::need_bfield(&l.snapshot).map_err(refuse)?;
+    }
+    if req.sfr_msun_yr.is_none() {
+        crate::api_helpers::need_sfr(&l.snapshot).map_err(refuse)?;
+    }
+    if let Some((lo, hi)) = cgs_core::cosmic_rays::radii_without_gas(&l.snapshot, req) {
+        let msg = format!("The open snapshot has no gas between {lo} and {hi} kpc from its centre. Set r_min_kpc and r_max_kpc to its size, or choose a model halo");
+        return Err(Box::new(crate::api_helpers::bad_request(msg)));
+    }
+    Ok(Some(l))
+}
 
 /// `POST /api/cr/transport`
 pub async fn cr_transport_handler(
     State(state): State<AppState>,
     Json(req): Json<CosmicRayTransportRequest>,
 ) -> Response {
-    let loaded_opt = state
-        .loaded
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone));
+    if let Err(msg) = check_preset(&req) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let loaded_opt = match active_background(&state, Some(&req)) {
+        Ok(l) => l,
+        Err(resp) => return *resp,
+    };
 
     let res = tokio::task::spawn_blocking(move || {
         let active_ref = loaded_opt
@@ -99,11 +137,14 @@ pub async fn cr_export_handler(
     Json(req): Json<CrExportRequest>,
 ) -> Response {
     let format = req.format.trim().to_ascii_lowercase();
-    let loaded_opt = state
-        .loaded
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone));
+    if let Some(Err(msg)) = req.request.as_ref().map(check_preset) {
+        return crate::api_helpers::bad_request(msg);
+    }
+    let wanted = req.request.as_ref().filter(|_| req.result.is_none());
+    let loaded_opt = match active_background(&state, wanted) {
+        Ok(l) => l,
+        Err(resp) => return *resp,
+    };
 
     let res = tokio::task::spawn_blocking(
         move || -> Result<(String, &'static str, &'static str), String> {

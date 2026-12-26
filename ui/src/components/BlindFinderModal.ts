@@ -1003,9 +1003,9 @@ export class BlindFinderModal {
               data-tip-title="Benchmark Spectrum or Sightline"
               data-tip="Choose a calibrated QSO absorption benchmark (HST/COS, Keck/HIRES, VLT/UVES) or stitch the Active CGS 3D Sightline."
             >
-              <option value="cos_ovi_civ">HST/COS O VI + C IV (z=0.227)</option>
-              <option value="hires_mgii_feii">Keck/HIRES Mg II + Fe II (z=0.654)</option>
-              <option value="uves_civ_siiv">VLT/UVES C IV + Si IV (z=1.425)</option>
+              <option value="cos_ovi_civ">Demo: HST/COS O VI + C IV (z=0.227)</option>
+              <option value="hires_mgii_feii">Demo: Keck/HIRES Mg II + Fe II (z=0.654)</option>
+              <option value="uves_civ_siiv">Demo: VLT/UVES C IV + Si IV (z=1.425)</option>
               <option value="active_sightline">Active CGS 3D Sightline</option>
             </select>
 
@@ -1359,6 +1359,7 @@ export class BlindFinderModal {
     } catch (err) {
       if (!isCurrent()) return;
       this.errorMsg = formatErrorMessage(err);
+      this.result = null;
       this.setStatus(`<span style="color:var(--red,#ef4444);">Error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
       if (!this.destroyed && seq === this.requestSeq) {

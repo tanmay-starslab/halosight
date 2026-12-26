@@ -16,6 +16,7 @@ import {
   unitToKpcFactor,
   type HostedSightlineEntry,
 } from '../api/coreClient';
+import { ionCubeModel } from './ionCubeModel';
 import { moveRay, rayAngles, rayFromAngles, type RayAngles } from './movedRay';
 import type { CosmicObject, VolumeCube } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
@@ -200,6 +201,11 @@ export async function hasHostedManifestFields(
   } catch {
     return false;
   }
+}
+
+/** Ion model of `obj`'s hosted cubes of `field`, as its manifest records it; '' for a gas field. */
+export async function hostedIonModel(obj: CosmicObject, field: string, signal: AbortSignal): Promise<string> {
+  return obj.vizManifestUrl ? ionCubeModel(await loadManifest(obj.vizManifestUrl, signal), field) : '';
 }
 
 function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManifest> {
@@ -996,8 +1002,7 @@ export async function fetchHostedGasCube(
     maxVal: spec.vmax,
     latencyMs: performance.now() - t0,
     source: 'hf-cloud',
-    // Hosted tng50-viz/2 packs on Hugging Face are precomputed with CLOUDY c17.03 / FG11.
-    ionizationModel: 'c17-fg11',
+    ionizationModel: ionCubeModel(m, fieldKey) || undefined,
     isLinear: isLinearEncoding,
   };
   hostedCubeFrame.set(cube, rows);

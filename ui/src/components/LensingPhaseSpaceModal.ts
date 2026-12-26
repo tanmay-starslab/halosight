@@ -1126,8 +1126,8 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Lens preset">
-            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'cluster_macs_nfw' ? 'true' : 'false'}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">TNG-Cluster Strong Lens</button>
-            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'galaxy_sie_lens' ? 'true' : 'false'}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">SIE Galaxy Lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'cluster_macs_nfw' ? 'true' : 'false'}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">Model: cluster lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'galaxy_sie_lens' ? 'true' : 'false'}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">Model: SIE lens</button>
             <button type="button" class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'active' ? 'true' : 'false'}" data-lens-preset="active" data-cursor="pointer">Active Snapshot</button>
           </div>
           <label class="lp-slider-group">
@@ -1284,8 +1284,8 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Cluster dataset">
-            <button type="button" class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'tng_cluster' ? 'true' : 'false'}" data-ps-preset="tng_cluster" data-cursor="pointer">TNG-Cluster Halo</button>
-            <button type="button" class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'virgo_group' ? 'true' : 'false'}" data-ps-preset="virgo_group" data-cursor="pointer">Virgo-like Group</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'tng_cluster' ? 'true' : 'false'}" data-ps-preset="tng_cluster" data-cursor="pointer">Model cluster</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'virgo_group' ? 'true' : 'false'}" data-ps-preset="virgo_group" data-cursor="pointer">Model group</button>
             <button type="button" class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'session_catalog' ? 'true' : 'false'}" data-ps-preset="session_catalog" data-cursor="pointer">Session Catalog</button>
           </div>
           <label class="lp-check-lbl" data-cursor="pointer">

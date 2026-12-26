@@ -26,6 +26,192 @@ pub fn internal_error(msg: impl Into<String>) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
 }
 
+/// Why a route has nothing real to answer with. Demo gas is returned only for a request that names the demo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoData {
+    /// The route reads the opened snapshot and none is open.
+    Snapshot,
+    /// The request names an object, and this server holds no gas cells under that id.
+    Object(String),
+    /// The route reads the opened IFU cube and none is open.
+    Ifu,
+    /// No merger tree is loaded.
+    History,
+    /// No joined catalogue has the columns the route reads.
+    Catalog,
+    /// The opened snapshot has no star particles, or too few for this route.
+    Stars,
+    /// The opened snapshot has stars, and its file records no ages for them.
+    StarAges,
+    /// The opened snapshot has no black hole particles.
+    BlackHoles,
+    /// The opened snapshot has no magnetic field.
+    Bfield,
+    /// The opened snapshot has no star formation rates, or all are zero.
+    Sfr,
+    /// The opened snapshot has no gas hot enough for X-rays.
+    HotGas,
+    /// The opened file is a FITS cube: brightness, laid out as cells only to be drawn in 3D.
+    NotGas,
+}
+
+impl NoData {
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Object(_) => StatusCode::NOT_FOUND,
+            Self::Stars | Self::StarAges | Self::BlackHoles | Self::Bfield | Self::Sfr | Self::HotGas | Self::NotGas => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::CONFLICT,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Snapshot => "no_snapshot",
+            Self::Object(_) => "no_object_cells",
+            Self::Ifu => "no_ifu_cube",
+            Self::History => "no_history",
+            Self::Catalog => "no_catalog",
+            Self::Stars => "no_stars",
+            Self::StarAges => "no_star_ages",
+            Self::BlackHoles => "no_black_holes",
+            Self::Bfield => "no_bfield",
+            Self::Sfr => "no_sfr",
+            Self::HotGas => "no_hot_gas",
+            Self::NotGas => "not_gas",
+        }
+    }
+
+    pub fn body(&self) -> serde_json::Value {
+        serde_json::json!({ "error": self.to_string(), "code": self.code() })
+    }
+}
+
+impl std::fmt::Display for NoData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Snapshot => f.write_str("No snapshot is open. Open a simulation file first, or choose a demo by name."),
+            Self::Object(id) => write!(
+                f,
+                "This server has no gas cells for '{}'. Open its file first, or choose a demo by name.",
+                truncate_error_value(id, 64)
+            ),
+            Self::Ifu => f.write_str("No IFU cube is open. Open a cube first, or choose the demo cube."),
+            Self::History => f.write_str("No merger tree is loaded. Load a tree file first, or choose a demo tree."),
+            Self::Catalog => f.write_str("No loaded catalogue has cluster radii and velocities. Load one first, or choose a model cluster."),
+            Self::Stars => f.write_str("The open snapshot has too few star particles for this. Open a file with stars, or choose a demo by name."),
+            Self::StarAges => f.write_str("The open snapshot does not record the ages of its stars. Open a file with star formation times, or choose a demo by name."),
+            Self::BlackHoles => f.write_str("The open snapshot has no black hole particles. Open a file with black holes, or enter the masses yourself."),
+            Self::Bfield => f.write_str("The open snapshot has no magnetic field. Open a file with one, or choose a demo by name."),
+            Self::Sfr => f.write_str("The open snapshot has no star formation. Open a file with star formation rates, set a rate if this lab takes one, or choose a demo by name."),
+            Self::HotGas => f.write_str("The open snapshot has too few cells of hot gas at its centre, or the gas is cooler than 0.8 keV (9e6 K). Open a cluster or group, or choose a model cluster."),
+            Self::NotGas => f.write_str("The open FITS cube holds brightness, not gas cells. Open a simulation file for this."),
+        }
+    }
+}
+
+impl IntoResponse for NoData {
+    fn into_response(self) -> Response {
+        (self.status(), Json(self.body())).into_response()
+    }
+}
+
+/// An archive did not answer. Its rows and spectra are never replaced by made-up ones.
+pub fn archive_unreachable(why: &str) -> Response {
+    let error = format!("{why} Try again later, or choose the demo.");
+    let body = serde_json::json!({ "error": error, "code": "archive_unreachable" });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+/// Notice, and citation, of the demo rows and demo spectra of the archive tools.
+pub const DEMO_ARCHIVE_NOTICE: &str = "Demo: made-up example data, not from the archive";
+
+/// Start of the snapshot name of the demo files of the import dialog.
+pub const DEMO_NAME: &str = "Demo: ";
+
+pub fn is_demo(snap: &cgs_core::GasSnapshot) -> bool {
+    snap.meta.format == cgs_core::SimFormat::Synthetic || snap.meta.name.starts_with(DEMO_NAME)
+}
+
+/// Start of the names of files made from demo gas; empty for real cells.
+pub fn demo_prefix(snap: &cgs_core::GasSnapshot) -> &'static str {
+    if is_demo(snap) {
+        "demo-"
+    } else {
+        ""
+    }
+}
+
+/// First line of a CSV made from demo gas; empty for real cells.
+pub fn demo_csv_line(snap: &cgs_core::GasSnapshot) -> &'static str {
+    if is_demo(snap) {
+        "# Demo gas, not a simulation\n"
+    } else {
+        ""
+    }
+}
+
+/// The labs draw stand-in stars when a snapshot has fewer than `min`; only a demo may show those.
+pub fn need_stars(snap: &cgs_core::GasSnapshot, min: usize) -> Result<(), NoData> {
+    if is_demo(snap) || snap.stars.as_ref().is_some_and(|s| s.len() >= min.max(1)) {
+        Ok(())
+    } else {
+        Err(NoData::Stars)
+    }
+}
+
+/// Stars with the masses, ages and metallicities that the labs otherwise replace by a scaling relation.
+pub fn need_star_populations(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    match &snap.stars {
+        _ if is_demo(snap) => Ok(()),
+        Some(s) if s.has_phase_space_kinematics() && (s.age_gyr.is_empty() || snap.star_ages_assumed()) => Err(NoData::StarAges),
+        Some(s) if s.has_kinematics() => Ok(()),
+        _ => Err(NoData::Stars),
+    }
+}
+
+/// The labs draw a stand-in field when a snapshot has none; only a demo may show it.
+pub fn need_bfield(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    if is_demo(snap) || snap.has_bfield() {
+        Ok(())
+    } else {
+        Err(NoData::Bfield)
+    }
+}
+
+/// Starlight and magnetic layers of a snapshot that holds neither would show gas, or a constant.
+pub fn need_field(snap: &cgs_core::GasSnapshot, field: cgs_core::VolumeField) -> Result<(), NoData> {
+    match field {
+        cgs_core::VolumeField::StarsGri => need_stars(snap, 1),
+        cgs_core::VolumeField::Bmag | cgs_core::VolumeField::PlasmaBeta => need_bfield(snap),
+        _ => Ok(()),
+    }
+}
+
+/// A reply with `sfr_estimate` beside its own keys when it shows rates the file does not record.
+#[derive(serde::Serialize)]
+pub struct WithSfrEstimate<T> {
+    #[serde(flatten)]
+    pub reply: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfr_estimate: Option<&'static str>,
+}
+
+/// The same sentence for a reply whose body is raw voxels.
+pub fn insert_sfr_estimate(headers: &mut axum::http::HeaderMap, sfr_estimate: Option<&'static str>) {
+    if let Some(note) = sfr_estimate {
+        headers.insert("x-cgs-sfr-estimate", axum::http::HeaderValue::from_static(note));
+    }
+}
+
+/// The labs assume a rate when a snapshot has none; only a demo may show it.
+pub fn need_sfr(snap: &cgs_core::GasSnapshot) -> Result<(), NoData> {
+    if is_demo(snap) || snap.sfr_msun_yr.iter().any(|&s| s > 0.0) {
+        Ok(())
+    } else {
+        Err(NoData::Sfr)
+    }
+}
+
 /// Return a sanitized basename label for a filesystem path so API error messages never leak
 /// full host directory trees (including Windows paths on Unix hosts) or control characters.
 pub fn sanitized_file_label(path: &Path) -> String {

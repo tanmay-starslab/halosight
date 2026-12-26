@@ -3,7 +3,7 @@
 Numerical Accuracy & Correctness Benchmark for HaloSight:
   1. Exact SALSA Voronoi bisector ray-tracing vs. fixed-step (512 & 8192 steps)
      on real TNG50-1 subhalo 488530 (2,026,865 Voronoi gas cells).
-  2. Embedded `cloudy_ions_16.bin` (4D quadrilinear uint8 LUT) vs. full-resolution
+  2. Embedded `cloudy_ions_16.bin` (4D uint8 LUT) vs. full-resolution
      `grid_ions.hdf5` (FP32 CLOUDY c17.03 table) across all 16 ions.
   3. Direct comparison against a precomputed THOR sightline on the exact same
      TNG50-1 subhalo 488530.
@@ -22,6 +22,11 @@ from typing import Any
 
 import h5py
 import numpy as np
+
+_SCRIPTS = Path(__file__).resolve().parent
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+from ion_table_interp import interpolate_logf  # noqa: E402
 
 DEFAULT_RAYCAST_TIMEOUT_S = 300.0
 
@@ -103,7 +108,7 @@ SOLAR_ABUND = {
 }
 
 
-def quadrilinear_interp_uniform(
+def interp_ion_table(
     grid: np.ndarray,
     z_grid: np.ndarray,
     nh_min: float,
@@ -117,7 +122,7 @@ def quadrilinear_interp_uniform(
     log_z: np.ndarray,
     log_t: np.ndarray,
 ) -> np.ndarray:
-    """Vectorized 4D quadrilinear interpolation over (z, nH, Z, T) grid."""
+    """The engine's interpolation (`ion_table_interp.py`) over a (z, nH, Z, T) grid."""
     grid = np.asarray(grid, dtype=np.float64)
     if grid.ndim != 4 or any(dim < 2 for dim in grid.shape):
         raise ValueError(f"Expected 4D grid with all axis lengths >= 2, got shape {grid.shape}")
@@ -152,29 +157,10 @@ def quadrilinear_interp_uniform(
         and np.all(np.isfinite(t_arr))
     ):
         raise ValueError("Query arrays must contain only finite values")
-    zc = np.clip(z_arr, z_grid[0], z_grid[-1])
-    iz0 = np.clip(np.searchsorted(z_grid, zc, side="right") - 1, 0, nz - 2)
-    fz = np.clip((zc - z_grid[iz0]) / (z_grid[iz0 + 1] - z_grid[iz0]), 0.0, 1.0)
-
-    x_nh = (np.clip(nh_arr, nh_min, nh_max) - nh_min) / (nh_max - nh_min) * (nnh - 1)
-    x_z = (np.clip(met_arr, z_min, z_max) - z_min) / (z_max - z_min) * (nmet - 1)
-    x_t = (np.clip(t_arr, t_min, t_max) - t_min) / (t_max - t_min) * (nt - 1)
-
-    i0 = np.clip(np.floor(x_nh).astype(np.int64), 0, nnh - 2)
-    j0 = np.clip(np.floor(x_z).astype(np.int64), 0, nmet - 2)
-    k0 = np.clip(np.floor(x_t).astype(np.int64), 0, nt - 2)
-
-    fnh = np.clip(x_nh - i0, 0.0, 1.0)
-    fmet = np.clip(x_z - j0, 0.0, 1.0)
-    ft = np.clip(x_t - k0, 0.0, 1.0)
-
-    out = np.zeros_like(nh_arr, dtype=np.float64)
-    for dz, wz in ((0, 1.0 - fz), (1, fz)):
-        for dnh, wnh in ((0, 1.0 - fnh), (1, fnh)):
-            for dm, wm in ((0, 1.0 - fmet), (1, fmet)):
-                for dt, wt in ((0, 1.0 - ft), (1, ft)):
-                    out += (wz * wnh * wm * wt) * grid[iz0 + dz, i0 + dnh, j0 + dm, k0 + dt]
-    return out
+    return interpolate_logf(
+        grid, "fg11", z_grid, np.linspace(nh_min, nh_max, nnh), np.linspace(z_min, z_max, nmet),
+        np.linspace(t_min, t_max, nt), z_arr, nh_arr, met_arr, t_arr,
+    )
 
 
 def benchmark_cloudy_lut_vs_hdf5(
@@ -303,10 +289,10 @@ def benchmark_cloudy_lut_vs_hdf5(
             # HDF5 values below -12 are clipped to -12 to match table floor
             h5_grid = np.clip(h5_grid, -12.0, 0.0)
 
-            f_lut_z0 = quadrilinear_interp_uniform(
+            f_lut_z0 = interp_ion_table(
                 lut_logf[idx], lut_z, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, z_zeros, log_nh, log_z, log_t
             )
-            f_h5_z0 = quadrilinear_interp_uniform(
+            f_h5_z0 = interp_ion_table(
                 h5_grid,
                 h5_z,
                 h5_nh[0],
@@ -321,10 +307,10 @@ def benchmark_cloudy_lut_vs_hdf5(
                 log_t,
             )
 
-            f_lut_zm = quadrilinear_interp_uniform(
+            f_lut_zm = interp_ion_table(
                 lut_logf[idx], lut_z, -7.0, 4.0, -3.0, 1.0, 3.0, 9.0, z_mixed, log_nh, log_z, log_t
             )
-            f_h5_zm = quadrilinear_interp_uniform(
+            f_h5_zm = interp_ion_table(
                 h5_grid,
                 h5_z,
                 h5_nh[0],

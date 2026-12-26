@@ -13,7 +13,7 @@ fn state(dir: &std::path::Path) -> AppState {
 fn ray(i: usize) -> Value {
     let b = 10.0 + 7.0 * i as f64;
     json!({
-        "object_id": "cgm-demo",
+        "object_id": "demo-cgm",
         "ray": {
             "origin_kpc": [b, 0.0, -100.0], "direction": [0.0, 0.0, 1.0], "length_kpc": 200.0,
             "num_samples": 64, "step_kpc": null, "redshift": null, "hubble_flow": false
