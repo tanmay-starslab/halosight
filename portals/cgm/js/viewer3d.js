@@ -1046,7 +1046,7 @@ void main() {
   arrow.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.6; c.material.depthTest = false; });
   guides.add(ring, arrow); [ring, ...arrow.children].forEach(o => (o.renderOrder = 2));
 
-  /* ---- Render Studio 3D spatial overlays (virial wire sphere, coordinate triad, impact rings, velocity vectors) ---- */
+  /* ---- Render Studio 3D spatial overlays (virial wire sphere, coordinate triad, impact rings) ---- */
   const studioOverlays = new T.Group(); scene.add(studioOverlays);
   const virialWireSphere = new T.LineSegments(
     new T.WireframeGeometry(new T.SphereGeometry(frame.R200c || 1, 24, 14)),
