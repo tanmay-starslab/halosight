@@ -2967,9 +2967,11 @@ export class SpectraPane {
     }
     const band: SpectralBand =
       raw.band === 'EUV' || raw.band === 'X-ray' ? raw.band : 'UV';
+    // The label is all a saved picture shows, so it must say that the spectrum is made up.
+    const made = payload.source_mode !== 'live_archive' && payload.source_mode !== 'disk_cache';
     const spec: IonSpectrum = {
       ionId: raw.ion_id || `obs_${payload.target_id}`,
-      label: sanitizeDots(raw.label || payload.name),
+      label: sanitizeDots(`${made ? 'Demo: ' : ''}${raw.label || payload.name}`),
       band,
       wavelengthA: Number.isFinite(raw.wavelength_a) && raw.wavelength_a > 0 ? raw.wavelength_a : 1215.67,
       velocity,
@@ -9162,6 +9164,30 @@ export class SpectraPane {
   /** Impact parameter of the stored ray that is drawn; null for a ray from the sliders, whose b is the store's. */
   getDrawnImpactKpc(): number | null {
     return this.activeHosted?.bKpc ?? null;
+  }
+
+  /**
+   * What a figure may say about the drawn spectra. Loaded spectra are not a ray through the object (`cast` false);
+   * R is written per band, and left out for a band without one value (LSF off, tabulated COS LSF).
+   */
+  getFigureFacts(): { cast: boolean; resolvingPower: string; shown: string } {
+    const st = store.get();
+    const visible = this.getVisibleSpectra();
+    const cast = this.lastCastParams !== null && visible.length > 0;
+    const byBand = new Map<SpectralBand, number>();
+    for (const spec of cast ? visible : []) {
+      const { resolvingPower, lsf } = this.fitInputFor(spec, st);
+      byBand.set(spec.band, lsf ? 0 : resolvingPower);
+    }
+    const known = [...byBand].filter(([, r]) => r > 0);
+    return {
+      cast,
+      resolvingPower: known.map(([band, r]) => (byBand.size > 1 ? `${Math.round(r)} (${band})` : `${Math.round(r)}`)).join(', '),
+      shown:
+        this.viewMode === 'detectability' ? 'the detectability plot'
+          : cast ? 'Voigt absorption spectra'
+            : visible.length === 1 ? `the loaded spectrum ${visible[0].label}` : 'loaded spectra',
+    };
   }
 
   /** End points [kpc, gas cell axes] of the drawn ray, for scripts that cast it again. */

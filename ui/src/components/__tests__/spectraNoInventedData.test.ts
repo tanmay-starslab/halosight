@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { CATALOG_OBJECTS, SPECTRA_LINE_CATALOG } from '../../data/catalog';
+import { settingsStore } from '../../state/settingsStore';
 import { store } from '../../state/store';
 import { readViewParams } from '../../state/viewLink';
 import { withDom } from '../../test/domHarness';
@@ -285,6 +286,45 @@ describe('small Spectra rows', () => {
       };
       for (let i = 0; i < 10; i++) pane.stepSightline(1);
       assert.equal(store.getSelectedSightlineId(), 's13');
+    });
+  });
+});
+
+describe('what a figure may say about the drawn spectra', () => {
+  it('gives each band its own R, and none without an LSF', async () => {
+    await withPane(async (pane, inner) => {
+      const { rUV, rXray } = store.get().spectraControls;
+      assert.notEqual(rUV, rXray);
+      inner.lastCastParams = { object: CGM };
+      assert.deepEqual(pane.getFigureFacts(), { cast: true, resolvingPower: `${rUV}`, shown: 'Voigt absorption spectra' });
+      inner.spectra = [spectrum('OVII_21.6')];
+      assert.equal(pane.getFigureFacts().resolvingPower, `${rXray}`);
+      inner.spectra = [spectrum('OVI_1032'), spectrum('OVII_21.6')];
+      assert.equal(pane.getFigureFacts().resolvingPower, `${rUV} (UV), ${rXray} (X-ray)`);
+      (inner as unknown as { viewMode: string }).viewMode = 'detectability';
+      assert.equal(pane.getFigureFacts().shown, 'the detectability plot');
+      const lsf = settingsStore.get().lsfMode;
+      settingsStore.update({ lsfMode: 'none' });
+      try {
+        assert.equal(pane.getFigureFacts().resolvingPower, '');
+      } finally {
+        settingsStore.update({ lsfMode: lsf });
+      }
+    });
+  });
+
+  it('gives a loaded spectrum no b, R or S/N of the object, and calls the made-up one a demo', async () => {
+    await withPane(async (pane, inner) => {
+      inner.lastCastParams = { object: CGM };
+      const load = (source_mode: string) =>
+        pane.loadObservedArchiveSpectrum({
+          target_id: 't', name: 'x', instrument: 'COS', resolution_r: 18000, z_abs: 0.1, source_mode,
+          spectrum: { ion_id: 'obs_t', label: 'SDSS J0910+1014', band: 'UV', wavelength_a: 1031.9, velocity_kms: [-1, 0, 1], flux: [1, 0.5, 1], ew_milli_a: 5 },
+        } as unknown as Parameters<SpectraPane['loadObservedArchiveSpectrum']>[0]);
+      load('demo');
+      assert.deepEqual(pane.getFigureFacts(), { cast: false, resolvingPower: '', shown: 'the loaded spectrum Demo: SDSS J0910+1014' });
+      load('live_archive');
+      assert.equal(pane.getFigureFacts().shown, 'the loaded spectrum SDSS J0910+1014');
     });
   });
 });

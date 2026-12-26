@@ -28,8 +28,11 @@ export interface FigureComposerContext {
   bKpc: number;
   rVirKpc: number;
   redshift: number;
-  resolvingPower: number;
+  /** R of the drawn spectra, per band when they differ; '' when there is no one value. */
+  resolvingPower: string;
   snr: number;
+  /** What the spectra panel shows, in the words of the caption. */
+  spectraShown: string;
   theme: 'dark' | 'light';
   topIons: Array<{ label: string; logN: number; ewMa?: number }>;
   capture3dDataUrl: () => Promise<string | null>;
@@ -1135,7 +1138,7 @@ export class FigureComposerModal {
       ['Cosmic Scale', [ctx.scale, known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0)].filter(Boolean).join('\u2003')],
       ['Impact Param', known(ctx.bKpc, (b) => `b = ${b.toFixed(1)} kpc${ratio}`, 0)],
       ['Virial Radius', known(ctx.rVirKpc, (r) => `R200c = ${r.toFixed(1)} kpc`)],
-      ['Spectrograph', [known(ctx.resolvingPower, (r) => `R = ${Math.round(r)}`), known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean).join('\u2003')],
+      ['Spectrograph', [ctx.resolvingPower && `R = ${ctx.resolvingPower}`, known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean).join('\u2003')],
       ['3D Field', this.cached3dView?.field ?? ''],
     ];
     return rows.filter(([, v]) => v);
@@ -1144,10 +1147,10 @@ export class FigureComposerModal {
   /** The caption names only the panels in the figure that hold something. */
   private buildCaption(ctx: FigureComposerContext): string {
     const facts = [known(ctx.redshift, (z) => `z = ${z.toFixed(2)}`, 0), known(ctx.rVirKpc, (r) => `R_200c = ${r.toFixed(0)} kpc`)];
-    const instrument = [known(ctx.resolvingPower, (r) => `R = ${Math.round(r)}`), known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean);
+    const instrument = [ctx.resolvingPower && `R = ${ctx.resolvingPower}`, known(ctx.snr, (s) => `S/N = ${Math.round(s)}`)].filter(Boolean);
     const shown = this.panels.slice(0, LAYOUT_SPECS[this.layout].slotCount).flatMap(({ kind }) =>
       kind === '3d-stage' && this.cached3dImg ? ['the 3D view']
-        : kind === 'voigt-spectra' && this.cachedSpectraCanvas ? ['Voigt absorption spectra']
+        : kind === 'voigt-spectra' && this.cachedSpectraCanvas ? [ctx.spectraShown]
           : kind === 'radial-analysis' && this.cachedAnalysisCanvas ? ['the analysis plot'] : []);
     return (
       `HaloSight figure of ${ctx.galaxyLabel} (${[ctx.suite, ...facts].filter(Boolean).join(', ')})` +

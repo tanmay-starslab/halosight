@@ -3241,11 +3241,10 @@ function bootstrap(): () => void {
   const getFigureComposerContext = (): FigureComposerContext => {
     const st = store.get();
     const obj = st.activeObject;
-    // b, R and S/N describe the drawn spectra; without spectra there is no sightline to describe
-    const drawn = spectra.getActiveSpectra().length > 0;
+    // b, R, S/N and the columns describe a ray cast through this object, not a loaded spectrum
+    const facts = spectra.getFigureFacts();
     const sliderB = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
-    const topIons = spectra
-      .getActiveSpectra()
+    const topIons = (facts.cast ? spectra.getActiveSpectra() : [])
       .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
       .sort((a, b) => b.logNTotal - a.logNTotal)
       .slice(0, 6)
@@ -3257,13 +3256,14 @@ function bootstrap(): () => void {
       scale: st.activeScale,
       galaxyLabel: obj.name,
       suite: obj.suite,
-      bKpc: drawn ? spectra.getDrawnImpactKpc() ?? sliderB : NaN,
+      bKpc: facts.cast ? spectra.getDrawnImpactKpc() ?? sliderB : NaN,
       // r200c is in kpc for every object; ISM and IGM entries keep half their box there
       rVirKpc: scaleHasMass(obj.scale) ? obj.r200c ?? NaN : NaN,
       // ISM boxes have no redshift, and a local file without one is loaded with 0
       redshift: obj.scale === 'ISM' || (isLocalObject(obj) && !obj.redshift) ? NaN : obj.redshift,
-      resolvingPower: drawn ? st.spectraControls.rUV : NaN,
-      snr: drawn ? st.spectraControls.snr : NaN,
+      resolvingPower: facts.resolvingPower,
+      snr: facts.cast ? st.spectraControls.snr : NaN,
+      spectraShown: facts.shown,
       theme: st.theme,
       topIons,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),

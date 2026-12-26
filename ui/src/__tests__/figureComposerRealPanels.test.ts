@@ -65,7 +65,7 @@ async function compose(
     } as unknown as typeof Image;
     const modal = new FigureComposerModal({
       getContext: () => ({
-        scale: 'CGM', galaxyLabel: 'Halo m11b', suite: 'FIRE-2', bKpc: 42.5, rVirKpc: 210, redshift: 0, resolvingPower: 20000, snr: 30,
+        scale: 'CGM', galaxyLabel: 'Halo m11b', suite: 'FIRE-2', bKpc: 42.5, rVirKpc: 210, redshift: 0, resolvingPower: '20000', snr: 30, spectraShown: 'Voigt absorption spectra',
         theme: 'dark', topIons: [], capture3dDataUrl: async () => PNG, view3d: () => VIEW,
         captureSpectraCanvas: () => null, captureAnalysisCanvas: () => null, ...over,
       }),
@@ -195,11 +195,11 @@ describe('FigureComposerModal shows only what the app really made', () => {
   });
 
   it('leaves out every number that is not known', async () => {
-    const s = await compose({ bKpc: NaN, rVirKpc: NaN, redshift: NaN, resolvingPower: NaN, snr: NaN });
+    const s = await compose({ bKpc: NaN, rVirKpc: NaN, redshift: NaN, resolvingPower: '', snr: NaN });
     for (const [where, text] of [['preview', s.texts.join('\n')], ['SVG', s.svg], ['caption', s.caption], ['LaTeX', s.tex]]) {
       assert.ok(!/R_?\\?_?200c|S\/N|NaN|\bb = |\bz = |\bR = |Virial|Impact|Spectrograph/.test(text), `${where}: ${text.slice(0, 400)}`);
     }
-    const zero = await compose({ rVirKpc: 0, snr: 0, resolvingPower: 0 });
+    const zero = await compose({ rVirKpc: 0, snr: 0, resolvingPower: '' });
     assert.ok(!/200c|S\/N|R = 0/.test(zero.texts.join() + zero.svg + zero.caption));
     const all = await compose({});
     for (const t of ['b = 42.5 kpc (0.20 R200c)', 'R200c = 210.0 kpc', 'R = 20000\u2003S/N = 30']) assert.ok(all.texts.includes(t) && all.svg.includes(t), t);
@@ -214,6 +214,19 @@ describe('FigureComposerModal shows only what the app really made', () => {
     });
     assert.equal(s.caption, 'My caption');
     assert.ok(s.tex.includes('My caption'));
+  });
+});
+
+describe('the words beside the spectra panel', () => {
+  it('names the loaded spectrum and one R per band in the caption, the summary and LaTeX', async () => {
+    const s = await compose({
+      captureSpectraCanvas: () => document.createElement('canvas'),
+      spectraShown: 'the loaded spectrum Demo: SDSS J0910+1014', resolvingPower: '18000 (UV), 2500 (X-ray)',
+    });
+    assert.match(s.caption, /R = 18000 \(UV\), 2500 \(X-ray\), S\/N = 30/);
+    assert.match(s.caption, /and the loaded spectrum Demo: SDSS J0910\+1014\.$/);
+    assert.match(s.tex, /the loaded spectrum Demo: SDSS J0910\+1014/);
+    assert.ok(!s.caption.includes('Voigt') && s.svg.includes('R = 18000 (UV), 2500 (X-ray)'));
   });
 });
 
