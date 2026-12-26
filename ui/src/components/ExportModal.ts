@@ -178,7 +178,7 @@ export function instrumentText(ctx: ExportContext): string {
   const r = { UV: ctx.rUV, EUV: ctx.rEUV, 'X-ray': ctx.rXray };
   const parts = ctx.bands.flatMap((band) =>
     band === 'UV' && ctx.uvLsf
-      ? ['tabulated COS LSF (UV)']
+      ? ['tabulated COS LSF in its range (UV)']
       : r[band] ? [`R (${band}) = ${Math.round(r[band]).toLocaleString('en-US')}`] : [],
   );
   return `\u2003${parts.join(', ') || 'no LSF'}\u2003S/N = ${ctx.snr}`;

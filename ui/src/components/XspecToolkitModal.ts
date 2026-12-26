@@ -1250,7 +1250,7 @@ export class XspecToolkitModal {
     if (!this.lastResult) return;
     const prov = this.currentProvenance();
     exportToolkitJson(
-      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.json`,
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}${this.syntheticData ? '_synthetic' : ''}.json`,
       {
         toolkit: 'xspec',
         engine_mode: prov.mode,

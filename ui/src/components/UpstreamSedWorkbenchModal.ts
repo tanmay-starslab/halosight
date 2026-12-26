@@ -511,6 +511,8 @@ export class UpstreamSedWorkbenchModal {
   private req: UpstreamSedRunRequest = defaultUpstreamSedRequest();
   private status: UpstreamSedStatusResponse | null = null;
   private result: UpstreamSedRunResponse | null = null;
+  /** The points `result` was fitted to; `req.points` may already be the next ones. */
+  private fittedPoints: PhotometryPoint[] = [];
   private exampleNote: string | null = UPSTREAM_SED_EXAMPLES.jades_z7.note;
   private loadedFileNote = `${UPSTREAM_SED_EXAMPLES.jades_z7.note} (10 points)`;
   private filePathInputValue = '';
@@ -775,6 +777,7 @@ export class UpstreamSedWorkbenchModal {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     this.fitAbortController = controller;
     const inputNote = this.exampleNote;
+    const points = this.req.points;
     this.runningFit = true;
     this.errorMessage = null;
     this.renderBody();
@@ -792,6 +795,7 @@ export class UpstreamSedWorkbenchModal {
         throw new Error(data.error || `SED run failed (${resp.status})`);
       }
       this.result = { ...data, input_note: inputNote };
+      this.fittedPoints = points;
       uisfx.play('click');
     } catch (err) {
       if (!this.isOpen || seq !== this.fitReqSeq) return;
@@ -1260,7 +1264,7 @@ export class UpstreamSedWorkbenchModal {
     });
     card.querySelector('#used-handoff-btn')?.addEventListener('click', () => {
       if (!this.result) return;
-      const payload = broadcastUpstreamSedHandOff(this.result, this.req.points);
+      const payload = broadcastUpstreamSedHandOff(this.result, this.fittedPoints);
       this.opts.onHandOffToLab?.(payload);
       this.opts.onNotify?.(
         'SED Fit Handed Off',

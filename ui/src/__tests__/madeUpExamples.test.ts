@@ -69,6 +69,37 @@ describe('examples are named as examples', () => {
     assert.deepEqual(nameSpsExampleExport('active', 'csv', 'a.csv', 'b'), { filename: 'a.csv', content: 'b' });
   });
 
+  it('mock image window: own label instead of the server\'s, and no hand-typed metallicity tracks', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      const bins = [{ dn4000: 1.2 }];
+      globalThis.fetch = (async (url: unknown) =>
+        new Response(JSON.stringify(String(url).includes('/mock-image')
+          ? { preset_id: 'tng50_elliptical', preset_label: 'Model: TNG50 Quenched Elliptical (z = 0.10)', radial_bins: bins, spaxels: [], indices_attenuated: { mg_fe_prime: 1, hbeta: 2 } }
+          : {}))) as typeof fetch;
+      try {
+        const modal = new MockSpsModal({});
+        document.body.appendChild(modal.el);
+        const texts: string[] = [];
+        const canvas = modal.el.querySelector<HTMLCanvasElement>('[data-canvas="mgfe"]')!;
+        const ctx = canvas.getContext('2d')!;
+        Object.assign(ctx, { fillText: (t: string) => texts.push(t) });
+        (canvas as unknown as { getContext: () => unknown }).getContext = () => ctx;
+        modal.open();
+        await new Promise((r) => setTimeout(r, 150));
+        modal.el.querySelector<HTMLElement>('[data-tab="kauffmann"]')!.click();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.ok(texts.length > 0, 'the plane is drawn');
+        assert.ok(!texts.some((t) => t.includes('[Fe/H]=')), texts.join());
+        assert.match(modal.el.textContent ?? '', /Computed example: elliptical, not simulation or telescope data/);
+        assert.doesNotMatch(modal.el.textContent ?? '', /TNG50/);
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
   it('computed merger trees carry no simulation name and no catalogue id', async () => {
     const named = nameExampleTree(tree, 'mw_starforming');
     const csv = buildMergerHistoryMpbCsv(named) + buildMergerHistoryMergersCsv(named);
@@ -112,6 +143,8 @@ describe('examples are named as examples', () => {
         modal.openWithEngine('galapy', { points: [{ label: 'a', wave_um: 1, flux_ujy: 1, err_ujy: 1, snr: 1 }, { label: 'b', wave_um: 2, flux_ujy: 1, err_ujy: 1, snr: 1 }] });
         await new Promise((r) => setTimeout(r, 30));
         assert.equal(shown(), null, 'points from elsewhere are not the example');
+        modal.el.querySelector<HTMLElement>('[data-preset="jades_z7"]')!.click();
+        assert.equal((modal as unknown as { fittedPoints: unknown[] }).fittedPoints.length, 2, 'a hand-off sends the points that were fitted');
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;
