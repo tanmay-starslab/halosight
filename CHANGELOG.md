@@ -66,6 +66,8 @@ The same input gives different numbers for the reasons below. Compare new result
 - **Star formation rates and star ages the file does not record**: a rate worked out from dense, cool gas is now named "Star formation rate estimated from gas density" on maps, in 3D, in replies and in exported files. The nebular spectrum and the metal budget are refused when a file has no star ages; before, every star counted as 5 billion years old ([#3315](https://github.com/tanmay-starslab/halosight/pull/3315)).
 - **Star age map and mock image without star ages**: the star age map is refused when the file records no star ages. The mock image and the galaxy colors still work and say "Star ages not recorded, 5 billion years assumed"; the mean ages are left out ([#3322](https://github.com/tanmay-starslab/halosight/pull/3322)).
 - **Cosmic ray lab**: very low and very high star formation rates are used as given. Before, a rate sent through the API was raised to at least 0.005 Msun/yr, and the gamma-ray part stopped at 1,000 Msun/yr ([#3315](https://github.com/tanmay-starslab/halosight/pull/3315)).
+- **Examples are named as examples**: computed or typed-in presets in the mock galaxy, SED, O VI spectrum, merger tree and absorber labs no longer carry the names of real galaxies, surveys or papers ([#3324](https://github.com/tanmay-starslab/halosight/pull/3324)).
+- **R200c and R in exports**: exported sessions and the VO window no longer give a halo radius that is 1,000 times too large for clusters, or half the box where the object has no halo. The resolving power is the one of the line's band ([#3324](https://github.com/tanmay-starslab/halosight/pull/3324)).
 
 #### Known limits
 
