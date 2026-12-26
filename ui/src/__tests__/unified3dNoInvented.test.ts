@@ -126,6 +126,7 @@ describe('the velocity ribbon of the 3D page', () => {
       try {
         view.setLosProfile(los);
         view.holdDopplerRay();
+        assert.equal(sent.at(-1), null, 'before the new cast answers');
         view.setLosProfile(null);
         view.setLosProfile(los);
         assert.deepEqual(sent.map((d) => (d as { parcels: unknown[] } | null)?.parcels.length ?? null), [3, null, 3]);
