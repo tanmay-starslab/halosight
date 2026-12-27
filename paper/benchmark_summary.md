@@ -1,6 +1,6 @@
 # HaloSight Reproducible Verification Benchmark Summary
 
-- **Software Version:** `0.9.4` (MIT License)
+- **Software Version:** `0.9.5` (MIT License)
 - **Git SHA:** `acf3825493898a25af1c9ac34a783416329de7f7`
 - **Generated (UTC):** `2026-12-23T10:53:33Z`
 - **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`
