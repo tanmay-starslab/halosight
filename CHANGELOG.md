@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-27
+
 ### Highlights
 
 - Results differ from 0.9.4: new ion table, thermal line widths, and sightlines that follow each particle or cell. The changelog has sizes.
@@ -504,7 +506,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/tanmay-starslab/halosight/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/tanmay-starslab/halosight/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/tanmay-starslab/halosight/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/tanmay-starslab/halosight/compare/v0.9.1...v0.9.2

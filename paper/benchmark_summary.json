@@ -1,7 +1,7 @@
 {
   "schema": "cgs-paper-benchmark-summary-v1",
   "generated_utc": "2026-12-23T10:53:33Z",
-  "software_version": "0.9.4",
+  "software_version": "0.9.5",
   "git_sha": "acf3825493898a25af1c9ac34a783416329de7f7",
   "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
   "all_passed": true,
@@ -10,7 +10,7 @@
   "citation_cff": {
     "path": "CITATION.cff",
     "cff_version": "1.2.0",
-    "version": "0.9.4",
+    "version": "0.9.5",
     "license": "MIT",
     "title": "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations",
     "valid": true
