@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import importlib
 import json
+import logging
 import math
 import numbers
 import os
@@ -62,6 +63,8 @@ _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
 
 
 BINARY_MIME = "application/x-cgs-bin"
+#: Longest total wait of one `hosted_raycast` call: a full 5 minute Hugging Face limit window and a bit.
+_MAX_HOSTED_WAIT_S = 330.0
 _BINARY_ACCEPT = f"{BINARY_MIME}, application/json;q=0.9"
 _BINARY_MAGIC = b"CGSBIN01"
 _BINARY_DTYPES = {"f32": ("f", 4), "f64": ("d", 8)}
@@ -509,6 +512,8 @@ class HostedRayCastUnavailableError(CgsError):
         raw_note = payload.get("oracle_note")
         self.oracle_note: str | None = str(raw_note) if raw_note is not None else None
         self.error: str = str(payload.get("error", ""))
+        #: Seconds to wait before asking again, when the server knows that a later try can work.
+        self.retry_after_s: int | None = payload.get("retry_after_s")
         msg = (
             self.fallback_reason
             or self.error
@@ -1839,6 +1844,10 @@ class CgsClient:
         raises :class:`HostedRayCastUnavailableError` (a :class:`CgsError` subclass exposing
         ``object_id``, ``fallback_reason``, ``checked_urls``, and ``oracle_note``) by default,
         or returns the structured ``available=False`` response when ``raise_on_unavailable=False``.
+
+        When Hugging Face limits requests or fails for a moment, the server says how long to wait
+        (``retry_after_s``). This call then logs a warning, waits and asks again, as long as that
+        fits in ``timeout`` and in 330 s in total.
         """
         if object_id is not None and not isinstance(object_id, str):
             raise ValueError(f"object_id must be a string, got {type(object_id).__name__}")
@@ -1955,20 +1964,29 @@ class CgsClient:
                 raise ValueError(f"prefer_local must be a bool, got {prefer_local!r}")
             body["prefer_local"] = prefer_local
 
-        try:
-            if binary:
-                return self._request_json("POST", "/api/hosted/raycast", body, binary=True)
-            return self._request_json("POST", "/api/hosted/raycast", body)
-        except CgsError as exc:
-            payload = exc.payload
-            if isinstance(payload, dict) and (
-                payload.get("source") == "hosted_option_b_unavailable"
-                or payload.get("available") is False
-            ):
-                if raise_on_unavailable:
-                    raise HostedRayCastUnavailableError(exc.status, payload) from exc
-                return cast(dict[str, Any], wrap_response(payload, endpoint="/api/hosted/raycast"))
-            raise
+        deadline = time.monotonic() + min(self.timeout, _MAX_HOSTED_WAIT_S)
+        while True:
+            try:
+                if binary:
+                    return self._request_json("POST", "/api/hosted/raycast", body, binary=True)
+                return self._request_json("POST", "/api/hosted/raycast", body)
+            except CgsError as exc:
+                payload = exc.payload
+                if isinstance(payload, dict) and (
+                    payload.get("source") == "hosted_option_b_unavailable"
+                    or payload.get("available") is False
+                ):
+                    wait = payload.get("retry_after_s")
+                    if isinstance(wait, int) and wait > 0 and time.monotonic() + wait <= deadline:
+                        logging.getLogger("cgs_client").warning(
+                            "%s Waiting %d s before the next try.", payload.get("fallback_reason", exc), wait
+                        )
+                        time.sleep(wait)
+                        continue
+                    if raise_on_unavailable:
+                        raise HostedRayCastUnavailableError(exc.status, payload) from exc
+                    return cast(dict[str, Any], wrap_response(payload, endpoint="/api/hosted/raycast"))
+                raise
 
     def radial_profiles(
         self,

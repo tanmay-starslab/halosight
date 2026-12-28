@@ -370,6 +370,21 @@ impl CircuitPermit {
             .record_permit_failure_at(&self.key, self.probe_generation, Instant::now());
     }
 
+    /// Record an upstream failure that came with a wait time (`429`, `Retry-After`): the circuit
+    /// opens at once and stays open for at least that long, up to one hour.
+    pub fn record_retry_after(mut self, wait: Duration) {
+        self.settled = true;
+        let now = Instant::now();
+        self.registry
+            .record_permit_failure_at(&self.key, self.probe_generation, now);
+        if let Ok(mut guard) = self.registry.hosts.lock() {
+            if let Some(entry) = guard.get_mut(&self.key) {
+                let until = now + wait.min(Duration::from_secs(3600));
+                entry.open_until = Some(entry.open_until.map_or(until, |t| t.max(until)));
+            }
+        }
+    }
+
     /// Record an upstream failure at an explicit timestamp (primarily for deterministic tests).
     pub fn record_failure_at(mut self, now: Instant) {
         self.settled = true;
@@ -610,6 +625,13 @@ impl CircuitBreakerRegistry {
             entry.open_until = Some(open_until);
             entry.probe_in_flight = false;
         }
+    }
+
+    /// How long the circuit of `host` stays open from now on; `None` when it is not open.
+    pub fn open_for(&self, host: &str) -> Option<Duration> {
+        let key = host.trim().to_ascii_lowercase();
+        let until = self.hosts.lock().ok()?.get(&key)?.open_until?;
+        until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
     }
 
     /// Inspect current circuit state for `host`.

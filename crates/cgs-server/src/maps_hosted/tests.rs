@@ -2450,3 +2450,18 @@ async fn compare_draws_the_hosted_cells_and_refuses_the_rest() {
         assert_eq!((status, j["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_region")), "{key}: {j}");
     }
 }
+
+#[tokio::test]
+async fn a_rate_limited_map_download_says_how_long_the_host_stays_closed() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-hosted-rate-limit");
+    mock.put("910090", bundle_bytes(3000, 910090));
+    *mock.mode.lock().unwrap() = Mode::Status(429);
+    for first in [true, false] {
+        let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910090", "n_pix": 32 })).await.err().unwrap();
+        assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed")), "{e}");
+        assert!((50..=60).contains(&e["detail"]["retry_after_s"].as_u64().unwrap()), "{e}");
+        assert_eq!(e["detail"]["http_status"], if first { 429 } else { 503 }, "{e}");
+        assert_eq!(mock.gets.load(SeqCst), 0, "the size check was refused, so no download starts");
+    }
+}

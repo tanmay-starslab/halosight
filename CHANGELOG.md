@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **First download of a galaxy when Hugging Face limits requests**: a ray through hosted gas no longer stops with HTTP 503 after three refused requests in half a second. The server now reads the wait time that Hugging Face sends, asks for one file only, and tries again after short failures. For a longer wait it says how many seconds are left, and the Python client waits that long if `timeout` allows it, at most 330 s in total. No computed number changes ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
 - **Region statistics on large maps**: they work on maps of every size, up to 4096 pixels. From 512 pixels on they failed with error 413, because the page sent the whole map as text. It now sends only the pixels around the region, and the numbers are the same. The server handles two such requests at a time and the others wait. A polygon with hundreds of corners over a whole 4096 pixel map is refused. The contour tool had the same fault and now works up to 1024 pixels; on larger maps it says why it draws nothing. Saving a 4096 pixel map as FITS could fail in the same way and now works ([#3328](https://github.com/tanmay-starslab/halosight/pull/3328)).
 - **Command line help**: `cgs-server --help` and `--version` print the help and the version, and an unknown option is an error. Before, each of them started a server. `halosight-mcp` had the same fault and waited for input ([#3328](https://github.com/tanmay-starslab/halosight/pull/3328)).
 

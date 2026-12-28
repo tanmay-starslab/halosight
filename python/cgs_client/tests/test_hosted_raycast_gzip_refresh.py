@@ -8,6 +8,7 @@ import json
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -223,6 +224,61 @@ def test_hosted_raycast_unavailable_structured_error_and_fallback_mode(status_co
         assert fallback["source"] == "hosted_option_b_unavailable"
         assert fallback["object_id"] == "cgm-missing_halo_999"
         assert fallback["checked_urls"] == unavail_payload["checked_urls"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.parametrize(
+    ("timeout", "asks_for", "calls"),
+    [
+        (30.0, 1, 2),  # waits and gets the ray
+        (30.0, 143, 1),  # the wait does not fit in `timeout`: says so at once
+        (30.0, None, 1),  # no hint, no second try
+    ],
+)
+def test_hosted_raycast_waits_as_long_as_the_server_asks(
+    timeout: float, asks_for: int | None, calls: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[float] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append(time.monotonic())
+            limited = {
+                "available": False,
+                "source": "hosted_option_b_unavailable",
+                "object_id": "cgm-488530",
+                "fallback_reason": "Hugging Face limits the requests from this network address.",
+                "checked_urls": [],
+                "error": "HTTP 429",
+            }
+            if asks_for is not None:
+                limited["retry_after_s"] = asks_for
+            first = len(seen) == 1
+            payload = json.dumps(limited if first else {"available": True, "num_cells_intersected": 145}).encode()
+            self.send_response(503 if first else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    httpd, base_url = _start_mock_server(_Handler)
+    try:
+        client = CgsClient(base_url, timeout=timeout)
+        if calls == 2:
+            assert client.hosted_raycast("cgm-488530")["num_cells_intersected"] == 145
+            assert seen[1] - seen[0] >= 1.0
+            assert "Hugging Face limits the requests" in caplog.text and "Waiting 1 s" in caplog.text
+        else:
+            with pytest.raises(HostedRayCastUnavailableError) as exc_info:
+                client.hosted_raycast("cgm-488530")
+            assert exc_info.value.retry_after_s == asks_for
+        assert len(seen) == calls
     finally:
         httpd.shutdown()
         httpd.server_close()

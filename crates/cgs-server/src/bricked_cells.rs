@@ -234,12 +234,8 @@ async fn get(url: &str, range: Option<(u64, u64)>) -> Result<Option<Vec<u8>>, St
                         }
                     }
                 } else if st == reqwest::StatusCode::TOO_MANY_REQUESTS || st.is_server_error() {
-                    let retry_after = r
-                        .headers()
-                        .get(header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok());
-                    wait_ms = retry_delay_ms(attempt, retry_after);
+                    let asked = crate::routes_hosted::upstream_wait(st, r.headers());
+                    wait_ms = retry_delay_ms(attempt, asked.map(|d| d.as_secs()));
                     last = format!("HTTP {st}");
                 } else {
                     return Err(format!("{url}: HTTP {st}"));
