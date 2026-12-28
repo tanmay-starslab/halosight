@@ -128,6 +128,8 @@ def test_release_workflow_wiring():
     assert publish.index("release_checks.py release-assets") < publish.index("release_checks.py glibc --max 2.35")
     assert publish.index("release_checks.py glibc --max 2.35") < publish.index("python -m build")
     assert publish.index("python -m build") < publish.index("SHA256SUMS") < publish.index("--draft=false")
+    folder = re.search(r'gh release download .* --dir (\S+)', publish).group(1)
+    assert not (ROOT / folder).exists(), f"{folder}/ is in the repository: its files would mix with the installers"
 
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     assert "workflow_call" in ci[True]  # PyYAML reads the "on" key as True
