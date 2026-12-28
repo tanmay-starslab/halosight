@@ -70,7 +70,7 @@ import {
   setElementCursor,
   type CursorToken,
 } from '../lib/cursorState';
-import { castLineFor, customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
+import { CAST_LINE_EVENT, castLineFor, customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import {
   COLORMAP_2D_CATEGORIES,
   clampVminVmax,
@@ -1791,6 +1791,7 @@ export class FitsWorkspace {
     this.render();
     this.syncToolbarUi();
 
+    window.addEventListener(CAST_LINE_EVENT, this.onCastLine);
     this.unsubStore = store.subscribe((st, changed) => {
       if (this.syncCtrl.isLiveSynced()) {
         let needsFetch = false;
@@ -7213,6 +7214,11 @@ export class FitsWorkspace {
     }
   }
 
+  /** A moved ray gets its line just after the ray itself changes. */
+  private onCastLine = (): void => {
+    if (this.active) this.redrawCanvas();
+  };
+
   destroy(): void {
     this.destroyed = true;
     if (this.progressTimer !== null) clearInterval(this.progressTimer);
@@ -7284,6 +7290,7 @@ export class FitsWorkspace {
     this.ro?.disconnect();
     this.ro = null;
     disconnectSwipePillIndicator(this.axisGroupEl);
+    window.removeEventListener(CAST_LINE_EVENT, this.onCastLine);
     this.unsubStore?.();
     this.unsubStore = null;
     this.inspector.destroy();

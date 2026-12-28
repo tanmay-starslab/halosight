@@ -32,6 +32,7 @@ import {
   shouldUseJob,
 } from '../lib/maps2dControls';
 import { buildLive2DMapRequest } from '../lib/fitsWorkspaceSync';
+import { rememberCastLine } from '../lib/customRays';
 import { store } from '../state/store';
 import { withDom } from '../test/domHarness';
 
@@ -426,6 +427,16 @@ describe('2D maps controls: mounted workspace', () => {
       q<HTMLInputElement>(fw, '[data-slot="sightline-toggle"]').click();
       assert.equal(draw(), on);
       assert.ok(on > 0, 'overlay draws when enabled');
+    });
+  });
+
+  it('the map draws again when the line of a moved ray becomes known', async () => {
+    await mount(null, async (fw) => {
+      let n = 0;
+      (fw as unknown as { redrawCanvas: () => void }).redrawCanvas = () => { n++; };
+      const { activeObject, ray } = store.get();
+      rememberCastLine(activeObject.id, ray, { p0: [-9, 1, 0], p1: [9, 1, 0], b_kpc: 1 });
+      assert.equal(n, 1);
     });
   });
 
