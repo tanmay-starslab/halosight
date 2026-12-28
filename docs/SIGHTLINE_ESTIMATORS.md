@@ -80,7 +80,20 @@ The default is the unnormalised sum because it conserves mass: the mean column o
 
 ## Nearest cell
 
-At each point the nearest gas element owns the ray, and the path is cut at the bisector planes (Nelson et al. 2025, arXiv:2510.19904, Appendix A). For moving-mesh codes this is the simulation's own volume partition. On a grid it is that only where neighbours have the same size. For particles it is not: the nearest particle is by construction a dense one near a clump, so clustered gas reads high. It stays available for any data as `estimator: nearest_cell`, unchanged to the last bit.
+At each point the nearest gas element owns the ray, and the path is cut at the bisector planes (Nelson et al. 2025, arXiv:2510.19904, Appendix A). For moving-mesh codes this is the simulation's own volume partition. On a grid it is that only where neighbours have the same size. For particles it is not: the nearest particle is by construction a dense one near a clump, so clustered gas reads high. It stays available for any data as `estimator: nearest_cell`.
+
+**Very short crossings.** Cells are looked up at f32 positions, so a crossing can be missed when it is about as short as their rounding, a few times 1e-7 of the distance from the coordinate origin. The path of a missed cell goes to its two neighbours, so the length of the ray stays right. Up to 0.9.5 the limit was higher, about 2e-6 of that distance: a cell could lie between the lookups on the two sides of a face. Both versions against an f64 walk over the same cells, random rays:
+
+| Object (impact radius) | crossings | missed up to 0.9.5 | longest | missed now | longest |
+|---|---|---|---|---|---|
+| TNG50-1 452978 (200 kpc) | 4,306,375 | 138 | 0.97 pc | 7 | 0.043 pc |
+| TNG50-1 452978 (10 kpc) | 1,325,490 | 21 | 0.015 pc | 2 | 0.0011 pc |
+| TNG-Cluster 6748564 (200 kpc) | 5,387,710 | 213 | 0.51 pc | 15 | 0.091 pc |
+| TNG-Cluster 6748564 (30 kpc) | 1,329,582 | 10 | 0.025 pc | 0 | |
+| Molecular cloud `bundle_dhandha_s57_s1000` (0.8 pc) | 1,676,110 | 34 | 1.0e-6 pc | 2 | 1.3e-7 pc |
+| CAMELS 37 Mpc octant (9 Mpc) | 1,079,361 | 56 | 23 pc | 1 | 1.3 pc |
+
+No missed crossing was longer than 0.0004 of the cell's stored size. The old rule changed total H by less than 1e-5 dex on any of these rays. For 20,000 rays of the first row it changed H I by at most 0.0002 dex, and one weak ion column (2e11 cm^-2) by 0.006 dex.
 
 ## How to choose
 

@@ -993,8 +993,8 @@ impl SpatialIndex {
     ///
     /// - When `spec.step_kpc` is `None` (default), uses **exact mesh-free Voronoi bisector
     ///   face-to-face ray-stepping** (SALSA; Nelson et al. 2025, arXiv:2510.19904, Appendix A),
-    ///   never skipping even arbitrarily small sub-kpc Voronoi cells and recovering exact
-    ///   analytical cell chord lengths `dl_kpc`.
+    ///   with analytical cell chord lengths `dl_kpc`. A crossing can be missed only when it is about as
+    ///   short as the rounding of an f32 position (docs/SIGHTLINE_ESTIMATORS.md, "Nearest cell").
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
@@ -1711,18 +1711,17 @@ impl SpatialIndex {
                     break;
                 }
 
-                // Scale epsilon to remain strictly above f32 ULP at the face coordinates
-                // without imposing a 1.0 kpc floor that would overshoot tiny near-origin cells.
-                let px = (origin[0] + dir[0] * t_ij).abs();
-                let py = (origin[1] + dir[1] * t_ij).abs();
-                let pz = (origin[2] + dir[2] * t_ij).abs();
-                let coord_scale = px.max(py).max(pz);
-                let eps_base = (8.0 * (f32::EPSILON as f64) * coord_scale)
-                    .max(f32::MIN_POSITIVE as f64);
-
                 if t_ij <= s_entry {
                     // Already at or behind the face due to f32 rounding on entry
                     t_face = s_entry;
+                    // Scale epsilon to remain strictly above f32 ULP at the face coordinates
+                    // without imposing a 1.0 kpc floor that would overshoot tiny near-origin cells.
+                    let px = (origin[0] + dir[0] * t_ij).abs();
+                    let py = (origin[1] + dir[1] * t_ij).abs();
+                    let pz = (origin[2] + dir[2] * t_ij).abs();
+                    let coord_scale = px.max(py).max(pz);
+                    let eps_base = (8.0 * (f32::EPSILON as f64) * coord_scale)
+                        .max(f32::MIN_POSITIVE as f64);
                     let s_cap = if s_hi > s_entry {
                         s_hi.min(length_kpc)
                     } else {
@@ -1739,39 +1738,24 @@ impl SpatialIndex {
                     break;
                 }
 
-                let eps_minus = eps_base.min(0.25 * (t_ij - s_entry));
-                let s_minus = (t_ij - eps_minus).max(s_entry);
-                let m = nearest(ray_point_f32(origin, dir, s_minus))
-                    .map_or(cell_i, |(h, _)| h);
-
-                if m != cell_i && m != cell_j {
-                    // An intermediate Voronoi cell m lies between s_safe and t_ij
-                    if s_minus < s_hi {
-                        s_hi = s_minus;
-                        cell_hi = m;
+                // A cell k that the ray crosses between i and j always holds the point of the face i/j,
+                // so look exactly there: a cell shorter than the distance between two lookups on the two
+                // sides of the face would be missed. The faces, in f64, decide if k really comes before j.
+                let k = nearest(ray_point_f32(origin, dir, t_ij)).map_or(cell_j, |(h, _)| h);
+                if k != cell_i
+                    && k != cell_j
+                    && bisector_intersection(origin, dir, ri, cell_seed(k)).is_some_and(|t| t < t_ij)
+                {
+                    if t_ij < s_hi {
+                        s_hi = t_ij;
+                        cell_hi = k;
                     }
-                    cell_j = m;
+                    cell_j = k;
                     continue;
                 }
 
-                let s_cap = if s_hi > t_ij {
-                    s_hi.min(length_kpc)
-                } else {
-                    length_kpc
-                };
-                let s_plus = (t_ij + eps_base).min(s_cap);
-                let mut n = nearest(ray_point_f32(origin, dir, s_plus))
-                    .map_or(cell_j, |(h, _)| h);
-                if n == cell_i {
-                    // f32 rounding kept s_plus barely on cell_i's side; nudge or accept cell_j
-                    let s_plus2 = (t_ij + 8.0 * eps_base).min(s_cap);
-                    let n2 = nearest(ray_point_f32(origin, dir, s_plus2))
-                        .map_or(cell_j, |(h, _)| h);
-                    n = if n2 != cell_i { n2 } else { cell_j };
-                }
-
                 t_face = t_ij;
-                next_cell = n;
+                next_cell = cell_j;
                 resolved = true;
                 break;
             }
@@ -1780,9 +1764,9 @@ impl SpatialIndex {
                 // Safe fallback for degenerate/grazing bisectors or when >16 intervening cells
                 // exhaust analytical refinement: bisect the guaranteed bracket [s_lo, s_hi] where
                 // cell(s_lo) == cell_i and cell(s_hi) == cell_hi != cell_i, so we never leave
-                // t_face == length_kpc and never skip narrow intermediate cells. Stop only when
-                // mid is no longer distinguishable from s_lo/s_hi in f32 sample coordinates (or
-                // after 56 steps), so tiny near-origin cells below 1e-7 kpc are never skipped.
+                // t_face == length_kpc. Stop only when mid is no longer distinguishable from
+                // s_lo/s_hi in f32 sample coordinates (or after 56 steps), so cells near the origin
+                // are resolved down to that rounding, also below 1e-7 kpc.
                 let mut s_lo = s_safe.max(s_entry);
                 if s_hi < s_lo {
                     s_hi = s_lo;
@@ -1816,7 +1800,7 @@ impl SpatialIndex {
                     _ => 0.5 * (s_lo + s_hi),
                 };
                 // Probe just past t_face (capped at s_hi) rather than unconditionally trusting
-                // cell_hi, so a narrow adjacent cell between t_face and s_hi is never skipped.
+                // cell_hi, so a narrow adjacent cell between t_face and s_hi is found.
                 let px = (origin[0] + dir[0] * t_face).abs();
                 let py = (origin[1] + dir[1] * t_face).abs();
                 let pz = (origin[2] + dir[2] * t_face).abs();
@@ -4523,6 +4507,24 @@ mod tests {
             res.total_nh_cm2,
             expected_nh_cm2
         );
+    }
+
+    /// A cell 0.2 pc long on the ray, 200 kpc from the origin: up to 0.9.5 it fell between the two
+    /// lookups 0.19 pc before and after the face of its neighbours.
+    #[test]
+    fn a_crossing_shorter_than_the_f32_step_far_from_the_origin_is_found() {
+        // Seeds at 199, 200 and 201 kpc. The middle one stands h off the ray, so it owns 1 - h^2.
+        let h = 0.9999_f32;
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(3)).unwrap();
+        snap.meta.box_size_kpc = 1000.0;
+        (snap.x_kpc, snap.y_kpc, snap.z_kpc) = (vec![199.0, 200.0, 201.0], vec![0.0, h, 0.0], vec![0.0; 3]);
+        snap.hsml_kpc = vec![1.0; 3];
+        let index = SpatialIndex::build(&snap);
+        let segs = index.trace_voronoi_bisector_unclipped(&snap, [199.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.0, None);
+        assert_eq!(segs.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2]);
+        let want = 1.0 - (h as f64).powi(2);
+        assert!((segs[1].2 - want).abs() < 1e-12, "{} kpc instead of {want}", segs[1].2);
+        assert!((segs.iter().map(|s| s.2).sum::<f64>() - 2.0).abs() < 1e-12);
     }
 
     #[test]
