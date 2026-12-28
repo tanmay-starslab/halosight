@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **README**: it is half as long, has clips of a cluster and an ISM patch and clips made for phones, and gives a BibTeX entry for the release. The lists of data and limits are now in `docs/DATA_AND_LIMITS.md` ([#3333](https://github.com/tanmay-starslab/halosight/pull/3333)).
+
 ### Fixed
 
 - **Line choice**: a click on a line in the Spectra grid selects that line, not the first line of its ion ([#3329](https://github.com/tanmay-starslab/halosight/pull/3329)).
