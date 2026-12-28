@@ -1,6 +1,6 @@
 import { castLineFor } from '../../lib/customRays';
 import { DEFAULT_B_TURB_KMS } from '../../data/catalog';
-import { defaultRayLengthKpc, getPhysicalRayBounds, type HostedCatalog } from '../../api/client';
+import { studioRay, type HostedCatalog } from '../../api/client';
 import type { PhaseParcelPoint } from '../../types';
 import { normalizeLosProfileSamples } from './analysisStats';
 import type {
@@ -98,31 +98,9 @@ export function buildRaySampleSignature(u: AnalysisViewUpdate): string {
 export function computeRayCastGeometry(input: RayCastGeometryInput): RayCastGeometry {
   const { update, optimisticSid, localSurveyCatalog, localSurveyObjectId } = input;
   const { activeObject: obj, ray } = update.state;
-  const phi = (ray.azimuthDeg * Math.PI) / 180;
-  const theta = (ray.inclinationDeg * Math.PI) / 180;
-  const dx = Math.sin(theta) * Math.cos(phi);
-  const dy = Math.cos(theta);
-  const dz = Math.sin(theta) * Math.sin(phi);
-  const rx = Math.abs(dy) > 0.9 ? 1 : 0;
-  const ry = Math.abs(dy) > 0.9 ? 0 : 1;
-  let px = -dz * ry;
-  let py = dz * rx;
-  let pz = dx * ry - dy * rx;
-  const plen = Math.hypot(px, py, pz) || 1;
-  px /= plen;
-  py /= plen;
-  pz /= plen;
-
-  const bounds = getPhysicalRayBounds(obj);
-  const halfBoxKpc = bounds.halfBox * bounds.toKpc;
-  const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
-  const halfLenKpc = 0.5 * defaultRayLengthKpc(obj);
-  let originKpc: [number, number, number] = [
-    px * bKpc - dx * halfLenKpc,
-    py * bKpc - dy * halfLenKpc,
-    pz * bKpc - dz * halfLenKpc,
-  ];
-  let rayDir: [number, number, number] = [dx, dy, dz];
+  const start = studioRay(obj, ray);
+  const { halfLenKpc } = start;
+  let { originKpc, rayDir } = start;
   let rayLengthKpc = halfLenKpc * 2;
 
   const activeSid = optimisticSid ?? update.activeHosted?.sid ?? null;

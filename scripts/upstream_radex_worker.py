@@ -1050,7 +1050,7 @@ def main() -> int:
         err = {"ok": False, "error": safe_err, "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
         real_stdout.flush()
-        sys.stderr.write(f"{type(exc).__name__}: {safe_err}\n")
+        sys.stderr.write(f"upstream_radex_worker error: {type(exc).__name__}: {safe_err}\n")
         return 1
 
 

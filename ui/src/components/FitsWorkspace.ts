@@ -70,7 +70,7 @@ import {
   setElementCursor,
   type CursorToken,
 } from '../lib/cursorState';
-import { castLineFor, customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
+import { CAST_LINE_EVENT, castLineFor, customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import {
   COLORMAP_2D_CATEGORIES,
   clampVminVmax,
@@ -1791,6 +1791,7 @@ export class FitsWorkspace {
     this.render();
     this.syncToolbarUi();
 
+    window.addEventListener(CAST_LINE_EVENT, this.onCastLine);
     this.unsubStore = store.subscribe((st, changed) => {
       if (this.syncCtrl.isLiveSynced()) {
         let needsFetch = false;
@@ -5045,10 +5046,7 @@ export class FitsWorkspace {
   private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
     if (this.destroyed) return null;
     const sid = store.getSelectedSightlineId();
-    if (!sid && store.isCustomRayActive()) {
-      const line = castLineFor(obj.id, store.get().ray);
-      return line && { id: '', ...line };
-    }
+    if (!sid && store.isCustomRayActive()) return null;
     const r = store.get().ray;
     const key =
       sid ??
@@ -5118,16 +5116,18 @@ export class FitsWorkspace {
       // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube or cells, or nothing.
       const own = this.activeVolumeMeta?.objId === obj.id || this.cellMap?.objId === obj.id;
       const rows = own && this.hostedRows?.objId === obj.id ? this.hostedRows.rows : undefined;
-      const entry = rows ? this.resolveHostedRayEntry(obj) : null;
+      const entry = customRay ?? (rows ? this.resolveHostedRayEntry(obj) : null);
       if (!rows || !entry?.p0 || !entry.p1) return;
-      proj = projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
+      proj = customRay
+        ? projectEndpointsTo2DMap(entry.p0, entry.p1, axis, mapHalfExtentKpc)
+        : projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
       bText = formatHostedImpactKpc(entry.b_kpc, obj);
       bProjText = formatHostedImpactKpc(proj.bProjNorm * mapHalfExtentKpc, obj);
     } else if (customRay?.p0 && customRay.p1) {
-      // Two-point ray picked in 3D: draw its exact segment, not a full-box line through its b.
+      // Two-point or slider ray on local cells: draw its exact segment, not a full-box line through its b.
       proj = projectEndpointsTo2DMap(customRay.p0, customRay.p1, axis, mapHalfExtentKpc);
-      bText = formatPhysicalLength(customRay.b_kpc, 'kpc', true);
-      bProjText = formatPhysicalLength(proj.bProjNorm * mapHalfExtentKpc, 'kpc', true);
+      bText = formatPhysicalLength(customRay.b_kpc / bounds.toKpc, bounds.unit, true);
+      bProjText = formatPhysicalLength((proj.bProjNorm * mapHalfExtentKpc) / bounds.toKpc, bounds.unit, true);
     } else {
       proj = projectRayTo2DMap(st.ray, axis, bounds.halfBox * bounds.toKpc, mapHalfExtentKpc);
       const bPhys = st.ray.impactB * bounds.halfBox;
@@ -7214,6 +7214,11 @@ export class FitsWorkspace {
     }
   }
 
+  /** A moved ray gets its line just after the ray itself changes. */
+  private onCastLine = (): void => {
+    if (this.active) this.redrawCanvas();
+  };
+
   destroy(): void {
     this.destroyed = true;
     if (this.progressTimer !== null) clearInterval(this.progressTimer);
@@ -7285,6 +7290,7 @@ export class FitsWorkspace {
     this.ro?.disconnect();
     this.ro = null;
     disconnectSwipePillIndicator(this.axisGroupEl);
+    window.removeEventListener(CAST_LINE_EVENT, this.onCastLine);
     this.unsubStore?.();
     this.unsubStore = null;
     this.inspector.destroy();

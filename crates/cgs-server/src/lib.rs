@@ -7384,8 +7384,7 @@ pub mod ppxf_toolkit_api {
                     return Err((code, format!("upstream ppxf error: {msg}")));
                 }
             }
-            let stderr_tail = String::from_utf8_lossy(&err_buf);
-            let snippet: String = stderr_tail.chars().take(400).collect();
+            let snippet = crate::cosmo_igm_upstream::sanitize_worker_stderr(&String::from_utf8_lossy(&err_buf));
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!("upstream ppxf worker failed: {snippet}"),

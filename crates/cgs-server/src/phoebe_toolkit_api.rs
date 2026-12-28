@@ -184,8 +184,7 @@ async fn invoke_phoebe_worker(
     }
 
     if !status.success() {
-        let stderr_tail = String::from_utf8_lossy(&err_buf);
-        let snippet: String = stderr_tail.trim().chars().take(400).collect();
+        let snippet = crate::cosmo_igm_upstream::sanitize_worker_stderr(&String::from_utf8_lossy(&err_buf));
         return Err((
             StatusCode::BAD_GATEWAY,
             if snippet.is_empty() {

@@ -139,27 +139,23 @@ fn strip_control_and_ansi(raw: &str) -> String {
     out
 }
 
+/// Whole words only: a longer line ends in an ellipsis, not inside a word.
 fn sanitize_reason_line(line: &str) -> String {
     let mut out = String::new();
-    let mut out_chars = 0usize;
     for raw_word in line.split_whitespace() {
         let cleaned = strip_control_and_ansi(raw_word);
         if cleaned.is_empty() || is_abs_path_token(&cleaned) {
             continue;
         }
-        if !out.is_empty() {
-            if out_chars >= 159 {
-                break;
-            }
+        if out.is_empty() {
+            out.extend(cleaned.chars().take(160));
+        } else if out.chars().count() + 1 + cleaned.chars().count() < 160 {
             out.push(' ');
-            out_chars += 1;
-        }
-        let remaining = 160 - out_chars;
-        for ch in cleaned.chars().take(remaining) {
-            out.push(ch);
-            out_chars += 1;
-        }
-        if out_chars >= 160 {
+            out.push_str(&cleaned);
+        } else {
+            if out.chars().count() < 160 {
+                out.push('…');
+            }
             break;
         }
     }
@@ -654,6 +650,32 @@ mod tests {
         assert_eq!(v["engine_provenance"]["kind"], "preview");
     }
 
+    #[tokio::test]
+    async fn a_worker_traceback_gives_its_exception_as_the_reason() {
+        // The head of the traceback was kept before, so the reason was "Error pr); ran Analytical Preview (Built-in Rust)."
+        let frames = "  File \"/opt/envs/lens/lib/python3.12/site-packages/lenstronomy/Util/util.py\", line 9, in <module>\n    import numpy as np\n".repeat(4);
+        let stderr = format!(
+            "Traceback (most recent call last):\n{frames}ImportError: Error processing the compiled numpy modules.\n\nThey were built for another Python version, so the package cannot be imported here and the lens model cannot run in this environment.\n"
+        );
+        let msg = crate::cosmo_igm_upstream::sanitize_worker_stderr(&stderr);
+        let warned = format!("{}upstream_lenstronomy_worker error: No module named 'numba'\n", "UserWarning: slow path\n".repeat(40));
+        assert_eq!(crate::cosmo_igm_upstream::sanitize_worker_stderr(&warned), "No module named 'numba'");
+        let pth = "Error processing line 1 of /opt/venv/lib/python3.12/site-packages/distutils-precedence.pth:\n\n  Traceback (most recent call last):\n    File \"<frozen site>\", line 206, in addpackage\n  ModuleNotFoundError: No module named '_distutils_hack'\n\nRemainder of file ignored\n";
+        assert!(crate::cosmo_igm_upstream::sanitize_worker_stderr(pth).starts_with("ModuleNotFoundError: No module named '_distutils_hack'"));
+        let (fallback, noted) = UPSTREAM_REASON
+            .scope(std::cell::RefCell::new(None), async {
+                let f = crate::toolkit_guard::fallback_reason("lenstronomy", axum::http::StatusCode::BAD_GATEWAY, &msg);
+                (f, UPSTREAM_REASON.with(|c| c.borrow().clone()))
+            })
+            .await;
+        assert!(fallback.starts_with("Upstream lenstronomy unavailable (ImportError: Error processing"), "{fallback}");
+        let rec = build("lenstronomy", &json!({"engine_used": "builtin_rust", "fallback_reason": fallback}), 5, ex(noted));
+        assert_eq!(
+            rec["reason"],
+            "ImportError: Error processing the compiled numpy modules. They were built for another Python version, so the package cannot be imported here and the lens…"
+        );
+    }
+
     #[test]
     fn short_redacts_quoted_keyed_and_windows_paths_and_skips_path_only_lines() {
         assert_eq!(
@@ -697,8 +719,7 @@ mod tests {
         assert_eq!(short(&"a".repeat(300)).chars().count(), 160);
         let boundary = format!("{} tail", "a".repeat(159));
         let bounded = short(&boundary);
-        assert_eq!(bounded.chars().count(), 159);
-        assert!(!bounded.ends_with(' '));
+        assert_eq!(bounded, format!("{}…", "a".repeat(159)));
         assert_eq!(short("résumé"), "résumé");
         assert_eq!(short("failed—timeout"), "failed—timeout");
         assert_eq!(short("αβγδ"), "αβγδ");

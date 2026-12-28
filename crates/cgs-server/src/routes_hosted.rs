@@ -3405,12 +3405,8 @@ struct HostedSpectrumResponse {
     components: Option<HostedComponentsParsed>,
 }
 
-fn derive_hosted_provenance(catalog: &HostedCatalog, base_url: &str) -> String {
-    let source_kind = if base_url.starts_with("/portals/") {
-        "Bundled Portal"
-    } else {
-        "HF SSD"
-    };
+fn derive_hosted_provenance(catalog: &HostedCatalog) -> String {
+    let source_kind = "stored spectra";
     let pick_str = |val: Option<&serde_json::Value>, keys: &[&str]| -> Option<String> {
         let v = val?;
         if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3804,7 +3800,7 @@ pub(crate) async fn hosted_spectrum_handler(
         headers.insert(header::ETAG, val);
     }
     let payload = HostedSpectrumResponse {
-        provenance: derive_hosted_provenance(&catalog, &base_url),
+        provenance: derive_hosted_provenance(&catalog),
         cache_status,
         sid: entry.id.clone(),
         entry,
@@ -5078,7 +5074,7 @@ mod tests {
             .expect("must pick closest entry by half_box_kpc");
         assert_eq!(picked.id, "sl_mid");
 
-        let prov = derive_hosted_provenance(&catalog, "https://huggingface.co/datasets/tanmay-starslab/cgm/");
+        let prov = derive_hosted_provenance(&catalog);
         assert!(prov.contains("TNG50-1"), "provenance must reflect catalog metadata, got {prov}");
     }
 
