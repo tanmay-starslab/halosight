@@ -24,82 +24,71 @@
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/hero-still-dark.jpg">
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-still-light.jpg">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/readme/hero-phone-dark.webp" type="image/webp">
+  <source media="(max-width: 600px)" srcset="docs/readme/hero-phone-light.webp" type="image/webp">
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/hero-dark.webp" type="image/webp">
   <source srcset="docs/readme/hero-light.webp" type="image/webp">
-  <img src="docs/readme/hero-still-light.jpg" alt="Animation: the 3D view of TNG50 subhalo 488530 turns, a sightline is drawn through the halo and its end is moved, and the H I, Si III, C IV and N V spectra beside it change each time" width="100%">
+  <img src="docs/readme/hero-still-light.jpg" alt="Animation: two clicks draw a sightline past the disk of TNG50 subhalo 488530 in 3D, the H I, Si III, C IV and N V spectra beside it are computed again, and the halo turns with the sightline in it" width="100%">
 </picture>
 
-<p align="center"><sub>TNG50 subhalo 488530. Draw a sightline, move its end, and the spectra are computed again from the simulation's gas cells.</sub></p>
+<p align="center"><sub>Click two points, and the spectra between them are computed from the simulation's gas cells. TNG50 subhalo 488530.</sub></p>
 
 > [!NOTE]
-> This page describes v0.9.5, and every picture was taken with it. The [installers](#install) are built from that version. They are not signed, so macOS and Windows warn you before the first start. The clips run at real speed, with the halo data already downloaded. The first sightline through a halo takes longer.
+> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** differs, and region statistics fail on maps larger than 256 px. Clips run at real speed with the data already downloaded. The first sightline through an object takes longer.
 
 ## What you can do
 
-### See each ion in 3D
+### See the gas in 3D
 
-Turn the halo and switch between gas, temperature, metallicity, velocity and twelve ions. Add starlight and, where the object has it, dust. The same view can show 12 emission lines, from H&alpha; to Fe XXV.
+Switch between gas, temperature, metallicity, velocity, twelve ions and 12 emission lines. Add starlight, and dust where the object has it.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/ions-still-dark.jpg">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/ions-still-light.jpg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/ions-dark.webp" type="image/webp">
-  <source srcset="docs/readme/ions-light.webp" type="image/webp">
-  <img src="docs/readme/ions-still-light.jpg" alt="Animation: the 3D view of TNG50 subhalo 488530 turns while the field changes from hydrogen to H I, C IV, O VI and O VII" width="100%">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/cluster-still-dark.jpg">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/cluster-still-light.jpg">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/readme/cluster-phone-dark.webp" type="image/webp">
+  <source media="(max-width: 600px)" srcset="docs/readme/cluster-phone-light.webp" type="image/webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/cluster-dark.webp" type="image/webp">
+  <source srcset="docs/readme/cluster-light.webp" type="image/webp">
+  <img src="docs/readme/cluster-still-light.jpg" alt="Animation: the 3D view of a TNG-Cluster cluster changes from hydrogen to temperature, metallicity and O VII, then the cluster turns" width="100%">
 </picture>
 
-<p align="center"><sub>The 3D ion views use an older ion model. Take numbers from spectra or from maps of the gas cells.</sub></p>
+<p align="center"><sub>Hydrogen, temperature, metallicity and O VII in TNG-Cluster halo 14258311. The 3D ion views use an older ion model. Do not take columns from them.</sub></p>
 
 ### Pick a line and fit it
 
-A new sightline shows sixteen lines, from H I 1216 to Fe XVII 15.01. The precomputed ones show twelve. Set the resolving power and the S/N per resolution element. Lines that HST/COS cannot reach at the object's redshift are dimmed.
+A new sightline shows sixteen lines, from H I 1216 to Fe XVII 15.01, and the line picker can generate 272 of the 320 lines in its cited list. Set the resolving power and the S/N. When a fit cannot measure a column, it gives a lower limit instead.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/fit-still-dark.jpg">
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/fit-still-light.jpg">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/readme/fit-phone-dark.webp" type="image/webp">
+  <source media="(max-width: 600px)" srcset="docs/readme/fit-phone-light.webp" type="image/webp">
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/fit-dark.webp" type="image/webp">
   <source srcset="docs/readme/fit-light.webp" type="image/webp">
   <img src="docs/readme/fit-still-light.jpg" alt="Animation: C IV 1548 and 1550 are chosen in the line picker, C IV 1548 is opened, and a Voigt fit finds two components with their velocity, width and column density" width="100%">
 </picture>
 
-<p align="center"><sub>C IV on a sightline at 86 kpc, at S/N 25. The fit finds two components with a total log N of 14.00. The gas on the sightline has 13.96.</sub></p>
+<p align="center"><sub>C IV at 86 kpc, S/N 25. The fit finds two components with a total log N of 14.00. The gas on the sightline has 13.96.</sub></p>
 
-The fit window exports LaTeX, CSV, FITS, ASCII and PNG.
+### Map the gas and measure a region
 
-On a sightline through gas cells the line picker can generate 272 of the 320 lines in its cited list. A fit that cannot measure a column gives a lower limit instead. A tabulated HST/COS line spread function is included for G130M/1291 and G160M/1611 at lifetime position 4. Outside their wavelength range the profile is a Gaussian.
-
-### Map the gas cells
-
-The desktop app and the server can draw a map straight from the hosted gas cells of an object, up to 4096 px on a side. The note under the map gives the cell size and warns when the pixels are finer than the cells.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/map-dark.jpg">
-  <img src="docs/readme/map-light.jpg" alt="2D map of the gas column density in the disk of TNG50 subhalo 488530, drawn from the hosted gas cells. A note under the map gives the cell size and the pixel size" width="100%">
-</picture>
-
-<p align="center"><sub>The disk of TNG50 subhalo 488530. 2048 px, 80 kpc wide.</sub></p>
-
-Choose a column, a weighted mean, a slice, a maximum or a minimum, with fast or exact deposition. Save the map as PNG, FITS or NPY. PNG and FITS files carry the map settings. See [docs/MAPS_API.md](docs/MAPS_API.md).
-
-### Measure a region
-
-Draw a circle, an annulus, a box or a polygon on a map. Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px, and on larger maps they return an error. Later versions work at every map size.
+Map the gas cells at up to 4096 px on a side, and save PNG, FITS or NPY files. Measure circles, annuli, boxes and polygons, and keep them as DS9 files. A note warns when the pixels are finer than the cells.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/region-still-dark.jpg">
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/region-still-light.jpg">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/readme/region-phone-dark.webp" type="image/webp">
+  <source media="(max-width: 600px)" srcset="docs/readme/region-phone-light.webp" type="image/webp">
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/region-dark.webp" type="image/webp">
   <source srcset="docs/readme/region-light.webp" type="image/webp">
-  <img src="docs/readme/region-still-light.jpg" alt="Animation: a circle is drawn on the disk in a gas map and moved to two places in the halo, and the statistics and histogram beside the map change each time" width="100%">
+  <img src="docs/readme/region-still-light.jpg" alt="Animation: a circle is drawn on a bubble in a gas map of an ISM patch, then moved to a dense cloud and to a second bubble, and the statistics and histogram change each time" width="100%">
 </picture>
 
-<p align="center"><sub>One circle on the disk, then at two places in the halo. 256 px map of TNG50 subhalo 488530.</sub></p>
+<p align="center"><sub>A bubble, a dense cloud and a second bubble in a 4 kpc ISM patch, 256 px. Data from Wibking &amp; Krumholz (2023), CC BY 4.0.</sub></p>
 
 ### Open your own snapshot
 
-HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
-
-HDF5 files need Python 3 with `numpy` and `h5py`. A file with more than 5 million gas cells is thinned to 1 million by default. Maps then keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused. A file that can only be thinned in blocks is not rescaled, and the map says so.
+HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Set the cell budget to Unlimited before you measure on a map.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -108,82 +97,59 @@ HDF5 files need Python 3 with `numpy` and `h5py`. A file with more than 5 millio
 
 <p align="center"><sub>The public FIRE-2 m11d snapshot after Inspect, before it is loaded.</sub></p>
 
-A local snapshot with star particles can also be mapped by stellar mass, age, metallicity or i-band luminosity.
+### Run a survey, or use other codes
 
-### Run a survey from one file
-
-One TOML file names the objects, the sightlines, the ions and the mock observation. `cgs survey run` casts every sightline on hosted gas cells and fits every ion. Run the same command again to continue an interrupted survey. The installers do not contain `cgs`, so [build from source](#install) to use it. See [docs/BATCH_SURVEY.md](docs/BATCH_SURVEY.md).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/survey-dark.png">
-  <img src="docs/readme/survey-light.png" alt="Terminal: cgs survey run on the example file casts 24 sightlines, lists the output files and prints the H I and C IV covering fractions at six impact parameters" width="100%">
-</picture>
-
-<p align="center"><sub>The example survey, <code>examples/survey_cgm_hosted.toml</code>: 24 sightlines through one hosted halo.</sub></p>
-
-### Use other astronomy codes
-
-The Labs menu holds 46 toolkits built around community codes. With the six managed Python environments installed, 23 ran the original package by default and one more ran it when asked. Their windows show the package's own numbers, and mark the few that stay built-in at the number itself. The other 22 stayed on HaloSight's built-in version. Each result names the code that ran and the parts it did not compute. The full table is in [docs/TOOLKIT_ENGINE_STATUS.md](docs/TOOLKIT_ENGINE_STATUS.md), measured on 2026-12-24 with v0.9.4.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/lab-lenstronomy-dark.jpg">
-  <img src="docs/readme/lab-lenstronomy-light.jpg" alt="The lenstronomy lab: lens parameters on the left, a lensed image with four solved image positions and a time delay table on the right. The footer reads: Ran lenstronomy 1.14.3, upstream code" width="100%">
-</picture>
-
-<p align="center"><sub>The lenstronomy lab on its RXJ1131-1231 preset. This is a model, not data.</sub></p>
+- `cgs survey run` casts, fits and tabulates many sightlines from one file. The installers do not contain `cgs`, so [build from source](#install). See [docs/BATCH_SURVEY.md](docs/BATCH_SURVEY.md).
+- The Labs menu has 46 toolkits built around community codes such as lenstronomy. With their Python environments installed, [24 of them ran the original package](docs/TOOLKIT_ENGINE_STATUS.md) in v0.9.4. The others use HaloSight's own version. Each result names the code that ran.
+- Scripts and agents can use the 114-method Python SDK and the 56-tool MCP server.
 
 ## Scales and data
 
-The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face when you open them.
+945 objects from published simulations stream from Hugging Face when you open them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/scales-dark.jpg">
   <img src="docs/readme/scales-light.jpg" alt="Four 3D views of hydrogen column density: an ISM patch with a 500 pc scale bar, the TNG50 halo 488530, a TNG-Cluster cluster, and a SIMBA-100 cosmic web box" width="100%">
 </picture>
 
-<p align="center"><sub>Hydrogen column density. The ISM tile is a GIZMO patch from Wibking &amp; Krumholz (2023), CC BY 4.0.</sub></p>
+<p align="center"><sub>Hydrogen column density at the four scales.</sub></p>
 
-| Scale | In the catalog |
-| :--- | :--- |
-| ISM | 38 volumes from published simulations: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II, Dhandha et al. (2024), TIGRESS, STARFORGE, SILCC and FIRE-2 disk patches. Each shows its own license; STARFORGE and SILCC state none |
-| CGM | 519 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS, AGORA and DREAMS |
-| ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA |
-| IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS |
+| Scale | Objects | New sightlines and maps from gas cells |
+| :--- | :--- | :--- |
+| ISM | 38 volumes | Yes |
+| CGM | 519 halos | To about 400 kpc from the center. Not for the 12 DREAMS halos |
+| ICM | 382 clusters | To about 400 kpc, the central part of a large cluster |
+| IGM | 6 boxes | No |
 
-- Each CGM, ICM and IGM object comes with 120 to 700 precomputed sightlines. ISM volumes have none.
-- The 12 DREAMS halos have their precomputed sightlines and one 256³ gas cube. No cells are hosted for them, so there are no real-cell maps.
-- A new sightline through an ISM volume, a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
-- The hosted cells of a halo or a cluster reach about 400 kpc from its center. In a large cluster that is the central part only. Farther out there are no cells for a sightline or a map.
-- IGM boxes have no hosted cells, so no maps from gas cells. In the web atlas a new sightline through one runs on a 3D grid.
-- Where no gas cells are hosted, the app does not move a sightline, and says so. The web atlas marks any stand-in as not simulation data.
-- [data/dataset_registry.json](data/dataset_registry.json) records what each hosted dataset has and what it lacks. [docs/ADDING_A_DATASET.md](docs/ADDING_A_DATASET.md) explains the checks.
-- Simulation data keep their own terms. See [USEOFDATA.md](USEOFDATA.md).
+Sightlines through gas cells need the desktop app or the server. [Data and limits](docs/DATA_AND_LIMITS.md) lists the simulations. Their data keep their own terms: [USEOFDATA.md](USEOFDATA.md).
+
+## Before you trust a number
+
+- **Take numbers from new sightlines and from maps of the gas cells.** The 3D ion views and some precomputed sightlines use older ion models.
+- Ions are in equilibrium under a uniform background (CLOUDY c23.01, FG20) with self-shielding. Nearby stars and AGN are not modeled.
+- Dense star-forming gas is treated as cold gas. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
+- Lines have thermal widths: 0 km/s of turbulent broadening is added by default.
+- Emission maps assume optically thin gas.
+- The four `demo-*` presets are analytic models, not simulations.
+- On the same TNG50-1 cells and with an older table (CLOUDY c17.03, FG11), columns agree with the published SALSA spectra to within 0.049 dex.
+
+[Data and limits](docs/DATA_AND_LIMITS.md) has the full list.
 
 ## Install
 
-**Desktop.** Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest).
+Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest). The app tells you about new versions but does not install them.
 
-| System | File |
-| :--- | :--- |
-| macOS, Apple silicon or Intel | `.dmg` |
-| Windows, x86&#8209;64 | `.msi` or `.exe` |
-| Linux, x86&#8209;64 | `.AppImage`, `.deb` or `.rpm` |
+| System | File | First start |
+| :--- | :--- | :--- |
+| macOS, Apple silicon or Intel | `.dmg` | Not notarized. Move it to Applications, then run the command below once |
+| Windows, x86&#8209;64 | `.msi` or `.exe` | Not signed. Windows may warn you |
+| Linux, x86&#8209;64 | `.AppImage`, `.deb` or `.rpm` | Not signed. Needs glibc 2.35 and WebKitGTK 4.1, or the [Apptainer image](docs/DEPLOYMENT.md) |
 
-The installers are not signed. What that means:
+```bash
+xattr -cr /Applications/HaloSight.app   # macOS only
+```
 
-- **macOS.** The app is not notarized. macOS reports it as damaged until you move it to Applications and run this once:
-
-  ```bash
-  xattr -cr /Applications/HaloSight.app
-  ```
-
-- **Windows.** The installer has no publisher signature, so Windows may warn before it runs.
-
-- **Linux.** The packages are not signed. They need glibc 2.35 and WebKitGTK 4.1. On an older system use the [Apptainer image](docs/DEPLOYMENT.md).
-
-- **Updates.** The app tells you when a new version is out. It does not install it. Download the new installer yourself.
-
-**From source.** Needs Rust 1.100.1, pinned in `rust-toolchain.toml`, and Node.js 22. Python 3 with `numpy` and `h5py` is needed for HDF5 snapshots, and `yt` for Enzo, RAMSES and Tipsy.
+To build from source you need Rust 1.100.1 and Node.js 22. HDF5 snapshots also need Python 3 with `numpy` and `h5py`, and Enzo, RAMSES and Tipsy need `yt`.
 
 ```bash
 git clone https://github.com/tanmay-starslab/halosight.git
@@ -192,62 +158,42 @@ make setup   # build the UI and release binaries
 make dev     # serve on http://127.0.0.1:8790
 ```
 
-`make check` runs clippy, the Rust tests and the UI tests. The [Guide](docs/GUIDE.md) covers the workflow and keyboard shortcuts, and [docs/API.md](docs/API.md) the HTTP API, CLI and SDK.
-
-## Also included
-
-- The `cgs` command line, in a build from source, with recipes in [docs/CLI_COOKBOOK.md](docs/CLI_COOKBOOK.md)
-- A 114-method Python SDK and a 56-tool MCP server, for scripts and agents
-- Render Studio for figures: camera presets, stars and slices, with PNG and PDF export from the 3D view
-- Remote compute over SSH and Slurm
-- VOTable export, SAMP messaging and TAP archive queries
-- Explorer mode for teaching and outreach
-
-## Physics and limits
-
-- Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
-- Dense star-forming gas is treated as cold gas where the simulation gives it a pressure instead of a real temperature. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
-- 3D ion views, and some precomputed sightlines, use older ion models without that correction. Use new sightlines and maps from gas cells for numbers. See [docs/IONS_AND_LINES.md](docs/IONS_AND_LINES.md).
-- Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied. Light from star-forming regions is not modeled.
-- Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In grid data (RAMSES, Enzo, FLASH, Athena++, TIGRESS, SILCC) they follow each cell's own box. In moving-mesh data, and in the five volumes from The Well, each step takes the nearest gas cell. See [docs/SIGHTLINE_ESTIMATORS.md](docs/SIGHTLINE_ESTIMATORS.md).
-- Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [docs/LINE_WIDTHS.md](docs/LINE_WIDTHS.md).
-- Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
-- Gaussian splats are used for rendering only.
-- The four `demo-*` presets are analytic models, not simulations.
-- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.049 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
-
 <details>
-<summary>Architecture and benchmarks</summary>
+<summary>Architecture</summary>
 
 <br>
 
-A Rust engine (`cgs-core`) does the ray casting, Voigt profiles and ionization. `cgs-server` serves it over HTTP. A TypeScript and WebGL2 interface runs in the browser or in the Tauri desktop app. See [ARCHITECTURE.md](ARCHITECTURE.md).
+A Rust engine (`cgs-core`) does the ray casting, Voigt profiles and ionization. `cgs-server` serves it over HTTP. The TypeScript and WebGL2 interface runs in the browser or in the desktop app. See [ARCHITECTURE.md](ARCHITECTURE.md) and the [benchmarks](paper/benchmark_summary.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture.svg">
   <img src="assets/diagrams/architecture-light.svg" alt="Architecture in four columns: what you use (desktop app, browser, command line, Python and MCP), cgs-server, cgs-core, and data" width="100%">
 </picture>
 
-Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/benchmark_summary.md). `make bench` reproduces the local ray-cast and voxelizer timings.
-
 </details>
 
-## Documentation
+## Documentation and help
 
-- [Guide](docs/GUIDE.md): workflows and shortcuts
-- [API](docs/API.md): HTTP, WebSocket, CLI, SDK and MCP reference
-- [Use of data](USEOFDATA.md): simulation DOIs, CLOUDY provenance and limits
-- [Troubleshooting](docs/TROUBLESHOOTING.md): macOS Gatekeeper, HDF5, WebGL2 and ports
-- [Contributing](CONTRIBUTING.md): developer workflow and repository rules
+[Guide](docs/GUIDE.md), [API](docs/API.md), [command line](docs/CLI_COOKBOOK.md), [troubleshooting](docs/TROUBLESHOOTING.md), [contributing](CONTRIBUTING.md) and [all documents](docs/README.md).
 
-## Support
-
-Help, Report a Problem and Help, Send Feedback open a pre-filled GitHub issue in your browser. Help, Copy Diagnostics copies the same details as text. Nothing is sent until you press Submit on GitHub. See [Reporting problems](docs/TROUBLESHOOTING.md#reporting-a-problem-or-sending-feedback).
+To report a problem, use the Help menu. Nothing is sent until you submit the GitHub issue it opens.
 
 ## Citation
 
-Singh et al. (in prep.)
+The paper is Singh et al. (in prep.). Until it is out, cite the release you used:
+
+```bibtex
+@software{halosight,
+  author  = {Singh, Tanmay},
+  title   = {{HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations}},
+  year    = {2026},
+  version = {0.9.5},
+  url     = {https://github.com/tanmay-starslab/halosight/releases/tag/v0.9.5}
+}
+```
+
+Cite the simulations and the ion tables as well: [USEOFDATA.md](USEOFDATA.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Bundled third-party software, fonts, and binaries keep their own licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Simulation data and tables keep their own terms: [USEOFDATA.md](USEOFDATA.md).
+MIT, see [LICENSE](LICENSE). Bundled software and fonts keep their own licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
