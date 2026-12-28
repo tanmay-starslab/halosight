@@ -634,6 +634,7 @@ export class Observatory2DInspector {
   private frozenYProfile: number[] | null = null;
 
   private lastStats: RegionStatsPayload | null = null;
+  private noContoursReason = '';
   private lastPhotometry: AperturePhotometryResult | null = null;
   private lastPv: PvSlicePayload | null = null;
   private lastPvCubeName = '';
@@ -868,6 +869,7 @@ export class Observatory2DInspector {
 
   setContours(enabled: boolean, mode?: ContourAutoMode): void {
     this.showContours = enabled;
+    this.noContoursReason = '';
     if (mode) {
       this.contourMode = mode;
       this.contourModeSelectEl.value = mode;
@@ -4413,6 +4415,13 @@ export class Observatory2DInspector {
     this.importDs9Text(this.ds9Textarea.value);
   }
 
+  /** Contours are drawn again with every new map, so the same reason is given once until they are switched on again. */
+  private notifyNoContours(reason: string): void {
+    if (reason === this.noContoursReason) return;
+    this.noContoursReason = reason;
+    this.opts.onNotify?.('No contours', reason);
+  }
+
   private async fetchContours(): Promise<void> {
     if (this.destroyed) return;
     const map = this.opts.getActiveMap();
@@ -4426,7 +4435,7 @@ export class Observatory2DInspector {
     if (map.width * map.height > MAX_CONTOUR_PIXELS) {
       this.contourLevels = [];
       this.opts.onRedraw();
-      this.opts.onNotify?.('No contours', `This tool works on maps up to 1024 px. This map has ${map.width} x ${map.height} px`);
+      this.notifyNoContours(`This tool works on maps up to 1024 px. This map has ${map.width} x ${map.height} px`);
       return;
     }
     const controller = new AbortController();
@@ -4463,7 +4472,7 @@ export class Observatory2DInspector {
       if (this.destroyed || seq !== this.contourReqSeq) return;
       this.contourLevels = [];
       this.opts.onRedraw();
-      this.opts.onNotify?.('No contours', err instanceof Error ? err.message : String(err));
+      this.notifyNoContours(err instanceof Error ? err.message : String(err));
     } finally {
       if (this.contourAbort === controller) {
         this.contourAbort = null;

@@ -42,7 +42,7 @@ describe('FITS export UI runtime behavior (Observatory2DInspector & ExportModal)
       const origAnchorClick = window.HTMLAnchorElement.prototype.click;
 
       globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-        postedBodies.push(decodeBinaryPayload((init?.body as Uint8Array<ArrayBuffer>).buffer) as Record<string, unknown>);
+        postedBodies.push(decodeBinaryPayload((init!.body as Uint8Array<ArrayBuffer>).buffer) as Record<string, unknown>);
         return new Response(new Uint8Array([83, 73, 77, 80]), {
           status: 200,
           headers: {

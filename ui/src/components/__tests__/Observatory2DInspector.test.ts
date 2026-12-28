@@ -636,6 +636,7 @@ describe('Observatory2DInspector: PV Diagram Axis Mapping & Async State Hardenin
         assert.equal(state.statsMetaEl.textContent, 'Stats error: plain words');
         bodies.length = 0;
         await state.fetchContours();
+        await state.fetchContours();
         assert.equal(bodies.length, 0);
         map = makeMap();
         await state.fetchContours();

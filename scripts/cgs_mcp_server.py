@@ -695,7 +695,6 @@ class CgsMcpServer(_SdkCgsMcpServer):
 
 
 def main() -> int:
-    parse_args()
     try:
         server = CgsMcpServer()
     except Exception as exc:  # noqa: BLE001
@@ -705,4 +704,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    parse_args()
     raise SystemExit(main())

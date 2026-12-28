@@ -340,7 +340,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       let notes: string[] = [];
       const prev = globalThis.fetch;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input).endsWith('/api/export/fits-2d')) notes = (decodeBinaryPayload((init?.body as Uint8Array<ArrayBuffer>).buffer) as { notes: string[] }).notes;
+        if (String(input).endsWith('/api/export/fits-2d')) notes = (decodeBinaryPayload((init!.body as Uint8Array<ArrayBuffer>).buffer) as { notes: string[] }).notes;
         return prev(input, init);
       }) as typeof fetch;
       fw.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')!.click();
