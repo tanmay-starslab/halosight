@@ -112,7 +112,7 @@ HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS a
   <img src="docs/readme/scales-light.jpg" alt="Four 3D views of hydrogen column density: an ISM patch with a 500 pc scale bar, the TNG50 halo 488530, a TNG-Cluster cluster, and a SIMBA-100 cosmic web box" width="100%">
 </picture>
 
-<p align="center"><sub>Hydrogen column density at the four scales.</sub></p>
+<p align="center"><sub>Hydrogen column density at four scales.</sub></p>
 
 | Scale | Objects | New sightlines and maps from gas cells |
 | :--- | :--- | :--- |
