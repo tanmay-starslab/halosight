@@ -263,6 +263,42 @@ export function rescaleRegion(region: Region2D, scale: number, ox: number, oy: n
   return { ...r, cx, cy, rx: r.rx * scale, ry: r.ry * scale };
 }
 
+/** Pixel window `[x0, y0, x1, y1]` (ends excluded) of a `w` by `h` map that holds every pixel of the region. */
+export function regionPixelWindow(region: Region2D, w: number, h: number): [number, number, number, number] {
+  let pts: Array<readonly [number, number]>;
+  let pad = 0;
+  switch (region.kind) {
+    case 'polygon':
+      pts = region.vertices;
+      break;
+    case 'slit':
+      pts = [[region.x0, region.y0], [region.x1, region.y1]];
+      pad = Math.max(1, region.width_px);
+      break;
+    default:
+      pts = [[region.cx, region.cy]];
+      if (region.kind === 'circle') pad = region.r;
+      else if (region.kind === 'annulus') pad = Math.max(region.r_inner, region.r_outer);
+      else if (region.kind === 'ellipse') pad = Math.max(region.rx, region.ry);
+      else pad = Math.hypot(region.width, region.height) / 2;
+  }
+  // The server reads one pixel beyond the outline; the second one allows for rounding.
+  const range = (axis: 0 | 1, size: number): [number, number] => {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const p of pts) {
+      lo = Math.min(lo, p[axis] - pad);
+      hi = Math.max(hi, p[axis] + pad);
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+    const start = Math.min(size - 1, Math.max(0, Math.floor(lo) - 2));
+    return [start, Math.max(start + 1, Math.min(size, Math.ceil(hi) + 2))];
+  };
+  const [x0, x1] = range(0, w);
+  const [y0, y1] = range(1, h);
+  return [x0, y0, x1, y1];
+}
+
 export function cloneRegions(regions: readonly Region2D[]): Region2D[] {
   if (!Array.isArray(regions)) return [];
   const out: Region2D[] = [];

@@ -285,7 +285,7 @@ impl Region2D {
     }
 
     /// Tight integer pixel bounding box `[x_min, x_max_excl, y_min, y_max_excl]` clamped to image.
-    fn pixel_bounds(&self, width: usize, height: usize) -> (usize, usize, usize, usize) {
+    pub fn pixel_bounds(&self, width: usize, height: usize) -> (usize, usize, usize, usize) {
         if width == 0 || height == 0 || !self.is_finite_valid() {
             return (0, 0, 0, 0);
         }
@@ -770,26 +770,20 @@ fn empty_region_stats(pixel_count: usize) -> RegionStats {
     }
 }
 
-fn compute_region_stats_with<F>(
-    data_len: usize,
+/// [`compute_region_stats`] for a `width x height` map whose pixel `(ix, iy)` is `get_val(ix, iy)`.
+/// Only pixels inside [`Region2D::pixel_bounds`] are read.
+pub fn compute_region_stats_with<F>(
     width: usize,
     height: usize,
     region: &Region2D,
     get_val: F,
 ) -> RegionStats
 where
-    F: Fn(usize) -> f64,
+    F: Fn(usize, usize) -> f64,
 {
     if width == 0 || height == 0 {
         return empty_region_stats(0);
     }
-    let Some(total_pixels) = width.checked_mul(height) else {
-        return empty_region_stats(0);
-    };
-    if data_len < total_pixels {
-        return empty_region_stats(0);
-    }
-
     let prepared = PreparedRegion::from_region(region);
     if matches!(prepared, PreparedRegion::Empty) {
         return empty_region_stats(0);
@@ -801,7 +795,6 @@ where
     let [rcx, rcy] = region.center();
     let bbox_est = (ix1.saturating_sub(ix0))
         .saturating_mul(iy1.saturating_sub(iy0))
-        .min(data_len)
         .min(MAX_REGION_PREALLOC_ELEMS);
 
     let mut pixel_count = 0usize;
@@ -818,14 +811,13 @@ where
         let py = (iy as f64) + 0.5;
         let dy_c = py - rcy;
         let dy_c2 = dy_c * dy_c;
-        let row_off = iy * width;
         for ix in ix0..ix1 {
             let px = (ix as f64) + 0.5;
             if !prepared.contains_point(px, py) {
                 continue;
             }
             pixel_count += 1;
-            let v = get_val(row_off + ix);
+            let v = get_val(ix, iy);
             if !v.is_finite() {
                 continue;
             }
@@ -989,7 +981,10 @@ pub fn compute_region_stats(
     height: usize,
     region: &Region2D,
 ) -> RegionStats {
-    compute_region_stats_with(data.len(), width, height, region, |idx| data[idx])
+    if width.checked_mul(height).is_none_or(|n| data.len() < n) {
+        return empty_region_stats(0);
+    }
+    compute_region_stats_with(width, height, region, |ix, iy| data[iy * width + ix])
 }
 
 /// Convenience wrapper for `&[f32]` 2D images (zero full-image `Vec<f64>` copy).
@@ -999,7 +994,10 @@ pub fn compute_region_stats_f32(
     height: usize,
     region: &Region2D,
 ) -> RegionStats {
-    compute_region_stats_with(data.len(), width, height, region, |idx| data[idx] as f64)
+    if width.checked_mul(height).is_none_or(|n| data.len() < n) {
+        return empty_region_stats(0);
+    }
+    compute_region_stats_with(width, height, region, |ix, iy| data[iy * width + ix] as f64)
 }
 
 /// Oriented Position-Velocity (PV) slit definition in 0-based image pixel coordinates.

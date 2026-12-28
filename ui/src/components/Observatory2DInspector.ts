@@ -1,4 +1,5 @@
 import '../styles/observatory-2d-inspector.css';
+import { cutMapPixels, mapPixelRequest } from '../api/binaryPayload';
 import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { directFitsSkyFields, formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
@@ -16,6 +17,7 @@ import {
   rescaleRegion,
   hitTestApertureRegions,
   matchApertureShortcut,
+  regionPixelWindow,
   resizeRegion,
   translateRegion,
   type ApertureHitMode,
@@ -150,6 +152,15 @@ export interface PvSlicePayload {
   slit_length_kpc: number;
   slit_pa_deg: number;
   width_px: number;
+}
+
+/** Same limit as `MAX_CONTOUR_PIXELS` in `crates/cgs-server/src/regions_api.rs`. */
+const MAX_CONTOUR_PIXELS = 1024 * 1024;
+
+/** The server's own words for a failed request, else its status. */
+async function responseError(res: Response): Promise<string> {
+  const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+  return typeof body?.error === 'string' && body.error ? body.error : `HTTP ${res.status}`;
 }
 
 export interface MapRect {
@@ -623,6 +634,7 @@ export class Observatory2DInspector {
   private frozenYProfile: number[] | null = null;
 
   private lastStats: RegionStatsPayload | null = null;
+  private noContoursReason = '';
   private lastPhotometry: AperturePhotometryResult | null = null;
   private lastPv: PvSlicePayload | null = null;
   private lastPvCubeName = '';
@@ -857,6 +869,7 @@ export class Observatory2DInspector {
 
   setContours(enabled: boolean, mode?: ContourAutoMode): void {
     this.showContours = enabled;
+    this.noContoursReason = '';
     if (mode) {
       this.contourMode = mode;
       this.contourModeSelectEl.value = mode;
@@ -3280,25 +3293,26 @@ export class Observatory2DInspector {
       })}</div>`;
     }
     try {
-      const payloadData = new Array<number | null>(map.values.length);
-      for (let i = 0; i < map.values.length; i++) {
-        const v = map.values[i];
-        payloadData[i] = v !== null && Number.isFinite(v) ? v : null;
-      }
+      // Only the pixels around the region travel, whatever the size of the map.
+      const win = regionPixelWindow(region, map.width, map.height);
       const res = await fetch(`${API_BASE}/api/regions/stats`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          region,
-          data: payloadData,
-          width: map.width,
-          height: map.height,
-          redshift: map.redshift,
-          distance_mpc: map.distanceMpc,
-        }),
+        ...mapPixelRequest(
+          {
+            region,
+            width: win[2] - win[0],
+            height: win[3] - win[1],
+            origin: [win[0], win[1]],
+            map_size: [map.width, map.height],
+            redshift: map.redshift,
+            distance_mpc: map.distanceMpc,
+          },
+          'data',
+          cutMapPixels(map.values, map.width, win),
+        ),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await responseError(res));
       const json = (await res.json()) as { stats?: RegionStatsPayload; elapsed_ms?: number };
       if (this.destroyed || seq !== this.statsReqSeq) return;
       if (!json?.stats || typeof json.stats !== 'object') {
@@ -3924,47 +3938,31 @@ export class Observatory2DInspector {
     const exportCtrl = new AbortController();
     this.exportFitsAbort = exportCtrl;
     try {
-      const payloadVals = new Array<number | null>(map.width * map.height);
-      for (let iy = 0; iy < map.height; iy++) {
-        const srcRow = map.yUp ? iy : map.height - 1 - iy;
-        const dstBase = iy * map.width;
-        const srcBase = srcRow * map.width;
-        for (let ix = 0; ix < map.width; ix++) {
-          const v = map.values[srcBase + ix];
-          payloadVals[dstBase + ix] =
-            v !== null && v !== undefined && Number.isFinite(v) ? v : null;
-        }
-      }
-
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: exportCtrl.signal,
-        body: JSON.stringify({
-          field: map.fieldName || map.label || this.opts.scopeId,
-          object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
-          simcode: map.simcode,
-          // one sentence per COMMENT card: a longer note would be cut inside a word
-          notes: map.note ? [...(map.settings ?? []), ...noteLines(map.note)] : map.settings,
-          bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
-          axis: map.projectionAxis,
-          ...directFitsSkyFields(map),
-          nx: map.width,
-          ny: map.height,
-          half_extent_kpc: Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0 ? map.halfExtentKpc : undefined,
-          redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
-          distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
-          values: payloadVals,
-        }),
+        ...mapPixelRequest(
+          {
+            field: map.fieldName || map.label || this.opts.scopeId,
+            object_label: map.objectName || map.label || `CGS-${this.opts.scopeId}`,
+            simcode: map.simcode,
+            // one sentence per COMMENT card: a longer note would be cut inside a word
+            notes: map.note ? [...(map.settings ?? []), ...noteLines(map.note)] : map.settings,
+            bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
+            axis: map.projectionAxis,
+            ...directFitsSkyFields(map),
+            nx: map.width,
+            ny: map.height,
+            half_extent_kpc: Number.isFinite(map.halfExtentKpc) && map.halfExtentKpc > 0 ? map.halfExtentKpc : undefined,
+            redshift: Number.isFinite(map.redshift) ? map.redshift : undefined,
+            distance_mpc: Number.isFinite(map.distanceMpc) ? map.distanceMpc : undefined,
+          },
+          'values',
+          cutMapPixels(map.values, map.width, [0, 0, map.width, map.height], !map.yUp),
+        ),
       });
       if (this.destroyed || exportCtrl.signal.aborted) return;
-      if (!res.ok) {
-        const detail = await res
-          .json()
-          .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error : ''))
-          .catch(() => '');
-        throw new Error(detail || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(await responseError(res));
 
       const blob = await res.blob();
       if (this.destroyed || exportCtrl.signal.aborted) return;
@@ -4417,6 +4415,13 @@ export class Observatory2DInspector {
     this.importDs9Text(this.ds9Textarea.value);
   }
 
+  /** Contours are drawn again with every new map, so the same reason is given once until they are drawn or switched on again. */
+  private notifyNoContours(reason: string): void {
+    if (reason === this.noContoursReason) return;
+    this.noContoursReason = reason;
+    this.opts.onNotify?.('No contours', reason);
+  }
+
   private async fetchContours(): Promise<void> {
     if (this.destroyed) return;
     const map = this.opts.getActiveMap();
@@ -4427,32 +4432,36 @@ export class Observatory2DInspector {
     }
     const seq = ++this.contourReqSeq;
     this.contourAbort?.abort();
+    if (map.width * map.height > MAX_CONTOUR_PIXELS) {
+      this.contourLevels = [];
+      this.opts.onRedraw();
+      this.notifyNoContours(`This tool works on maps up to 1024 px. This map has ${map.width} x ${map.height} px`);
+      return;
+    }
     const controller = new AbortController();
     this.contourAbort = controller;
 
     try {
-      const payloadData = new Array<number | null>(map.values.length);
-      for (let i = 0; i < map.values.length; i++) {
-        const v = map.values[i];
-        payloadData[i] = v !== null && Number.isFinite(v) ? v : null;
-      }
       const res = await fetch(`${API_BASE}/api/regions/contours`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          data: payloadData,
-          width: map.width,
-          height: map.height,
-          map_source: map.label,
-          auto_levels: this.contourMode,
-          num_levels: this.contourMode === 'sigma' ? 3 : 5,
-          smooth_sigma_px: 0.8,
-        }),
+        ...mapPixelRequest(
+          {
+            width: map.width,
+            height: map.height,
+            map_source: map.label,
+            auto_levels: this.contourMode,
+            num_levels: this.contourMode === 'sigma' ? 3 : 5,
+            smooth_sigma_px: 0.8,
+          },
+          'data',
+          cutMapPixels(map.values, map.width, [0, 0, map.width, map.height]),
+        ),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await responseError(res));
       const json = (await res.json()) as Partial<ContoursResponsePayload>;
       if (this.destroyed || seq !== this.contourReqSeq || !this.showContours) return;
+      this.noContoursReason = '';
       this.contourLevels = Array.isArray(json?.levels) ? json.levels : [];
       this.contourMapShape = [
         typeof json?.width === 'number' && Number.isFinite(json.width) && json.width > 0 ? json.width : map.width,
@@ -4464,6 +4473,7 @@ export class Observatory2DInspector {
       if (this.destroyed || seq !== this.contourReqSeq) return;
       this.contourLevels = [];
       this.opts.onRedraw();
+      this.notifyNoContours(err instanceof Error ? err.message : String(err));
     } finally {
       if (this.contourAbort === controller) {
         this.contourAbort = null;

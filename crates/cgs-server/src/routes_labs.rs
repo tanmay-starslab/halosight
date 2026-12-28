@@ -373,7 +373,8 @@ pub fn mount_science_lab_routes(
         // Regions, Selection Masks, Voigt Fitting, Blind Finder & VO / Macros
         .route(
             "/api/regions/stats",
-            post(regions_api::regions_stats_handler),
+            post(regions_api::regions_stats_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(regions_api::MAX_STATS_BODY_BYTES)),
         )
         .route(
             "/api/regions/pv-slice",
@@ -385,7 +386,8 @@ pub fn mount_science_lab_routes(
         )
         .route(
             "/api/regions/contours",
-            post(regions_api::regions_contours_handler),
+            post(regions_api::regions_contours_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(regions_api::MAX_JSON_BODY_BYTES)),
         )
         .route(
             "/api/selection/evaluate",

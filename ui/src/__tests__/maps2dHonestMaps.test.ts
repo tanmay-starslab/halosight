@@ -2,6 +2,7 @@
  * Every 2D map names the object, field and settings that made it: nothing is drawn under another
  * object's name, nothing is made up while a map loads or fails, and its files say what they hold.
  */
+import { decodeBinaryPayload } from '../api/binaryPayload';
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { FitsWorkspace } from '../components/FitsWorkspace';
@@ -40,10 +41,10 @@ class Server {
   posts: Array<{ url: string; body: Record<string, unknown> }> = [];
   install(): void {
     const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'Content-Type': 'application/json' } });
-    globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
+    globalThis.fetch = (async (input: unknown, init?: { body?: string | Uint8Array<ArrayBuffer> }) => {
       if (this.down) throw new TypeError('Failed to fetch');
       const url = String(input);
-      const body = init?.body ? JSON.parse(init.body) : null;
+      const body = !init?.body ? null : typeof init.body === 'string' ? JSON.parse(init.body) : decodeBinaryPayload(init.body.buffer);
       if (body) this.posts.push({ url, body });
       if (url.endsWith('/api/maps/limits')) return json(LIMITS);
       if (url.endsWith('/api/health')) return json({ status: 'ok' });

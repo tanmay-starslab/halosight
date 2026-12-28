@@ -22,6 +22,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import argparse
 import base64
 import copy
 import http.client
@@ -3046,7 +3047,18 @@ class CgsMcpServer:
         return 0
 
 
+def parse_args() -> None:
+    """Answer ``--help`` and ``--version`` and refuse anything else; without this the server just waits on stdin."""
+    parser = argparse.ArgumentParser(
+        prog=SERVER_NAME,
+        description="HaloSight MCP server. It reads requests on stdin and answers on stdout.",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}")
+    parser.parse_args()
+
+
 def main() -> int:
+    parse_args()
     server = CgsMcpServer()
     return server.run_stdio()
 

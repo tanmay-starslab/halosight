@@ -2,8 +2,39 @@ use cgs_core::GasSnapshot;
 use cgs_server::{default_cache_dir, serve, AppState};
 use tracing_subscriber::EnvFilter;
 
+const HELP: &str = "\
+HaloSight server. It takes no arguments. Settings are environment variables:
+
+  CGS_BIND         address and port (default 127.0.0.1:8790)
+  CGS_SNAPSHOT     file or demo to open at start (demo-cgm, demo-icm, demo-ism, demo-igm)
+  CGS_UI_DIR       folder of the built page (default ui/dist)
+  CGS_PORTALS_DIR  folder of the offline portals (default portals)
+  CGS_DOCS_DIR     folder of the documentation
+  CGS_CACHE_DIR    cache folder
+  CGS_AUTH_TOKEN   token that every request must carry
+  RUST_LOG         log level (default info)
+
+Options:
+  -h, --help     print this help
+  -V, --version  print the version
+
+\"cgs serve\" starts the same server with command line options.
+";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(arg) = std::env::args_os().nth(1) {
+        match arg.to_str() {
+            Some("-h" | "--help") => print!("{HELP}"),
+            Some("-V" | "--version") => println!("cgs-server {}", env!("CARGO_PKG_VERSION")),
+            _ => {
+                eprintln!("error: unknown argument {arg:?}\n\n{HELP}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();

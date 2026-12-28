@@ -904,6 +904,13 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("cloudy_ions_16_c23_fg20.bin", cloudy_block)
         self.assertNotIn("civ_doublet", index_html)
 
+    def test_changelog_of_0_9_5_names_the_length_unit_change(self) -> None:
+        """It moves sightlines in TNG files, so it must be listed with the results that differ."""
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        section = changelog.split("## [0.9.5]", 1)[1].split("\n## [", 1)[0]
+        results = section.split("#### Results that differ from 0.9.4", 1)[1].split("\n#### ", 1)[0]
+        self.assertIn("length unit", results)
+
     def test_changelog_no_duplicate_bullets_or_1864_across_releases(self) -> None:
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         bullets = [line.strip() for line in changelog.splitlines() if line.strip().startswith("- **")]
