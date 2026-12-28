@@ -4415,7 +4415,7 @@ export class Observatory2DInspector {
     this.importDs9Text(this.ds9Textarea.value);
   }
 
-  /** Contours are drawn again with every new map, so the same reason is given once until they are switched on again. */
+  /** Contours are drawn again with every new map, so the same reason is given once until they are drawn or switched on again. */
   private notifyNoContours(reason: string): void {
     if (reason === this.noContoursReason) return;
     this.noContoursReason = reason;
@@ -4461,6 +4461,7 @@ export class Observatory2DInspector {
       if (!res.ok) throw new Error(await responseError(res));
       const json = (await res.json()) as Partial<ContoursResponsePayload>;
       if (this.destroyed || seq !== this.contourReqSeq || !this.showContours) return;
+      this.noContoursReason = '';
       this.contourLevels = Array.isArray(json?.levels) ? json.levels : [];
       this.contourMapShape = [
         typeof json?.width === 'number' && Number.isFinite(json.width) && json.width > 0 ? json.width : map.width,

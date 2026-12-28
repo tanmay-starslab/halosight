@@ -640,7 +640,19 @@ describe('Observatory2DInspector: PV Diagram Axis Mapping & Async State Hardenin
         assert.equal(bodies.length, 0);
         map = makeMap();
         await state.fetchContours();
-        assert.deepEqual(notes, ['This tool works on maps up to 1024 px. This map has 2048 x 1024 px', 'plain words']);
+        const tooLarge = 'This tool works on maps up to 1024 px. This map has 2048 x 1024 px';
+        assert.deepEqual(notes, [tooLarge, 'plain words']);
+        // contours that were drawn in between vanish on the next large map, so the reason is given again
+        const large = { ...makeMap(), width: w, height: h, values };
+        map = large;
+        await state.fetchContours();
+        globalThis.fetch = (async () => new Response('{"levels":[]}')) as typeof fetch;
+        map = makeMap();
+        state.showContours = true;
+        await state.fetchContours();
+        map = large;
+        await state.fetchContours();
+        assert.deepEqual(notes, [tooLarge, 'plain words', tooLarge, tooLarge]);
       } finally {
         globalThis.fetch = origFetch;
         insp.destroy();
