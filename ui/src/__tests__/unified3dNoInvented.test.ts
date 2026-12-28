@@ -185,6 +185,19 @@ describe('the velocity ribbon of the 3D page', () => {
     });
   });
 
+  it('a field change shows the new coarse level whole at once; only finer detail fades in', () => {
+    for (const v of VIEWERS) {
+      const fade = slice(read(`portals/${v}/js/viewer3d.js`), 'const now = performance.now(), fade = ', 'FADE.set(slot[i], now); } } };') + 'FADE.set(slot[i], now); } } };';
+      const have = { x: 1, y: 1, z: 1 };
+      const U = { g0: { value: 'old0' }, g1: { value: 'old1' }, g2: { value: 'old2' } };
+      new Function('U', 'have', 'SLOT', 'RM', 'FADE',
+        `const haveOf = () => have, reduced = () => false, isSoftGL = false, winChanged = false, wInstant = false; ${fade}
+         ['new0', 'new1'].forEach((t, i) => fade(SLOT.gas, i, t, true)); fade(SLOT.gas, 2, null, false);`,
+      )(U, have, { gas: ['g0', 'g1', 'g2'] }, {}, new Map([['init:g0', 1]]));
+      assert.deepEqual([U.g0.value, U.g1.value, have], ['new0', 'new1', { x: 1, y: 0.001, z: 0 }], v);
+    }
+  });
+
   it('has no velocity formula left, and the CGM viewer tells its live line mode', () => {
     assert.doesNotMatch(page, /buildFallbackDopplerParcels|vCirc/);
     for (const v of VIEWERS) assert.doesNotMatch(read(`portals/${v}/js/viewer3d.js`), /sampleRayVelocityProfile|vCirc/);

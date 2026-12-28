@@ -425,12 +425,8 @@ pub fn probe_host_python(executable: &str) -> HostPythonProbe {
             }
         }
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("exit status {}", out.status)
-            } else {
-                stderr.chars().take(200).collect()
-            };
+            let stderr = crate::cosmo_igm_upstream::sanitize_worker_stderr(&String::from_utf8_lossy(&out.stderr));
+            let detail = if stderr.is_empty() { format!("exit status {}", out.status) } else { stderr };
             HostPythonProbe {
                 executable: executable.to_string(),
                 version: None,

@@ -2730,7 +2730,7 @@ function mapHostedCatalogRow(row, idx, halfKpc) {
   const id = String(row.id ?? row.sid ?? `s${idx}`);
   const rawB = Number(row.b_kpc ?? row.b ?? row.impact_kpc ?? 0);
   const bKpc = Number.isFinite(rawB) && rawB >= 0 ? rawB : 0;
-  const impactB = bKpc / Math.max(1e-6, r200);
+  const impactB = bKpc / (sentHalfBoxKpc ?? r200);   // the app's scale for b
   const rawAz = Number(row.phi_deg ?? row.azimuth_deg ?? ((idx * 47) % 360));
   const azimuthDeg = Number.isFinite(rawAz) ? rawAz : ((idx * 47) % 360);
   const rawInc = Number(row.inclination_deg ?? row.inc_deg ?? row.theta_deg ?? 64);
@@ -2749,7 +2749,8 @@ function mapHostedCatalogRow(row, idx, halfKpc) {
   };
 }
 
-// Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
+// The line three angles name, as `studioRay` in ui/src/api/coreClient.ts casts it, turned into the drawn world.
+// Embedded in the app, the app sends the ends of the ray it casts and this only fills in before that.
 function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   const phi = (azimuthDeg * Math.PI) / 180;
   const theta = (inclinationDeg * Math.PI) / 180;
@@ -2766,14 +2767,14 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   const plen = Math.hypot(px, py, pz) || 1;
   px /= plen; py /= plen; pz /= plen;
 
-  const bKpc = Math.max(0, Math.min(1.5, impactB)) * halfKpc * 0.85;
+  const bKpc = Math.max(0, Math.min(0.95, impactB)) * (sentHalfBoxKpc ?? halfKpc);
   // Default sightline length, as ScaleLinePreset::sightline_length_kpc: 2 R200c for CGM/ICM,
   // one box crossing otherwise, clamped to the box (matches the ray the spectra are cast on).
   const r200 = sentR200cKpc ?? sentHalfBoxKpc;
   const halfLen = (scale === "CGM" || scale === "ICM") && r200 ? Math.min(r200, halfKpc) : halfKpc;
   return {
-    p0: [px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen],
-    p1: [px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen],
+    p0: cellsToWorld([px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen]),
+    p1: cellsToWorld([px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen]),
     b_kpc: bKpc,
   };
 }
@@ -2865,7 +2866,7 @@ class UnifiedStudioApp extends EventTarget {
             p1: this.customRay.p1,
             b_kpc: Number.isFinite(this.customRay.b_kpc)
               ? this.customRay.b_kpc
-              : this.customRay.impactB * this.halfKpc,
+              : this.customRay.impactB * (sentHalfBoxKpc ?? this.halfKpc),
           }
         : rayEndpoints(this.halfKpc, this.customRay.impactB, this.customRay.azimuthDeg, this.customRay.inclinationDeg);
     out.push({
@@ -7402,11 +7403,16 @@ function attachRayPicker() {
       ${isSyntheticLocal ? '<div class="local-picker-note">Procedural object model (not simulation data)</div>' : ""}
     </div>
   `;
-  const onInput = () => {
+  const embedded = Boolean(window.parent && window.parent !== window);
+  const SLIDERS = { "lp-b": "impactB", "lp-az": "azimuthDeg", "lp-inc": "inclinationDeg" };
+  const onInput = (ev) => {
+    const moved = SLIDERS[ev.target.id];
+    const { p0, p1, b_kpc, ...angles } = app.customRay;
     app.customRay = {
-      impactB: Number(document.getElementById("lp-b").value),
-      azimuthDeg: Number(document.getElementById("lp-az").value),
-      inclinationDeg: Number(document.getElementById("lp-inc").value),
+      // The app answers each move with the ends of the ray it casts; until then the line stays where it is.
+      ...(embedded && p0 && p1 ? { p0, p1, b_kpc } : {}),
+      ...angles,
+      [moved]: Number(ev.target.value),   // the other sliders only show their values rounded to a step
     };
     app.selectedId = "custom-ray";
     syncPickerInputs(app.customRay);
@@ -7420,10 +7426,13 @@ function attachRayPicker() {
     postToParent({
       type: "cgs-ray-selected",
       rayId: "custom-ray",
-      ...app.customRay,
+      moved,
+      impactB: app.customRay.impactB,
+      azimuthDeg: app.customRay.azimuthDeg,
+      inclinationDeg: app.customRay.inclinationDeg,
     });
   };
-  for (const id of ["lp-b", "lp-az", "lp-inc"]) {
+  for (const id of Object.keys(SLIDERS)) {
     document.getElementById(id)?.addEventListener("input", onInput);
   }
   attachTwoPointPicker(host);
@@ -10127,12 +10136,13 @@ window.addEventListener("message", (ev) => {
       const bKpc = Number(row.b_kpc ?? 0);
       const impactB = Number.isFinite(Number(row.impactB))
         ? Math.max(0, Math.min(0.95, Number(row.impactB)))
-        : Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
+        : Math.max(0.02, Math.min(0.95, bKpc / (sentHalfBoxKpc ?? r200)));
       const azimuthDeg = Number(row.azimuth_deg ?? row.az_deg ?? 0);
       const inclinationDeg = Number(row.inclination_deg ?? 90);
       let p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
       let p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
-      if (row.source === "custom-two-point" && p0 && p1) { p0 = cellsToWorld(p0); p1 = cellsToWorld(p1); }
+      // SALSA rays come in cutout coordinates; every other ray was cast on the cells.
+      if (row.source !== "tng-salsa" && p0 && p1) { p0 = cellsToWorld(p0); p1 = cellsToWorld(p1); }
       const geom = p0 && p1
         ? { p0, p1, b_kpc: bKpc }
         : rayEndpoints(app.halfKpc, impactB, azimuthDeg, inclinationDeg);
@@ -10176,9 +10186,9 @@ window.addEventListener("message", (ev) => {
     if (matchedEntry) {
       app.selectedId = matchedEntry.id;
       app.customRay = {
-        impactB: matchedEntry.impactB,
-        azimuthDeg: matchedEntry.azimuthDeg,
-        inclinationDeg: matchedEntry.inclinationDeg,
+        impactB: Number.isFinite(msg.impactB) ? msg.impactB : matchedEntry.impactB,
+        azimuthDeg: Number.isFinite(msg.azimuthDeg) ? msg.azimuthDeg : matchedEntry.azimuthDeg,
+        inclinationDeg: Number.isFinite(msg.inclinationDeg) ? msg.inclinationDeg : matchedEntry.inclinationDeg,
         p0: matchedEntry.p0,
         p1: matchedEntry.p1,
         b_kpc: matchedEntry.b_kpc,
@@ -10192,15 +10202,17 @@ window.addEventListener("message", (ev) => {
         updateParcelOverlayDOM();
       }
     } else if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
+      const toWorld = msg.frame === "cells" ? cellsToWorld : (p) => p;
       app.customRay = {
         impactB: msg.impactB,
         azimuthDeg: msg.azimuthDeg,
         inclinationDeg: msg.inclinationDeg,
-        ...(Array.isArray(msg.p0) && Array.isArray(msg.p1) ? { p0: msg.p0, p1: msg.p1 } : {}),
+        ...(Array.isArray(msg.p0) && Array.isArray(msg.p1) ? { p0: toWorld(msg.p0), p1: toWorld(msg.p1) } : {}),
         ...(Number.isFinite(msg.bKpc) ? { b_kpc: msg.bKpc } : {}),
       };
       app.selectedId = "custom-ray";
-      syncPickerInputs(app.customRay);
+      // An answer to the last step must not pull back a slider that is still held.
+      if (!document.querySelector("#picker-root input:active")) syncPickerInputs(app.customRay);
       viewer?.refreshLines?.();
       viewer?.select?.("custom-ray");
       lastRaySig = "";

@@ -3676,8 +3676,8 @@ export function hostedLibraryIonModel(catalog: HostedCatalog): string {
   return trident ? 'Trident HM2012' : 'ion model not recorded';
 }
 
-export function deriveHostedProvenance(catalog: HostedCatalog, baseUrl: string): string {
-  const sourceKind = baseUrl.startsWith('/portals/') ? 'Bundled Portal' : 'HF SSD';
+export function deriveHostedProvenance(catalog: HostedCatalog): string {
+  const sourceKind = 'stored spectra';
   const pickStr = (val: unknown, keys: readonly string[]): string | null => {
     if (typeof val === 'string') {
       const s = val.trim();
@@ -3763,7 +3763,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
       ? binRes.decoded.vSys
       : (Number(entry.v_sys) || 0);
   const incDeg = hostedEntryInclinationDeg(entry);
-  const provenance = deriveHostedProvenance(catRes.catalog, baseUrl);
+  const provenance = deriveHostedProvenance(catRes.catalog);
 
   return {
     spectra: built.spectra,
@@ -4165,9 +4165,8 @@ type RayCastParams = Pick<
   'object' | 'ray' | 'controls' | 'rayEndpoints' | 'bypassLsf' | 'zObs'
 >;
 
-/** Ray and synthesis request bodies shared by the spectrum cast and the cell attribution call. */
-function buildRayRequest(params: RayCastParams) {
-  const { object, ray, controls, rayEndpoints, bypassLsf = false, zObs } = params;
+/** Start, direction and half length of the ray three angles name through the opened cells, in their frame. */
+export function studioRay(object: CosmicObject, ray: RayGeometry) {
   const phi = (ray.azimuthDeg * Math.PI) / 180;
   const theta = (ray.inclinationDeg * Math.PI) / 180;
   const dx = Math.sin(theta) * Math.cos(phi);
@@ -4189,12 +4188,28 @@ function buildRayRequest(params: RayCastParams) {
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
   const halfLenKpc = 0.5 * defaultRayLengthKpc(object);
-  let originKpc: [number, number, number] = [
+  const originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,
     pz * bKpc - dz * halfLenKpc,
   ];
-  let rayDir: [number, number, number] = [dx, dy, dz];
+  const rayDir: [number, number, number] = [dx, dy, dz];
+  return { originKpc, rayDir, halfLenKpc, halfBoxKpc };
+}
+
+/** The two ends of that ray. */
+export function rayFromStudioAngles(object: CosmicObject, ray: RayGeometry): { p0: [number, number, number]; p1: [number, number, number] } {
+  const { originKpc: o, rayDir: d, halfLenKpc } = studioRay(object, ray);
+  const len = 2 * halfLenKpc;
+  return { p0: o, p1: [o[0] + d[0] * len, o[1] + d[1] * len, o[2] + d[2] * len] };
+}
+
+/** Ray and synthesis request bodies shared by the spectrum cast and the cell attribution call. */
+function buildRayRequest(params: RayCastParams) {
+  const { object, ray, controls, rayEndpoints, bypassLsf = false, zObs } = params;
+  const start = studioRay(object, ray);
+  const { halfLenKpc, halfBoxKpc } = start;
+  let { originKpc, rayDir } = start;
   let rayLengthKpc = halfLenKpc * 2;
   if (
     rayEndpoints &&
@@ -4523,7 +4538,7 @@ function parseRustRayCastResponse(
           serverSource,
           provenanceCapsule: parsedCapsule,
         }));
-  const isHostedOptionB = !serverSynthetic && serverSource === 'hosted_option_b';
+  const isHostedCells = !serverSynthetic && serverSource === 'hosted_option_b';
   const bundleUrl = typeof json.bundle_url === 'string' ? json.bundle_url : undefined;
   return {
     spectra,
@@ -4531,8 +4546,8 @@ function parseRustRayCastResponse(
     source: 'rust-local',
     provenance: serverSynthetic
       ? PROCEDURAL_OBJECT_PROVENANCE
-      : isHostedOptionB
-        ? HOSTED_OPTION_B_PROVENANCE
+      : isHostedCells
+        ? HOSTED_CELLS_PROVENANCE
         : LIVE_RUST_PROVENANCE,
     losProfile: parsedLos.length > 0 ? parsedLos : null,
     provenanceCapsule: parsedCapsule,
@@ -4549,8 +4564,8 @@ function parseRustRayCastResponse(
 }
 
 export const LIVE_RUST_PROVENANCE = 'Live Rust SALSA + CLOUDY';
-/** Label for real Hugging Face Option B CGS1 gas-cell raycasts cast via `POST /api/hosted/raycast`. */
-export const HOSTED_OPTION_B_PROVENANCE = 'Hosted Option B (HF)';
+/** The one name on the page for rays cast on an object's hosted gas cells (`POST /api/hosted/raycast`). */
+export const HOSTED_CELLS_PROVENANCE = 'Hosted simulation cells';
 /** Label for server-side procedural/demo snapshots: Rust synthesized spectra from synthetic cells, not real simulation data. */
 export const PROCEDURAL_OBJECT_PROVENANCE = 'Procedural object model (not simulation data)';
 

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Line choice**: a click on a line in the Spectra grid selects that line, not the first line of its ion ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+- **Sightline sliders in 3D**: while a slider moves, 3D and the 2D map draw the ray that is cast, so the line no longer jumps when the spectra arrive. A slider of the 3D page changes only its own value, and rays through local files are drawn on the cells they cross ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+- **Two-point rays**: the card says before the first ray whether the object has hosted gas cells. Where none are published, as for the DREAMS halos, it refuses the ray at once ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+- **Toolkit reasons**: when a toolkit falls back to the built-in version, the reason is the error of the original code and is cut only between words ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+- **Names of data sources**: "Hosted simulation cells" replaces "Hosted Option B (HF)" and is written once, and "stored spectra" replaces "HF SSD" ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+- **Field changes in 3D**: a new field appears whole at its coarse level, without a box edge while finer levels fade in ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
+
 ## [0.9.5] - 2026-12-27
 
 ### Highlights

@@ -1093,16 +1093,24 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         if trimmed.is_empty() {
             return String::new();
         }
-        // If stderr is a Python traceback, keep only the final exception line (skipping File "..." frames).
-        let candidate_raw = if trimmed.contains("Traceback (most recent call last):") {
-            trimmed
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("File "))
-                .unwrap_or(trimmed)
-                .trim()
-        } else {
-            trimmed
+        // Our workers end with "<name>_worker error: <why>", after whatever warnings the package printed. Of a
+        // Python traceback keep the exception: the first line after its deeper frames, to the end (the
+        // message itself may have more lines, as numpy's import error does).
+        let candidate_raw = match (
+            trimmed.rsplit_once("_worker error: "),
+            trimmed.rsplit_once("Traceback (most recent call last):"),
+        ) {
+            (Some((_, why)), _) => why.trim(),
+            (None, Some((before, frames))) => {
+                // Python indents the whole traceback of a failed .pth file.
+                let indent = &before[before.trim_end_matches(' ').len()..];
+                frames
+                    .match_indices('\n')
+                    .filter_map(|(i, _)| frames[i + 1..].strip_prefix(indent))
+                    .find(|rest| rest.starts_with(|c: char| !c.is_whitespace()))
+                    .map_or(trimmed, str::trim_end)
+            }
+            (None, None) => trimmed,
         };
         // Preserve token boundaries across newlines/tabs before path scanning; strip remaining
         // control characters only while emitting output.
@@ -1707,6 +1715,7 @@ pub mod toolkit_guard {
         if status == StatusCode::GATEWAY_TIMEOUT {
             format!("{STILL_STARTING} ({package}: {msg}).")
         } else {
+            crate::provenance::note_upstream_failure(msg);
             format!("Upstream {package} unavailable ({msg}); ran Analytical Preview (Built-in Rust).")
         }
     }

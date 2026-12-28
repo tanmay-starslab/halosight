@@ -1286,7 +1286,10 @@ vec3 starAt(vec3 p, int l) {`)
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
-      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || isSoftGL || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
+      /* only detail over a coarser level fades in: with nothing below it the level would rise from black around the finer
+         boxes, whose edges then show */
+      const base = i === 0 || !["x", "y"].slice(0, i).some(c => haveVec[c] > 0);
+      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || isSoftGL || base || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
     const vel = isVel(species), wk = wKey(species), emis = mode === "emission" && !vel;
     for (let i = 0; i < 3; i++) {
       const gL = gWin[i], sL = sWin[i];
@@ -1295,7 +1298,6 @@ vec3 starAt(vec3 p, int l) {`)
       const v = vel && TEX.get(keyOf("vel", "", gL)); fade(SLOT.vel, i, v?.tex, !!v);
       const s = layer.stars && TEX.get(keyOf("stars", "", sL)); fade(SLOT.stars, i, s?.tex, !!s);
     }
-    for (const s of [SLOT.gas, SLOT.w, SLOT.vel, SLOT.stars]) FADE.set("init:" + s[0], 1);   // the first binding of a slot set is instant
     if (emis) { U.uGasRange.value.set(EMIS_EPS_MIN - EMIS_EPS_REF, EMIS_EPS_MAX - EMIS_EPS_REF); if (U.uRedshift) U.uRedshift.value = manifest?.galaxy?.redshift ?? 0.0; }
     else if (species && !vel) { const f = fld(species); U.uGasRange.value.set(f.vmin, f.vmax); }
     if (vel) U.uVelV.value = VELI.V;
@@ -1305,7 +1307,7 @@ vec3 starAt(vec3 p, int l) {`)
   }
   function stepFades(now) {
     let active = false;
-    for (const [slot, t0] of FADE) { if (slot.startsWith("init:")) continue;
+    for (const [slot, t0] of FADE) {
       const ss = [SLOT.gas, SLOT.w, SLOT.vel, SLOT.stars].find(s => s.includes(slot)), set = [ss, haveOf(ss)];
       const f = Math.min(1, (now - t0) / 300), comp = ["x", "y", "z"][set[0].indexOf(slot)]; set[1][comp] = Math.max(f, 0.001);
       if (f >= 1) FADE.delete(slot); else active = true; }
