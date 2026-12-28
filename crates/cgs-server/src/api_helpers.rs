@@ -1103,6 +1103,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             (Some((_, why)), _) => why.trim(),
             (None, Some((before, frames))) => {
                 // Python indents the whole traceback of a failed .pth file.
+                // shortcut: that warning is not fatal, but is named when nothing follows it; skip it if a worker ever dies silently.
                 let indent = &before[before.trim_end_matches(' ').len()..];
                 frames
                     .match_indices('\n')
