@@ -52,7 +52,8 @@ import {
   isProceduralServerSnapshot,
   isServerReachable,
   SpectraUnavailableError,
-  HOSTED_OPTION_B_PROVENANCE,
+  HOSTED_CELLS_PROVENANCE,
+  rayFromStudioAngles,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
   resolveHostedBaseUrl,
@@ -274,6 +275,8 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  isRaySlider,
+  NO_HOSTED_CELLS,
   hostedCustomRayMeta,
   type CustomRayCells,
   type CustomRayResult,
@@ -1214,6 +1217,9 @@ export interface SpectraProvenanceDisplay {
   rayId: string;
 }
 
+const HOSTED_CELLS_TIP =
+  "The ray is cast through this object's own gas cells, published on Hugging Face. Ion fractions come from the CLOUDY table.";
+
 /**
  * Pure provenance badge + detail chip resolver for the Spectra footer.
  * Distinguishes real loaded simulation snapshots (`Live Rust SALSA + CLOUDY`, emerald)
@@ -1256,7 +1262,7 @@ export function resolveSpectraProvenanceDisplay(
       synthetic: serverSynthetic,
       provenanceCapsule,
     });
-  const isHostedOptionB =
+  const isHostedCells =
     !salsaProv &&
     !isHostedActive &&
     !awaitingData &&
@@ -1269,11 +1275,11 @@ export function resolveSpectraProvenanceDisplay(
     : awaitingData
       ? ''
       : isHostedActive
-        ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+        ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(stored spectra\)$/, '')
         : isServerProcedural
           ? 'Procedural object model'
-          : isHostedOptionB
-            ? HOSTED_OPTION_B_PROVENANCE
+          : isHostedCells
+            ? HOSTED_CELLS_PROVENANCE
             : LIVE_RUST_PROVENANCE;
 
   const badgeColor = salsaProv
@@ -1284,7 +1290,7 @@ export function resolveSpectraProvenanceDisplay(
         ? 'var(--text-secondary)'
         : 'var(--emerald)';
 
-  const badgeTipTitle = salsaProv || isServerProcedural || isHostedOptionB || (isHostedActive && !awaitingData)
+  const badgeTipTitle = salsaProv || isServerProcedural || isHostedCells || (isHostedActive && !awaitingData)
     ? badgeText
     : '';
   const badgeTip = salsaProv
@@ -1293,11 +1299,11 @@ export function resolveSpectraProvenanceDisplay(
       ? cleanProvenance
       : isServerProcedural
         ? (hostedFallbackReason ? `${cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE} — ${hostedFallbackReason}` : (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE))
-        : isHostedOptionB
-          ? 'Live Rust cgs-core cast_ray + CLOUDY + SPICE on real Hugging Face Option B gas cells.'
+        : isHostedCells
+          ? HOSTED_CELLS_TIP
           : '';
 
-  const rayId = (isHostedActive || hasLocalSurvey || isHostedOptionB) && activeHosted && !awaitingData ? activeHosted.sid : '';
+  const rayId = (isHostedActive || hasLocalSurvey || isHostedCells) && activeHosted && !awaitingData ? activeHosted.sid : '';
   const bTxt = formatPhysicalLength(physB, unit, false);
 
   if (awaitingData) {
@@ -1345,17 +1351,17 @@ export function resolveSpectraProvenanceDisplay(
       rayId,
     };
   }
-  if (isHostedOptionB) {
-    const label = isCustomRay ? 'Hosted Option B (HF) custom ray' : HOSTED_OPTION_B_PROVENANCE;
+  if (isHostedCells) {
+    const label = isCustomRay ? `${HOSTED_CELLS_PROVENANCE}, custom ray` : HOSTED_CELLS_PROVENANCE;
     return {
       badgeText,
       badgeColor,
       badgeTipTitle,
       badgeTip,
-      detailHtml: `<span>${escapeHtml(HOSTED_OPTION_B_PROVENANCE)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailHtml: `<span>b = ${escapeHtml(bTxt)}</span>`,
       detailText: null,
       detailTipTitle: label,
-      detailTip: 'Live Rust SALSA + CLOUDY + SPICE cast on real Hugging Face Option B gas cells.',
+      detailTip: HOSTED_CELLS_TIP,
       rayId,
     };
   }
@@ -1547,6 +1553,7 @@ export class SpectraPane {
   private serverWatchTimer: number | null = null;
   private castDone: Promise<void> = Promise.resolve();
   /** The stored ray the sliders start from: a moved ray is this one displaced, and back at its values it is this one. */
+  private traceAbort: AbortController | null = null;
   private rayBase: {
     objectId: string;
     sid: string;
@@ -1575,7 +1582,7 @@ export class SpectraPane {
   private lastNoiseSeed = 42n;
   /** True when `lastAnomalies` came from `deriveClientAnomalies`, so re-convolution refreshes it. */
   private anomaliesDerived = false;
-  private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
+  private lastProvenance = 'THOR / CLOUDY c17.03 (stored spectra)';
   private activeHosted: HostedSightlineMeta | null = null;
   private pendingHostedSelection: {
     objectId: string;
@@ -1954,6 +1961,8 @@ export class SpectraPane {
       void this.castRay();
     }
 
+    this.traceRay(store.get());
+
     this.unsubWorkspace = workspaceRouter.subscribe((ws) => {
       if (this.destroyed) return;
       const st = store.get();
@@ -2046,16 +2055,20 @@ export class SpectraPane {
 
       if (changed.has('activeField')) {
         const fieldKey = state.activeField.toLowerCase();
-        const match = this.spectra.find(
+        const ofField = this.spectra.filter(
           (spec) => this.getIonSpeciesKey(spec).toLowerCase() === fieldKey,
         );
-        if (match && this.selectedIonId !== match.ionId) {
+        const match = ofField[0];
+        // A line of this ion is already selected (a click on it set the field): keep that line.
+        if (match && !ofField.some((spec) => spec.ionId === this.selectedIonId)) {
           this.setSelectedIonId(match.ionId);
           this.syncSelectedHighlight();
           this.syncInspector();
           this.draw();
         }
       }
+
+      if (changed.has('ray') || changed.has('activeObject')) this.traceRay(state);
 
       if (changed.has('colorblindSafe')) {
         this.syncInspector();
@@ -3319,7 +3332,10 @@ export class SpectraPane {
     if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
     if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
 
-    if (rawSid === 'custom-ray') {
+    const moved = isRaySlider(msg.moved) ? rayPatch[msg.moved as keyof RayGeometry] : undefined;
+    if (moved !== undefined) {
+      this.slideRay(msg.moved, moved, '');
+    } else if (rawSid === 'custom-ray') {
       store.updateRay({ ...rayPatch, custom: true });
     } else if (rawSid && !rawSid.startsWith('ray-')) {
       store.selectSightline(rawSid, rayPatch);
@@ -3621,6 +3637,15 @@ export class SpectraPane {
     return { impactB, azimuthDeg: String(Math.round(ray.azimuthDeg)), inclinationDeg: String(Math.round(ray.inclinationDeg)) };
   }
 
+  /** Tell 3D and the 2D map which line the sliders name now; the cast of that same line follows. */
+  private traceRay(st: StudioState): void {
+    this.traceAbort?.abort();
+    if (!store.isCustomRayActive() || store.getSelectedSightlineId()) return;
+    this.traceAbort = new AbortController();
+    // Without a frame there is no line; the cast says why.
+    this.movedRayEnds(st, this.traceAbort.signal).catch(() => {});
+  }
+
   /** End points of the ray the sliders ask for, or null when its angles are all there is (a local file without a survey). */
   private async movedRayEnds(st: StudioState, signal: AbortSignal): Promise<{ p0: Vec3; p1: Vec3 } | null> {
     const obj = st.activeObject;
@@ -3639,23 +3664,20 @@ export class SpectraPane {
       if (sameSlider(st.ray.azimuthDeg, base.ray.azimuthDeg)) to.azimuthDeg = base.angles.azimuthDeg;
       if (sameSlider(st.ray.inclinationDeg, base.ray.inclinationDeg)) to.inclinationDeg = base.angles.inclinationDeg;
     }
-    let cells: { p0: Vec3; p1: Vec3 };
-    let drawn: { p0: Vec3; p1: Vec3 };
+    let cells: { p0: Vec3; p1: Vec3 } | null = null;
+    let line: { p0: Vec3; p1: Vec3 };
     if (base && !base.boxFrame) {
       cells = moveRay(base.p0, base.p1, base.angles, to);
-      drawn = cells;
+      line = cells;
     } else if (resolveHostedLibraryBaseUrl(obj)) {
-      if (!publishesGasCells(obj)) {
-        throw new SpectraUnavailableError('No gas cells are published for this object, so only its stored rays have spectra', false, false);
-      }
       const from = base && { p0: base.p0, p1: base.p1, from: base.angles };
       const moved = await moveLibraryRay(obj, from, to, 0.5 * defaultRayLengthKpc(obj), signal);
       cells = moved.cells;
-      drawn = moved.box;
+      line = moved.line;
     } else {
-      return null;
+      line = rayFromStudioAngles(obj, st.ray);
     }
-    if (!signal.aborted) rememberCastLine(obj.id, st.ray, { ...drawn, b_kpc: to.bKpc });
+    if (!signal.aborted) rememberCastLine(obj.id, st.ray, { ...line, b_kpc: to.bKpc });
     return cells;
   }
 
@@ -4341,7 +4363,7 @@ export class SpectraPane {
                 <div class="spectra-popover-head">
                   <div>
                     <div class="spectra-popover-title">Instrument &amp; Display</div>
-                    <div class="spectra-popover-sub mono" data-slot="source-badge">THOR / CLOUDY c17.03 (HF SSD)</div>
+                    <div class="spectra-popover-sub mono" data-slot="source-badge">THOR / CLOUDY c17.03 (stored spectra)</div>
                   </div>
                   <button type="button" class="icon-btn-flat" data-action="close-controls" data-tip-title="Close Controls" data-tip-shortcut="Esc" aria-label="Close controls">×</button>
                 </div>
@@ -7983,7 +8005,7 @@ export class SpectraPane {
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
-    const isHostedOptionBActive =
+    const isHostedCellsActive =
       !isExternalSalsaOnly &&
       !isLocal &&
       this.lastSource === 'rust-local' &&
@@ -7993,7 +8015,7 @@ export class SpectraPane {
       isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
         ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
-    const useActiveHostedB = (hasLocalSurvey || isHostedOptionBActive) && this.activeHosted !== null;
+    const useActiveHostedB = (hasLocalSurvey || isHostedCellsActive) && this.activeHosted !== null;
     const display = resolveSpectraProvenanceDisplay({
       salsaProv,
       hasSpectra: this.spectra.length > 0,
@@ -8079,7 +8101,7 @@ export class SpectraPane {
       const kpcPerArcsec = computeKpcPerArcsec(zCosmo, physSettings.cosmologyPreset);
       const rVirScale = computeVirialRadiusScale(physSettings.cosmologyPreset, zCosmo);
       const bKpcVal =
-        (isHostedActive || hasLocalSurvey || isHostedOptionBActive) && this.activeHosted
+        (isHostedActive || hasLocalSurvey || isHostedCellsActive) && this.activeHosted
           ? this.activeHosted.bKpc
           : physB;
       const thetaArcsec = kpcPerArcsec > 0 ? bKpcVal / kpcPerArcsec : 0;
@@ -8101,7 +8123,7 @@ export class SpectraPane {
     }
 
     const activeBText =
-      (isHostedActive || hasLocalSurvey || isHostedOptionBActive) && this.activeHosted
+      (isHostedActive || hasLocalSurvey || isHostedCellsActive) && this.activeHosted
         ? this.formatHostedImpact(this.activeHosted.bKpc, state, false)
         : formatPhysicalLength(physB, bounds.unit, false);
 
@@ -8974,6 +8996,9 @@ export class SpectraPane {
             ? await this.movedRayEnds(st, ctrl.signal)
             : null;
       if (this.destroyed || ctrl.signal.aborted) return;
+      if (rayEndpoints && !matchedLocalEntry && resolveHostedLibraryBaseUrl(st.activeObject) && !publishesGasCells(st.activeObject)) {
+        throw new SpectraUnavailableError(NO_HOSTED_CELLS, false, false);
+      }
 
       const castArgs = {
         engineMode: st.engineMode,
@@ -10577,6 +10602,7 @@ export class SpectraPane {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.traceAbort?.abort();
     if (this.serverWatchTimer !== null) window.clearTimeout(this.serverWatchTimer);
     this.pointerMoveScheduler?.cancel();
     this.pendingPointerEv = null;

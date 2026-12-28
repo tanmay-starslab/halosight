@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import {
   castSightlineRay,
   isProceduralServerSnapshot,
-  HOSTED_OPTION_B_PROVENANCE,
+  HOSTED_CELLS_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
 } from '../../api/coreClient';
@@ -251,7 +251,7 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     assert.match(html, /Procedural object model \(not simulation data\)/);
   });
 
-  it('castSightlineRay tries /api/hosted/raycast first on hosted custom rays and displays Hosted Option B (HF) provenance', async () => {
+  it('castSightlineRay tries /api/hosted/raycast first on hosted custom rays and names the hosted simulation cells once', async () => {
     const seenUrls: string[] = [];
     globalThis.fetch = (async (u: string | URL | Request) => {
       seenUrls.push(String(u));
@@ -277,20 +277,20 @@ describe('Issue #1612: honest procedural provenance for server snapshots', () =>
     assert.equal(res.source, 'rust-local');
     assert.equal(res.serverSource, 'hosted_option_b');
     assert.equal(res.serverSynthetic, false);
-    assert.equal(res.provenance, HOSTED_OPTION_B_PROVENANCE);
+    assert.equal(res.provenance, HOSTED_CELLS_PROVENANCE);
 
-    const hostedOptionBView = resolveSpectraProvenanceDisplay(
+    const hostedCellsView = resolveSpectraProvenanceDisplay(
       baseDisplayInput({
         isLocal: false,
         isCustomRay: true,
-        lastProvenance: HOSTED_OPTION_B_PROVENANCE,
+        lastProvenance: HOSTED_CELLS_PROVENANCE,
         serverSource: 'hosted_option_b',
         serverSynthetic: false,
         provenanceCapsule: capsule('ArepoTng'),
       }),
     );
-    assert.equal(hostedOptionBView.badgeText, HOSTED_OPTION_B_PROVENANCE);
-    assert.equal(hostedOptionBView.badgeColor, 'var(--emerald)');
-    assert.match(hostedOptionBView.detailHtml, /Hosted Option B \(HF\)/);
+    assert.equal(hostedCellsView.badgeText, HOSTED_CELLS_PROVENANCE);
+    assert.equal(hostedCellsView.badgeColor, 'var(--emerald)');
+    assert.doesNotMatch(hostedCellsView.detailHtml, /simulation cells|Option B/, 'named once, in the badge');
   });
 });

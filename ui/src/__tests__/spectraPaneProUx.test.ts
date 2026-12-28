@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
-  HOSTED_OPTION_B_PROVENANCE,
+  HOSTED_CELLS_PROVENANCE,
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
   type HostedSightlineMeta,
@@ -45,8 +45,8 @@ function makeHostedMeta(sid: string, bKpc = 42.5): HostedSightlineMeta {
     sightlineIndex: 0,
     entryIds: [sid],
     entries: [],
-    provenanceLabel: `${HOSTED_OPTION_B_PROVENANCE} custom ray`,
-    cacheStatus: 'HOSTED-OPTION-B',
+    provenanceLabel: `${HOSTED_CELLS_PROVENANCE} custom ray`,
+    cacheStatus: 'HOSTED-CELLS',
     componentsByIonId: {},
   };
 }
@@ -57,7 +57,7 @@ function baseProvenanceInput(over: Partial<SpectraProvenanceInput> = {}): Spectr
     hasSpectra: true,
     retryBarVisible: false,
     lastSource: 'rust-local',
-    lastProvenance: HOSTED_OPTION_B_PROVENANCE,
+    lastProvenance: HOSTED_CELLS_PROVENANCE,
     provenanceCapsule: makeCapsule('ArepoTng'),
     serverSource: 'hosted_option_b',
     serverSynthetic: false,
@@ -75,14 +75,16 @@ function baseProvenanceInput(over: Partial<SpectraProvenanceInput> = {}): Spectr
 }
 
 describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
-  it('displays honest Hosted Option B (HF) provenance badge and preserves custom rayId', () => {
+  it('displays honest hosted-cells provenance badge and preserves custom rayId', () => {
     const view = resolveSpectraProvenanceDisplay(baseProvenanceInput());
-    assert.equal(view.badgeText, HOSTED_OPTION_B_PROVENANCE);
+    assert.equal(view.badgeText, HOSTED_CELLS_PROVENANCE);
     assert.equal(view.badgeColor, 'var(--emerald)');
     assert.equal(view.rayId, 'cust_0123456789');
-    assert.match(view.detailHtml, /Hosted Option B \(HF\)/);
+    assert.doesNotMatch(view.detailHtml, /simulation cells/, 'the badge beside it already names the source');
     assert.match(view.detailHtml, /42\.5 kpc/);
-    assert.match(view.detailTipTitle ?? '', /Hosted Option B \(HF\)/);
+    assert.match(view.detailTipTitle ?? '', /^Hosted simulation cells/);
+    assert.match(`${view.badgeTip} ${view.detailTip}`, /own gas cells, published on Hugging Face/);
+    assert.doesNotMatch(JSON.stringify(view), /Option B|\(HF/);
   });
 
   it('distinguishes Hosted Option B vs Local Snapshot vs Precomputed Catalog vs Procedural fallback', () => {
@@ -104,7 +106,7 @@ describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
         isCustomRay: false,
         isHostedActive: true,
         lastSource: 'hf-cloud',
-        lastProvenance: 'THOR / CLOUDY c17.03 (HF SSD)',
+        lastProvenance: 'THOR / CLOUDY c17.03 (stored spectra)',
         serverSource: null,
         activeHosted: makeHostedMeta('ray_0042', 68.0),
       }),
@@ -152,7 +154,7 @@ describe('Wave 165B: Hosted Option B custom sightline provenance & UX', () => {
       provenanceCapsule: makeCapsule('ArepoTng'),
     });
     assert.equal(outcome.ok, true);
-    assert.match(outcome.message, /Hosted Option B \(HF\)/);
+    assert.match(outcome.message, /hosted simulation cells/);
   });
 
   it('preserves #2178 semantic cursors for zoomed pan, hover crosshair, caliper handle, and markers', () => {

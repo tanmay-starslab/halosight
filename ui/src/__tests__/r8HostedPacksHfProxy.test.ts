@@ -428,18 +428,16 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
         generation: { ion_table: 'CLOUDY c17.03 FG11' },
         entries: [],
       },
-      '/portals/icm/data/',
     );
     assert.match(icmProv, /TNG-Cluster/);
-    assert.match(icmProv, /Bundled Portal/);
+    assert.match(icmProv, /stored spectra/);
     const customProv = deriveHostedProvenance(
       {
         spectra_source: { label: 'SALSA Voronoi' },
         entries: [],
       },
-      'https://huggingface.co/datasets/tanmay-starslab/test/resolve/main/',
     );
-    assert.equal(customProv, 'SALSA Voronoi (HF SSD)');
+    assert.equal(customProv, 'SALSA Voronoi (stored spectra)');
   });
 
   it('labels each library with the ion model its own catalog records', () => {

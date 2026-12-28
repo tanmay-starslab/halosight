@@ -1155,7 +1155,7 @@ async fn load_or_fetch_hosted_bundle(
             match local_len {
                 Ok(Ok(Some(0))) => {
                     let msg = format!(
-                        "{url}: Invalid Option B CGS1 bundle: cached file is empty (0 bytes)"
+                        "{url}: Invalid gas cell file: cached file is empty (0 bytes)"
                     );
                     evict_corrupt(&cache_path);
                     corrupt_err.get_or_insert_with(|| msg.clone());
@@ -1244,7 +1244,7 @@ async fn load_or_fetch_hosted_bundle(
                 .unwrap_or(0);
             GasSnapshot::inspect_cgs1_header(&confined)
                 .map(|h| (len, h))
-                .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))
+                .map_err(|e| (true, format!("Invalid gas cell file: {e}")))
         })
         .await;
         let est = match probe {
@@ -1289,14 +1289,14 @@ async fn load_or_fetch_hosted_bundle(
             let confined = ensure_confined_cache_file(&load_root, &load_path)
                 .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
             let snap = load_hosted_cgs1(&confined, &source_label)
-                .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))?;
+                .map_err(|e| (true, format!("Invalid gas cell file: {e}")))?;
             if snap.is_empty() {
-                return Err((true, "Option B CGS1 bundle contains zero gas cells".to_string()));
+                return Err((true, "The gas cell file holds no cells".to_string()));
             }
             if snap.meta.format == SimFormat::Synthetic {
                 return Err((
                     true,
-                    "Refusing Option B bundle marked as Synthetic rather than real simulation cells"
+                    "The gas cell file is marked as synthetic, not as simulation cells"
                         .to_string(),
                 ));
             }
@@ -1351,7 +1351,7 @@ async fn load_or_fetch_hosted_bundle(
         StatusCode::NOT_FOUND
     };
     if last_err.is_empty() {
-        last_err = "No candidate Option B CGS1 bundle URLs resolved for this object".to_string();
+        last_err = "No gas cell file is known for this object".to_string();
     }
     Err((status, checked, last_err, retry_after.filter(|_| status == StatusCode::SERVICE_UNAVAILABLE)))
 }
@@ -1510,17 +1510,17 @@ pub(crate) async fn hosted_raycast_handler(
                     Ok(None) => {
                 let fallback_reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
                     format!(
-                        "The Option B bundle for {object_id} is larger than this server's size or memory budget ({detail})."
+                        "The hosted simulation cells of {object_id} need more memory or disk than this server allows ({detail})."
                     )
                 } else if let Some(s) = retry_after_s {
                     format!("Hugging Face did not deliver the gas cells of {object_id} ({detail}). Try again in {s} s.")
                 } else if status == StatusCode::SERVICE_UNAVAILABLE {
                     format!(
-                        "Hugging Face Option B bundle for {object_id} is not in local cache and upstream is currently unreachable ({detail})."
+                        "The hosted simulation cells of {object_id} are not stored on this server, and Hugging Face cannot be reached now ({detail})."
                     )
                 } else if status == StatusCode::BAD_GATEWAY {
                     format!(
-                        "The Option B bundle for {object_id} is corrupt or invalid ({detail})."
+                        "The hosted simulation cells of {object_id} cannot be read ({detail})."
                     )
                 } else {
                     format!(
@@ -3667,7 +3667,7 @@ mod tests {
                 body["fallback_reason"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("corrupt or invalid"),
+                    .contains("cannot be read"),
                 "case={label} body={body}"
             );
             assert!(

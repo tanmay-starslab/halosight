@@ -333,11 +333,11 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
             return (http_code, Json(serde_json::json!({ "error": msg, "error_code": code })))
                 .into_response();
         }
-        let stderr_tail = String::from_utf8_lossy(&err_buf);
+        let why = crate::cosmo_igm_upstream::sanitize_worker_stderr(&String::from_utf8_lossy(&err_buf));
         return (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({
-                "error": format!("upstream grizli worker failed: {}", stderr_tail.trim())
+                "error": format!("upstream grizli worker failed: {why}")
             })),
         )
             .into_response();

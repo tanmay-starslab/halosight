@@ -13,6 +13,7 @@ import {
   customRayOutcome,
   customRayProvenanceLabel,
   customRaySupport,
+  NO_HOSTED_CELLS,
   hostedCustomRayMeta,
   localSurveyOwnsImpact,
   projectEndpointsTo2DMap,
@@ -21,6 +22,7 @@ import {
   type Vec3,
 } from '../lib/customRays';
 import { store } from '../state/store';
+import { publishesGasCells } from '../lib/hostedVizCube';
 import type { CosmicObject, SightlineProvenanceCapsule } from '../types';
 // @ts-expect-error -- plain JS shared portal module
 import * as picker from '../../../portals/shared/js/picker.js';
@@ -145,8 +147,8 @@ describe('two-point custom rays', () => {
     assert.equal(customRayProvenanceLabel(-2), 'Custom two-point ray on local cells');
     assert.equal(customRayProvenanceLabel(1.9), 'Custom two-point ray on local cells');
     assert.equal(customRayProvenanceLabel(2.7), 'Custom two-point ray on local cells (2 rays this session)');
-    assert.equal(hostedCustomRayMeta('simulation', NaN).provenanceLabel, 'Hosted Option B (HF) custom ray');
-    assert.equal(hostedCustomRayMeta('simulation', 2.9).provenanceLabel, 'Hosted Option B (HF) custom ray (2 rays this session)');
+    assert.equal(hostedCustomRayMeta('simulation', NaN).provenanceLabel, 'Hosted simulation cells, custom ray');
+    assert.equal(hostedCustomRayMeta('simulation', 2.9).provenanceLabel, 'Hosted simulation cells, custom ray (2 rays this session)');
 
     // delimiter collision resistance (`a|b` + `c` vs `a` + `b|c`)
     const e1 = { ...customA, id: 'c', b_kpc: 11 };
@@ -224,7 +226,7 @@ describe('two-point custom rays', () => {
       provenanceCapsule: capsule('ArepoTng'),
     });
     assert.equal(hostedOk.ok, true);
-    assert.match(hostedOk.message, /Hosted Option B \(HF\)/);
+    assert.match(hostedOk.message, /hosted simulation cells/);
     const hostedFallback = customRayOutcome({
       source: 'rust-local',
       serverSource: 'rust-object-local',
@@ -268,14 +270,14 @@ describe('two-point custom rays', () => {
     assert.equal(customRayProvenanceLabel(1), 'Custom two-point ray on local cells');
   });
 
-  test('hosted CGM catalog objects enable custom rays via Hosted Option B (HF), while Synthetic/ISM stay refused', () => {
+  test('hosted CGM catalog objects enable custom rays on hosted cells, while Synthetic/ISM stay refused', () => {
     const hosted = { ...local, id: 'cgm-488530', hdf5Path: undefined, suite: 'TNG50-1' } as CosmicObject;
     const hostedSup = customRaySupport(hosted);
     assert.equal(hostedSup.ok, true);
-    assert.match(hostedSup.text, /Needs hosted simulation cells/);
+    assert.equal(hostedSup.text, "Rays use this object's hosted simulation cells.");
+    const none = customRaySupport({ ...hosted, id: 'cgm-dreams', suite: 'DREAMS-CDM' });
+    assert.deepEqual([none.ok, none.text], [false, NO_HOSTED_CELLS], 'said before a ray is picked, not after a failed cast');
     assert.ok(hostedSup.text.length <= 90, 'the note stays short');
-    // before any cast the status line must not claim the rays use gas cells
-    assert.doesNotMatch(hostedSup.text, /Rays cast via/);
     assert.doesNotMatch(hostedSup.text, /Option B|HF/, 'no internal names');
     assert.equal(customRaySupport({ ...local, suite: 'Synthetic' }).ok, false);
     assert.equal(customRaySupport({ ...local, scale: 'ISM', unit: 'pc' }).ok, false);
@@ -323,8 +325,12 @@ describe('two-point custom rays', () => {
     assert.match(html, /attachTwoPointPickerUi\(viewer, box, bridge\)/);
     // picked points are box axes in the 3D world; the server's cells are in the disk frame
     assert.match(html, /type: "cgs:custom-ray", id, p0_kpc: worldToCells\(p0_kpc\), p1_kpc: worldToCells\(p1_kpc\)/);
-    assert.match(html, /row\.source === "custom-two-point" && p0 && p1\) \{ p0 = cellsToWorld\(p0\); p1 = cellsToWorld\(p1\); \}/);
+    assert.match(html, /row\.source !== "tng-salsa" && p0 && p1\) \{ p0 = cellsToWorld\(p0\); p1 = cellsToWorld\(p1\); \}/);
     assert.match(html, /msg\.type === "cgs:custom-ray-result"/);
+    // a slider names itself, its answer comes in the frame of the cells, and a held slider is not pulled back
+    assert.match(html, /rayId: "custom-ray",\n\s+moved,/);
+    assert.match(html, /msg\.frame === "cells" \? cellsToWorld : /);
+    assert.match(html, /if \(!document\.querySelector\("#picker-root input:active"\)\) syncPickerInputs/);
     assert.match(html, /id="pill-two-point"/);
   });
 
@@ -403,11 +409,11 @@ describe('two-point custom rays', () => {
       const out = customRayOutcome(res);
       assert.equal(out.ok, true);
       assert.equal(out.cells, 'simulation');
-      assert.match(out.message, /Hosted Option B \(HF\) ArepoTng gas cells/);
+      assert.match(out.message, /hosted simulation cells \(ArepoTng\)/);
       assert.match(customRaySupport(obj, out.cells).text, /^Last ray: hosted simulation cells/);
       const meta = hostedCustomRayMeta(out.cells, 2);
-      assert.equal(meta.provenanceLabel, 'Hosted Option B (HF) custom ray (2 rays this session)');
-      assert.equal(meta.cacheStatus, 'HOSTED-OPTION-B');
+      assert.equal(meta.provenanceLabel, 'Hosted simulation cells, custom ray (2 rays this session)');
+      assert.equal(meta.cacheStatus, 'HOSTED-CELLS');
       // before the response arrives nothing is claimed
       assert.equal(hostedCustomRayMeta(undefined, 1).cacheStatus, 'PENDING');
       assert.equal(hostedCustomRayMeta(null, 1).cacheStatus, 'UNCONFIRMED');
@@ -424,7 +430,7 @@ describe('two-point custom rays', () => {
       try {
         for (const [suite, c] of first) {
           const obj = { ...hostedObj(c.id), suite, baseUrl: c.baseUrl } as CosmicObject;
-          assert.equal(customRaySupport(obj).ok, true, `${suite} must allow custom rays`);
+          assert.equal(customRaySupport(obj).ok, publishesGasCells(obj), suite);
           for (const real of [true, false]) {
             let sentBase: unknown;
             globalThis.fetch = (async (u: string, init?: RequestInit) => {

@@ -2,11 +2,12 @@
  * Two-point custom sightlines picked in the 3D view (portals/shared/js/picker.js inside unified3d).
  *
  * The iframe posts `cgs:custom-ray` {id, p0_kpc, p1_kpc}; the app checks it here and casts it: local objects on
- * the opened snapshot (`POST /api/ray/cast`), hosted catalog objects on Hosted Option B (HF) gas cells when a
- * CGS1 bundle is published (`POST /api/hosted/raycast`). Without cells the cast fails and says so. Every label
+ * the opened snapshot (`POST /api/ray/cast`), hosted catalog objects on their hosted gas cells when
+ * those are published (`POST /api/hosted/raycast`). Without cells the cast fails and says so. Every label
  * here is worded from the response (`data_provenance`, `synthetic`, capsule), never from the object type.
  */
-import type { HostedSightlineEntry } from '../api/coreClient';
+import { HOSTED_CELLS_PROVENANCE, type HostedSightlineEntry } from '../api/coreClient';
+import { publishesGasCells } from './hostedVizCube';
 import type { CosmicObject, RayGeometry, SightlineProvenanceCapsule } from '../types';
 import type { Map2DAxisId, ProjectedRay2D } from './fitsWorkspaceSync';
 
@@ -20,6 +21,8 @@ export const CUSTOM_RAY_SOURCE = 'custom-two-point';
 
 export const CUSTOM_RAY_NEEDS_CELLS =
   "Custom rays need this object's cell data. Open its HDF5 cutout (Open local data) to cast on the real cells.";
+
+export const NO_HOSTED_CELLS = 'No gas cells are published for this object, so only its stored rays have spectra';
 
 export interface CustomRayRequest {
   id: string;
@@ -52,7 +55,7 @@ const isLocalObject = (obj: CosmicObject): boolean =>
 /**
  * Whether the active object can cast a custom two-point ray, with the status line the 3D card shows.
  * `lastCells` is what the last cast on this object was actually on (from the response); before any cast the
- * line promises nothing. `ok` stays true after a procedural cast so the picker stays usable.
+ * line names the cells a ray will use, or says that none are published. `ok` stays true after a procedural cast so the picker stays usable.
  */
 export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells | null): CustomRaySupport {
   if (/synthetic|demo/i.test(obj.suite ?? '')) {
@@ -62,6 +65,7 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
     return { ok: false, text: 'Two-point rays need a CGM object (20 to 800 kpc).' };
   }
   const hosted = !isLocalObject(obj);
+  if (hosted && !publishesGasCells(obj)) return { ok: false, text: NO_HOSTED_CELLS };
   if (lastCells === 'procedural') {
     return {
       ok: true,
@@ -76,7 +80,7 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
       text:
         lastCells === 'simulation'
           ? 'Last ray: hosted simulation cells.'
-          : 'Needs hosted simulation cells for this object.',
+          : "Rays use this object's hosted simulation cells.",
     };
   }
   return { ok: true, text: `Rays use the cells of ${obj.name}.` };
@@ -223,7 +227,7 @@ export function hostedCustomRayMeta(
   const rayCount = sessionRayCount(n);
   const count = rayCount > 1 ? ` (${rayCount} rays this session)` : '';
   if (cells === 'simulation') {
-    return { provenanceLabel: `Hosted Option B (HF) custom ray${count}`, cacheStatus: 'HOSTED-OPTION-B' };
+    return { provenanceLabel: `${HOSTED_CELLS_PROVENANCE}, custom ray${count}`, cacheStatus: 'HOSTED-CELLS' };
   }
   if (cells === 'procedural') {
     return {
@@ -238,7 +242,7 @@ export function hostedCustomRayMeta(
 }
 
 /**
- * Success only when the server cast on real cells (local HDF5 or Hosted Option B). The server's explicit
+ * Success only when the server cast on real cells (a local file or hosted cells). The server's explicit
  * `data_provenance` is read first; a procedural value, a Synthetic capsule or `synthetic: true` each mean the
  * procedural stand-in.
  */
@@ -258,7 +262,7 @@ export function customRayOutcome(res: {
   const procedural = (message: string): CustomRayResult => ({
     ok: false,
     message: res.fallbackReason
-      ? `No Hosted Option B (HF) gas cells (${res.fallbackReason}); ${message}`
+      ? `No hosted simulation cells (${res.fallbackReason}); ${message}`
       : message,
     cells: 'procedural',
   });
@@ -284,7 +288,7 @@ export function customRayOutcome(res: {
   }
   if (!fmt) return { ok: false, message: 'the server returned no snapshot provenance, so the cells cannot be confirmed' };
   if (res.serverSource === 'hosted_option_b') {
-    return { ok: true, message: `cast on Hosted Option B (HF) ${fmt} gas cells`, cells: 'simulation' };
+    return { ok: true, message: `cast on hosted simulation cells (${fmt})`, cells: 'simulation' };
   }
   return { ok: true, message: `cast on ${fmt} cells`, cells: 'simulation' };
 }
@@ -386,7 +390,12 @@ export function customRayFor(objectId: string, sid: string | null): HostedSightl
   return castRays.get(objectId)?.get(sid) ?? null;
 }
 
-/* The line a ray without an id was cast on, so 3D, the 2D map and Analysis draw that line and not one of their own. */
+/** The 3D page names the one slider that moved. */
+export const isRaySlider = (k: unknown): k is keyof RayGeometry =>
+  k === 'impactB' || k === 'azimuthDeg' || k === 'inclinationDeg';
+
+/* The line a ray without an id is cast on, in the frame of the cells, so 3D, the 2D map and Analysis draw that line
+   and not one of their own. */
 export const CAST_LINE_EVENT = 'cgs:cast-line';
 export interface CastLine {
   p0: Vec3;
@@ -395,7 +404,10 @@ export interface CastLine {
 }
 let castLine: { objectId: string; ray: RayGeometry; line: CastLine } | null = null;
 export function rememberCastLine(objectId: string, ray: RayGeometry, line: CastLine): void {
+  const shown = castLineFor(objectId, ray);
   castLine = { objectId, ray: { ...ray }, line };
+  // The cast names the same line again: nothing to draw anew.
+  if (shown && String([shown.p0, shown.p1]) === String([line.p0, line.p1])) return;
   window.dispatchEvent(new CustomEvent(CAST_LINE_EVENT));
 }
 /** The line cast for this object and these slider values; null when they have moved on. */

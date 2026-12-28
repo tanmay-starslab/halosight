@@ -677,8 +677,8 @@ async function diskRows(obj: CosmicObject, signal: AbortSignal): Promise<Rows> {
 
 /**
  * A library ray after its sliders moved from `from` to `to`; without a library ray at hand, the ray `to`
- * names in the library's convention. `cells` is for the cast (as `libraryRayForCast`), `box` for drawing
- * beside the library's own rays.
+ * names in the library's convention. Both are in the frame of the cells: `cells` is for the cast (as
+ * `libraryRayForCast`), `line` for drawing, with the ends in the library's order.
  */
 export async function moveLibraryRay(
   obj: CosmicObject,
@@ -686,18 +686,13 @@ export async function moveLibraryRay(
   to: RayAngles,
   halfKpc: number,
   signal: AbortSignal,
-): Promise<{ cells: { p0: Vec3; p1: Vec3 }; box: { p0: Vec3; p1: Vec3 } }> {
+): Promise<{ cells: { p0: Vec3; p1: Vec3 }; line: { p0: Vec3; p1: Vec3 } }> {
   const rows = await diskRows(obj, signal);
   // The angles are read along the stored direction, so the swap for the cast comes last.
   const disk = base
     ? moveRay(rotate(rows, base.p0), rotate(rows, base.p1), base.from, to)
     : rayFromAngles(to, halfKpc);
-  const back = (p: Vec3): Vec3 => [
-    rows[0][0] * p[0] + rows[1][0] * p[1] + rows[2][0] * p[2],
-    rows[0][1] * p[0] + rows[1][1] * p[1] + rows[2][1] * p[2],
-    rows[0][2] * p[0] + rows[1][2] * p[1] + rows[2][2] * p[2],
-  ];
-  return { cells: { p0: disk.p1, p1: disk.p0 }, box: { p0: back(disk.p0), p1: back(disk.p1) } };
+  return { cells: { p0: disk.p1, p1: disk.p0 }, line: disk };
 }
 
 /** Writes the true inclination on catalogue entries that state none, from their end points. */
