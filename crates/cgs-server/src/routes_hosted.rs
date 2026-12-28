@@ -1524,6 +1524,8 @@ const BUNDLE_PATIENCE: Duration = Duration::from_secs(20);
 struct Attempt {
     /// The caller tries again itself and reports one failure for the whole series.
     in_series: bool,
+    /// The failure of a try in a series, not reported yet.
+    held: Option<cache::CircuitPermit>,
     /// Set when the try failed in a way that a later one can work.
     transient: bool,
 }
@@ -1533,7 +1535,7 @@ impl Attempt {
         self.transient = true;
         match wait {
             Some(w) => permit.record_retry_after(w),
-            None if self.in_series => drop(permit),
+            None if self.in_series => self.held = Some(permit),
             None => permit.record_failure(),
         }
     }
@@ -1575,7 +1577,7 @@ pub(crate) async fn fetch_bundle_to_disk(
     let mut n = 0;
     loop {
         n += 1;
-        let mut attempt = Attempt { in_series: true, transient: false };
+        let mut attempt = Attempt { in_series: true, ..Attempt::default() };
         // No total deadline: bundles run from ~170 MB to several GB; the hosted client's
         // connect/read timeouts still stop a stalled transfer, and `None` keeps the download
         // resumable.
@@ -1587,20 +1589,23 @@ pub(crate) async fn fetch_bundle_to_disk(
             Ok((_file, hdr)) => return Ok(hdr),
             Err(e) => e,
         };
-        if !attempt.transient {
-            return Err((status, msg, None));
+        let wait = state.circuit_breaker.open_for(&host).unwrap_or(Duration::from_secs(1 << n));
+        let give_up = !attempt.transient || n >= tries || started.elapsed() + wait > BUNDLE_PATIENCE;
+        if attempt.transient {
+            tracing::warn!("download of {url} failed (try {n}, HTTP {}): {msg}", status.as_u16());
         }
-        let open = state.circuit_breaker.open_for(&host);
-        let wait = open.unwrap_or(Duration::from_secs(1 << n));
-        let give_up = n >= tries || started.elapsed() + wait > BUNDLE_PATIENCE;
-        tracing::warn!("download of {url} failed (try {n}, HTTP {}): {msg}", status.as_u16());
         if give_up {
-            if open.is_none() {
-                state.circuit_breaker.record_failure(&host);
+            if let Some(permit) = attempt.held {
+                permit.record_failure();
+            }
+            if !attempt.transient {
+                return Err((status, msg, None));
             }
             let wait = state.circuit_breaker.open_for(&host).unwrap_or(Duration::from_secs(5));
             return Err((status, msg, Some(wait.as_secs_f64().ceil() as u64)));
         }
+        // an unsettled permit may be the host's only probe: free it for the next try
+        drop(attempt);
         tokio::time::sleep(wait).await;
     }
 }

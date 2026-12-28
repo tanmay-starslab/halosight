@@ -1198,7 +1198,10 @@ async fn load_or_fetch_hosted_bundle(
         let cache_header = match fetched {
             Ok(hdr) => hdr.to_string(),
             Err((status, msg, wait @ Some(_))) => {
-                network_err = Some(format!("{url}: HTTP {} ({msg})", status.as_u16()));
+                // a refusal by our own breaker must not hide the failure that opened it
+                if network_err.is_none() || !msg.contains("circuit breaker open") {
+                    network_err = Some(format!("{url}: HTTP {} ({msg})", status.as_u16()));
+                }
                 retry_after = wait;
                 continue;
             }
@@ -3843,6 +3846,31 @@ mod tests {
         let (st, body) = cast_488530(&state).await;
         assert_eq!((st, body["cache_status"].as_str()), (StatusCode::OK, Some("HIT")), "{body}");
         assert_eq!(*log.lock().unwrap(), [CELLS_488530]);
+    }
+
+    #[tokio::test]
+    async fn refused_series_leaves_the_probe_of_another_download_alone() {
+        let (mut state, log) = hf_stand_in(|_, _| StatusCode::OK.into_response()).await;
+        state.circuit_breaker = crate::cache::CircuitBreakerRegistry::new(1, std::time::Duration::from_millis(50));
+        state.circuit_breaker.record_failure("127.0.0.1");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let probe = state.circuit_breaker.allow_request("127.0.0.1").expect("half-open probe");
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(log.lock().unwrap().is_empty());
+        probe.record_success();
+        assert_eq!(state.circuit_breaker.state("127.0.0.1"), crate::cache::CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn blocked_redirects_are_not_repeated_and_still_stop_after_three_files() {
+        let (state, log) =
+            hf_stand_in(|_, _| (StatusCode::FOUND, [("location", "http://127.0.0.1:1/x")]).into_response()).await;
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!((st, body["retry_after_s"].as_u64()), (StatusCode::SERVICE_UNAVAILABLE, Some(60)), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("redirect"), "{body}");
+        let asked = log.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:?}");
     }
 
     #[tokio::test]
