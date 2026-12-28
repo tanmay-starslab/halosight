@@ -993,8 +993,8 @@ impl SpatialIndex {
     ///
     /// - When `spec.step_kpc` is `None` (default), uses **exact mesh-free Voronoi bisector
     ///   face-to-face ray-stepping** (SALSA; Nelson et al. 2025, arXiv:2510.19904, Appendix A),
-    ///   with analytical cell chord lengths `dl_kpc`. A crossing can be missed only when it is about as
-    ///   short as the rounding of an f32 position (docs/SIGHTLINE_ESTIMATORS.md, "Nearest cell").
+    ///   with analytical cell chord lengths `dl_kpc`. Cells are looked up at f32
+    ///   positions, so a crossing about as short as their rounding can be missed (docs/SIGHTLINE_ESTIMATORS.md, "Nearest cell").
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
@@ -1738,9 +1738,9 @@ impl SpatialIndex {
                     break;
                 }
 
-                // A cell k that the ray crosses between i and j always holds the point of the face i/j,
-                // so look exactly there: a cell shorter than the distance between two lookups on the two
-                // sides of the face would be missed. The faces, in f64, decide if k really comes before j.
+                // If the ray crosses other cells between i and j, one of them holds the point of the face
+                // i/j, so look exactly there: lookups on the two sides of the face would miss a cell that
+                // lies between them. The faces, in f64, decide if k really comes before j.
                 let k = nearest(ray_point_f32(origin, dir, t_ij)).map_or(cell_j, |(h, _)| h);
                 if k != cell_i
                     && k != cell_j
