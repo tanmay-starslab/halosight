@@ -327,6 +327,10 @@ describe('two-point custom rays', () => {
     assert.match(html, /type: "cgs:custom-ray", id, p0_kpc: worldToCells\(p0_kpc\), p1_kpc: worldToCells\(p1_kpc\)/);
     assert.match(html, /row\.source !== "tng-salsa" && p0 && p1\) \{ p0 = cellsToWorld\(p0\); p1 = cellsToWorld\(p1\); \}/);
     assert.match(html, /msg\.type === "cgs:custom-ray-result"/);
+    // a slider names itself, its answer comes in the frame of the cells, and a held slider is not pulled back
+    assert.match(html, /rayId: "custom-ray",\n\s+moved,/);
+    assert.match(html, /msg\.frame === "cells" \? cellsToWorld : /);
+    assert.match(html, /if \(!document\.querySelector\("#picker-root input:active"\)\) syncPickerInputs/);
     assert.match(html, /id="pill-two-point"/);
   });
 

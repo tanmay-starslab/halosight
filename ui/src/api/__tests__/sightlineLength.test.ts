@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { defaultRayLengthKpc, rayFromStudioAngles, sightlineLengthKpc } from '../client';
+import { rayFromAngles } from '../../lib/movedRay';
 
 // Same cases as `test_scale_sightline_length_defaults` (cgs-core) and
 // `default_ray_length_follows_scale_preset` (cgs-server).
@@ -35,9 +36,9 @@ describe('3D overlay ray length', () => {
   const fnSrc = html.slice(html.indexOf('function rayEndpoints('), html.indexOf('class UnifiedStudioApp'));
   const turnSrc = html.slice(html.indexOf('function twoPointRows('), html.indexOf('function attachTwoPointPicker('));
   type Rays = (half: number, b: number, az: number, inc: number) => { p0: number[]; p1: number[] };
-  const rays = (scale: string, r200c: string, halfBox = '', frame: Record<string, number[]> = {}): Rays =>
-    new Function('qs', 'scale', 'viewer', `const app = { config: {} }; ${turnSrc}; ${fnSrc}; return rayEndpoints;`)(
-      new URLSearchParams({ ...(r200c ? { r200c } : {}), ...(halfBox ? { half_box_kpc: halfBox } : {}) }), scale, { frame }) as Rays;
+  const rays = (scale: string, r200c: string, halfBox = '', frame: Record<string, number[]> = {}, catalog = ''): Rays =>
+    new Function('qs', 'scale', 'viewer', 'mode', 'catalogUrlParam', `const app = { config: {} }; ${turnSrc}; ${fnSrc}; return rayEndpoints;`)(
+      new URLSearchParams({ ...(r200c ? { r200c } : {}), ...(halfBox ? { half_box_kpc: halfBox } : {}) }), scale, { frame }, 'hosted', catalog) as Rays;
   const length = (r: { p0: number[]; p1: number[] }) => Math.hypot(r.p1[0] - r.p0[0], r.p1[1] - r.p0[1], r.p1[2] - r.p0[2]);
 
   it('unified3d draws the per-scale default, not 1.1 x box', () => {
@@ -57,9 +58,13 @@ describe('3D overlay ray length', () => {
     const toCells = (p: number[]) => [frame.xhat, frame.yhat, frame.Lhat].map((r) => r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
     for (const [impactB, azimuthDeg, inclinationDeg] of [[0.3, 40, 60], [0.1, 200, 8], [0.8, 310, 130]]) {
       const cast = rayFromStudioAngles(obj, { impactB, azimuthDeg, inclinationDeg });
-      const drawn = rays('CGM', '250', '300', frame)(400, impactB, azimuthDeg, inclinationDeg);
-      for (const k of ['p0', 'p1'] as const) {
-        toCells(drawn[k]).forEach((v, i) => assert.ok(Math.abs(v - cast[k][i]) < 1e-9, `${k}[${i}]: ${v} for ${cast[k][i]}`));
+      // An object with stored sightlines: the first slider step casts in their convention, so the line at rest has it too.
+      const moved = rayFromAngles({ bKpc: impactB * 300, azimuthDeg, inclinationDeg }, 250);
+      for (const [catalog, want] of [['', cast], ['catalog.json', moved]] as const) {
+        const drawn = rays('CGM', '250', '300', frame, catalog)(400, impactB, azimuthDeg, inclinationDeg);
+        for (const k of ['p0', 'p1'] as const) {
+          toCells(drawn[k]).forEach((v, i) => assert.ok(Math.abs(v - want[k][i]) < 1e-9, `${catalog} ${k}[${i}]: ${v} for ${want[k][i]}`));
+        }
       }
     }
   });
