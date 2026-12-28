@@ -32,7 +32,7 @@
 <p align="center"><sub>TNG50 subhalo 488530. Draw a sightline, move its end, and the spectra are computed again from the simulation's gas cells.</sub></p>
 
 > [!NOTE]
-> The pictures and numbers here are from v0.9.5, and the [installers](#install) of that release have everything shown. They are not signed, so macOS and Windows warn you before the first start. The clips are screen recordings at real speed, made after the halo data had downloaded. The first sightline through a halo takes longer.
+> This page describes v0.9.5, and every picture was taken with it. The [installers](#install) are built from that version. They are not signed, so macOS and Windows warn you before the first start. The clips run at real speed, with the halo data already downloaded. The first sightline through a halo takes longer.
 
 ## What you can do
 
@@ -48,7 +48,7 @@ Turn the halo and switch between gas, temperature, metallicity, velocity and twe
   <img src="docs/readme/ions-still-light.jpg" alt="Animation: the 3D view of TNG50 subhalo 488530 turns while the field changes from hydrogen to H I, C IV, O VI and O VII" width="100%">
 </picture>
 
-<p align="center"><sub>H I stays in clumps near the disk. O VI and O VII fill the halo. The 3D ion views use an older ion model, so take numbers from spectra or from maps of the gas cells.</sub></p>
+<p align="center"><sub>The 3D ion views use an older ion model. Take numbers from spectra or from maps of the gas cells.</sub></p>
 
 ### Pick a line and fit it
 
@@ -83,7 +83,7 @@ Choose a column, a weighted mean, a slice, a maximum or a minimum, with fast or 
 
 ### Measure a region
 
-Draw a circle, an annulus, a box or a polygon on a map and read its statistics. Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px. Larger maps return an error instead.
+Draw a circle, an annulus, a box or a polygon on a map. Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px. On larger maps they return an error.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/region-still-dark.jpg">
@@ -99,7 +99,7 @@ Draw a circle, an annulus, a box or a polygon on a map and read its statistics. 
 
 HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
 
-HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Maps keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. Without thinning, a file that does not fit in memory is refused, with the number of cells that fits. A file that can only be thinned in blocks is not rescaled, and the map says so.
+HDF5 files need Python 3 with `numpy` and `h5py`. A file with more than 5 million gas cells is thinned to 1 million by default. Maps then keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused. A file that can only be thinned in blocks is not rescaled, and the map says so.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -112,7 +112,7 @@ A local snapshot with star particles can also be mapped by stellar mass, age, me
 
 ### Run a survey from one file
 
-One TOML file names the objects, the sightlines, the ions and the mock observation. `cgs survey run` casts every sightline on hosted gas cells and fits Voigt components to every ion. It writes tables, spectra, covering fractions, a methods paragraph and a provenance record. Run the same command again to continue an interrupted survey. See [docs/BATCH_SURVEY.md](docs/BATCH_SURVEY.md).
+One TOML file names the objects, the sightlines, the ions and the mock observation. `cgs survey run` casts every sightline on hosted gas cells and fits every ion. Run the same command again to continue an interrupted survey. The installers do not contain `cgs`, so [build from source](#install) to use it. See [docs/BATCH_SURVEY.md](docs/BATCH_SURVEY.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/survey-dark.png">
@@ -123,7 +123,7 @@ One TOML file names the objects, the sightlines, the ions and the mock observati
 
 ### Use other astronomy codes
 
-The Labs menu holds 46 toolkits built around community codes. With the six managed Python environments installed, 23 ran the original package by default and one more ran it when asked. Their windows show the package's own numbers, and mark the few that stay built-in at the number itself. The other 22 stayed on HaloSight's built-in version. Each result names the code that ran and the parts it did not compute. The full table is in [docs/TOOLKIT_ENGINE_STATUS.md](docs/TOOLKIT_ENGINE_STATUS.md), measured on 2026-12-24.
+The Labs menu holds 46 toolkits built around community codes. With the six managed Python environments installed, 23 ran the original package by default and one more ran it when asked. Their windows show the package's own numbers, and mark the few that stay built-in at the number itself. The other 22 stayed on HaloSight's built-in version. Each result names the code that ran and the parts it did not compute. The full table is in [docs/TOOLKIT_ENGINE_STATUS.md](docs/TOOLKIT_ENGINE_STATUS.md), measured on 2026-12-24 with v0.9.4.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/lab-lenstronomy-dark.jpg">
@@ -196,7 +196,7 @@ make dev     # serve on http://127.0.0.1:8790
 
 ## Also included
 
-- The `cgs` command line, with recipes in [docs/CLI_COOKBOOK.md](docs/CLI_COOKBOOK.md)
+- The `cgs` command line, in a build from source, with recipes in [docs/CLI_COOKBOOK.md](docs/CLI_COOKBOOK.md)
 - A 114-method Python SDK and a 56-tool MCP server, for scripts and agents
 - Render Studio for figures: camera presets, stars and slices, with PNG and PDF export from the 3D view
 - Remote compute over SSH and Slurm
