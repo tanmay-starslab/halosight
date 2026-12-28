@@ -708,9 +708,11 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
         // 200 kpc, 60k-cell budget), +-0.15 dex, measured on 2026-12-28.
         // The values of 2026-12-04 (1.319 and 1.292) were wrong. The TNG50-1 gas loaded within 200 kpc
         // covers only half of the map, and each pixel with gas in one galaxy alone was scored against
-        // the floor n_H = 10^-6.8 cm^-3. Since 1d499294d only pixels with gas in both count. That rule
-        // alone moves the FIRE-2 value from 1.321 to 0.771. The disk frame fix a734e76fd (the
-        // rotation was applied twice) gives the rest. All cells instead of 60k give 0.735 and 0.636.
+        // the floor n_H = 10^-6.8 cm^-3. Since 1d499294d only pixels with gas in both count, which
+        // alone moves the FIRE-2 value from 1.321 to 0.771 (same files, same reader). The disk frame
+        // fix a734e76fd gives 0.738. The m12i file was rebuilt with stars on 2026-12-05: the code of
+        // 2026-12-04 gives 1.321 on it, so the new file is not the cause. Nor is the cell budget: all
+        // cells give 0.735 and 0.636.
         let expected_rmse = match (*name0, *name_b) {
             ("TNG50-1", "FIRE-2") => 0.738,
             ("TNG50-1", "SIMBA-100") => 0.635,
