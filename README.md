@@ -34,7 +34,7 @@
 <p align="center"><sub>Click two points, and the spectra between them are computed from the simulation's gas cells. TNG50 subhalo 488530.</sub></p>
 
 > [!NOTE]
-> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** differs, and region statistics fail on maps larger than 256 px. Clips run at real speed with the data already downloaded. The first sightline through an object takes longer.
+> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** and the names of data sources differ, and region statistics fail on maps larger than 256 px. Clips run at real speed with the data already downloaded. A first sightline takes longer.
 
 ## What you can do
 
@@ -95,7 +95,7 @@ HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS a
   <img src="docs/readme/local-open-light.jpg" alt="Open dialog after inspecting a local FIRE-2 snapshot: the code name, redshift, box size, particle counts, field names, and a notice that Auto loads at most one million of the 15.13 million gas cells" width="100%">
 </picture>
 
-<p align="center"><sub>The public FIRE-2 m11d snapshot after Inspect, before it is loaded.</sub></p>
+<p align="center"><sub>The public FIRE-2 m11d snapshot after Inspect, before loading.</sub></p>
 
 ### Run a survey, or use other codes
 
