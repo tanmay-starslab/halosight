@@ -88,7 +88,7 @@ Map the gas cells at up to 4096 px on a side, and save PNG, FITS or NPY files. M
 
 ### Open your own snapshot
 
-HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Set the cell budget to Unlimited before you measure on a map.
+HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Choose the Unlimited cell budget before you measure on a map.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -139,11 +139,11 @@ Sightlines through gas cells need the desktop app or the server. [Data and limit
 
 Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest). The app tells you about new versions but does not install them.
 
-| System | File | First start |
-| :--- | :--- | :--- |
-| macOS, Apple silicon or Intel | `.dmg` | Not notarized. Move it to Applications, then run the command below once |
-| Windows, x86&#8209;64 | `.msi` or `.exe` | Not signed. Windows may warn you |
-| Linux, x86&#8209;64 | `.AppImage`, `.deb` or `.rpm` | Not signed. Needs glibc 2.35 and WebKitGTK 4.1, or the [Apptainer image](docs/DEPLOYMENT.md) |
+| File | First start |
+| :--- | :--- |
+| macOS, Apple silicon or Intel: `.dmg` | Not notarized. Move it to Applications, then run the command below once |
+| Windows, x86&#8209;64: `.msi` or `.exe` | Not signed. Windows may warn you |
+| Linux, x86&#8209;64: `.AppImage`, `.deb` or `.rpm` | Not signed. Needs glibc 2.35 and WebKitGTK 4.1, or the [Apptainer image](docs/DEPLOYMENT.md) |
 
 ```bash
 xattr -cr /Applications/HaloSight.app   # macOS only
@@ -180,7 +180,7 @@ To report a problem, use the Help menu. Nothing is sent until you submit the Git
 
 ## Citation
 
-The paper is Singh et al. (in prep.). Until it is out, cite the release you used:
+The paper is Singh et al. (in prep.). Until it is out, cite the release:
 
 ```bibtex
 @software{halosight,
