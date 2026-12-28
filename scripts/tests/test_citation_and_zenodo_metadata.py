@@ -330,16 +330,16 @@ class TestCitationAndZenodoMetadata(unittest.TestCase):
         self.assertIn("Singh et al. (in prep.)", section)
         self.assertNotRegex(section, r"(?i)\bdoi\b", "no DOI exists for the software or the paper")
         cff = CITATION_PATH.read_text(encoding="utf-8")
-        cff_field = lambda key: re.search(rf'^[\s-]*{key}:\s*"([^"]+)"', cff, re.M).group(1)
+        cff_field = dict(re.findall(r'^[\s-]*([\w-]+):\s*"([^"]+)"', cff, re.M))
         bib = dict(re.findall(r"^  (\w+)\s*= \{+(.*?)\}+,?$", section, re.M))
         self.assertEqual(
             bib,
             {
-                "author": f"{cff_field('family-names')}, {cff_field('given-names')}",
-                "title": cff_field("title"),
-                "year": cff_field("date-released")[:4],
-                "version": cff_field("version"),
-                "url": f"{cff_field('repository-code')}/releases/tag/v{cff_field('version')}",
+                "author": f"{cff_field['family-names']}, {cff_field['given-names']}",
+                "title": cff_field["title"],
+                "year": cff_field["date-released"][:4],
+                "version": cff_field["version"],
+                "url": f"{cff_field['repository-code']}/releases/tag/v{cff_field['version']}",
             },
         )
 
