@@ -47,6 +47,7 @@ from cgs_client.mcp import (  # noqa: E402, F401
     _read_bounded as _sdk_read_bounded,
     _validate_request_url,
     default_http_request as _sdk_default_http_request,
+    parse_args,
     urllib,
     validate_base_url,
     validate_task_id,
@@ -694,6 +695,7 @@ class CgsMcpServer(_SdkCgsMcpServer):
 
 
 def main() -> int:
+    parse_args()
     try:
         server = CgsMcpServer()
     except Exception as exc:  # noqa: BLE001
