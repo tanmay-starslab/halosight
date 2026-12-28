@@ -6087,7 +6087,7 @@ pub async fn execute_scientific_tool(
                 Ok(_permit) => {
                     let resp = crate::fits_export_api::export_fits_2d_handler(
                         State(state.clone()),
-                        Json(fits_req),
+                        crate::binary_payload::MapBody(fits_req, None),
                     )
                     .await;
                     decode_handler_response(resp).await

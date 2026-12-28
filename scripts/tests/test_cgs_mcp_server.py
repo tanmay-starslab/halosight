@@ -2185,3 +2185,16 @@ def test_mcp_packaged_console_entrypoint_and_stdio_smoke() -> None:
     assert len(lines) == 2
     assert lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
     assert lines[1]["result"] == {}
+
+
+@pytest.mark.parametrize("args, code, words", [(["--help"], 0, "stdin"), (["--version"], 0, "halosight-mcp "), (["--bogus"], 2, "--bogus")])
+def test_help_version_and_unknown_options_do_not_start_the_server(args, code, words):
+    """The server reads stdin, so an ignored option looks like a hang. The pipe stays open here, as a terminal would."""
+    script = Path(__file__).resolve().parents[1] / "cgs_mcp_server.py"
+    proc = subprocess.Popen([sys.executable, str(script), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert proc.wait(timeout=60) == code
+        assert words in proc.stdout.read()
+    finally:
+        proc.kill()
+        proc.communicate()

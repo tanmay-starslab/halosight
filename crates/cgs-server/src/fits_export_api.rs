@@ -10,7 +10,7 @@
 //!   on the active `GasSnapshot`, serializes a standards-compliant 3D FITS 4.0 (`NAXIS = 3`) cube
 //!   with physical kpc WCS headers, and streams `application/fits`.
 
-use crate::{api_helpers::demo_prefix, routes_spectra::resolve_snapshot_for_request, AppState};
+use crate::{api_helpers::demo_prefix, binary_payload::MapBody, routes_spectra::resolve_snapshot_for_request, AppState};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -25,6 +25,7 @@ use cgs_core::{
     volume::{voxelize_cube, VolumeField, VolumeRequest},
 };
 use serde::{de, Deserialize, Deserializer};
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Maximum pixel count for direct 2D FITS exports (`4096 × 4096`).
@@ -32,21 +33,22 @@ pub const MAX_DIRECT_FITS_2D_VALUES: usize = 4096 * 4096;
 
 /// Maximum HTTP body size for `POST /api/export/fits-2d` (256 MiB) so valid
 /// `4096 × 4096` JSON pixel arrays from `Observatory2DInspector` are accepted
-/// while [`deserialize_bounded_optional_f32_vec`] bounds decoded element count.
+/// while [`deserialize_bounded_optional_vec`] bounds decoded element count.
 pub const MAX_FITS_2D_BODY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Streaming serde deserializer for `FitsExport2DRequest::values` that rejects
+/// Streaming serde deserializer for map pixels (`null` for no value) that rejects
 /// arrays exceeding [`MAX_DIRECT_FITS_2D_VALUES`] before full allocation.
-fn deserialize_bounded_optional_f32_vec<'de, D>(
+pub(crate) fn deserialize_bounded_optional_vec<'de, D, T>(
     deserializer: D,
-) -> Result<Option<Vec<Option<f32>>>, D::Error>
+) -> Result<Option<Vec<Option<T>>>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    struct BoundedOptVecVisitor;
+    struct BoundedOptVecVisitor<T>(PhantomData<T>);
 
-    impl<'de> de::Visitor<'de> for BoundedOptVecVisitor {
-        type Value = Option<Vec<Option<f32>>>;
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for BoundedOptVecVisitor<T> {
+        type Value = Option<Vec<Option<T>>>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(
@@ -73,21 +75,21 @@ where
         where
             D2: Deserializer<'de>,
         {
-            deserializer.deserialize_seq(BoundedSeqVisitor).map(Some)
+            deserializer.deserialize_seq(BoundedSeqVisitor(PhantomData)).map(Some)
         }
 
         fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
         where
             A: de::SeqAccess<'de>,
         {
-            BoundedSeqVisitor.visit_seq(seq).map(Some)
+            BoundedSeqVisitor(PhantomData).visit_seq(seq).map(Some)
         }
     }
 
-    struct BoundedSeqVisitor;
+    struct BoundedSeqVisitor<T>(PhantomData<T>);
 
-    impl<'de> de::Visitor<'de> for BoundedSeqVisitor {
-        type Value = Vec<Option<f32>>;
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for BoundedSeqVisitor<T> {
+        type Value = Vec<Option<T>>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(
@@ -106,7 +108,7 @@ where
                 .min(MAX_DIRECT_FITS_2D_VALUES)
                 .min(65_536);
             let mut out = Vec::with_capacity(cap);
-            while let Some(elem) = seq.next_element::<Option<f32>>()? {
+            while let Some(elem) = seq.next_element::<Option<T>>()? {
                 if out.len() >= MAX_DIRECT_FITS_2D_VALUES {
                     return Err(de::Error::custom(format!(
                         "values array exceeds maximum allowed length ({MAX_DIRECT_FITS_2D_VALUES})"
@@ -118,7 +120,7 @@ where
         }
     }
 
-    deserializer.deserialize_option(BoundedOptVecVisitor)
+    deserializer.deserialize_option(BoundedOptVecVisitor(PhantomData))
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -234,7 +236,7 @@ pub struct FitsExport2DRequest {
     #[serde(default)]
     pub box_size: Option<f64>,
     /// Optional direct 2D pixel array supplied by `Observatory2DInspector` (length `nx * ny`).
-    #[serde(default, deserialize_with = "deserialize_bounded_optional_f32_vec")]
+    #[serde(default, deserialize_with = "deserialize_bounded_optional_vec")]
     pub values: Option<Vec<Option<f32>>>,
     /// Optional explicit physical unit (`BUNIT`) when exporting client-supplied 2D arrays.
     #[serde(default)]
@@ -359,8 +361,20 @@ pub async fn fits_2d_concurrency_guard_middleware(
 /// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
 pub async fn export_fits_2d_handler(
     State(state): State<AppState>,
-    Json(req): Json<FitsExport2DRequest>,
+    MapBody(mut req, block): MapBody<FitsExport2DRequest, MAX_FITS_2D_BODY_BYTES>,
 ) -> Response {
+    if let Some(block) = block {
+        if block.len() > MAX_DIRECT_FITS_2D_VALUES {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Map of {} pixels exceeds the limit of {MAX_DIRECT_FITS_2D_VALUES}", block.len())
+                })),
+            )
+                .into_response();
+        }
+        req.values = Some((0..block.len()).map(|i| Some(block.get(i) as f32)).collect());
+    }
     // Fast path: Observatory2DInspector exporting an inspected 2D array directly with WCS metadata
     if let Some(mut raw_vals) = req.values {
         let nx = req.nx.or(req.size).unwrap_or(0);
@@ -2151,7 +2165,7 @@ mod tests {
             }
         }
 
-        let err = super::deserialize_bounded_optional_f32_vec(InfiniteOptArrayDe(
+        let err = super::deserialize_bounded_optional_vec::<_, f32>(InfiniteOptArrayDe(
             super::MAX_DIRECT_FITS_2D_VALUES + 1,
         ))
         .unwrap_err();
@@ -2240,7 +2254,7 @@ mod tests {
             wcs_projection: None,
             cdelt_deg: None,
         };
-        let resp = super::export_fits_2d_handler(axum::extract::State(state), axum::Json(req)).await;
+        let resp = super::export_fits_2d_handler(axum::extract::State(state), super::MapBody(req, None)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let disp = resp
             .headers()

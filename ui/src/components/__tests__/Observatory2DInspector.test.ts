@@ -6,6 +6,8 @@ import {
   type PvSlicePayload,
   type RegionStatsPayload,
 } from '../Observatory2DInspector';
+import { decodeBinaryPayload } from '../../api/binaryPayload';
+import type { Region2D } from '../../lib/apertureHistory';
 import type { WcsParams } from '../../lib/fitsObservatoryMath';
 import { withDom } from '../../test/domHarness';
 
@@ -577,6 +579,80 @@ describe('Observatory2DInspector: PV Diagram Axis Mapping & Async State Hardenin
         assert.equal(pvFetchUrls.length, 0, 'hosted-cube PV must never hit /api/regions/pv-slice or demo snapshot');
         assert.deepEqual(insp.getLastPv(), mockPv);
         assert.equal(pvEvents[pvEvents.length - 1]?.slit_length_kpc, 30);
+      } finally {
+        globalThis.fetch = origFetch;
+        insp.destroy();
+      }
+    });
+  });
+
+  it('sends only the pixels around a region, at every map size, and says why contours are missing', async () => {
+    await withDom(async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      const notes: string[] = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+        const body = init?.body as Uint8Array<ArrayBuffer>;
+        assert.ok(body.byteLength < 100_000, `${String(url)}: ${body.byteLength} bytes`);
+        bodies.push(decodeBinaryPayload(body.buffer) as Record<string, unknown>);
+        return new Response('{"error":"plain words"}', { status: 400 });
+      }) as typeof fetch;
+      let map: Map2DDescriptor = makeMap();
+      const insp = new Observatory2DInspector({
+        scopeId: 'test-window',
+        isHostOpen: () => true,
+        getActiveMap: () => map,
+        onRedraw: () => {},
+        onNotify: (_title, sub) => notes.push(sub ?? ''),
+      });
+      try {
+        const [w, h] = [2048, 1024];
+        const values = Float32Array.from({ length: w * h }, (_, i) => i % 65_521);
+        values[500 * w + 1000] = NaN;
+        // a log map has no photometry, whose text would replace the error
+        map = { ...makeMap(), width: w, height: h, values, unit: 'log cm^-2' };
+        const regions: Region2D[] = [
+          { kind: 'circle', cx: 1000.5, cy: 500.5, r: 20 },
+          { kind: 'annulus', cx: 1000.5, cy: 500.5, r_inner: 30, r_outer: 5 },
+          { kind: 'box', cx: 1000.5, cy: 500.5, width: 40, height: 10, angle_deg: 30 },
+          { kind: 'polygon', vertices: [[980, 480], [1030, 490], [1000, 530]] },
+          { kind: 'slit', x0: 980, y0: 490, x1: 1020, y1: 510, width_px: 5 },
+          { kind: 'circle', cx: 2047, cy: 2, r: 9 },
+        ];
+        for (const region of regions) {
+          bodies.length = 0;
+          insp.addRegion(region);
+          await new Promise((r) => setTimeout(r, 5));
+          const b = bodies[0] as { data: Float32Array; width: number; height: number; origin: number[]; map_size: number[] };
+          assert.deepEqual(b.map_size, [w, h]);
+          assert.equal(b.data.length, b.width * b.height);
+          assert.ok(b.data instanceof Float32Array);
+          for (let i = 0; i < b.data.length; i++) {
+            const at = (b.origin[1] + Math.floor(i / b.width)) * w + b.origin[0] + (i % b.width);
+            assert.ok(Object.is(b.data[i], values[at]), `${region.kind} pixel ${i}`);
+          }
+        }
+        const state = insp as unknown as InspectorInternalState;
+        assert.equal(state.statsMetaEl.textContent, 'Stats error: plain words');
+        bodies.length = 0;
+        await state.fetchContours();
+        await state.fetchContours();
+        assert.equal(bodies.length, 0);
+        map = makeMap();
+        await state.fetchContours();
+        const tooLarge = 'This tool works on maps up to 1024 px. This map has 2048 x 1024 px';
+        assert.deepEqual(notes, [tooLarge, 'plain words']);
+        // contours that were drawn in between vanish on the next large map, so the reason is given again
+        const large = { ...makeMap(), width: w, height: h, values };
+        map = large;
+        await state.fetchContours();
+        globalThis.fetch = (async () => new Response('{"levels":[]}')) as typeof fetch;
+        map = makeMap();
+        state.showContours = true;
+        await state.fetchContours();
+        map = large;
+        await state.fetchContours();
+        assert.deepEqual(notes, [tooLarge, 'plain words', tooLarge, tooLarge]);
       } finally {
         globalThis.fetch = origFetch;
         insp.destroy();

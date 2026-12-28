@@ -18,10 +18,16 @@
 //! holds the shortest f32 decimal, which parses to a nearby double; binary holds the exact f32
 //! widened to f64. Both round to the same f32, so neither loses information, but the doubles a
 //! JSON client and a binary client see for an f32 field can differ below f32 precision.
+//!
+//! The routes that take map pixels (`/api/regions/stats`, `/api/regions/contours`,
+//! `/api/export/fits-2d`) read the same frame as a request body, see [`MapBody`].
 
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Request};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::de::DeserializeOwned;
 use serde::ser::{
     self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
     SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
@@ -37,6 +43,8 @@ const MIN_LEN: usize = 16;
 const KEY: &str = "$cgsbin";
 const MAX_DECODE_DEPTH: usize = 64;
 const MAX_DECODE_ELEMENTS: usize = 64 * 1024 * 1024;
+/// A request header holds settings, never pixels.
+const MAX_REQUEST_HEAD_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct EncodeError(String);
@@ -158,6 +166,21 @@ fn decode_checked_with_limits(
     max_depth: usize,
     max_elements: usize,
 ) -> Result<serde_json::Value, DecodeError> {
+    let (mut value, data) = split_frame(buf, usize::MAX)?;
+    let mut total_elements = 0usize;
+    walk_decode(
+        &mut value,
+        data,
+        0,
+        max_depth,
+        max_elements,
+        &mut total_elements,
+    )?;
+    Ok(value)
+}
+
+/// Check the frame of a `CGSBIN01` payload and return its JSON header and its data section.
+fn split_frame(buf: &[u8], max_head: usize) -> Result<(serde_json::Value, &[u8]), DecodeError> {
     if buf.len() < HEADER_PREFIX_LEN {
         return Err(DecodeError(format!(
             "truncated header: expected at least {HEADER_PREFIX_LEN} bytes, got {}",
@@ -175,6 +198,11 @@ fn decode_checked_with_limits(
         return Err(DecodeError("invalid CGSBIN magic header".into()));
     }
     let head_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    if head_len > max_head {
+        return Err(DecodeError(format!(
+            "header of {head_len} bytes exceeds the limit of {max_head}"
+        )));
+    }
     let head_end = HEADER_PREFIX_LEN
         .checked_add(head_len)
         .ok_or_else(|| DecodeError("header length overflow".into()))?;
@@ -189,19 +217,9 @@ fn decode_checked_with_limits(
             "header end offset {head_end} is not 8-byte aligned"
         )));
     }
-    let mut value: serde_json::Value = serde_json::from_slice(&buf[HEADER_PREFIX_LEN..head_end])
+    let value: serde_json::Value = serde_json::from_slice(&buf[HEADER_PREFIX_LEN..head_end])
         .map_err(|e| DecodeError(format!("invalid header JSON: {e}")))?;
-    let data = &buf[head_end..];
-    let mut total_elements = 0usize;
-    walk_decode(
-        &mut value,
-        data,
-        0,
-        max_depth,
-        max_elements,
-        &mut total_elements,
-    )?;
-    Ok(value)
+    Ok((value, &buf[head_end..]))
 }
 
 fn walk_decode(
@@ -224,54 +242,8 @@ fn walk_decode(
                     "$cgsbin reference object must not contain extra keys".into(),
                 ));
             }
-            let arr = ref_val
-                .as_array()
-                .ok_or_else(|| DecodeError("$cgsbin reference must be a 3-element array".into()))?;
-            if arr.len() != 3 {
-                return Err(DecodeError(format!(
-                    "$cgsbin reference must have 3 elements, got {}",
-                    arr.len()
-                )));
-            }
-            let dt = arr[0]
-                .as_str()
-                .ok_or_else(|| DecodeError("$cgsbin dtype must be a string".into()))?;
-            let width = match dt {
-                "f32" => 4usize,
-                "f64" => 8usize,
-                other => {
-                    return Err(DecodeError(format!(
-                        "unsupported $cgsbin dtype: {other:?}"
-                    )));
-                }
-            };
-            let off_u64 = arr[1]
-                .as_u64()
-                .ok_or_else(|| DecodeError("$cgsbin offset must be a non-negative integer".into()))?;
-            let len_u64 = arr[2]
-                .as_u64()
-                .ok_or_else(|| DecodeError("$cgsbin length must be a non-negative integer".into()))?;
-            let off = usize::try_from(off_u64)
-                .map_err(|_| DecodeError("$cgsbin offset exceeds usize".into()))?;
-            let len = usize::try_from(len_u64)
-                .map_err(|_| DecodeError("$cgsbin length exceeds usize".into()))?;
-            if !off.is_multiple_of(width) {
-                return Err(DecodeError(format!(
-                    "$cgsbin offset {off} is not aligned to {width} bytes"
-                )));
-            }
-            let byte_len = len
-                .checked_mul(width)
-                .ok_or_else(|| DecodeError("$cgsbin block byte length overflow".into()))?;
-            let end = off
-                .checked_add(byte_len)
-                .ok_or_else(|| DecodeError("$cgsbin block end offset overflow".into()))?;
-            let slice = data.get(off..end).ok_or_else(|| {
-                DecodeError(format!(
-                    "$cgsbin block out of bounds: {off}..{end} > {}",
-                    data.len()
-                ))
-            })?;
+            let (width, slice) = resolve_block(ref_val, data)?;
+            let len = slice.len() / width;
             let next_total = total_elements
                 .checked_add(len)
                 .ok_or_else(|| DecodeError("decoded element count overflow".into()))?;
@@ -285,17 +257,8 @@ fn walk_decode(
             let mut out = Vec::new();
             out.try_reserve_exact(len)
                 .map_err(|_| DecodeError("allocation failed while decoding $cgsbin block".into()))?;
-            for chunk in slice.chunks_exact(width) {
-                let f = if width == 4 {
-                    f64::from(f32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ]))
-                } else {
-                    f64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ])
-                };
+            for i in 0..len {
+                let f = read_float(slice, width, i);
                 if f.is_finite() {
                     out.push(
                         serde_json::Number::from_f64(f)
@@ -323,6 +286,147 @@ fn walk_decode(
         _ => {}
     }
     Ok(())
+}
+
+/// Element width in bytes and raw bytes of the block a `[dtype, byte_offset, len]` reference names.
+fn resolve_block<'a>(
+    ref_val: &serde_json::Value,
+    data: &'a [u8],
+) -> Result<(usize, &'a [u8]), DecodeError> {
+    let arr = ref_val
+        .as_array()
+        .ok_or_else(|| DecodeError("$cgsbin reference must be a 3-element array".into()))?;
+    if arr.len() != 3 {
+        return Err(DecodeError(format!(
+            "$cgsbin reference must have 3 elements, got {}",
+            arr.len()
+        )));
+    }
+    let dt = arr[0]
+        .as_str()
+        .ok_or_else(|| DecodeError("$cgsbin dtype must be a string".into()))?;
+    let width = match dt {
+        "f32" => 4usize,
+        "f64" => 8usize,
+        other => {
+            return Err(DecodeError(format!(
+                "unsupported $cgsbin dtype: {other:?}"
+            )));
+        }
+    };
+    let off_u64 = arr[1]
+        .as_u64()
+        .ok_or_else(|| DecodeError("$cgsbin offset must be a non-negative integer".into()))?;
+    let len_u64 = arr[2]
+        .as_u64()
+        .ok_or_else(|| DecodeError("$cgsbin length must be a non-negative integer".into()))?;
+    let off = usize::try_from(off_u64)
+        .map_err(|_| DecodeError("$cgsbin offset exceeds usize".into()))?;
+    let len = usize::try_from(len_u64)
+        .map_err(|_| DecodeError("$cgsbin length exceeds usize".into()))?;
+    if !off.is_multiple_of(width) {
+        return Err(DecodeError(format!(
+            "$cgsbin offset {off} is not aligned to {width} bytes"
+        )));
+    }
+    let byte_len = len
+        .checked_mul(width)
+        .ok_or_else(|| DecodeError("$cgsbin block byte length overflow".into()))?;
+    let end = off
+        .checked_add(byte_len)
+        .ok_or_else(|| DecodeError("$cgsbin block end offset overflow".into()))?;
+    let slice = data.get(off..end).ok_or_else(|| {
+        DecodeError(format!(
+            "$cgsbin block out of bounds: {off}..{end} > {}",
+            data.len()
+        ))
+    })?;
+    Ok((width, slice))
+}
+
+/// Value `i` of a block, widened to f64.
+#[inline]
+fn read_float(block: &[u8], width: usize, i: usize) -> f64 {
+    let b = &block[i * width..(i + 1) * width];
+    if width == 4 {
+        f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    } else {
+        f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+}
+
+/// Map pixels sent as a raw block, read in place. NaN means no value.
+pub struct FloatBlock {
+    bytes: Bytes,
+    width: usize,
+}
+
+impl FloatBlock {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len() / self.width
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> f64 {
+        read_float(&self.bytes, self.width, i)
+    }
+}
+
+/// Request body of a route that takes map pixels: plain JSON, or a `CGSBIN01` frame (content type
+/// [`MIME`]) whose JSON header is the same request with its pixel array as one float block.
+/// JSON needs about 19 bytes per pixel, so a 4096 px map does not fit in any sensible body limit.
+/// JSON also grows many times over when it is parsed, so it has its own limit, `MAX_JSON` bytes.
+pub struct MapBody<T, const MAX_JSON: usize>(pub T, pub Option<FloatBlock>);
+
+impl<S: Send + Sync, T: DeserializeOwned, const MAX_JSON: usize> FromRequest<S>
+    for MapBody<T, MAX_JSON>
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let binary = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(MIME.as_bytes()));
+        if !binary {
+            let req = req.map(|body| Body::new(http_body_util::Limited::new(body, MAX_JSON)));
+            let Json(value) = Json::<T>::from_request(req, state)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            return Ok(Self(value, None));
+        }
+        let body = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let (value, block) = decode_map_request(&body).map_err(|e| {
+            // The text can quote the request, so it is cut.
+            let msg: String = format!("Invalid binary request: {e}").chars().take(300).collect();
+            let msg = serde_json::json!({ "error": msg });
+            (StatusCode::BAD_REQUEST, Json(msg)).into_response()
+        })?;
+        Ok(Self(value, Some(block)))
+    }
+}
+
+fn decode_map_request<T: DeserializeOwned>(body: &Bytes) -> Result<(T, FloatBlock), DecodeError> {
+    let (mut head, data) = split_frame(body, MAX_REQUEST_HEAD_BYTES)?;
+    let fields = head
+        .as_object_mut()
+        .ok_or_else(|| DecodeError("header must be a JSON object".into()))?;
+    let key = fields
+        .iter()
+        .find(|(_, v)| v.get(KEY).is_some())
+        .map(|(k, _)| k.clone())
+        .ok_or_else(|| DecodeError("no float block in the header".into()))?;
+    let reference = fields.remove(&key).unwrap_or_default();
+    let (width, slice) = resolve_block(&reference[KEY], data)?;
+    let block = FloatBlock {
+        bytes: body.slice_ref(slice),
+        width,
+    };
+    let value = serde_json::from_value(head)
+        .map_err(|e| DecodeError(format!("invalid request: {e}")))?;
+    Ok((value, block))
 }
 
 struct EncoderState {
