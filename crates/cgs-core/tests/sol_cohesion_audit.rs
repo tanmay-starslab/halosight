@@ -704,11 +704,16 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
                 && cmp.scorecard.ks_stat_field.is_finite(),
             "[{name0} vs {name_b}] non-finite multi-sim comparison metrics"
         );
-        // Regression band, not a literature value: face-on n_H map RMSE measured on these cutouts
-        // on 2026-12-04 (48^2 grid, 200 kpc, 60k-cell budget), +-0.15 dex.
+        // Regression band, not a literature value: face-on n_H map RMSE of these cutouts (48^2 grid,
+        // 200 kpc, 60k-cell budget), +-0.15 dex, measured on 2026-12-28.
+        // The values of 2026-12-04 (1.319 and 1.292) were wrong. The TNG50-1 gas loaded within 200 kpc
+        // covers only half of the map, and each pixel with gas in one galaxy alone was scored against
+        // the floor n_H = 10^-6.8 cm^-3. Since 1d499294d only pixels with gas in both count. That rule
+        // alone moves the FIRE-2 value from 1.321 to 0.771. The disk frame fix a734e76fd (the
+        // rotation was applied twice) gives the rest. All cells instead of 60k give 0.735 and 0.636.
         let expected_rmse = match (*name0, *name_b) {
-            ("TNG50-1", "FIRE-2") => 1.319,
-            ("TNG50-1", "SIMBA-100") => 1.292,
+            ("TNG50-1", "FIRE-2") => 0.738,
+            ("TNG50-1", "SIMBA-100") => 0.635,
             pair => panic!("no recorded RMSE band for {pair:?}"),
         };
         assert!(
