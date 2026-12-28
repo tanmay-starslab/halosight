@@ -4,17 +4,21 @@
 //! - `POST /api/regions/ds9-io` — Lossless SAOImage DS9 v4.1 `.reg` parser and serializer
 //! - `POST /api/regions/contours` — Pure-Rust Marching-Squares iso-contour extraction (linear / log / σ levels)
 
-use crate::{AppState, NoData};
+use crate::{
+    binary_payload::{FloatBlock, MapBody},
+    fits_export_api::deserialize_bounded_optional_vec,
+    AppState, NoData,
+};
 use axum::{
-    extract::State,
-    http::StatusCode,
+    extract::{FromRequestParts, State},
+    http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::{
     io::ifu::IfuCube,
     regions::{
-        compute_auto_contour_levels, compute_region_stats, extract_iso_contours,
+        compute_auto_contour_levels, compute_region_stats, compute_region_stats_with, extract_iso_contours,
         extract_pv_slice_with_distance, format_ds9_regions_with_meta, parse_ds9_regions,
         slit_position_angle_deg, wcs_scale_info, Ds9RegionMeta, IsoContourLevel, PvSliceResult,
         PvSlit, Region2D, RegionStats, WcsScaleInfo,
@@ -23,10 +27,61 @@ use cgs_core::{
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-const MAX_REGION_PIXELS: usize = 2048 * 2048;
+/// The largest map the 2D Maps workspace draws.
+const MAX_REGION_PIXELS: usize = 4096 * 4096;
+/// Polygon corners times pixels in reach: every pixel is tested against every edge.
+const MAX_POLYGON_TESTS: usize = 256 * MAX_REGION_PIXELS;
+/// A binary f64 map of [`MAX_REGION_PIXELS`] and its header.
+pub const MAX_STATS_BODY_BYTES: usize = MAX_REGION_PIXELS * 8 + 1024 * 1024;
 const MAX_CONTOUR_PIXELS: usize = 1024 * 1024;
+/// JSON text of a 1024 by 1024 map takes about 20 MB.
+pub const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONTOUR_LEVELS: usize = 32;
+
+/// Requests that may hold map pixels at the same time; the others wait without a buffered body.
+static MAP_SLOTS: Semaphore = Semaphore::const_new(2);
+
+/// Taken before the body is read. The handler moves it into the worker, which goes on after the
+/// page has dropped the request.
+pub struct MapSlot(#[allow(dead_code)] SemaphorePermit<'static>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MapSlot {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(_: &mut Parts, _: &S) -> Result<Self, StatusCode> {
+        let permit = MAP_SLOTS.acquire().await;
+        permit.map(Self).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+/// Map pixels of a request, from its JSON array or its binary block.
+enum MapPixels {
+    Json(Vec<Option<f64>>),
+    Block(FloatBlock),
+}
+
+impl MapPixels {
+    fn new(data: Option<Vec<Option<f64>>>, block: Option<FloatBlock>) -> Option<Self> {
+        block.map(Self::Block).or(data.map(Self::Json))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Json(v) => v.len(),
+            Self::Block(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        match self {
+            Self::Json(v) => v[i].unwrap_or(f64::NAN),
+            Self::Block(b) => b.get(i),
+        }
+    }
+}
 
 static DEMO_PV_IFU: OnceLock<Arc<IfuCube>> = OnceLock::new();
 
@@ -38,12 +93,19 @@ fn demo_pv_ifu_cube() -> Arc<IfuCube> {
 pub struct RegionStatsRequest {
     pub region: Region2D,
     /// Optional inline 2D map data (row-major `y * width + x`, `null` treated as `NaN`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_optional_vec")]
     pub data: Option<Vec<Option<f64>>>,
     #[serde(default)]
     pub width: Option<usize>,
     #[serde(default)]
     pub height: Option<usize>,
+    /// `[x, y]` of the first pixel of `data` in the map, when `data` is a window of a larger map.
+    /// `region` and the reply stay in map pixels.
+    #[serde(default)]
+    pub origin: Option<[usize; 2]>,
+    /// `[width, height]` of that map (default: `data` is the whole map).
+    #[serde(default)]
+    pub map_size: Option<[usize; 2]>,
     /// Optional server-side IFU moment fallback (`ifu_m0` | `ifu_m1` | `ifu_m2`).
     #[serde(default)]
     pub map_source: Option<String>,
@@ -69,15 +131,32 @@ pub struct RegionStatsResponse {
 /// `POST /api/regions/stats` — Compute exact 2D region statistics, 64-bin histogram, and radial profile.
 pub async fn regions_stats_handler(
     State(state): State<AppState>,
-    Json(req): Json<RegionStatsRequest>,
+    slot: MapSlot,
+    MapBody(mut req, block): MapBody<RegionStatsRequest, MAX_JSON_BODY_BYTES>,
 ) -> Response {
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
-    if req.data.is_none() && active_ifu.is_none() {
+    let pixels = MapPixels::new(req.data.take(), block);
+    if pixels.is_none() && active_ifu.is_none() {
         return NoData::Ifu.into_response();
     }
     let res = tokio::task::spawn_blocking(move || -> Result<RegionStatsResponse, String> {
+        let _slot = slot;
         let t0 = Instant::now();
-        let (values, width, height) = if let Some(raw_data) = req.data {
+        let check_polygon = |w: usize, h: usize| match &req.region {
+            Region2D::Polygon { vertices } => {
+                let (ix0, ix1, iy0, iy1) = req.region.pixel_bounds(w, h);
+                let area = (ix1 - ix0) * (iy1 - iy0);
+                if area.saturating_mul(vertices.len()) > MAX_POLYGON_TESTS {
+                    return Err(format!(
+                        "The polygon has too many corners ({}) for a region of {area} pixels",
+                        vertices.len()
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let (stats, width, height) = if let Some(pixels) = pixels {
             let w = req.width.unwrap_or(0);
             let h = req.height.unwrap_or(0);
             if w == 0 || h == 0 {
@@ -91,17 +170,38 @@ pub async fn regions_stats_handler(
                     "Map pixel count {total} exceeds limit {MAX_REGION_PIXELS}"
                 ));
             }
-            if raw_data.len() != total {
+            if pixels.len() != total {
                 return Err(format!(
                     "Map data length {} does not match width*height = {total}",
-                    raw_data.len()
+                    pixels.len()
                 ));
             }
-            let vals: Vec<f64> = raw_data
-                .into_iter()
-                .map(|opt| opt.unwrap_or(f64::NAN))
-                .collect();
-            (vals, w, h)
+            let [x0, y0] = req.origin.unwrap_or([0, 0]);
+            let [map_w, map_h] = req.map_size.unwrap_or([w, h]);
+            if map_w.checked_mul(map_h).is_none_or(|n| n > MAX_REGION_PIXELS) {
+                return Err(format!(
+                    "Map size {map_w}x{map_h} exceeds limit {MAX_REGION_PIXELS} pixels"
+                ));
+            }
+            let inside = |start: usize, len: usize, size: usize| {
+                start.checked_add(len).is_some_and(|end| end <= size)
+            };
+            if !inside(x0, w, map_w) || !inside(y0, h, map_h) {
+                return Err(format!(
+                    "Window {w}x{h} at ({x0}, {y0}) is not inside the {map_w}x{map_h} map"
+                ));
+            }
+            let (ix0, ix1, iy0, iy1) = req.region.pixel_bounds(map_w, map_h);
+            if ix0 < ix1 && (ix0 < x0 || ix1 > x0 + w || iy0 < y0 || iy1 > y0 + h) {
+                return Err(format!(
+                    "Window {w}x{h} at ({x0}, {y0}) does not cover the region (x {ix0}..{ix1}, y {iy0}..{iy1})"
+                ));
+            }
+            check_polygon(map_w, map_h)?;
+            let stats = compute_region_stats_with(map_w, map_h, &req.region, |ix, iy| {
+                pixels.get((iy - y0) * w + ix - x0)
+            });
+            (stats, map_w, map_h)
         } else {
             let cube = active_ifu.ok_or_else(|| NoData::Ifu.to_string())?;
             let (m0, m1, m2) =
@@ -116,10 +216,11 @@ pub async fn regions_stats_handler(
                 Some("ifu_m2") | Some("m2") => m2,
                 _ => m0,
             };
-            (grid, cube.cube.nx, cube.cube.ny)
+            let (nx, ny) = (cube.cube.nx, cube.cube.ny);
+            check_polygon(nx, ny)?;
+            (compute_region_stats(&grid, nx, ny, &req.region), nx, ny)
         };
 
-        let stats = compute_region_stats(&values, width, height, &req.region);
         let z = req.redshift.unwrap_or(0.05);
         let fallback_d = req.distance_mpc.unwrap_or(20.0);
         let wcs = wcs_scale_info(z, fallback_d);
@@ -919,7 +1020,7 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
 #[derive(Debug, Deserialize)]
 pub struct ContoursRequest {
     /// Optional inline 2D field map (row-major `y * width + x`, `null` treated as `NaN`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_optional_vec")]
     pub data: Option<Vec<Option<f64>>>,
     #[serde(default)]
     pub width: Option<usize>,
@@ -958,16 +1059,19 @@ pub struct ContoursResponse {
 /// `POST /api/regions/contours` — Extract Marching-Squares iso-contour polylines for any 2D field map.
 pub async fn regions_contours_handler(
     State(state): State<AppState>,
-    Json(req): Json<ContoursRequest>,
+    slot: MapSlot,
+    MapBody(mut req, block): MapBody<ContoursRequest, MAX_JSON_BODY_BYTES>,
 ) -> Response {
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
-    if req.data.is_none() && active_ifu.is_none() {
+    let pixels = MapPixels::new(req.data.take(), block);
+    if pixels.is_none() && active_ifu.is_none() {
         return NoData::Ifu.into_response();
     }
     let res = tokio::task::spawn_blocking(move || -> Result<ContoursResponse, String> {
+        let _slot = slot;
         let t0 = Instant::now();
 
-        let (grid_f32, width, height) = if let Some(raw_data) = req.data {
+        let (grid_f32, width, height) = if let Some(pixels) = pixels {
             let w = req.width.unwrap_or(0);
             let h = req.height.unwrap_or(0);
             if w < 2 || h < 2 {
@@ -981,16 +1085,13 @@ pub async fn regions_contours_handler(
                     "Contour grid pixel count {total} exceeds limit {MAX_CONTOUR_PIXELS}"
                 ));
             }
-            if raw_data.len() != total {
+            if pixels.len() != total {
                 return Err(format!(
                     "Contour data length {} does not match width*height = {total}",
-                    raw_data.len()
+                    pixels.len()
                 ));
             }
-            let vals: Vec<f32> = raw_data
-                .into_iter()
-                .map(|opt| opt.map(|v| v as f32).unwrap_or(f32::NAN))
-                .collect();
+            let vals: Vec<f32> = (0..total).map(|i| pixels.get(i) as f32).collect();
             (vals, w, h)
         } else {
             let cube = active_ifu.ok_or_else(|| NoData::Ifu.to_string())?;
@@ -1099,6 +1200,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
@@ -1145,6 +1247,155 @@ mod tests {
         assert_eq!(json["stats"]["peak_xy"], serde_json::json!([16, 16]));
         assert_eq!(json["stats"]["histogram_64"].as_array().unwrap().len(), 64);
         assert!((json["wcs"]["kpc_per_arcsec"].as_f64().unwrap() - 6.277).abs() < 0.05);
+    }
+
+    /// `CGSBIN01` request frame of `head` with `values` as the f32 block `key`.
+    fn frame(mut head: serde_json::Value, key: &str, values: &[f32]) -> Vec<u8> {
+        head[key] = serde_json::json!({ "$cgsbin": ["f32", 0, values.len()] });
+        let mut text = head.to_string().into_bytes();
+        text.resize((12 + text.len()).next_multiple_of(8) - 12, b' ');
+        let mut out = b"CGSBIN01".to_vec();
+        out.extend((text.len() as u32).to_le_bytes());
+        out.extend(text);
+        out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        out
+    }
+
+    async fn post(uri: &str, mime: &str, body: Vec<u8>) -> (StatusCode, serde_json::Value) {
+        let req = Request::post(uri)
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(body))
+            .unwrap();
+        let resp = test_router().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    const BIN: &str = crate::binary_payload::MIME;
+
+    #[tokio::test]
+    async fn region_stats_of_a_window_equal_those_of_the_whole_map() {
+        let n = 512usize;
+        let map: Vec<f32> = (0..n * n)
+            .map(|i| if i % 97 == 0 { f32::NAN } else { 14.0 + ((i * 7919) % 10_007) as f32 / 1251.0 })
+            .collect();
+        let whole: Vec<Option<f64>> = map.iter().map(|&v| Some(f64::from(v)).filter(|v| v.is_finite())).collect();
+        let (x0, y0, w, h) = (190usize, 200usize, 260usize, 250usize);
+        let window: Vec<f32> = (0..w * h).map(|i| map[(y0 + i / w) * n + x0 + i % w]).collect();
+        for region in [
+            serde_json::json!({ "kind": "circle", "cx": 300.3, "cy": 310.7, "r": 71.9 }),
+            serde_json::json!({ "kind": "annulus", "cx": 300.3, "cy": 310.7, "r_inner": 20.1, "r_outer": 80.0 }),
+            serde_json::json!({ "kind": "box", "cx": 301.1, "cy": 309.9, "width": 120.0, "height": 61.3, "angle_deg": 33.0 }),
+            serde_json::json!({ "kind": "polygon", "vertices": [[210.2, 220.0], [400.7, 260.3], [333.3, 420.1]] }),
+            serde_json::json!({ "kind": "slit", "x0": 220.0, "y0": 230.5, "x1": 410.2, "y1": 400.0, "width_px": 7.0 }),
+        ] {
+            // Two kinds of request for the same map: all of it as JSON, 5 MB, and a binary window.
+            let json = serde_json::json!({ "region": region, "data": whole, "width": n, "height": n });
+            let (status, all) = post("/api/regions/stats", "application/json", json.to_string().into_bytes()).await;
+            assert_eq!(status, StatusCode::OK, "{all}");
+            let head = serde_json::json!({
+                "region": region, "width": w, "height": h, "origin": [x0, y0], "map_size": [n, n]
+            });
+            let (status, part) = post("/api/regions/stats", BIN, frame(head, "data", &window)).await;
+            assert_eq!(status, StatusCode::OK, "{part}");
+            assert!(all["stats"]["finite_count"].as_u64().unwrap() > 1000);
+            assert_eq!(all["stats"], part["stats"], "{region}");
+            assert_eq!(part["width"], n);
+        }
+    }
+
+    #[tokio::test]
+    async fn region_stats_take_the_largest_map_and_refuse_what_is_wrong() {
+        let n = 4096usize;
+        let circle = serde_json::json!({ "kind": "circle", "cx": 2000.0, "cy": 2000.0, "r": 9.0 });
+        let head = serde_json::json!({ "region": circle, "width": n, "height": n });
+        let (status, body) = post("/api/regions/stats", BIN, frame(head, "data", &vec![2.5; n * n])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["stats"]["mean"], 2.5);
+
+        let small = |extra: serde_json::Value| {
+            let mut head = serde_json::json!({ "region": circle, "width": 20, "height": 20 });
+            head.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            frame(head, "data", &[1.0; 400])
+        };
+        for (extra, words) in [
+            (serde_json::json!({ "origin": [1995, 1990], "map_size": [n, n] }), "does not cover the region"),
+            (serde_json::json!({ "origin": [4090, 1990], "map_size": [n, n] }), "is not inside"),
+            (serde_json::json!({ "origin": [usize::MAX, 0], "map_size": [n, n] }), "is not inside"),
+            (serde_json::json!({ "map_size": [n, n + 1] }), "exceeds limit"),
+            (serde_json::json!({ "width": 21 }), "does not match"),
+        ] {
+            let (status, body) = post("/api/regions/stats", BIN, small(extra)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body["error"].as_str().unwrap().contains(words), "{body}");
+        }
+        let mut corners = vec![[0.0, 0.0]; 257];
+        corners.extend([[5000.0, 0.0], [5000.0, 5000.0], [0.0, 5000.0]]);
+        let polygon = serde_json::json!({ "kind": "polygon", "vertices": corners });
+        let head = serde_json::json!({ "region": polygon, "width": n, "height": n });
+        let (status, body) = post("/api/regions/stats", BIN, frame(head, "data", &vec![2.5; n * n])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("too many corners"), "{body}");
+        let text = vec![b' '; super::MAX_JSON_BODY_BYTES + 1];
+        let (status, _) = post("/api/regions/stats", "application/json", text).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, _) = post("/api/regions/stats", BIN, vec![0; super::MAX_STATS_BODY_BYTES + 1]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn map_requests_wait_for_a_slot_before_their_body_is_read() {
+        let slots = super::MAP_SLOTS.acquire_many(2).await.unwrap();
+        static READ: AtomicBool = AtomicBool::new(false);
+        let body = Body::from_stream(futures_util::stream::once(async {
+            READ.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{}"))
+        }));
+        let req = Request::post("/api/regions/stats")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let waiting = tokio::spawn(test_router().oneshot(req));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished() && !READ.load(Ordering::SeqCst));
+        drop(slots);
+        assert!(waiting.await.unwrap().unwrap().status().is_client_error());
+    }
+
+    #[tokio::test]
+    async fn contours_work_up_to_their_pixel_limit() {
+        let n = 1024usize;
+        let map: Vec<f32> = (0..n * n).map(|i| (i / n) as f32).collect();
+        let head = serde_json::json!({ "width": n, "height": n, "levels": [500.0] });
+        let (status, body) = post("/api/regions/contours", BIN, frame(head.clone(), "data", &map)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total_polylines"], 1);
+        let mut json = head;
+        json["data"] = serde_json::json!(map.iter().map(|&v| f64::from(v) + 0.123_456_789_012).collect::<Vec<_>>());
+        let (status, body) = post("/api/regions/contours", "application/json", json.to_string().into_bytes()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn fits_export_takes_the_largest_map() {
+        let n = 4096usize;
+        let mut map = vec![19.234_568_f32; n * n];
+        map[1] = f32::NAN;
+        let head = serde_json::json!({ "nx": n, "ny": n, "field": "t" });
+        let req = Request::post("/api/export/fits-2d")
+            .header(header::CONTENT_TYPE, BIN)
+            .body(Body::from(frame(head, "values", &map)))
+            .unwrap();
+        let resp = test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fits = resp.into_body().collect().await.unwrap().to_bytes();
+        let first: Vec<f32> = fits[fits.len() - (n * n * 4).next_multiple_of(2880)..]
+            .chunks(4)
+            .take(3)
+            .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert!(first[0] == map[0] && first[1].is_nan() && first[2] == map[0], "{first:?}");
     }
 
     #[tokio::test]

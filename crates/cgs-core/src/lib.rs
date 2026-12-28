@@ -745,7 +745,7 @@ pub use raycast::{
     MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES,
 };
 pub use regions::{
-    compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,
+    compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32, compute_region_stats_with,
     decimate_minmax_envelope, extract_iso_contours, extract_pv_slice,
     extract_pv_slice_with_distance, format_ds9_regions, format_ds9_regions_with_meta,
     parse_ds9_regions, planck18_angular_diameter_distance_mpc, slit_position_angle_deg,

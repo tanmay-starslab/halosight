@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { decodeBinaryPayload } from '../../api/binaryPayload';
 import { withDom } from '../../test/domHarness';
 import { ExportModal, type ExportContext } from '../ExportModal';
 import { Observatory2DInspector, type Map2DDescriptor } from '../Observatory2DInspector';
@@ -41,9 +42,7 @@ describe('FITS export UI runtime behavior (Observatory2DInspector & ExportModal)
       const origAnchorClick = window.HTMLAnchorElement.prototype.click;
 
       globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-        if (typeof init?.body === 'string') {
-          postedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
-        }
+        postedBodies.push(decodeBinaryPayload((init?.body as Uint8Array<ArrayBuffer>).buffer) as Record<string, unknown>);
         return new Response(new Uint8Array([83, 73, 77, 80]), {
           status: 200,
           headers: {
@@ -81,7 +80,7 @@ describe('FITS export UI runtime behavior (Observatory2DInspector & ExportModal)
 
         await inspector.exportActiveMapFits();
         assert.equal(postedBodies.length, 1);
-        assert.deepEqual(postedBodies[0].values, [40, 50, 60, 10, 20, 30]);
+        assert.deepEqual(postedBodies[0].values, new Float32Array([40, 50, 60, 10, 20, 30]));
         assert.equal(postedBodies[0].nx, 3);
         assert.equal(postedBodies[0].ny, 2);
         assert.equal(downloadedNames[0], 'halosight_1_4_ghz_stokes_i_2d.fits');
@@ -95,7 +94,7 @@ describe('FITS export UI runtime behavior (Observatory2DInspector & ExportModal)
         };
         await inspector.exportActiveMapFits();
         assert.equal(postedBodies.length, 2);
-        assert.deepEqual(postedBodies[1].values, [1, 2, null, 4, 5, 6]);
+        assert.deepEqual(postedBodies[1].values, new Float32Array([1, 2, Number.NaN, 4, 5, 6]));
 
         inspector.destroy();
       } finally {

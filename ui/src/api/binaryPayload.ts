@@ -49,6 +49,50 @@ function hasMagicHeader(bytes: Uint8Array): boolean {
   return true;
 }
 
+/** Rows `y0..y1` and columns `x0..x1` of a row-major map, bit for bit; a missing value becomes NaN. */
+export function cutMapPixels(
+  values: ArrayLike<number | null>,
+  mapWidth: number,
+  [x0, y0, x1, y1]: readonly [number, number, number, number],
+  flipRows = false,
+): BinaryFloatArray {
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const out = values instanceof Float32Array ? new Float32Array(w * h) : new Float64Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const src = (flipRows ? y1 - 1 - y : y0 + y) * mapWidth + x0;
+    for (let x = 0; x < w; x++) {
+      const v = values[src + x];
+      out[y * w + x] = Number.isFinite(v) ? (v as number) : NaN;
+    }
+  }
+  return out;
+}
+
+/**
+ * Headers and body of a request that carries map pixels: `fields` as the JSON header of a
+ * CGSBIN01 frame, `pixels` as its float block named `key`. JSON text needs about 19 bytes per
+ * pixel, which is more than the server accepts for a large map.
+ */
+export function mapPixelRequest(
+  fields: Record<string, unknown>,
+  key: string,
+  pixels: BinaryFloatArray,
+): { headers: Record<string, string>; body: Uint8Array<ArrayBuffer> } {
+  const dtype = pixels instanceof Float32Array ? 'f32' : 'f64';
+  const text = new TextEncoder().encode(JSON.stringify({ ...fields, [key]: { [KEY]: [dtype, 0, pixels.length] } }));
+  // Padded with spaces so that the pixels start on an 8-byte boundary.
+  const head = new Uint8Array(Math.ceil((HEADER_PREFIX_LEN + text.length) / 8) * 8 - HEADER_PREFIX_LEN).fill(0x20);
+  head.set(text);
+  const dataStart = HEADER_PREFIX_LEN + head.length;
+  const body = new Uint8Array(dataStart + pixels.byteLength);
+  body.set(MAGIC_BYTES);
+  new DataView(body.buffer).setUint32(MAGIC_BYTES.length, head.length, true);
+  body.set(head, HEADER_PREFIX_LEN);
+  body.set(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), dataStart);
+  return { headers: { 'Content-Type': BINARY_MIME }, body };
+}
+
 export function decodeBinaryPayload(buf: ArrayBuffer): unknown {
   if (!isArrayBuffer(buf)) {
     throw new Error('Not a CGSBIN01 payload');

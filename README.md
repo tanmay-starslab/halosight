@@ -83,7 +83,7 @@ Choose a column, a weighted mean, a slice, a maximum or a minimum, with fast or 
 
 ### Measure a region
 
-Draw a circle, an annulus, a box or a polygon on a map. Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px. On larger maps they return an error.
+Draw a circle, an annulus, a box or a polygon on a map. Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px, and on larger maps they return an error. Later versions work at every map size.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/region-still-dark.jpg">
