@@ -257,11 +257,11 @@ pub fn build_tools_manifest() -> AiToolsManifest {
             },
             AiToolSpec {
                 name: "hosted_raycast".into(),
-                title: "Cast Hosted Option B Sightline Ray".into(),
+                title: "Cast a Sightline Through Hosted Simulation Cells".into(),
                 category: "spectroscopy".into(),
                 method: "POST".into(),
                 endpoint: "/api/hosted/raycast".into(),
-                description: "Cast a custom physical sightline through a hosted Hugging Face Option B (CGS1) gas bundle via real Rust cgs-core raycasting + CLOUDY + SPICE, with SSRF-confined local SSD caching and honest HostedRayCastUnavailable diagnostics when a bundle is absent or offline.".into(),
+                description: "Cast a custom physical sightline through an object's own gas cells hosted on Hugging Face via real Rust cgs-core raycasting + CLOUDY + SPICE, with SSRF-confined local SSD caching and honest HostedRayCastUnavailable diagnostics when no cells are published or they cannot be reached.".into(),
                 read_only: true,
                 requires_confirmation: false,
                 executable: true,
@@ -283,7 +283,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         },
                         "bundle_url": {
                             "type": "string",
-                            "description": "Optional explicit Option B CGS1 gas bundle URL (strictly SSRF-confined to the trusted Hugging Face prefix)."
+                            "description": "Optional explicit gas cell file (CGS1) URL (strictly SSRF-confined to the trusted Hugging Face prefix)."
                         },
                         "p0": {
                             "type": "array",

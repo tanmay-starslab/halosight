@@ -10,6 +10,9 @@ import type { IonSpectrum } from '../../types';
 import { SpectraPane, stepR } from '../SpectraPane';
 import { absorbsOutsideWindow, columnLabels } from '../spectra/columnLabel';
 import { StatusBar } from '../StatusBar';
+import { Viewport3D } from '../Viewport3D';
+import { rayFromStudioAngles } from '../../api/coreClient';
+import { CAST_LINE_EVENT } from '../../lib/customRays';
 
 const CGM = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
 const realFetch = globalThis.fetch;
@@ -251,6 +254,51 @@ describe('a face-on ray below the slider floor', () => {
       const tilt = (e: { p0: number[]; p1: number[] }) => (Math.acos(Math.abs(e.p1[2] - e.p0[2]) / 400) * 180) / Math.PI;
       assert.ok(tilt(await at({ azimuthDeg: 10 })) < 1e-3, 'azimuth alone leaves it face-on');
       assert.ok(Math.abs(tilt(await at({ inclinationDeg: 6 })) - 6) < 1e-6, 'the shown inclination is the cast one');
+    });
+  });
+});
+
+describe('one line for the cast, 3D and the 2D map', () => {
+  it('a slider step names its line at once, before any cast, and the 3D page gets it in the frame of the cells', async () => {
+    await withPane(async (pane) => {
+      const local = { ...CGM, id: 'native-x', hdf5Path: '/x.hdf5', baseUrl: undefined } as typeof CGM;
+      store.selectObject(local);
+      globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
+      const posted: Array<Record<string, any>> = [];
+      const view = Object.assign(Object.create(Viewport3D.prototype), { pendingLocalSurvey: null, post: (m: any) => posted.push(m) });
+      const onLine = () => view.postSyncRayPayload(store.get(), null);
+      window.addEventListener(CAST_LINE_EVENT, onLine);
+      try {
+        // As the 3D page tells it: only the slider that moved counts, its other two values are rounded.
+        const before = store.get().ray;
+        (pane as any).isTrustedViewportMessage = () => true;
+        (pane as any).handleWindowMessage({ data: { type: 'cgs-ray-selected', rayId: 'custom-ray', moved: 'azimuthDeg', impactB: 0.9, azimuthDeg: 77, inclinationDeg: 90 } });
+        const ray = store.get().ray;
+        assert.deepEqual(ray, { ...before, azimuthDeg: 77 });
+        await new Promise((r) => setTimeout(r, 5));
+        const want = rayFromStudioAngles(local, ray);
+        const last = posted.at(-1)!;
+        assert.deepEqual([last.p0, last.p1, last.frame], [want.p0, want.p1, 'cells']);
+      } finally {
+        window.removeEventListener(CAST_LINE_EVENT, onLine);
+        store.selectObject(CGM);
+      }
+    });
+  });
+});
+
+describe('a click on a line', () => {
+  it('keeps that line when its ion becomes the field, and another field still picks its first line', async () => {
+    await withPane(async (pane, inner) => {
+      const p = pane as unknown as { selectedIonId: string | null };
+      const lines = ['OVI_1032', 'CIV_1548', 'CIV_1550'];
+      inner.spectra = lines.map((id) => ({ ...spectrum(id === 'CIV_1550' ? 'CIV_1548' : id), ionId: id }));
+      store.patch({ activeField: 'OVI' });
+      p.selectedIonId = 'CIV_1550';
+      store.patch({ activeField: 'CIV' });
+      assert.equal(p.selectedIonId, 'CIV_1550');
+      store.patch({ activeField: 'OVI' });
+      assert.equal(p.selectedIonId, 'OVI_1032');
     });
   });
 });

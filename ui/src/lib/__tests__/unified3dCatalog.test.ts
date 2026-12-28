@@ -16,7 +16,7 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
   assert.ok(mapSrc, 'mapHostedCatalogRow not found in portals/unified3d/index.html');
   const mapHostedCatalogRow = new Function(
     'rayEndpoints',
-    `${mapSrc}; return mapHostedCatalogRow;`,
+    `const sentHalfBoxKpc = null; ${mapSrc}; return mapHostedCatalogRow;`,
   )((halfKpc: number, impactB: number) => ({
     p0: [0, 0, -halfKpc],
     p1: [0, 0, halfKpc],

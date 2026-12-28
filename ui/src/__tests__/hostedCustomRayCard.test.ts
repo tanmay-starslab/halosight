@@ -80,13 +80,13 @@ describe('hosted custom ray card states', () => {
     m.card.destroy();
   });
 
-  test('real cells: the result names Hosted Option B gas cells', async () => {
+  test('real cells: the result names the hosted simulation cells', async () => {
     const m = await mount(async () =>
       json({ available: true, source: 'hosted_option_b', synthetic: false, data_provenance: 'simulation_cells', provenance: { snapshot_format: 'ArepoTng' }, spectra }),
     );
     await m.submit();
     await m.settle();
-    assert.equal(m.q('#pk-msg').textContent, 'Generated cust_0123456789, cast on Hosted Option B (HF) ArepoTng gas cells.');
+    assert.equal(m.q('#pk-msg').textContent, 'Generated cust_0123456789, cast on hosted simulation cells (ArepoTng).');
     assert.match(m.q('#pk-msg').className, /good/);
     m.card.destroy();
   });

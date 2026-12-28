@@ -124,7 +124,7 @@ Custom sightline raycasting through hosted Hugging Face Option B `.cgs1` gas bun
 | Interface | Entry Point | PR | Key Capabilities |
 | :--- | :--- | :---: | :--- |
 | **Server API** | `POST /api/hosted/raycast` | `#2172` | Accepts `object_id`, optional `base_url`/`bundle_url` (confined to `HF_ALLOWED_PREFIX` to block SSRF), explicit `p0`/`p1` endpoints (in physical kpc) or normalized `impact_b` fraction (`0.0..=1.5` of `0.85 * box_size_kpc / 2`), `ions`, `instrument`, `snr`, `prefer_local`. Returns `HOSTED-OPTION-B` provenance on hit, or structured HTTP `404` `hosted_option_b_unavailable` with checked candidate URLs when no `.cgs1` bundle is published. |
-| **Desktop / Web GUI** | Spectra Pane custom raycast controls | `#2195` | Cast custom sightlines interactively on hosted objects, inspect `HOSTED-OPTION-B` provenance badge, and zoom/pan/brush with 50-step Undo/Redo. |
+| **Desktop / Web GUI** | Spectra Pane custom raycast controls | `#2195` | Cast custom sightlines interactively on hosted objects, read the source in the status line ("Hosted simulation cells"), and zoom/pan/brush with 50-step Undo/Redo. |
 | **Headless CLI** | `cgs raycast hosted` | `#2203` | Scriptable in-process or remote (`--url`) execution with `--object-id`, `--b-kpc` or `--p0`/`--p1`, `--ions`, `--instrument`, `--prefer-local`, `--json`. Also supports `cgs toolkit <slug> --status --refresh` for `#2201` cache bypass. |
 | **Python SDK** | `CgsClient.hosted_raycast()` | `#2200`, `#2213` | Typed client method (`113` public methods) with automatic gzip decompression (`Accept-Encoding: gzip`), `toolkit_status(slug, refresh=True)`, and runnable science workflows in `python/cgs_client/examples/`. |
 

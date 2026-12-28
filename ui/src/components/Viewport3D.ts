@@ -3,7 +3,6 @@ import {
   API_BASE,
   fetchHostedCatalog,
   isPreferLocalOfflinePacksEnabled,
-  resolveHostedLibraryBaseUrl,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
@@ -30,7 +29,7 @@ import { hasHostedVizPack, hostedIonModel, publishesGasCells } from '../lib/host
 import { type CapturedView, readCapturedView } from '../lib/capturedView';
 import { ION_CUBE_NOTE, ionModelLabel, ionModelNote } from '../lib/ionCubeModel';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
-import { CAST_LINE_EVENT, castLineFor, customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
+import { CAST_LINE_EVENT, castLineFor, customRaySupport, isRaySlider, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -2684,8 +2683,8 @@ export class Viewport3D {
         ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
         : null;
     const line = activeSid ? null : castLineFor(state.activeObject.id, state.ray);
-    // A moved library ray is drawn once its cast knows the line; the angles alone would name another.
-    if (!line && !activeSid && store.isCustomRayActive() && resolveHostedLibraryBaseUrl(state.activeObject)) return;
+    // A moved ray is drawn once Spectra has named its line; the angles alone could name another.
+    if (!line && !activeSid && store.isCustomRayActive()) return;
     this.post({
       type: 'cgs-sync-ray',
       sid: activeSid ?? undefined,
@@ -2693,9 +2692,14 @@ export class Viewport3D {
       azimuthDeg: state.ray.azimuthDeg,
       inclinationDeg: state.ray.inclinationDeg,
       ...(surveyMatch?.p0 && surveyMatch?.p1
-        ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
+        ? {
+            p0: surveyMatch.p0,
+            p1: surveyMatch.p1,
+            bKpc: surveyMatch.b_kpc,
+            ...(surveyMatch.source === 'tng-salsa' ? {} : { frame: 'cells' }),
+          }
         : line
-          ? { p0: line.p0, p1: line.p1, bKpc: line.b_kpc }
+          ? { p0: line.p0, p1: line.p1, bKpc: line.b_kpc, frame: 'cells' }
           : {}),
     });
   }
@@ -3201,6 +3205,8 @@ export class Viewport3D {
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'cgs-ray-selected') {
+      // Spectra moves the ray from the one it started from, and names its line.
+      if (isRaySlider(msg.moved)) return;
       const impactB = Number(msg.impactB);
       const azimuthDeg = Number(msg.azimuthDeg);
       const inclinationDeg = Number(msg.inclinationDeg);
