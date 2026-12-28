@@ -234,7 +234,7 @@ def test_asset_check_step_extracts_the_appimage(tmp_path):
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / "release_checks.py").write_text("", encoding="utf-8")
     appimage = "#!/bin/sh\nmkdir -p squashfs-root/usr/bin && touch squashfs-root/usr/bin/halosight\n"
-    (tmp_path / "bin" / "gh").write_text(f"#!/bin/sh\ncat > assets/H.AppImage <<'E'\n{appimage}E\n", encoding="utf-8")
+    (tmp_path / "bin" / "gh").write_text(f"#!/bin/sh\ncat > release-files/H.AppImage <<'E'\n{appimage}E\n", encoding="utf-8")
     (tmp_path / "bin" / "gh").chmod(0o755)
     env = {
         **os.environ,
