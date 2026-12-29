@@ -47,7 +47,7 @@ import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms,
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
 import {installUnifiedTooltip} from "./unifiedTooltip.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
-import {ION_CUBE_NOTE, showIonNote} from "../../shared/js/ion_cube_model.js";
+import {ION_CUBE_NOTE, showIonNote, showIonTag} from "../../shared/js/ion_cube_model.js";
 import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 import {createViewerParityMethods} from "../../cgm/js/renderStudioCompat.js";
 import {createHaloOverlay} from "./halonodes.js?v=20261124c";
@@ -257,6 +257,8 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 /* final: no focus ring from the viewer's own programmatic focus (entering / leaving fullscreen); Tab or a pointer brings it back */
 .v3d.v3d-pf .v3d-stage canvas:focus-visible,.v3d.v3d-pf .v3d-tr button:focus-visible,.v3d.v3d-pf #v3-fs:focus-visible{outline:none}
 .v3d-leg{left:12px;bottom:10px;width:min(280px,58%);font:11px var(--mono,ui-monospace,monospace);padding:5px 8px}
+.v3d-leg .hd{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;column-gap:8px}
+.v3d-leg .mdl{font:11px var(--sans,system-ui,sans-serif);color:var(--s-ink2);margin-bottom:3px;white-space:nowrap;pointer-events:auto;cursor:help}
 .v3d-leg .bar{height:10px;border-radius:2px;border:1px solid var(--s-rule)}
 .v3d-leg .ticks{position:relative;height:14px}.v3d-leg .ticks span{position:absolute;transform:translateX(-50%);top:1px}
 .v3d-leg .ttl{font:500 11.5px var(--sans,system-ui,sans-serif);color:var(--s-ink);margin-bottom:3px}
@@ -558,7 +560,7 @@ async function create(app, opts = {}) {
     <button type="button" class="v3d-pv" id="v3-pivot" hidden aria-label="Re-center on the galaxy" data-tooltip="Orbit center moved; return to the galaxy (C)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3"/></svg><span>Re-center</span></button>
     <div class="v3d-tr"><button type="button" id="v3-ctl-toggle" aria-expanded="true" aria-controls="v3-ctl" data-tooltip="Show or hide the 3D settings">Controls</button><button type="button" id="v3-fs-exit" data-tooltip="Back to the page (Esc)">Exit fullscreen</button></div>
     <div class="v3d-ov v3d-scale" aria-hidden="true"><i></i><span>10 Mpc</span></div>
-    <div class="v3d-ov v3d-leg" hidden><div class="ttl"></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>Stars off (Layers)</div><div class="gd" hidden></div></div>
+    <div class="v3d-ov v3d-leg" hidden><div class="hd"><div class="ttl"></div><span class="mdl" data-tooltip="${ION_CUBE_NOTE}" hidden>Older ion model</span></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>Stars off (Layers)</div><div class="gd" hidden></div></div>
     <div class="v3d-tt" aria-hidden="true"><span class="f"></span><span>3D</span></div>
     <button type="button" class="v3d-id" id="v3-id" data-testid="v3d-id" aria-controls="pop-licence" aria-expanded="false" aria-haspopup="dialog" data-tooltip="Data and credits" hidden><span class="s"></span><span class="g"></span><span class="z"></span></button></div>
     <div class="v3d-save-pop" id="v3-save-pop" role="dialog" aria-label="Save 3D view" hidden>
@@ -1682,8 +1684,9 @@ vec3 starAt(vec3 p, int l) {`)
     else { if (!isVel(species)) boundW = k;   // a velocity view still shown while another field loads keeps boundW until setSpecies switches it
       if (q("#v3-weight")) q("#v3-weight").value = k; }
     return true; }
+  const drawnField = () => (mode === "emission" ? "" : isVel(species) ? boundW : species);
   function legend() { const L = q(".v3d-leg");
-    showIonNote(q("#v3-ion-note"), manifest, mode === "emission" ? "" : isVel(species) ? boundW : species);
+    showIonNote(q("#v3-ion-note"), manifest, drawnField());
     if (!manifest || (!species && mode !== "emission")) { L.hidden = true; return; }
     if (species && isVel(species)) { L.hidden = false; velLegend(L); legendTail(L); return; }
     L.querySelector(".ends").hidden = true;
@@ -1712,6 +1715,7 @@ vec3 starAt(vec3 p, int l) {`)
     const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !manifest.stars; lastMuTxt = ""; starLegend();
     /* final: with the gas layer at 0 the gas colour bar describes nothing on screen: hide it (and the legend, if stars are off too) */
     const gasOn = layer.gasMix > 0; for (const s2 of [".ttl", ".bar", ".ticks"]) L.querySelector(s2).hidden = !gasOn;
+    showIonTag(L, gasOn ? manifest : null, drawnField());
     if (!gasOn) { L.querySelector(".ends").hidden = true; L.querySelector(".off").hidden = true; if (!layer.stars) L.hidden = true; } }
   function aria() { const f = manifest && species ? fld(species) : null, s = f || (species && isVel(species)) ? fieldTf(species) : null, lv = levels();
     const fin = GAS_L.filter(L => lv.gas[L] === "bound").pop(), sfin = STAR_L.filter(S => lv.stars[S] === "bound").pop();

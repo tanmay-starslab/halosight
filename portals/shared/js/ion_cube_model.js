@@ -32,5 +32,11 @@ export function showIonNote(el, manifest, field) {
   el.style.visibility = note(field) ? "visible" : "hidden";
 }
 
+/** The few words beside the field name in the colour bar legend, whether or not the drawer is open. */
+export function showIonTag(legend, manifest, field) {
+  const el = legend?.querySelector(".mdl");
+  if (el) el.hidden = !ionModelNote(ionCubeModel(manifest, field));
+}
+
 /** The line if it is showing now, for a picture of the view. */
 export const shownIonNote = el => (el && !el.hidden && el.style.visibility === "visible" ? ION_CUBE_NOTE : "");
