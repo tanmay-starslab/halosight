@@ -333,6 +333,13 @@ class Run:
             print(f"  legend on {key}: {got}", flush=True)
             if got["drawer"] or got["words"] != ("Older ion model" if want else ""):
                 self.fail(f"the 3D legend on {key} shows {got}")
+        for mode, want in (("swipe", "O VI: older ion model"), ("off", "")):  # nH on screen, O VI beside it
+            frame.evaluate("""m => { document.getElementById('v3d-cmp-field-b').value = 'OVI';
+              document.querySelector(`[data-v3d-cmp-mode="${m}"]`).click(); }""", mode)
+            try:
+                frame.wait_for_function(f"want => ({LEGEND_JS})().words === want", arg=want, timeout=60000)
+            except Exception:
+                self.fail(f"the 3D legend in Compare {mode} shows {frame.evaluate(LEGEND_JS)}, expected {want!r}")
 
     def check_star_decode(self, page, scale: str, raw_id: str) -> None:
         frame = self.viewer_frame(page)

@@ -3366,7 +3366,7 @@ function buildPixelDiffCanvas(frameA, frameB) {
   return out;
 }
 
-// Compare: the legend names field A only, so its older-model words also answer for field B while B is drawn.
+// Compare: the legend names field A only, so its older-model words name field B when only B needs them.
 let cmpIonNoted = false;
 function noteComparedIon(drawn) {
   const key = drawn ? cmp3dCache?.fieldB : "";
@@ -3375,7 +3375,9 @@ function noteComparedIon(drawn) {
   const tag = stageEl?.querySelector(".v3d-leg .mdl");
   if (!tag || !(noted || cmpIonNoted)) return;
   cmpIonNoted = noted;
-  tag.hidden = !(noted || shownIonNote(document.getElementById("v3-ion-note")));
+  const own = Boolean(shownIonNote(document.getElementById("v3-ion-note")));
+  tag.hidden = !(noted || own);
+  tag.textContent = noted && !own ? `${cmp3dCache.labelB}: older ion model` : "Older ion model";
 }
 
 function hideCompareOverlayVisuals({ keepBadge = false } = {}) {
