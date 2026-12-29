@@ -6,7 +6,7 @@ import { ION_CUBE_NOTE, ionCubeModel, ionModelNote } from '../lib/ionCubeModel';
 // @ts-expect-error -- plain JS shared portal module
 import * as portal from '../../../portals/shared/js/ion_cube_model.js';
 // @ts-expect-error -- plain JS shared portal module
-import { buildFigureVisualCaption, buildLatexCaption } from '../../../portals/shared/js/export3d.js';
+import { buildFigureVisualCaption, buildLatexCaption, getPubLayout } from '../../../portals/shared/js/export3d.js';
 import { Viewport3D } from '../components/Viewport3D';
 import { store } from '../state/store';
 import { withDom } from '../test/domHarness';
@@ -95,6 +95,9 @@ describe('ion model of the hosted cubes, from their own records', () => {
     const viewer = (species: string, extra: object = {}) => ({
       manifest: of('cgm-tng50-1'), species, mode: 'integral', frame: { R200c: 200 }, getSceneSnapshot: () => ({ species, mode: 'integral' }), ...extra,
     });
+    for (const [field, want] of [['MgII', ION_CUBE_NOTE], ['nH', '']]) {
+      assert.equal(getPubLayout(viewer(field), { caption: false }).capLines.join(' '), want, `${field} figure saved without its caption`);
+    }
     for (const caption of [buildLatexCaption, buildFigureVisualCaption]) {
       const count = (v: object) => (caption(v) as string).split(ION_CUBE_NOTE).length - 1;
       assert.equal(count(viewer('MgII')), 1);

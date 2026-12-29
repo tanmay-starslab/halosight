@@ -1492,7 +1492,8 @@ export function getPubLayout(viewer, opts = {}) {
   const fx = 68, fw = 356, fh = 356;
   const topPad = opts.stamp !== false ? 44 : 16;
   const xAxisSpace = 44;
-  const capText = opts.caption === false ? "" : buildFigureVisualCaption(viewer);
+  // Without a caption the ion model line still goes under the figure.
+  const capText = opts.caption === false ? sceneMeta(viewer).ionNote.trim() : buildFigureVisualCaption(viewer);
   const capLines = capText ? wrapCMText(capText, 9.8, 464) : [];
   const capSpace = capLines.length ? (capLines.length * 14.0 + 16) : 0;
   const PH = +(topPad + fh + xAxisSpace + capSpace).toFixed(1);

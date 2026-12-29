@@ -596,7 +596,7 @@ describe('IonZoomModal hardening (offline)', () => {
     });
   });
 
-  it('says nothing about the star source, which plays no part in an absorption spectrum', async () => {
+  it('does not name the star source beside a spectrum, which is computed from gas', async () => {
     await withDom(async ({ window }) => {
       const restoreCanvas = installCanvasStub(window.HTMLCanvasElement);
       const modal = new IonZoomModal();
