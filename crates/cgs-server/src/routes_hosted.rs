@@ -69,7 +69,8 @@ static STREAM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 enum SingleflightResult {
     Cached,
-    Failed { status: StatusCode, message: String },
+    /// `transient`: a later try can work.
+    Failed { status: StatusCode, message: String, transient: bool },
     CircuitOpen { host: String },
 }
 
@@ -1514,6 +1515,101 @@ pub(crate) async fn fetch_and_cache_to_disk_capped(
     .await
 }
 
+/// Longest time after which [`fetch_bundle_to_disk`] starts another try. A longer wait is the
+/// caller's choice: it gets the time to wait back at once.
+const BUNDLE_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Outcome of one try to download a file.
+#[derive(Default)]
+struct Attempt {
+    /// The caller tries again itself and reports one failure for the whole series.
+    in_series: bool,
+    /// The failure of a try in a series, not reported yet.
+    held: Option<cache::CircuitPermit>,
+    /// Set when the try failed in a way that a later one can work.
+    transient: bool,
+}
+
+impl Attempt {
+    fn fail(&mut self, permit: cache::CircuitPermit, wait: Option<Duration>) {
+        self.transient = true;
+        match wait {
+            Some(w) => permit.record_retry_after(w),
+            None if self.in_series => self.held = Some(permit),
+            None => permit.record_failure(),
+        }
+    }
+}
+
+/// The wait an upstream asks for: `Retry-After` in seconds, or on `429` the reset time in the
+/// `RateLimit` header, which is what Hugging Face sends (`"resolvers";r=0;t=143`).
+// shortcut: `Retry-After` as a date is ignored, read it when a host in use sends one
+pub(crate) fn upstream_wait(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let retry_after = text("retry-after").and_then(|v| v.trim().parse::<u64>().ok());
+    let reset = || {
+        text("ratelimit")
+            .filter(|_| status == StatusCode::TOO_MANY_REQUESTS)?
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("t=")?.parse::<u64>().ok())
+    };
+    retry_after.or_else(reset).filter(|&s| s > 0).map(Duration::from_secs)
+}
+
+fn circuit_open_message(state: &AppState, host: &str) -> String {
+    let next = state.circuit_breaker.open_for(host).map_or(0, |d| d.as_secs_f64().ceil() as u64);
+    format!("Upstream circuit breaker open for host {host}, next try in {next} s")
+}
+
+/// Download a gas bundle, trying up to `tries` times when the failure is a short one. The third
+/// part of an error is the number of seconds after which another request can work, `None` when
+/// waiting does not help.
+pub(crate) async fn fetch_bundle_to_disk(
+    state: &AppState,
+    url: &str,
+    cache_path: &Path,
+    prefer_local: bool,
+    body_cap: usize,
+    tries: u32,
+) -> Result<&'static str, (StatusCode, String, Option<u64>)> {
+    let host = cache::extract_url_host(url);
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    loop {
+        n += 1;
+        let mut attempt = Attempt { in_series: true, ..Attempt::default() };
+        // No total deadline: bundles run from ~170 MB to several GB; the hosted client's
+        // connect/read timeouts still stop a stalled transfer, and `None` keeps the download
+        // resumable.
+        let (status, msg) = match fetch_and_cache_to_disk_attempt(
+            state, url, cache_path, None, prefer_local, true, body_cap, &state.hosted_http_client, &mut attempt,
+        )
+        .await
+        {
+            Ok((_file, hdr)) => return Ok(hdr),
+            Err(e) => e,
+        };
+        let wait = state.circuit_breaker.open_for(&host).unwrap_or(Duration::from_secs(1 << n));
+        let give_up = !attempt.transient || n >= tries || started.elapsed() + wait > BUNDLE_PATIENCE;
+        if attempt.transient {
+            tracing::warn!("download of {url} failed (try {n}, HTTP {}): {msg}", status.as_u16());
+        }
+        if give_up {
+            if let Some(permit) = attempt.held {
+                permit.record_failure();
+            }
+            if !attempt.transient {
+                return Err((status, msg, None));
+            }
+            let wait = state.circuit_breaker.open_for(&host).unwrap_or(Duration::from_secs(5));
+            return Err((status, msg, Some(wait.as_secs_f64().ceil() as u64)));
+        }
+        // an unsettled permit may be the host's only probe: free it for the next try
+        drop(attempt);
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// [`fetch_and_cache_to_disk_capped`] using a caller-supplied [`reqwest::Client`] (used by
 /// hosted maps so the per-chunk `read_timeout` stays above `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S`).
 #[allow(clippy::too_many_arguments)]
@@ -1526,6 +1622,25 @@ pub(crate) async fn fetch_and_cache_to_disk_capped_with_client(
     reject_html_upstream: bool,
     body_cap: usize,
     client: &reqwest::Client,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    let mut only = Attempt::default();
+    fetch_and_cache_to_disk_attempt(
+        state, upstream_url, cache_path, req_timeout, prefer_local, reject_html_upstream, body_cap, client, &mut only,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_cache_to_disk_attempt(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+    body_cap: usize,
+    client: &reqwest::Client,
+    attempt: &mut Attempt,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
     // Reject symlinks or escapes in cache_path or any existing parent directory up front.
     let root_check = state.cache.root().to_path_buf();
@@ -1561,6 +1676,7 @@ pub(crate) async fn fetch_and_cache_to_disk_capped_with_client(
         reject_html_upstream,
         body_cap,
         client,
+        attempt,
     )
     .await?;
 
@@ -1597,6 +1713,7 @@ async fn fetch_and_cache_to_disk_inner(
     reject_html_upstream: bool,
     body_cap: usize,
     client: &reqwest::Client,
+    attempt: &mut Attempt,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut has_stale = false;
     if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
@@ -1632,6 +1749,7 @@ async fn fetch_and_cache_to_disk_inner(
                         return Ok("HIT");
                     }
                     Some(SingleflightResult::CircuitOpen { host }) => {
+                        attempt.transient = true;
                         state.inc_circuit_open_skip();
                         if has_stale {
                             state.inc_stale_serve();
@@ -1639,10 +1757,11 @@ async fn fetch_and_cache_to_disk_inner(
                         }
                         return Err((
                             StatusCode::SERVICE_UNAVAILABLE,
-                            format!("Upstream circuit breaker open for host {host}"),
+                            circuit_open_message(state, &host),
                         ));
                     }
-                    Some(SingleflightResult::Failed { status, message }) => {
+                    Some(SingleflightResult::Failed { status, message, transient }) => {
+                        attempt.transient = transient;
                         if has_stale {
                             state.inc_stale_serve();
                             return Ok("STALE");
@@ -1677,12 +1796,14 @@ async fn fetch_and_cache_to_disk_inner(
                     leader_guard.finish(SingleflightResult::Failed {
                         status: StatusCode::SERVICE_UNAVAILABLE,
                         message: msg.clone(),
+                        transient: false,
                     });
                     return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
                 };
 
                 let host = cache::extract_url_host(upstream_url);
                 let Some(permit) = state.circuit_breaker.allow_request(&host) else {
+                    attempt.transient = true;
                     state.inc_circuit_open_skip();
                     leader_guard.finish(SingleflightResult::CircuitOpen { host: host.clone() });
                     if has_stale {
@@ -1691,7 +1812,7 @@ async fn fetch_and_cache_to_disk_inner(
                     }
                     return Err((
                         StatusCode::SERVICE_UNAVAILABLE,
-                        format!("Upstream circuit breaker open for host {host}"),
+                        circuit_open_message(state, &host),
                     ));
                 };
 
@@ -1754,7 +1875,9 @@ async fn fetch_and_cache_to_disk_inner(
                     let resp = match req.send().await {
                         Ok(r) => r,
                         Err(e) => {
-                            permit.record_failure();
+                            attempt.fail(permit, None);
+                            // a blocked redirect stays blocked
+                            attempt.transient = !e.is_redirect();
                             let msg = if e.is_redirect() {
                                 format!(
                                     "Upstream Hugging Face redirect blocked or exceeded limit for {upstream_url}: {e}"
@@ -1771,6 +1894,7 @@ async fn fetch_and_cache_to_disk_inner(
                             leader_guard.finish(SingleflightResult::Failed {
                                 status: StatusCode::BAD_GATEWAY,
                                 message: msg.clone(),
+                                transient: attempt.transient,
                             });
                             if has_stale {
                                 state.inc_stale_serve();
@@ -1846,8 +1970,10 @@ async fn fetch_and_cache_to_disk_inner(
                     {
                         cleanup_part_files_async(&state.cache, cache_path).await;
                     }
+                    let limited = resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
                     if is_upstream_circuit_failure(resp.status()) {
-                        permit.record_failure();
+                        let wait = upstream_wait(resp.status(), resp.headers());
+                        attempt.fail(permit, wait.or(limited.then_some(cache::DEFAULT_CB_COOLDOWN)));
                     } else {
                         permit.record_success();
                     }
@@ -1871,11 +1997,17 @@ async fn fetch_and_cache_to_disk_inner(
                             StatusCode::from_u16(resp.status().as_u16())
                                 .unwrap_or(StatusCode::BAD_GATEWAY)
                         };
-                        (st, format!("Upstream HF returned HTTP {}", resp.status()))
+                        let why = if limited {
+                            ": too many requests from this network address, a token in HF_TOKEN raises the limit"
+                        } else {
+                            ""
+                        };
+                        (st, format!("Upstream HF returned HTTP {}{why}", resp.status()))
                     };
                     leader_guard.finish(SingleflightResult::Failed {
                         status: st,
                         message: msg.clone(),
+                        transient: attempt.transient,
                     });
                     if has_stale {
                         state.inc_stale_serve();
@@ -1896,6 +2028,7 @@ async fn fetch_and_cache_to_disk_inner(
                     leader_guard.finish(SingleflightResult::Failed {
                         status: StatusCode::BAD_GATEWAY,
                         message: msg.clone(),
+                        transient: attempt.transient,
                     });
                     if has_stale {
                         state.inc_stale_serve();
@@ -1915,7 +2048,11 @@ async fn fetch_and_cache_to_disk_inner(
                 )
                 .await
                 {
-                    e.record(permit);
+                    if matches!(e, BodyError::Read(_)) {
+                        attempt.fail(permit, None);
+                    } else {
+                        e.record(permit);
+                    }
                     let (status, msg) = if matches!(e, BodyError::TooLarge) {
                         (
                             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1927,6 +2064,7 @@ async fn fetch_and_cache_to_disk_inner(
                     leader_guard.finish(SingleflightResult::Failed {
                         status,
                         message: msg.clone(),
+                        transient: attempt.transient,
                     });
                     if has_stale {
                         state.inc_stale_serve();

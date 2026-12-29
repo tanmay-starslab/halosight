@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     routes_hosted::{
         confined_file_len, confined_upstream_url, ensure_confined_cache_file,
-        fetch_and_cache_to_disk_capped, remove_confined_if_exists, safe_join_relative,
+        fetch_bundle_to_disk, remove_confined_if_exists, safe_join_relative,
         MAX_HF_BODY_BYTES,
     },
     routes_spectra::{
@@ -200,6 +200,10 @@ pub struct HostedRayCastUnavailable {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle_note: Option<String>,
     pub error: String,
+    /// Seconds after which the same request can work, set when Hugging Face limits requests or
+    /// fails for a moment. Also sent as `Retry-After`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 pub(crate) fn allowed_hf_prefix(state: &AppState) -> &str {
@@ -1099,13 +1103,14 @@ async fn load_or_fetch_hosted_bundle(
     state: &AppState,
     candidates: &[String],
     prefer_local: bool,
-) -> Result<(Arc<LoadedSnapshot>, String, String), (StatusCode, Vec<String>, String)> {
+) -> Result<(Arc<LoadedSnapshot>, String, String), (StatusCode, Vec<String>, String, Option<u64>)> {
     let prefix = allowed_hf_prefix(state);
     let hf_cache_root = state.cache.root().join("hf");
     let mut checked = Vec::with_capacity(candidates.len());
     let mut network_err: Option<String> = None;
     let mut corrupt_err: Option<String> = None;
     let mut too_large: Option<String> = None;
+    let mut retry_after: Option<u64> = None;
     let mut last_err = String::new();
     let limits = hosted_limits(state.cache.max_bytes());
     let cache_root = state.cache.root().to_path_buf();
@@ -1116,8 +1121,11 @@ async fn load_or_fetch_hosted_bundle(
         }
     };
 
-    for url in candidates {
+    for (i, url) in candidates.iter().enumerate() {
         checked.push(url.clone());
+        // After a failed download only files already on disk are looked at: the failed file may well
+        // exist, and more requests would only load a host that limits them.
+        let prefer_local = prefer_local || retry_after.is_some();
         let Some(suffix) = url.strip_prefix(prefix) else {
             last_err = format!("Candidate URL outside allowed prefix: {url}");
             continue;
@@ -1181,22 +1189,23 @@ async fn load_or_fetch_hosted_bundle(
         }
 
         // Download or hit confined DiskCache
-        let cache_header = match fetch_and_cache_to_disk_capped(
-            state,
-            url,
-            &cache_path,
-            // No total deadline: bundles run from ~170 MB to several GB; the hosted client's
-            // connect/read timeouts still stop a stalled transfer, and `None` keeps the
-            // download resumable.
-            None,
-            prefer_local,
-            true,
-            limits.max_bundle_bytes,
-        )
-        .await
-        {
-            Ok((_file, hdr)) => hdr.to_string(),
-            Err((status, msg)) => {
+        // Offline with a copy of a later candidate on disk: no waiting, use that.
+        let on_disk = |u: &String| {
+            u.strip_prefix(prefix).and_then(|s| safe_join_relative(&hf_cache_root, s)).is_some_and(|p| p.is_file())
+        };
+        let tries = if candidates[i + 1..].iter().any(on_disk) { 1 } else { 3 };
+        let fetched = fetch_bundle_to_disk(state, url, &cache_path, prefer_local, limits.max_bundle_bytes, tries).await;
+        let cache_header = match fetched {
+            Ok(hdr) => hdr.to_string(),
+            Err((status, msg, wait @ Some(_))) => {
+                // a refusal by our own breaker must not hide the failure that opened it
+                if network_err.is_none() || !msg.contains("circuit breaker open") {
+                    network_err = Some(format!("{url}: HTTP {} ({msg})", status.as_u16()));
+                }
+                retry_after = wait;
+                continue;
+            }
+            Err((status, msg, None)) => {
                 if status == StatusCode::PAYLOAD_TOO_LARGE && too_large.is_none() {
                     too_large = Some(format!("{url}: {msg}"));
                 }
@@ -1344,7 +1353,7 @@ async fn load_or_fetch_hosted_bundle(
     if last_err.is_empty() {
         last_err = "No gas cell file is known for this object".to_string();
     }
-    Err((status, checked, last_err))
+    Err((status, checked, last_err, retry_after.filter(|_| status == StatusCode::SERVICE_UNAVAILABLE)))
 }
 
 fn out_of_coverage_response(
@@ -1368,6 +1377,7 @@ fn out_of_coverage_response(
             error: format!(
                 "ray_out_of_coverage: sightline has no overlap with hosted cutout (support radius {support_radius_kpc:.1} kpc)"
             ),
+            retry_after_s: None,
         }),
     )
         .into_response()
@@ -1478,7 +1488,7 @@ pub(crate) async fn hosted_raycast_handler(
     let (loaded, bundle_url, cache_status, bricked_stats) =
         match load_or_fetch_hosted_bundle(&state, &candidates, prefer_local).await {
             Ok((l, u, c)) => (l, u, c, None),
-            Err((status, checked_urls, detail)) => {
+            Err((status, checked_urls, detail, retry_after_s)) => {
                 // No usable single-file bundle (missing, or over the size/memory budget): a
                 // bricked real-cell pack in the same folder serves the sightline by range reads.
                 let bricked = if !prefer_local
@@ -1502,6 +1512,8 @@ pub(crate) async fn hosted_raycast_handler(
                     format!(
                         "The hosted simulation cells of {object_id} need more memory or disk than this server allows ({detail})."
                     )
+                } else if let Some(s) = retry_after_s {
+                    format!("Hugging Face did not deliver the gas cells of {object_id} ({detail}). Try again in {s} s.")
                 } else if status == StatusCode::SERVICE_UNAVAILABLE {
                     format!(
                         "The hosted simulation cells of {object_id} are not stored on this server, and Hugging Face cannot be reached now ({detail})."
@@ -1515,7 +1527,7 @@ pub(crate) async fn hosted_raycast_handler(
                         "No gas cells are published for {object_id}. Open a local HDF5 cutout to cast rays."
                     )
                 };
-                return (
+                let mut resp = (
                     status,
                     Json(HostedRayCastUnavailable {
                         available: false,
@@ -1525,9 +1537,14 @@ pub(crate) async fn hosted_raycast_handler(
                         checked_urls,
                         oracle_note,
                         error: detail,
+                        retry_after_s,
                     }),
                 )
                     .into_response();
+                if let Some(s) = retry_after_s {
+                    resp.headers_mut().insert(header::RETRY_AFTER, s.into());
+                }
+                return resp;
                     }
                 }
             }
@@ -3721,5 +3738,148 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "body={body}");
         assert_eq!(body["source"], "hosted_option_b", "body={body}");
         assert_eq!(body["synthetic"], false, "body={body}");
+    }
+
+    /// Stand-in for huggingface.co: logs the path of every request and answers with `reply(n, path)`
+    /// (`n` counts from 0). The state asks it for the same candidates, in the same order, as the
+    /// real host is asked for `cgm-488530`.
+    async fn hf_stand_in(
+        reply: impl Fn(usize, &str) -> Response + Clone + Send + Sync + 'static,
+    ) -> (AppState, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&log);
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let n = {
+                let mut l = seen.lock().unwrap();
+                l.push(uri.path().trim_start_matches("/datasets/tanmay-starslab/").to_string());
+                l.len() - 1
+            };
+            let r = reply(n, uri.path());
+            async move { r }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prefix = format!("http://{}/datasets/tanmay-starslab/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tmp = crate::test_temp::unique_test_dir("cgs-hf-stand-in");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        let mut registry = cgs_core::atlas::AtlasRegistry::new();
+        for a in &mut registry.atlases {
+            a.hf_base_url = a.hf_base_url.replace(HF_ALLOWED_PREFIX, &prefix);
+        }
+        state.registry = Arc::new(registry);
+        state.hosted_http_client =
+            crate::routes_hosted::build_hosted_http_client_with_read_timeout(std::time::Duration::from_millis(300));
+        (state, log)
+    }
+
+    /// The hosted ray of the worked example.
+    async fn cast_488530(state: &AppState) -> (StatusCode, serde_json::Value) {
+        let app = crate::build_router(state.clone());
+        let body = serde_json::json!({ "object_id": "cgm-488530", "p0": [50, 0, -200], "p1": [50, 0, 200], "ions": ["CIV"] });
+        post_json(&app, "/api/hosted/raycast", body).await
+    }
+
+    /// A reply that announces `bytes` in full, sends the first half and then ends or stalls.
+    fn half_reply(bytes: &[u8], stall: bool) -> Response {
+        use futures_util::StreamExt;
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes[..bytes.len() / 2].to_vec())]);
+        let body = if stall {
+            Body::from_stream(first.chain(futures_util::stream::pending()))
+        } else {
+            Body::from_stream(first)
+        };
+        let mut r = body.into_response();
+        r.headers_mut().insert("content-length", bytes.len().to_string().parse().unwrap());
+        r
+    }
+
+    const CELLS_488530: &str = "tng50-sub488530-viz/resolve/main/gas.cgs1";
+
+    #[tokio::test]
+    async fn rate_limited_download_asks_once_and_says_how_long_to_wait() {
+        let (state, log) = hf_stand_in(|_, _| {
+            (StatusCode::TOO_MANY_REQUESTS, [("ratelimit", "\"resolvers\";r=0;t=143")]).into_response()
+        })
+        .await;
+        for _ in 0..2 {
+            let (st, body) = cast_488530(&state).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let wait = body["retry_after_s"].as_u64().unwrap();
+            assert!((130..=143).contains(&wait), "{body}");
+            assert!(body["fallback_reason"].as_str().unwrap().ends_with(&format!("Try again in {wait} s.")), "{body}");
+            assert!(body["error"].as_str().unwrap().contains(CELLS_488530), "{body}");
+            // no burst: neither the other candidates nor the second call reach the host
+            assert_eq!(*log.lock().unwrap(), [CELLS_488530]);
+        }
+    }
+
+    #[tokio::test]
+    async fn short_upstream_failure_is_waited_out_on_the_same_file() {
+        let bytes = Arc::new(make_real_arepo_cgs1_bytes());
+        for mode in ["429", "503", "cut", "stall"] {
+            let b = Arc::clone(&bytes);
+            let (state, log) = hf_stand_in(move |n, _| match (n, mode) {
+                (0, "429") => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response(),
+                (0, "503") => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                (0, "cut") => half_reply(&b, false),
+                (0, "stall") => half_reply(&b, true),
+                _ => (*b).clone().into_response(),
+            })
+            .await;
+            let t = std::time::Instant::now();
+            let (st, body) = cast_488530(&state).await;
+            assert_eq!(st, StatusCode::OK, "{mode}: {body}");
+            assert!(t.elapsed().as_secs_f64() >= 1.0, "{mode}: no wait before the second try");
+            assert!(body["bundle_url"].as_str().unwrap().ends_with(CELLS_488530), "{mode}: {body}");
+            assert_eq!(*log.lock().unwrap(), [CELLS_488530; 2], "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_download_still_uses_a_later_candidate_on_disk_without_waiting() {
+        let (state, log) = hf_stand_in(|_, _| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
+        let file = state.cache.root().join("hf/tng50-mwm31-web-0/resolve/main/488530/gas.cgs1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, make_real_arepo_cgs1_bytes()).unwrap();
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!((st, body["cache_status"].as_str()), (StatusCode::OK, Some("HIT")), "{body}");
+        assert_eq!(*log.lock().unwrap(), [CELLS_488530]);
+    }
+
+    #[tokio::test]
+    async fn refused_series_leaves_the_probe_of_another_download_alone() {
+        let (mut state, log) = hf_stand_in(|_, _| StatusCode::OK.into_response()).await;
+        state.circuit_breaker = crate::cache::CircuitBreakerRegistry::new(1, std::time::Duration::from_millis(50));
+        state.circuit_breaker.record_failure("127.0.0.1");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let probe = state.circuit_breaker.allow_request("127.0.0.1").expect("half-open probe");
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(log.lock().unwrap().is_empty());
+        probe.record_success();
+        assert_eq!(state.circuit_breaker.state("127.0.0.1"), crate::cache::CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn blocked_redirects_are_not_repeated_and_still_stop_after_three_files() {
+        let (state, log) =
+            hf_stand_in(|_, _| (StatusCode::FOUND, [("location", "http://127.0.0.1:1/x")]).into_response()).await;
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!((st, body["retry_after_s"].as_u64()), (StatusCode::SERVICE_UNAVAILABLE, Some(60)), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("redirect"), "{body}");
+        let asked = log.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn lasting_upstream_failure_ends_after_three_tries() {
+        let (state, log) = hf_stand_in(|_, _| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
+        let (st, body) = cast_488530(&state).await;
+        assert_eq!((st, body["retry_after_s"].as_u64()), (StatusCode::SERVICE_UNAVAILABLE, Some(5)), "{body}");
+        assert_eq!(*log.lock().unwrap(), [CELLS_488530; 3]);
+        // one failed download is one failure, so other files can still be asked for
+        assert_eq!(state.circuit_breaker.open_for("127.0.0.1"), None);
     }
 }
