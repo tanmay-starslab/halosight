@@ -3,8 +3,9 @@ import { describe, it } from 'node:test';
 import { withDom } from '../test/domHarness';
 import { HelpModal, renderHelpShortcutsHtml } from '../components/HelpModal';
 import { IonZoomModal, sliceSpectrumWindow, type IonZoomContext } from '../components/IonZoomModal';
+import { SpectraPane } from '../components/SpectraPane';
 import { store } from '../state/store';
-import type { IonSpectrum } from '../types';
+import type { IonSpectrum, SightlineProvenanceCapsule } from '../types';
 
 function flushAsync(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -590,6 +591,40 @@ describe('IonZoomModal hardening (offline)', () => {
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('does not name the star source beside a spectrum, which is computed from gas', async () => {
+    await withDom(async ({ window }) => {
+      const restoreCanvas = installCanvasStub(window.HTMLCanvasElement);
+      const modal = new IonZoomModal();
+      const pane = new SpectraPane({ deferInitialCast: true });
+      const inner = pane as unknown as { lastProvenanceCapsule: SightlineProvenanceCapsule; syncAnomalyChip(): void };
+      const chip = pane.el.querySelector<HTMLElement>('[data-spectra-anomaly-chip]')!;
+      try {
+        for (const stars of ['gas-proxy', 'parttype4']) {
+          for (const [format, label] of [['ArepoTng', 'Provenance'], ['Synthetic', 'Procedural']]) {
+            const cap: SightlineProvenanceCapsule = {
+              cloudy_table: 'CLOUDY c23.01 FG20', stars_source: stars, eeos_applied: true, eeos_sightline_fraction: 0, lut_clamped_fraction: 0,
+              median_log_nh: -3, median_log_t: 5, log10_total_nh_cm2: 20, redshift: 0, num_cells_intersected: 48, snapshot_format: format,
+            };
+            const spec = makeSpectrum();
+            modal.open({ ...makeZoomContext(spec, [spec]), provenanceCapsule: cap });
+            inner.lastProvenanceCapsule = cap;
+            inner.syncAnomalyChip();
+            const metrics = modal.el.querySelector('[data-slot="metrics"]')!;
+            const tag = metrics.querySelector('[data-tooltip^="Format:"]')!;
+            assert.match(tag.textContent!, new RegExp(`${label}$`));
+            assert.equal(chip.hidden, false);
+            assert.equal(chip.textContent!.trim(), label);
+            for (const words of [metrics.innerHTML, chip.outerHTML]) assert.doesNotMatch(words, /proxy|parttype4|stars/i);
+          }
+        }
+      } finally {
+        modal.destroy();
+        pane.destroy();
         restoreCanvas();
       }
     });

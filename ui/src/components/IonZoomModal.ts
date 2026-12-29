@@ -5027,7 +5027,7 @@ export class IonZoomModal {
           : `${(finiteOr(cap.lut_clamped_fraction, 0) * 100).toFixed(1)}%`
       : '';
     const provTag = cap
-      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)}, CLOUDY table: ${escapeHtml(cap.cloudy_table)}, Stars: ${escapeHtml(cap.stars_source)}, eEOS: ${cap.eeos_applied ? 'on' : 'off'}, LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)}, CLOUDY table: ${escapeHtml(cap.cloudy_table)}, eEOS: ${cap.eeos_applied ? 'on' : 'off'}, LUT clamped: ${escapeHtml(lutTip)}">${isSynthCap ? 'Src <strong>Procedural</strong>' : 'Provenance'}</span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0

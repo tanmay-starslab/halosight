@@ -350,6 +350,7 @@
     font-size: 12.5px !important;
     font-variant-numeric: tabular-nums;
   }
+  #v3d-stage .v3d-leg .mdl,
   #v3d-stage .v3d-leg .ends,
   #v3d-stage .v3d-leg .off,
   #v3d-stage .v3d-leg .gd {
@@ -2558,7 +2559,7 @@
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
 import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
-import { shownIonNote } from "/portals/shared/js/ion_cube_model.js";
+import { ionCubeModel, ionModelNote, showIonTag, shownIonNote } from "/portals/shared/js/ion_cube_model.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { restoreFrame, installFramePrefs } from "/portals/shared/js/displayprefs.js";
@@ -3365,7 +3366,22 @@ function buildPixelDiffCanvas(frameA, frameB) {
   return out;
 }
 
+// Compare: the legend names field A only, so its older-model words name field B when only B needs them.
+let cmpIonNoted = false;
+function noteComparedIon(drawn) {
+  const key = drawn ? cmp3dCache?.fieldB : "";
+  const ion = /^(v(los|r|phi|mag)|sigmalos)$/.test(key) ? viewer?.weightBound : key;
+  const noted = Boolean(ionModelNote(ionCubeModel(viewer?.manifest, ion)));
+  const tag = stageEl?.querySelector(".v3d-leg .mdl");
+  if (!tag || !(noted || cmpIonNoted)) return;
+  cmpIonNoted = noted;
+  const own = Boolean(shownIonNote(document.getElementById("v3-ion-note")));
+  tag.hidden = !(noted || own);
+  tag.textContent = noted && !own ? `${cmp3dCache.labelB}: older ion model` : "Older ion model";
+}
+
 function hideCompareOverlayVisuals({ keepBadge = false } = {}) {
+  noteComparedIon(false);
   cmpOverlayCanvas?.classList.remove("visible");
   if (cmpSwipeHandle) cmpSwipeHandle.hidden = true;
   if (cmpLabelAEl) cmpLabelAEl.hidden = true;
@@ -3447,6 +3463,7 @@ function render3dCompareOverlay() {
   }
 
   cmpOverlayCanvas.classList.add("visible");
+  noteComparedIon(cmp3dMode !== "blink" || cmp3dBlinkSide === "B");
 
   const stageRect = cmpOverlayCanvas.parentElement?.getBoundingClientRect();
   const stageW = Math.max(1, Math.round(stageRect?.width || 600));
@@ -3996,6 +4013,7 @@ function syncSuperresLegendOverride(frame, lo, hi) {
   tk.hidden = false;
   if (ends) ends.hidden = true;
   ttl.innerHTML = titleHtml;
+  showIonTag(leg, null);   // drawn from the cells, not from the ion cubes
   bar.style.background = `linear-gradient(90deg,${stops.join(",")})`;
   tk.textContent = "";
   const span = Math.max(hi - lo, 1e-6);

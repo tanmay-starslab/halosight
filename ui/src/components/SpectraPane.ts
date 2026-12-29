@@ -8657,24 +8657,7 @@ export class SpectraPane {
     }
 
     if (!this.anomalyChipEl) return;
-    const parts: string[] = [];
-    if (cap) {
-      const isSynthCap = /^synthetic$/i.test(cap.snapshot_format);
-      const starsTag = isSynthCap
-        ? 'Procedural'
-        : cap.stars_source === 'parttype4'
-          ? 'PartType4'
-          : 'Gas-Proxy';
-      parts.push(starsTag);
-      if (cap.eeos_applied) parts.push('eEOS');
-      const effLutFrac = cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction;
-      if (cap.lut_z_clamped || cap.lut_out_of_range?.z_clamped) {
-        parts.push('LUT z-clamped');
-      } else if (effLutFrac > 0.05) {
-        parts.push(`LUT ${(effLutFrac * 100).toFixed(0)}%`);
-      }
-    }
-    if (anomalies.length === 0 && parts.length === 0) {
+    if (anomalies.length === 0 && !cap) {
       this.anomalyChipEl.hidden = true;
       return;
     }
@@ -8687,7 +8670,9 @@ export class SpectraPane {
     const label =
       anomalies.length > 0
         ? `${anomalies.length} ${anomalies.length === 1 ? 'Flag' : 'Flags'}`
-        : parts[0] || 'Provenance';
+        : cap && /^synthetic$/i.test(cap.snapshot_format)
+          ? 'Procedural'
+          : 'Provenance';
     this.anomalyChipEl.innerHTML = `${iconSvg(hasWarn ? 'alert' : 'shield-check', 11)}<span>${escapeHtml(label)}</span>`;
     const tipLines: string[] = [];
     if (cap) {
@@ -8698,7 +8683,6 @@ export class SpectraPane {
       tipLines.push(
         `Provenance: ${cap.snapshot_format}`,
         cap.cloudy_table,
-        `Stars: ${cap.stars_source}`,
         `Star-forming gas: ${this.spectra[0]?.coldPhase ?? (cap.eeos_applied ? 'cold phase applied' : 'no cold phase')}`,
         `LUT clamped: ${lutDetail}`,
       );
