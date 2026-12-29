@@ -322,11 +322,26 @@ class TestCitationAndZenodoMetadata(unittest.TestCase):
                     checked += 1
         self.assertGreaterEqual(checked, 4, "expected the CFF, Zenodo, DEMO and GUIDE range claims")
 
-    def test_readme_citation_is_singh_et_al_in_prep(self) -> None:
+    def test_readme_citation_names_paper_in_prep_and_matches_cff(self) -> None:
         readme = README_PATH.read_text(encoding="utf-8")
         m = re.search(r"## Citation\n\n(.*?)\n\n## ", readme, re.S)
         self.assertIsNotNone(m, "README must have a Citation section")
-        self.assertEqual(m.group(1).strip(), "Singh et al. (in prep.)")
+        section = m.group(1)
+        self.assertIn("Singh et al. (in prep.)", section)
+        self.assertNotRegex(section, r"(?i)\bdoi\b", "no DOI exists for the software or the paper")
+        cff = CITATION_PATH.read_text(encoding="utf-8")
+        cff_field = dict(re.findall(r'^[\s-]*([\w-]+):\s*"([^"]+)"', cff, re.M))
+        bib = dict(re.findall(r"^  (\w+)\s*= \{+(.*?)\}+,?$", section, re.M))
+        self.assertEqual(
+            bib,
+            {
+                "author": f"{cff_field['family-names']}, {cff_field['given-names']}",
+                "title": cff_field["title"],
+                "year": cff_field["date-released"][:4],
+                "version": cff_field["version"],
+                "url": f"{cff_field['repository-code']}/releases/tag/v{cff_field['version']}",
+            },
+        )
 
     def test_benchmark_summary_version_matches_release(self) -> None:
         cargo_text = CARGO_TOML_PATH.read_text(encoding="utf-8")

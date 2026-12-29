@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **README**: it is half as long, has clips of a cluster and an ISM patch and clips made for phones, and gives a BibTeX entry for the release. The lists of data and limits are now in `docs/DATA_AND_LIMITS.md` ([#3333](https://github.com/tanmay-starslab/halosight/pull/3333)).
+
 ### Fixed
 
 - **First download of a galaxy when Hugging Face limits requests**: a ray through hosted gas no longer stops with HTTP 503 after three refused requests in half a second. The server now reads the wait time that Hugging Face sends, asks for one file only, and tries again after short failures. For a longer wait it says how many seconds are left, and the Python client waits that long if `timeout` allows it, at most 330 s in total. No computed number changes ([#3330](https://github.com/tanmay-starslab/halosight/pull/3330)).
