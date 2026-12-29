@@ -33,7 +33,7 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
-- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, column densities agree with the published SALSA spectra to within 0.049 dex. See [VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md).
+- On matched TNG50-1 cells and with the CLOUDY c17.03 (FG11) table, the C IV, O VI and Mg II column densities of three sightlines agree with the published SALSA spectra to within 0.049 dex. See [VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md).
 
 ## Spectra and fits
 
@@ -46,14 +46,14 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 
 ## Maps and regions
 
-- A map can be a column, a weighted mean, a slice, a maximum or a minimum, with fast or exact deposition, up to 4096 px on a side. Save it as PNG, FITS or NPY. PNG and FITS files carry the map settings. See [MAPS_API.md](MAPS_API.md).
+- A map can be a column, a weighted mean, a slice, a maximum or a minimum, with fast or exact deposition, up to 4096 px on a side. Save it as PNG, FITS or NPY. PNG and FITS files carry the map settings. In v0.9.5 saving a 4096 px map as FITS can fail. See [MAPS_API.md](MAPS_API.md).
 - The note under a map gives the cell size, and warns when the pixels are finer than the cells.
 - Regions load and save as DS9 files. In v0.9.5 the statistics work on maps of up to 256 px, and on larger maps they return an error. Later versions work at every map size.
 
 ## Local files
 
 - HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
-- HDF5 files need Python 3 with `numpy` and `h5py`. A file with more than 5 million gas cells is thinned to 1 million by default. Maps then keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused. A file that can only be thinned in blocks is not rescaled, and the map says so.
+- HDF5 files need Python 3 with `numpy` and `h5py`. The installers do not bring them. A file with more than 5 million gas cells is thinned to 1 million by default. Maps then keep the total mass but lose detail, so set the cell budget to Unlimited before you measure. A file that does not fit in memory is refused. A file that can only be thinned in blocks is not rescaled, and the map says so.
 - A local snapshot with star particles can also be mapped by stellar mass, age, metallicity or i-band luminosity.
 
 ## Other astronomy codes

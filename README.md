@@ -34,13 +34,13 @@
 <p align="center"><sub>Click two points, and the spectra between them are computed from the simulation's gas cells. TNG50 subhalo 488530.</sub></p>
 
 > [!NOTE]
-> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** and the names of data sources differ, and region statistics fail on maps larger than 256 px. Clips run at real speed with the data already downloaded. A first sightline takes longer.
+> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** and the names of data sources differ, region statistics fail on maps larger than 256 px, and saving a 4096 px map as FITS can fail. Clips run at real speed with the data already downloaded. A first sightline takes longer.
 
 ## What you can do
 
 ### See the gas in 3D
 
-Switch between gas, temperature, metallicity, velocity, twelve ions and 12 emission lines. Add starlight, and dust where the object has it.
+Switch between gas, temperature, metallicity, velocity, 12 ions and 12 emission lines. Add starlight, and dust where the object has it.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/cluster-still-dark.jpg">
@@ -88,7 +88,7 @@ Map the gas cells at up to 4096 px on a side, and save PNG, FITS or NPY files. M
 
 ### Open your own snapshot
 
-HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Choose the Unlimited cell budget before you measure on a map.
+HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. HDF5 files need Python 3 with `numpy` and `h5py` on your computer, also with the installers. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Choose the Unlimited cell budget before you measure on a map.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -131,17 +131,17 @@ Sightlines through gas cells need the desktop app or the server. [Data and limit
 - Lines have thermal widths: 0 km/s of turbulent broadening is added by default.
 - Emission maps assume optically thin gas.
 - The four `demo-*` presets are analytic models, not simulations.
-- On the same TNG50-1 cells and with an older table (CLOUDY c17.03, FG11), columns agree with the published SALSA spectra to within 0.049 dex.
+- On the same TNG50-1 cells and with an older table (CLOUDY c17.03, FG11), the C IV, O VI and Mg II columns of three sightlines agree with the published SALSA spectra to within 0.049 dex.
 
 [Data and limits](docs/DATA_AND_LIMITS.md) has the full list.
 
 ## Install
 
-Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest). The app tells you about new versions but does not install them.
+Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest). The app tells you about new versions but does not install them. To look around without installing, open the [web atlas](https://galaxies.tanmaysingh.uk).
 
 | File | First start |
 | :--- | :--- |
-| macOS, Apple silicon or Intel: `.dmg` | Not notarized. Move it to Applications, then run the command below once |
+| macOS, Apple silicon or Intel: `.dmg` | Not notarized. macOS calls it damaged until you move it to Applications and run the command below once |
 | Windows, x86&#8209;64: `.msi` or `.exe` | Not signed. Windows may warn you |
 | Linux, x86&#8209;64: `.AppImage`, `.deb` or `.rpm` | Not signed. Needs glibc 2.35 and WebKitGTK 4.1, or the [Apptainer image](docs/DEPLOYMENT.md) |
 
@@ -149,7 +149,7 @@ Download the file for your system from the [latest release](https://github.com/t
 xattr -cr /Applications/HaloSight.app   # macOS only
 ```
 
-To build from source you need Rust 1.100.1 and Node.js 22. HDF5 snapshots also need Python 3 with `numpy` and `h5py`, and Enzo, RAMSES and Tipsy need `yt`.
+To build from source you need Rust 1.100.1 and Node.js 22.
 
 ```bash
 git clone https://github.com/tanmay-starslab/halosight.git
