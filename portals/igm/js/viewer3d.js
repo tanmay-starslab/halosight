@@ -1684,7 +1684,7 @@ vec3 starAt(vec3 p, int l) {`)
     else { if (!isVel(species)) boundW = k;   // a velocity view still shown while another field loads keeps boundW until setSpecies switches it
       if (q("#v3-weight")) q("#v3-weight").value = k; }
     return true; }
-  const drawnField = () => (mode === "emission" ? "" : isVel(species) ? boundW : species);
+  function drawnField() { return mode === "emission" ? "" : isVel(species) ? boundW : species; }
   function legend() { const L = q(".v3d-leg");
     showIonNote(q("#v3-ion-note"), manifest, drawnField());
     if (!manifest || (!species && mode !== "emission")) { L.hidden = true; return; }
