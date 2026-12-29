@@ -121,6 +121,15 @@ impl HostedErr {
         e.retry_after_s = Some(5);
         e
     }
+    /// Name the time until the host of `url` is asked again, when its circuit is open.
+    fn retry_when_open(mut self, state: &AppState, url: &str) -> Self {
+        if let Some(wait) = state.circuit_breaker.open_for(&crate::cache::extract_url_host(url)) {
+            let s = wait.as_secs_f64().ceil() as u64;
+            self.retry_after_s = Some(s);
+            self.detail["retry_after_s"] = s.into();
+        }
+        self
+    }
 }
 
 pub(crate) fn too_large_err(object_id: &str, bytes: u64) -> HostedErr {
@@ -608,6 +617,9 @@ fn head_client() -> &'static reqwest::Client {
 }
 
 async fn head(state: &AppState, url: &str) -> Head {
+    let Some(permit) = state.circuit_breaker.allow_request(&crate::cache::extract_url_host(url)) else {
+        return Head::Failed(503);
+    };
     let rb = apply_hf_token_if_hub(head_client().head(url), url, state.hf_token.as_deref());
     match rb.timeout(Duration::from_secs(15)).send().await {
         Ok(r) => {
@@ -622,6 +634,10 @@ async fn head(state: &AppState, url: &str) -> Head {
                 let sha = sha.filter(|e| is_sha256_hex(e));
                 let size = n("x-linked-size").or_else(|| if s.is_success() { n("content-length") } else { None });
                 return Head::Found(size.filter(|n| *n > 0), sha);
+            }
+            if s == StatusCode::TOO_MANY_REQUESTS {
+                let wait = crate::routes_hosted::upstream_wait(s, r.headers());
+                permit.record_retry_after(wait.unwrap_or(crate::cache::DEFAULT_CB_COOLDOWN));
             }
             Head::Failed(s.as_u16())
         }
@@ -726,7 +742,8 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         Err((StatusCode::NOT_FOUND, _)) => return Ok(None),
         Err((StatusCode::PAYLOAD_TOO_LARGE, _)) => return Err(HostedErr::too_large(object_id, total.max(max + 1))),
         Err((status, msg)) => {
-            return Err(HostedErr::download_failed(object_id, status.as_u16(), "transfer", format!("Could not fetch the real cells of {object_id}: {msg}")));
+            let e = HostedErr::download_failed(object_id, status.as_u16(), "transfer", format!("Could not fetch the real cells of {object_id}: {msg}"));
+            return Err(e.retry_when_open(state, url));
         }
     };
     let download_ms = if cache_header == "HIT" { 0 } else { t_dl.elapsed().as_millis() as u64 };
@@ -1101,11 +1118,16 @@ pub(crate) async fn preflight_info(state: &AppState, selection: &Selection) -> R
             }
             Head::Found(None, _) => failed = Some(502),
             Head::NotFound => {}
-            Head::Failed(s) => failed = Some(s),
+            Head::Failed(s) => {
+                failed.get_or_insert(s);
+            }
         }
     }
     match failed {
-        Some(s) => Err(HostedErr::download_failed(&selection.object_id, s, "preflight", format!("Could not ask the host about {}", selection.object_id))),
+        Some(s) => {
+            let e = HostedErr::download_failed(&selection.object_id, s, "preflight", format!("Could not ask the host about {}", selection.object_id));
+            Err(e.retry_when_open(state, hosted_raycast::allowed_hf_prefix(state)))
+        }
         None => Err(HostedErr::not_found(&selection.object_id)),
     }
 }
