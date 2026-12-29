@@ -34,7 +34,7 @@
 <p align="center"><sub>Click two points, and the spectra between them are computed from the simulation's gas cells. TNG50 subhalo 488530.</sub></p>
 
 > [!NOTE]
-> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray** and the names of data sources differ, region statistics fail on maps larger than 256 px, and saving a 4096 px map as FITS can fail. Clips run at real speed with the data already downloaded. A first sightline takes longer.
+> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray**, the names of data sources and the fade between 3D fields differ, region statistics fail on maps larger than 256 px, and saving a 4096 px map as FITS can fail. Clips run at real speed with the data already downloaded. A first sightline takes longer.
 
 ## What you can do
 
@@ -56,7 +56,7 @@ Switch between gas, temperature, metallicity, velocity, 12 ions and 12 emission 
 
 ### Pick a line and fit it
 
-A new sightline shows sixteen lines, from H I 1216 to Fe XVII 15.01, and the line picker can generate 272 of the 320 lines in its cited list. Set the resolving power and the S/N. When a fit cannot measure a column, it gives a lower limit instead.
+A new sightline shows sixteen lines, from H I 1216 to Fe XVII 15.01, and the line picker can generate 272 of the 320 lines in its cited list. Set the resolving power and the S/N per resolution element. When a fit cannot measure a column, it gives a lower limit instead.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/readme/fit-still-dark.jpg">
@@ -88,7 +88,7 @@ Map the gas cells at up to 4096 px on a side, and save PNG, FITS or NPY files. M
 
 ### Open your own snapshot
 
-HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. HDF5 files need Python 3 with `numpy` and `h5py` on your computer, also with the installers. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Choose the Unlimited cell budget before you measure on a map.
+HaloSight reads HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT, and FITS and NPZ files. HDF5 files need Python 3 with `numpy` and `h5py`, which the installers do not bring. Enzo, RAMSES and Tipsy open through [yt](https://yt-project.org), without stars. Files with more than 5 million gas cells are thinned to 1 million by default. Choose the Unlimited cell budget before you measure on a map.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
