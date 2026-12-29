@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Older ion model in 3D**: the colour bar legend says "Older ion model" whenever the ion on screen has cubes from the older table, not only while 3D Controls is open ([#3337](https://github.com/tanmay-starslab/halosight/pull/3337)).
+- **Star source in spectra**: "Gas-Proxy" and "PartType4" named the source of the stars, which play no part in an absorption spectrum. Ion Zoom and the Spectra tab now say "Provenance" ([#3337](https://github.com/tanmay-starslab/halosight/pull/3337)).
 - **First download of a galaxy when Hugging Face limits requests**: a ray through hosted gas no longer stops with HTTP 503 after three refused requests in half a second. The server now reads the wait time that Hugging Face sends, asks for one file only, and tries again after short failures. For a longer wait it says how many seconds are left, and the Python client waits that long if `timeout` allows it, at most 330 s in total. No computed number changes ([#3330](https://github.com/tanmay-starslab/halosight/pull/3330)).
 - **Line choice**: a click on a line in the Spectra grid selects that line, not the first line of its ion ([#3329](https://github.com/tanmay-starslab/halosight/pull/3329)).
 - **Sightline sliders in 3D**: while a slider moves, 3D and the 2D map draw the ray that is cast, so the line no longer jumps when the spectra arrive. A slider of the 3D page changes only its own value, and rays through local files are drawn on the cells they cross ([#3329](https://github.com/tanmay-starslab/halosight/pull/3329)).
