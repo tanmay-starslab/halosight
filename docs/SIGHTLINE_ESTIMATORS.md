@@ -30,7 +30,7 @@ Each cell the ray crosses contributes the chord through its own box, `dl = s_out
 - **Overlaps.** Where recorded boxes overlap, the smaller cell owns the path.
 - **Periodic boxes** wrap; a cell cut by the box face is found from both sides.
 - **Not a cube.** If the three sides of a cell differ, if cell sizes are not whole fractions of the root cell, or if cells fall below the 0.001 kpc floor of the stored size, the record says so and the ray uses the nearest cell with that reason. Of the hosted grids these are `silcc_s100_swrc_s2000`, whose cells are 0.03 percent shorter in z, and the five The Well objects, whose stored centres are 1/63 of the box apart while the stored side is 1/64 of it. Both are uniform, where the nearest centre is the right cell.
-- The cells are found with the tree of the kernel integral, over the spheres around the boxes. `estimator: nearest_cell` still gives the former path, unchanged to the last bit.
+- The cells are found with the tree of the kernel integral, over the spheres around the boxes. `estimator: nearest_cell` still gives the former path, except for the very short crossings described under "Nearest cell".
 
 ## Kernel integral
 
@@ -82,7 +82,7 @@ The default is the unnormalised sum because it conserves mass: the mean column o
 
 At each point the nearest gas element owns the ray, and the path is cut at the bisector planes (Nelson et al. 2025, arXiv:2510.19904, Appendix A). For moving-mesh codes this is the simulation's own volume partition. On a grid it is that only where neighbours have the same size. For particles it is not: the nearest particle is by construction a dense one near a clump, so clustered gas reads high. It stays available for any data as `estimator: nearest_cell`.
 
-**Very short crossings.** Cells are looked up at f32 positions, so a crossing about as short as their rounding can be missed. The longest one measured is 8e-7 of the distance from the coordinate origin. This is no strict limit, because a ray that only grazes a cell can lose a longer piece. The path of a missed cell goes to its neighbours, so the length of the ray stays right. Up to 0.9.5 more was missed (longest measured 3e-6 of that distance), because a cell could lie between the lookups on the two sides of a face. In about as many other rays all cells were found, but a face was up to 1e-6 of that distance out of place. Both versions against an f64 walk over the same cells, random rays:
+**Very short crossings.** Cells are looked up at f32 positions, so a crossing about as short as their rounding can be missed. Where a ray only grazes a cell, a longer piece can be missed, because the cell is then hardly nearer than its neighbours: the longest one measured is 7e-6 of the distance from the coordinate origin (0.94 pc in a TNG50 halo). This is no strict limit. The path of a missed cell goes to its neighbours, so the length of the ray stays right. Up to 0.9.5 about 20 times as many cells were missed, because a cell could lie between the lookups on the two sides of a face. In about as many other rays all cells were found, but a face was up to 1e-6 of that distance out of place. Both versions against an f64 walk over the same cells, random rays:
 
 | Object (impact radius) | crossings | missed up to 0.9.5 | longest | missed now | longest |
 |---|---|---|---|---|---|
@@ -93,7 +93,9 @@ At each point the nearest gas element owns the ray, and the path is cut at the b
 | Molecular cloud `bundle_dhandha_s57_s1000` (0.8 pc) | 1,676,110 | 34 | 1.0e-6 pc | 2 | 1.3e-7 pc |
 | CAMELS 37 Mpc octant (9 Mpc) | 1,079,361 | 56 | 23 pc | 1 | 1.3 pc |
 
-No missed crossing was longer than 0.0004 of the cell's stored size. The old rule changed total H by less than 1e-5 dex on any of these rays. For 20,000 rays of the first row it changed H I by at most 0.0002 dex, and one weak ion column (2e11 cm^-2) by 0.006 dex.
+No missed crossing of these rays was longer than 0.0004 of the cell's stored size. The old rule changed total H by less than 1e-5 dex on any of them. For 20,000 rays of the first row it changed H I by at most 0.0002 dex, and one weak ion column (2e11 cm^-2) by 0.006 dex.
+
+A second set of 260,000 other rays through four of these objects (54.8 million crossings) gave 1,906 missed up to 0.9.5 and 105 now. A few of these are longer than in the table: up to 0.94 pc in the TNG50 halo, 38 pc in the CAMELS octant, and 0.0011 of the cell's stored size. The old rule changed total H by at most 4e-5 dex. A short crossing of a cell with much H I can matter more for one ion: on one CAMELS ray H I was 0.033 dex too low up to 0.9.5.
 
 ## How to choose
 

@@ -994,7 +994,7 @@ impl SpatialIndex {
     /// - When `spec.step_kpc` is `None` (default), uses **exact mesh-free Voronoi bisector
     ///   face-to-face ray-stepping** (SALSA; Nelson et al. 2025, arXiv:2510.19904, Appendix A),
     ///   with analytical cell chord lengths `dl_kpc`. Cells are looked up at f32
-    ///   positions, so a crossing about as short as their rounding can be missed (docs/SIGHTLINE_ESTIMATORS.md, "Nearest cell").
+    ///   positions, so a very short or grazing crossing can be missed (docs/SIGHTLINE_ESTIMATORS.md, "Nearest cell").
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
