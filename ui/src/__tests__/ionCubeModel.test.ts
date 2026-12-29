@@ -67,6 +67,30 @@ describe('ion model of the hosted cubes, from their own records', () => {
     assert.equal(ionCubeModel(null, 'OVI'), '');
   });
 
+  it('the colour bar legend of every 3D viewer says it per object and per ion, outside the field name that figures read', async () => {
+    const old = of('cgm-tng50-1'), rebuilt = structuredClone(old), fire = of('cgm-fire-2');
+    for (const f of Object.keys(rebuilt.gas.fields)) if (ION.test(f)) rebuilt.gas.fields[f].ionization_model = 'c23-fg20';
+    await withDom(async ({ document }) => {
+      for (const scale of ['cgm', 'icm', 'igm']) {
+        const src = readFileSync(resolve(process.cwd(), `../portals/${scale}/js/viewer3d.js`), 'utf8');
+        const host = document.createElement('div') as unknown as HTMLElement;
+        host.innerHTML = src.match(/<div class="v3d-ov v3d-leg"[^\n]*/)![0].replaceAll('${ION_CUBE_NOTE}', portal.ION_CUBE_NOTE);
+        const legend = host.querySelector<HTMLElement>('.v3d-leg')!, words = legend.querySelector<HTMLElement>('.mdl')!;
+        assert.equal(words.textContent, 'Older ion model');
+        assert.equal(words.dataset.tooltip, ION_CUBE_NOTE);
+        assert.equal(words.closest('.ttl'), null);
+        // One page, one legend: objects and ions change without a reload.
+        for (const [manifest, field, shown] of [
+          [old, 'OVI', true], [rebuilt, 'OVI', false], [old, 'OVI', true], [old, 'nH', false], [old, 'HI', true],
+          [fire, 'HI', false], [fire, 'MgII', true], [null, 'OVI', false],
+        ] as const) {
+          portal.showIonTag(legend, manifest, field);
+          assert.equal(!words.hidden, shown, `${scale} ${manifest?.dataset} ${field}`);
+        }
+      }
+    });
+  });
+
   it('3D figure captions carry the note for the ion drawn or weighting the velocity, and only then', () => {
     const viewer = (species: string, extra: object = {}) => ({
       manifest: of('cgm-tng50-1'), species, mode: 'integral', frame: { R200c: 200 }, getSceneSnapshot: () => ({ species, mode: 'integral' }), ...extra,

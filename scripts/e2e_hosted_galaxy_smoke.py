@@ -79,6 +79,11 @@ VIEWER_JS = """() => {
   const dis = k => { const e = q(`[data-testid="v3-species-${k}"]`); return e ? e.disabled : null; };
   return {field: on ? on.value : null, hi: dis('HI'), ovi: dis('OVI'), rho: dis('rho'), oviii: dis('OVIII')};
 }"""
+LEGEND_JS = """() => {
+  const seen = e => Boolean(e?.checkVisibility({visibilityProperty: true, opacityProperty: true}));
+  const w = document.querySelector('.v3d-leg .mdl');
+  return {words: seen(w) ? w.textContent : '', drawer: seen(document.querySelector('#v3-ion-note'))};
+}"""
 # Runs in the 3D iframe, with its own loader: the star cubes keep colour under alpha 0 only on a lossless decode.
 DECODE_JS = """async ({manifest, base}) => {
   const {makeLoader} = await import('/portals/cgm/js/vizload.js');
@@ -318,6 +323,17 @@ class Run:
         if not any(raw_id in p for p in self.router.manifests_served):
             self.fail(f"{what}: the {raw_id} manifest was never requested (the app showed another object)")
 
+    def check_ion_model_words(self, page) -> None:
+        """The fixture names no ion model: the colour bar legend says so on an ion, with the controls drawer closed."""
+        frame = self.viewer_frame(page)
+        for key, name, want in (("OVI", "O VI", True), ("nH", "H", False)):
+            frame.evaluate("k => document.querySelector(`input[name=\"v3-species\"][value=\"${k}\"]`).click()", key)
+            frame.wait_for_function("n => document.querySelector('.v3d-leg .ttl').textContent.includes(n)", arg=f"({name})" if want else name, timeout=60000)
+            got = frame.evaluate(LEGEND_JS)
+            print(f"  legend on {key}: {got}", flush=True)
+            if got["drawer"] or got["words"] != ("Older ion model" if want else ""):
+                self.fail(f"the 3D legend on {key} shows {got}")
+
     def check_star_decode(self, page, scale: str, raw_id: str) -> None:
         frame = self.viewer_frame(page)
         pack = self.router.pack(scale, raw_id)
@@ -404,6 +420,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     full_cgm = scale == "CGM" and not router.pack(scale, raw_id).gas_only  # DREAMS has no star cubes
                     if full_cgm:
                         run.check_star_decode(page, scale, raw_id)
+                        run.check_ion_model_words(page)
                         run.check_luma_lift_default(page)
                     run.idle(page, "load")
                     if full_cgm:
