@@ -740,7 +740,6 @@ async function castCubeRay(kind, body, fromBridge) {
     await Promise.all(fields.map(async k => {
       if (!manifest.gas?.fields?.[k]?.cubes?.[L]) { done++; return; }
       const c = await loader.load("gas", k, L, {prio: 0});
-      if (FW && c.data) FW.stageCubeInWasm(c.data);
       cubes[L][k] = {data: c.data, n: c.n, half: manifest.levels[L].half_kpc, vmin: manifest.gas.fields[k].vmin, vmax: manifest.gas.fields[k].vmax};
       done++; progress("spectra", done / tot * 0.85);
     }));
@@ -748,7 +747,7 @@ async function castCubeRay(kind, body, fromBridge) {
   const nSteps = 512;
   let lines, logNMap, compRows, aodMap;
   if (FW) {
-    const rayRes = FW.wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps, trilinear: true});
+    const rayRes = FW.wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps});
     const voigtRes = FW.wasm_synthesize_voigt_12ions({
       samples: rayRes.samples, vlos: rayRes.vlos, temp: rayRes.temp,
       nSteps, dlCm: rayRes.dlCm, ions: ION, regKeys: reg.KEYS,

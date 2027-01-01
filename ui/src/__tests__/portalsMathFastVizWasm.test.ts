@@ -382,6 +382,110 @@ describe('portals/shared/js/handmath.js hardening', () => {
   });
 });
 
+describe('rays cast through the 3D cubes keep the column density of the cubes', () => {
+  type Ray = { samples: Float32Array; vlos: Float32Array; temp: Float32Array; nSteps: number; dlCm: number };
+  type Cube = { data: Uint8Array; n: number; half: number; vmin: number; vmax: number };
+  const KPC = 3.0856775814913673e21;
+  // q = 1 is 10^-30, q = 128 is 10^-15, q = 255 is 1
+  const ion = (data: Uint8Array, half: number): Cube => ({ data, n: Math.cbrt(data.length), half, vmin: -30, vmax: 0 });
+  const density = (q: number): number => (q === 0 ? 0 : 10 ** (-30 + ((q - 1) * 30) / 254));
+  const filled = (n: number, q: number): Uint8Array => new Uint8Array(n ** 3).fill(q);
+  const column = (r: Ray, field = 4): number => {
+    let sum = 0;
+    for (let s = 0; s < r.nSteps; s++) {
+      const v = r.samples[s * 18 + field];
+      if (Number.isFinite(v)) sum += 10 ** v * r.dlCm;
+    }
+    return sum;
+  };
+  const near = (got: number, want: number, rel = 1e-5): void =>
+    assert.ok(Math.abs(got - want) <= rel * want, `column ${got.toExponential(5)}, expected ${want.toExponential(5)}`);
+
+  /** Both ways the portals use: cubes streamed one by one, and the whole set at once. */
+  async function cast(cubes: Record<string, Record<string, Cube>>, p0d: number[], p1d: number[], nSteps = 512): Promise<Ray[]> {
+    const fw = await loadFastVizFresh();
+    await fw.initFastVizWasm(REAL_WASM_URL);
+    const sampler = fw.createStreamingRaySampler({ p0d, p1d, nSteps });
+    for (const L of Object.keys(cubes).reverse()) {
+      for (const [f, c] of Object.entries(cubes[L])) sampler.ingestCube(L, f, c.data, c as unknown as Record<string, unknown>);
+    }
+    return [sampler.finish() as unknown as Ray, fw.wasm_cast_cube_ray({ cubes, p0d, p1d, nSteps }) as Ray];
+  }
+
+  it('one very low voxel between high ones takes away only its own share', async () => {
+    const q = filled(4, 200);
+    q[1 + 4 * (1 + 4 * 1)] = 1; // the second of the four voxels on the ray
+    // The ray runs near the corner of its voxels, where eight neighbours would be mixed
+    for (const r of await cast({ L0: { MgII: ion(q, 10) } }, [-10, -0.5, -0.5], [10, -0.5, -0.5])) {
+      near(column(r), 3 * 5 * KPC * density(200));
+    }
+  });
+
+  it('a slanted ray through two levels gives the sum over the voxels it crosses', async () => {
+    const random = (n: number, seed: number): Uint8Array =>
+      Uint8Array.from({ length: n ** 3 }, () => ((seed = (seed * 48271) % 2147483647) % 4 === 0 ? 0 : 1 + (seed % 255)));
+    const outer = random(8, 11), inner = random(8, 5);
+    const p0 = [-37, -21, 13], p1 = [33, 26, -19];
+    const len = Math.hypot(...p1.map((v, k) => v - p0[k]));
+    let want = 0;
+    const N = 400_000; // brute force: the finest level that holds the point, its nearest voxel
+    for (let i = 0; i < N; i++) {
+      const p = p0.map((v, k) => v + ((i + 0.5) / N) * (p1[k] - v));
+      const big = Math.max(...p.map(Math.abs));
+      const [data, h] = big < 10 ? [inner, 10] : [outer, 40];
+      const [x, y, z] = p.map((v) => Math.floor(((v + h) / (2 * h)) * 8));
+      want += (density(data[x + 8 * (y + 8 * z)]) * len * KPC) / N;
+    }
+    for (const nSteps of [512, 7]) {
+      for (const r of await cast({ L0: { MgII: ion(outer, 40) }, L1: { MgII: ion(inner, 10) } }, p0, p1, nSteps)) {
+        assert.equal(r.nSteps, nSteps);
+        near(column(r), want, 1e-3);
+      }
+    }
+  });
+
+  it('an empty voxel of the fine level adds nothing, a fine cube that is not there leaves the coarse one', async () => {
+    const L0 = { MgII: ion(filled(4, 200), 40) };
+    const ends = [[-40, 1, 1], [40, 1, 1]];
+    for (const r of await cast({ L0, L1: { MgII: ion(filled(4, 0), 10) } }, ends[0], ends[1])) {
+      near(column(r), 60 * KPC * density(200));
+    }
+    for (const r of await cast({ L0, L1: { HI: ion(filled(4, 100), 10) } }, ends[0], ends[1])) {
+      near(column(r), 80 * KPC * density(200));
+      near(column(r, 3), 20 * KPC * density(100));
+    }
+  });
+
+  it('the level border is the face of the fine cube', async () => {
+    const cubes = { L0: { MgII: ion(filled(4, 128), 40) }, L1: { MgII: ion(filled(4, 200), 10) } };
+    for (const r of await cast(cubes, [-40, 1, 1], [40, 1, 1])) {
+      near(column(r), 60 * KPC * density(128) + 20 * KPC * density(200));
+    }
+    const fw = await loadFastVizFresh();
+    const need = (y: number): boolean =>
+      fw.createStreamingRaySampler({ p0d: [-400, y, 0], p1d: [400, y, 0] }).levelNeedsLoading('L1');
+    assert.deepEqual([need(99), need(101)], [true, false]);
+  });
+
+  it('temperature and velocity are means over the same pieces, weighted with the gas density', async () => {
+    const along = (...q: number[]): Uint8Array => Uint8Array.from({ length: 8 }, (_, i) => q[i % 2]);
+    const cube = (data: Uint8Array, vmin: number, vmax: number): Cube => ({ data, n: 2, half: 10, vmin, vmax });
+    const L0 = {
+      nH: cube(along(255, 128), -3, -1), // 0.1 and 0.01 (q = 128 is the middle of the range)
+      T: cube(along(1, 255), 4, 6),
+      vx: cube(along(255, 1), -100, 100),
+    };
+    for (const r of await cast({ L0 }, [-10, 1, 1], [10, 1, 1], 1)) {
+      near(r.temp[0], (0.1 * 1e4 + 0.01 * 1e6) / 0.11, 1e-4);
+      near(r.vlos[0], (0.1 * 100 - 0.01 * 100) / 0.11, 1e-4);
+    }
+    // No value at the fine level: the coarse temperature is used
+    for (const r of await cast({ L0, L1: { T: { ...L0.T, data: along(0, 0), half: 5 } } }, [-4, 1, 1], [-1, 1, 1], 1)) {
+      near(r.temp[0], 1e4, 1e-4);
+    }
+  });
+});
+
 describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', () => {
   it('runs pure-JS fallback cleanly when WASM is absent and guards raw pointers/exports', async () => {
     const fw = await loadFastVizFresh();
@@ -393,7 +497,6 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     assert.equal(fw.getWasmExports(), null);
 
     // Raw pointer invocations must return 0 safely instead of throwing when WASM is absent
-    assert.equal(fw.wasm_cast_cube_ray(123), 0);
     assert.equal(fw.wasm_synthesize_voigt_12ions(123), 0);
     assert.equal(fw.wasm_decode_lut_volume(123), 0);
     assert.equal(fw.stageCubeInWasm(new Uint8Array(8), null), 0);
@@ -433,7 +536,6 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
         const fw = await loadFastVizFresh();
         assert.ok(await fw.initFastVizWasm(pathToFileURL(p).href));
         assert.equal(fw.stageCubeInWasm(new Uint8Array(16)), 0);
-        assert.equal(fw.wasm_cast_cube_ray(64), 0); // missing export
         assert.equal(fw.wasm_synthesize_voigt_12ions(64), 0); // missing export
         assert.equal(fw.wasm_decode_lut_volume(64), 0); // missing export
         const q = new Uint8Array([0, 1, 128, 255]);
@@ -466,14 +568,13 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
       p0d: [Number.NaN, 0, -200],
       p1d: [0, 0, 200],
       nSteps: 100000, // clamped to 65535
-      trilinear: false,
     });
     assert.equal(sampler.levelNeedsLoading(null), false);
     assert.equal(sampler.levelNeedsLoading('L0'), true);
     assert.equal(sampler.levelNeedsLoading('L9'), false);
     // Truncated cube (length 10 < 4^3 = 64) must not poison samples with NaN
     sampler.ingestCube('L0', 'nH', new Uint8Array(10).fill(200), { n: 4, half: 400, vmin: -6, vmax: 2 });
-    const small = fw.createStreamingRaySampler({ p0d: [0, 0, -50], p1d: [0, 0, 50], nSteps: 8, trilinear: true });
+    const small = fw.createStreamingRaySampler({ p0d: [0, 0, -50], p1d: [0, 0, 50], nSteps: 8 });
     small.ingestCube('L0', 'T', new Uint8Array(8).fill(255), { n: 2, half: 400, vmin: 500, vmax: 600 }); // 10^600 overflows -> 2e4 fallback
     small.ingestCube('L0', 'vx', new Uint8Array(8).fill(255), { n: 2, half: 400, vmin: -2000, vmax: 2000 });
     small.ingestCube('L0', 'vz', new Uint8Array(8).fill(255), { n: 2, half: 400, vmin: -2000, vmax: 2000 });
@@ -616,7 +717,7 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     const wmMissingLut = fwWasm.wasm_decode_lut_volume(q, -1, 1, { mode: 2, lutRgba: null });
     assert.ok(wmMissingLut instanceof Float32Array && wmMissingLut.length === q.length);
 
-    // 3. Ray-cast parity (single uniform cube)
+    // 3. Ray cast (single uniform cube): always the JS sampler, the kernel in fast_viz.wasm averages log values
     const cubes = {
       L0: {
         nH: { data: new Uint8Array(8).fill(128), n: 2, half: 200, vmin: -6, vmax: 2 },
@@ -624,13 +725,13 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
         HI: { data: new Uint8Array(8).fill(150), n: 2, half: 200, vmin: -10, vmax: 0 },
       },
     };
-    const rayArgs = { cubes, p0d: [0, 0, -100], p1d: [0, 0, 100], nSteps: 16, trilinear: true };
+    const rayArgs = { cubes, p0d: [0, 0, -100], p1d: [0, 0, 100], nSteps: 16 };
     const rJs = fwJs.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array; dlCm: number; vlos: Float32Array };
     const rWm = fwWasm.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array; dlCm: number; vlos: Float32Array };
     assert.equal(rJs.usedWasm, false);
-    assert.equal(rWm.usedWasm, true);
-    assert.ok(Math.abs(rWm.samples[0] - rJs.samples[0]) < 1e-4);
-    assert.ok(Math.abs(rWm.temp[0] - rJs.temp[0]) / rJs.temp[0] < 1e-3);
+    assert.equal(rWm.usedWasm, false);
+    assert.deepEqual(rWm.samples, rJs.samples);
+    assert.deepEqual(rWm.temp, rJs.temp);
 
     // 4. Voigt 12-ion synthesis parity
     const vJs = fwJs.wasm_synthesize_voigt_12ions({ samples: rJs.samples, vlos: rJs.vlos, temp: rJs.temp, nSteps: 16, dlCm: rJs.dlCm, u0: -200, du: 4, nGrid: 101, regKeys: ['HI'] }) as {
