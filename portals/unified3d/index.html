@@ -2389,7 +2389,7 @@
     ...js(portal, "viewer3d"),
     ...(portal === "cgm"
       ? [...js("cgm", "liquidtabs colormaps temet cloudy_emissivity raymarch hybrid_zoom vizload tf tfeditor state unifiedTooltip"), ...js("cgm", "vizdata", "?v=20261124c"), ...js("shared", "progressive_lod")]
-      : js(portal, "liquidtabs colormaps vizdata raymarch vizload tf tfeditor state uisound unifiedTooltip" + { icm: " fast_viz_wasm", igm: " fast_viz_wasm halonodes", ism: "" }[portal], "?v=20261124c")),
+      : js(portal, "liquidtabs colormaps vizdata raymarch vizload tf tfeditor state uisound unifiedTooltip" + { icm: " fast_viz_wasm fit", igm: " fast_viz_wasm fit halonodes", ism: "" }[portal], "?v=20261124c")),
   ];
   for (const url of urls) preload(url);
   for (const [url, hash] of Object.entries(JSON.parse(document.querySelector('script[type="importmap"]').textContent).integrity)) preload(url, hash);

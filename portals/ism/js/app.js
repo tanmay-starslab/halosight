@@ -675,9 +675,9 @@ async function castCubeRay(kind, body, fromBridge) {
     import(modUrl("vizload.js")),
     import(modUrl("picker.js")),
     import("../../shared/js/ion_cube_model.js"),
-    import(modUrl("fast_viz_wasm.js")).catch(() => null)
+    import(modUrl("fast_viz_wasm.js") + "-2").catch(() => null)   // -2: not a cached copy without castRayThroughCubes
   ]);
-  if (FW) await FW.initFastVizWasm(modUrl("fast_viz.wasm")).catch(() => null);
+  if (!FW?.castRayThroughCubes) throw new Error("the code that casts rays did not load. Reload the page and try again");
   const mUrl = vc.manifest_override || vc.manifest || (vc.base.replace(/\/?$/, "/") + "manifest_v2.json");
   progress("load", 0.15);
   const manifest = await VD.loadManifestV2(mUrl, {fetchText: VL.fetchText});
@@ -727,105 +727,11 @@ async function castCubeRay(kind, body, fromBridge) {
   }
   const rows = manifest.frame?.rows || [xhat, yhat, Lhat];
   const toDisk = p => [dot3(rows[0], p), dot3(rows[1], p), dot3(rows[2], p)];
-  const p0d = toDisk(p0), p1d = toDisk(p1), nd = unit3([p1d[0] - p0d[0], p1d[1] - p0d[1], p1d[2] - p0d[2]]);
-  const lvls = ["L0", "L1", "L2", "L3", "L4"].filter(L => {
-    const ml = manifest.levels?.[L];
-    if (!ml) return false;
-    return L === "L0" || bKpc < ml.half_kpc * 0.96;
-  });
-  if (!lvls.length) lvls.push("L0");
-  const fields = ["nH", "T", "Z", "vx", "vy", "vz", ...reg.KEYS].filter(k => manifest.gas?.fields?.[k]);
-  const cubes = {L0: {}, L1: {}, L2: {}, L3: {}, L4: {}};
-  let done = 0; const tot = Math.max(1, fields.length * lvls.length);
   progress("ray", 0.1); geomsg(`Tracing ray ${id} through 3D cubes`, "", "progress");
-  for (const L of lvls) {
-    await Promise.all(fields.map(async k => {
-      if (!manifest.gas?.fields?.[k]?.cubes?.[L]) { done++; return; }
-      const c = await loader.load("gas", k, L, {prio: 0});
-      cubes[L][k] = {data: c.data, n: c.n, half: manifest.levels[L].half_kpc, vmin: manifest.gas.fields[k].vmin, vmax: manifest.gas.fields[k].vmax};
-      done++; progress("spectra", done / tot * 0.85);
-    }));
-  }
-  const nSteps = 512;
-  let lines, logNMap, compRows, aodMap;
-  if (FW) {
-    const rayRes = FW.wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps});
-    const voigtRes = FW.wasm_synthesize_voigt_12ions({
-      samples: rayRes.samples, vlos: rayRes.vlos, temp: rayRes.temp,
-      nSteps, dlCm: rayRes.dlCm, ions: ION, regKeys: reg.KEYS,
-      u0: -1500, du: 1, nGrid: 3001
-    });
-    ({lines, logNMap, compRows, aodMap} = voigtRes);
-  } else {
-    const needL1 = bKpc < 96 && !!manifest.levels?.L1;
-    const dlKpc = Math.hypot(p1d[0] - p0d[0], p1d[1] - p0d[1], p1d[2] - p0d[2]) / nSteps, dlCm = dlKpc * VD.CM_PER_KPC;
-    const sampleAt = (k, x, y, z) => {
-      const L = (needL1 && Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) < 96 && cubes.L1[k]) ? "L1" : "L0";
-      const C = cubes[L][k]; if (!C) return NaN;
-      const n = C.n, h = C.half;
-      if (Math.abs(x) >= h || Math.abs(y) >= h || Math.abs(z) >= h) return NaN;
-      const ix = Math.min(n - 1, Math.max(0, Math.floor((x / h * 0.5 + 0.5) * n)));
-      const iy = Math.min(n - 1, Math.max(0, Math.floor((y / h * 0.5 + 0.5) * n)));
-      const iz = Math.min(n - 1, Math.max(0, Math.floor((z / h * 0.5 + 0.5) * n)));
-      const q = C.data[ix + n * (iy + n * iz)];
-      return q === 0 ? NaN : C.vmin + (q - 1) * (C.vmax - C.vmin) / 254;
-    };
-    const vBins = Array.from({length: nSteps}, (_, s) => {
-      const t = (s + 0.5) / nSteps, x = p0d[0] + t * (p1d[0] - p0d[0]), y = p0d[1] + t * (p1d[1] - p0d[1]), z = p0d[2] + t * (p1d[2] - p0d[2]);
-      const lgT = sampleAt("T", x, y, z), T = Number.isFinite(lgT) ? 10 ** lgT : 2e4;
-      const vx = sampleAt("vx", x, y, z), vy = sampleAt("vy", x, y, z), vz = sampleAt("vz", x, y, z);
-      const vlos = (Number.isFinite(vx) ? vx : 0) * nd[0] + (Number.isFinite(vy) ? vy : 0) * nd[1] + (Number.isFinite(vz) ? vz : 0) * nd[2];
-      return {x, y, z, T, vlos: clamp(vlos, -1480, 1480)};
-    });
-    const vGrid = FITM.arange(-1500, 1501, 1), nGrid = vGrid.length;
-    lines = {}; logNMap = {}; compRows = {}; aodMap = {};
-    for (const k of reg.KEYS) {
-      const atom = ION[k], mass = atom?.mass_amu || 12, bMin = atom?.fit?.b_min || 3;
-      const byV = new Map();
-      let totN = 0;
-      for (const st of vBins) {
-        const lgN = sampleAt(k, st.x, st.y, st.z);
-        if (!Number.isFinite(lgN)) continue;
-        const dN = (10 ** lgN) * dlCm;
-        if (!(dN > 0)) continue;
-        totN += dN;
-        const b2 = Math.max(bMin * bMin, 0.016629 * st.T / mass + 64);
-        const vb = Math.round(st.vlos / 2) * 2;
-        const cur = byV.get(vb);
-        if (cur) { cur.vN += st.vlos * dN; cur.b2N += b2 * dN; cur.N += dN; }
-        else byV.set(vb, {vN: st.vlos * dN, b2N: b2 * dN, N: dN});
-      }
-      const vComps = [];
-      for (const c of byV.values()) {
-        if (c.N > 1e8) vComps.push([c.vN / c.N, Math.log10(c.N), Math.min(180, Math.sqrt(c.b2N / c.N))]);
-      }
-      const tau = FITM.tauVoigt(atom, vComps, vGrid), flux = new Float64Array(nGrid);
-      for (let i = 0; i < nGrid; i++) flux[i] = Math.exp(-tau[i]);
-      lines[k] = {n: nGrid, u0: -1500, du: 1, rest: atom.lam0_A, flux};
-      const logN = totN > 0 ? Math.round(Math.log10(totN) * 100) / 100 : 10.0;
-      logNMap[k] = logN;
-      // Build seed components from top velocity clusters for in-browser Voigt fitting
-      const sortedC = [...vComps].sort((a, b) => b[1] - a[1]);
-      const seeds = [];
-      for (const c of sortedC) {
-        if (c[1] < 11.2) continue;
-        const hit = seeds.find(s => Math.abs(s[0] - c[0]) < Math.max(18, 1.2 * s[2]));
-        if (hit) {
-          const n1 = 10 ** hit[1], n2 = 10 ** c[1], ns = n1 + n2;
-          hit[0] = (hit[0] * n1 + c[0] * n2) / ns;
-          hit[1] = Math.log10(ns);
-          hit[2] = Math.min(180, Math.sqrt((hit[2] * hit[2] * n1 + c[2] * c[2] * n2) / ns));
-        } else if (seeds.length < 5) seeds.push([...c]);
-      }
-      seeds.sort((a, b) => a[0] - b[0]);
-      compRows[k] = seeds.map(s => [Math.round(s[0] * 10) / 10, 1.0, Math.round(s[1] * 100) / 100, 0.08, Math.round(s[2] * 10) / 10, 1.5, 0, 0, null]);
-      if (seeds.length) {
-        const vlo = Math.max(-1480, Math.floor(Math.min(...seeds.map(s => s[0] - 2.5 * s[2])) - 15));
-        const vhi = Math.min(1480, Math.ceil(Math.max(...seeds.map(s => s[0] + 2.5 * s[2])) + 15));
-        aodMap[k] = [logN, [[0, vlo, vhi, logN, 0]]];
-      } else aodMap[k] = [null, []];
-    }
-  }
+  const {lines, logNMap, compRows, aodMap} = await FW.castRayThroughCubes({
+    manifest, loader, p0d: toDisk(p0), p1d: toDisk(p1), ions: ION, regKeys: reg.KEYS,
+    onProgress: f => progress("spectra", f * 0.85)
+  });
   progress("fit", 0.92);
   const entry = {
     id, orientation: orientName, b_kpc: bKpc, azimuth_deg: azDeg, ...(seed != null ? {seed} : {}),
