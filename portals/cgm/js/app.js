@@ -57,7 +57,7 @@ if (GIX && !isDefGal()) { const pk = packFor(GIX, GAL, LEGACY); applyPack(pk, nu
 /* the shown galaxy's spectra provenance (galaxy-sample spec revision: "shown on the page, never hidden"): the pack
    catalogue's spectra_source block, else the default galaxy's Trident library (review2 P2, ux P1-P3) */
 const TRIDENT_SRC = {source: "trident", label: "Trident (HM2012)", short: "Trident HM2012", path: "+-R200c",
-  text: "Spectra from Trident on yt (HM2012 metal-ion table; H I from the TNG neutral fraction), sightlines +-R200c long on a fixed 683-ray design grid (a designed, not random, sample). The 3D cubes use the same ion model."};
+  text: "Spectra from Trident on yt (HM2012 metal-ion table; H I from the TNG neutral fraction), sightlines +-R200c long on a fixed 683-ray design grid (a designed, not random, sample)."};
 let SRC = CFG.spectra_source || TRIDENT_SRC, GFLAGS = {};
 function setSource(cat) { SRC = (cat && cat.spectra_source) || CFG.spectra_source || TRIDENT_SRC; GFLAGS = (cat && cat.galaxy) || {}; sourceUI(); }
 const galSrv = () => isDefGal() || !!(HEALTH && HEALTH.galaxies);
@@ -520,7 +520,7 @@ function barLabel() {
 $("#gal-copy")?.addEventListener("click", async () => { const id = S.id, btn = $("#gal-copy"); if (!id) return;
   const ok = await copyText(id); sfx(ok ? "copy" : "error"); btn.dataset.state = ok ? "done" : "fail"; note(ok ? `copied ${id}` : "could not copy the id", ok ? "" : "bad");
   setTimeout(() => { delete btn.dataset.state; }, 1400); });
-/* the spectra source of one row: its own tag, else (rays cast on the server: Trident) or the galaxy's library source */
+/* the spectra source of one row: its own tag (rays cast here before ion_model was stored have "trident"), else (rays cast on the server: Trident) or the galaxy's library source */
 const rowSource = e => srcOf({src: e.spectra}) || (kindOf(e) !== "library" ? "trident" : srcOf(SRC) || "trident");
 function status() {
   barLabel();
@@ -530,7 +530,7 @@ function status() {
      and ends with the id, muted */
   const n = nShow(e), rs = rowSource(e), extra = [e.orientation === "random" && e.seed != null ? `seed ${esc(e.seed)}` : "",
     n ? `${n} rich ${n === 1 ? "line" : "lines"}` : "", kindOf(e) !== "library" ? "your ray" : "",
-    rs !== srcOf(SRC) ? (rs === "trident" ? "Trident HM2012, ±R200c" : "THOR spectra") : "",
+    e.ion_model ? esc(e.ion_model) + (kindOf(e) === "custom" ? "" : ", ±R200c") : rs !== srcOf(SRC) ? (rs === "trident" ? "Trident HM2012, ±R200c" : "THOR spectra") : "",
     e.window_truncated ? "gas beyond ±1500 km/s" : ""].filter(Boolean);
   st.innerHTML = [...extra, `<span class="sid">${esc(e.id)}</span>`].join("  ");
   st.dataset.tip = st.textContent;
@@ -666,10 +666,11 @@ async function castCubeRay(kind, body, fromBridge) {
   if (!vc || !vc.base) throw new Error("3D ion cubes are not configured for this galaxy");
   const jg = GAL;
   progress("queued", 0.5); geomsg(`Preparing 3D ion cubes for ${activeNoun()} ${GAL}`, "", "preparing");
-  const [VD, VL, Pk, FW] = await Promise.all([
+  const [VD, VL, Pk, ICM, FW] = await Promise.all([
     import(modUrl("vizdata.js")),
     import(modUrl("vizload.js")),
     import(modUrl("picker.js")),
+    import("../../shared/js/ion_cube_model.js"),
     import(modUrl("fast_viz_wasm.js")).catch(() => null)
   ]);
   if (FW) await FW.initFastVizWasm(modUrl("fast_viz.wasm")).catch(() => null);
@@ -840,7 +841,7 @@ async function castCubeRay(kind, body, fromBridge) {
     id, orientation: orientName, b_kpc: bKpc, azimuth_deg: azDeg, ...(seed != null ? {seed} : {}),
     v_sys: 0, p0: p0.map(x => Math.round(x * 10) / 10), p1: p1.map(x => Math.round(x * 10) / 10),
     half_kpc: halfKpc, logN: logNMap, showcase_ions: reg.KEYS.filter(k => logNMap[k] >= 13.5 && logNMap[k] <= 16.5),
-    generated: true, spectra: "trident"
+    generated: true, ion_model: ICM.rayIonModel(manifest, reg.KEYS)
   };
   progress("save", 1);
   if (jg === GAL) {
@@ -974,7 +975,7 @@ async function download(fmtx) {
     try {
       const E = await import(modUrl("export3d.js"));
       const blob = await E.exportSpectraPublication($("#cv"), {
-        sim: activeSim(), noun: activeNoun(true), galId: GAL, sightlineId: S.id,
+        sim: activeSim(), noun: activeNoun(true), galId: GAL, sightlineId: S.id, ionModel: e?.ion_model,
         vLo: Math.round(S.vc - S.vhw), vHi: Math.round(S.vc + S.vhw)
       }, fmtx);
       save(blob, `${name}.${fmtx}`);
@@ -985,6 +986,7 @@ async function download(fmtx) {
   };
   /* the server holds the npz of the default galaxy and of rays cast on it, not the library rays of the other galaxies
      (review2 F3): those get the client-side publication PDF/PNG figure */
+  if (e?.ion_model) { await clientFallback("ray cast in this browser"); return; }   // the server may hold another calculation under this id
   if (SRV() && !isDefGal() && e && kindOf(e) === "library") {
     await clientFallback(`library sightline of ${activeNoun()} ${GAL}`); return; }
   if (SRV()) { note(`rendering the ${fmtx.toUpperCase()} figure`);
@@ -1202,8 +1204,8 @@ function sourceUI() {
   const sbi = srcOf(SRC) === "sbi", gid = GAL ?? CFG.galaxy?.subhalo_id, sk = activeSimKey(), meta = SIM_META[sk] || SIM_META.tng50;
   const noun = sk === "tng50" ? `Subhalo ${gid}` : `${meta.label} ${activeNoun()} ${gid}`;
   chip.textContent = `${GIX && gid != null ? gid + "  " : ""}${sbi ? "THOR" : "Trident"}${GFLAGS.gas_poor ? "  gas-poor" : ""}`;
-  chip.dataset.tip = sbi ? `${noun}: THOR rays through the Voronoi mesh, CLOUDY FG11 ions; click for details`
-    : `${noun}: Trident HM2012 spectra, ±R200c; click for details`;
+  chip.dataset.tip = sbi ? `${noun} library: THOR rays through the Voronoi mesh, CLOUDY FG11 ions; click for details`
+    : `${noun} library: Trident HM2012 spectra, ±R200c; click for details`;
   chip.setAttribute("aria-label", `${noun}, spectra source ${sbi ? "THOR" : (SRC.label || "Trident")}. Open data and methods`);
   methodsText(sbi);
 }
@@ -1219,7 +1221,7 @@ function methodsText(sbi) {
   const sk = activeSimKey();
   const SBI_TXT = {
     tau: "Optical depths from a GPU Voigt renderer (fp64) at 0.5 km/s over ±1500 km/s, resampled by velocity; sightlines ±2 R200c long. Velocities are relative to the galaxy's systemic velocity.",
-    ions: "Spectra: rays through the TNG50 Voronoi mesh traced by THOR (Byrohl & Nelson 2025, arXiv:2507.11603), ion fractions from CLOUDY (Ferland et al. 2017) with the FG11 UV background (Faucher-Giguère et al. 2009) and Rahmati et al. (2013) self-shielding for H I. 3D ion cubes: Trident HM2012 (H I from the TNG neutral fraction) within r ≤ 400 kpc, so a sightline drawn through a cube can differ from its spectrum by a few tenths of a dex.",
+    ions: "Spectra: rays through the TNG50 Voronoi mesh traced by THOR (Byrohl & Nelson 2025, arXiv:2507.11603), ion fractions from CLOUDY (Ferland et al. 2017) with the FG11 UV background (Faucher-Giguère et al. 2009) and Rahmati et al. (2013) self-shielding for H I. The 3D ion cubes (r ≤ 400 kpc) were computed separately, so a sightline drawn through a cube can differ from its spectrum.",
     atomic: "Atomic data: the profile components (H I Lyα Γ = 6.265 × 10⁸ s⁻¹, Wiese and Fuhr 2009); the catalogue fits and your in-browser refits use the same f and Γ. Saturated components are lower limits."};
   const SIM_IONS = {
     fire2: "H I: FIRE-2 neutral hydrogen fraction (self-shielding included); metal ions: Trident HM2012 table with tracked FIRE-2 element abundances.",
@@ -1232,7 +1234,7 @@ function methodsText(sbi) {
     camels: "H I: simulation neutral hydrogen fraction (self-shielding included); metal ions: Trident HM2012 table across CAMELS (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28)."
   };
   /* DREAMS spectra come from the same ray library as the TNG50 sample, but its mesh and its single-level cube are its own */
-  const SBI_IONS = {dreams: "Spectra: SBI_CGM ray library through the DREAMS Arepo cells, ion fractions from CLOUDY FG11 tables (THOR; Byrohl & Nelson 2025, arXiv:2507.11603) with Rahmati et al. (2013) self-shielding for H I. 3D cube: one 256³ level out to 2 R200c on a nearest-grid-point deposit, with Trident HM2012 ion fractions, so a sightline drawn through the cube can differ from its spectrum."};
+  const SBI_IONS = {dreams: "Spectra: SBI_CGM ray library through the DREAMS Arepo cells, ion fractions from CLOUDY FG11 tables (THOR; Byrohl & Nelson 2025, arXiv:2507.11603) with Rahmati et al. (2013) self-shielding for H I. 3D cube: one 256³ level out to 2 R200c on a nearest-grid-point deposit, computed separately, so a sightline drawn through the cube can differ from its spectrum."};
   /* Data and credits: simulation and spectra paragraphs are shown; the ones that apply to this galaxy lead with "This galaxy" */
   /* DREAMS spectra are credited in its own paragraph (lic-sim-dreams), not in the one about the 197 other TNG50 galaxies */
   for (const [el, on] of [[MEL.lic, !sbi], [MEL.lic2, sbi && sk !== "dreams"], [MEL.simTng, sk === "tng50" || sk === "tng100" || sk === "tng300"], [MEL.simIllustris, sk === "illustris"], [MEL.simFire, sk === "fire2"], [MEL.simSimba, sk === "simba"], [MEL.simAuriga, sk === "auriga"], [MEL.simAgora, sk === "agora"], [MEL.simCamels, sk === "camels"], [MEL.simDreams, sk === "dreams"]]) {
@@ -1240,10 +1242,11 @@ function methodsText(sbi) {
     if (on && !t) { t = document.createElement("strong"); t.className = "cur-l"; t.textContent = "This galaxy: "; el.prepend(t); } else if (!on && t) t.remove();
   }
   for (const k of ["tau", "ions", "atomic"]) { const el = MEL[k]; if (!el) continue; if (!(k in MTX)) MTX[k] = el.innerHTML;
-    if (sbi) el.textContent = (k === "ions" && SBI_IONS[sk]) || SBI_TXT[k]; else if (k === "ions" && SIM_IONS[sk]) el.textContent = SIM_IONS[sk]; else el.innerHTML = MTX[k]; }
+    if (sbi) el.textContent = (k === "ions" && SBI_IONS[sk]) || SBI_TXT[k]; else if (k === "ions" && SIM_IONS[sk]) el.textContent = `Library spectra. ${SIM_IONS[sk]}`; else el.innerHTML = MTX[k]; }
   /* the hosted DREAMS note still describes the TNG50 library (53,248 rays, cubes within 400 kpc): the DREAMS text above replaces it */
   const srcNote = sbi && sk !== "dreams";
-  MEL.src.hidden = !srcNote; MEL.src.textContent = srcNote ? (SRC.text || "") : "";
+  /* hosted catalogues name one ion model for every cube; #methods-cubes says it for all of them */
+  MEL.src.hidden = !srcNote; MEL.src.textContent = srcNote ? (SRC.text || "").replace(/ The 3D ion cubes .*$/s, "") : "";
 }
 function aboutText() {
   const g = CFG.galaxy || {}; if (!g.R200c_kpc) return;
@@ -1521,7 +1524,7 @@ function pageState() {
     src: srcOf(SRC) || ge?.src, n: CAT.size, viz: !!CFG.viz});
   let tf = null; try { tf = v ? (v.tfOn && v.tfOn() ? v.tfState()?.preset || "custom" : "ramp") : null; } catch { tf = null; }
   return {n_galaxies: GIX ? GIX.list.length : 1, galaxy: g,
-    sightline: e ? {id: e.id, orientation: e.orientation || null, b_kpc: e.b_kpc ?? null, azimuth_deg: e.azimuth_deg ?? null} : null,
+    sightline: e ? {id: e.id, orientation: e.orientation || null, b_kpc: e.b_kpc ?? null, azimuth_deg: e.azimuth_deg ?? null, ...(e.ion_model && {ion_model: e.ion_model})} : null,
     tab: S.tab, view3d: v ? {species: v.species || null, mode: v.mode || null, tf} : null,
     instrument: {R: Object.fromEntries(Object.entries(S.R).map(([b, r]) => [b, r.slice()])), sn: S.sn.slice(), layout: S.layout, ions: S.ions.slice(),
       vc: S.vc, vhw: S.vhw, fit: !!S.fit},

@@ -21,6 +21,17 @@ export function ionCubeModel(manifest, field) {
   return NO_STAR_FORMING_RULE.includes(String(manifest.galaxy?.sim)) ? "snapshot_x_HI" : "snapshot_x_HI, no star-forming rule";
 }
 
+const NAMES = {"c23-fg20": "CLOUDY c23.01 FG20", "c17-fg11": "CLOUDY c17.03 FG11", "trident-hm2012": "Trident HM2012", "not recorded": "ion model not recorded"};
+const simHI = (manifest, k) => k === "HI" && (ionCubeModel(manifest, k).startsWith("snapshot_x_HI") || /H I source snapshot_x_HI/.test(String(manifest?.gas?.fields?.HI?.source)));
+
+/** In words, what a ray cast through these cubes was made with. The manifest says when H I is the simulation's own fraction. */
+export function rayIonModel(manifest, ions) {
+  const models = new Set(ions.filter(k => !simHI(manifest, k)).map(k => ionCubeModel(manifest, k)).filter(Boolean));
+  const words = [...models].map(m => (Object.hasOwn(NAMES, m) ? NAMES[m] : m));
+  if (ions.some(k => simHI(manifest, k))) words.push("H I from the simulation");
+  return words.join(", ") || NAMES["not recorded"];
+}
+
 /** The line shown beside an ion view, "" when its model is one spectra use. */
 export const ionModelNote = model => (!model || CURRENT.includes(model) ? "" : ION_CUBE_NOTE);
 

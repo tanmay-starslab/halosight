@@ -160,4 +160,85 @@ describe('ion model of the hosted cubes, from their own records', () => {
       }
     });
   });
+
+  /** An object whose cubes were built again: every ion names the new table, and H I still is the simulation's own. */
+  const rebuiltOf = (dataset: string) => {
+    const m = structuredClone(of(dataset));
+    for (const [f, v] of Object.entries(m.gas.fields)) if (ION.test(f)) Object.assign(v, { ionization_model: 'c23-fg20', source: 'HaloSight v0.9.5 c23-fg20; H I source snapshot_x_HI; kernel width 3.85 cell radii' });
+    return m;
+  };
+  const LINES = ['HI', 'MgII', 'OVI'];
+  const OLD_RAY = 'Trident HM2012, H I from the simulation', NEW_RAY = 'CLOUDY c23.01 FG20, H I from the simulation';
+
+  it('a ray cast through the cubes names the models they had', () => {
+    const name = (m: unknown, ions = LINES) => portal.rayIonModel(m, ions);
+    assert.equal(name(of('cgm-tng50-1')), OLD_RAY);
+    assert.equal(name(of('cgm-fire-2')), OLD_RAY);
+    assert.equal(name(of('cgm-dreams-cdm-sb5')), 'Trident HM2012', 'the H I of DREAMS cubes is from the table too');
+    assert.equal(name(rebuiltOf('cgm-tng50-1')), NEW_RAY);
+    const half = structuredClone(of('cgm-tng50-1'));
+    half.gas.fields.OVI.ionization_model = 'c23-fg20';
+    assert.equal(name(half), 'Trident HM2012, CLOUDY c23.01 FG20, H I from the simulation');
+    assert.equal(name(of('ism-silcc')), 'ion model not recorded');
+    assert.equal(name(null), 'ion model not recorded');
+  });
+
+  it('every portal shows that name for a new ray, and Trident for a ray saved before', async () => {
+    await withDom(async ({ document }) => {
+      for (const scale of ['cgm', 'icm', 'igm', 'ism']) {
+        const src = readFileSync(resolve(process.cwd(), `../portals/${scale}/js/app.js`), 'utf8');
+        const entry = src.match(/const entry = \{[^]*?\n {2}\};/)![0];
+        assert.match(entry, /ion_model: ICM\.rayIonModel\(manifest, reg\.KEYS\)/, scale);
+        assert.doesNotMatch(entry, /trident/i, scale);
+
+        const { createGallery, kindOf, nShow } = await import(`../../../portals/${scale}/js/gallery.js`);
+        const line = document.createElement('p'), body = src.match(/const rowSource = [^]*?\nfunction status\(\) \{[^]*?\n\}/)![0];
+        const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        const srcOf = (x: { src?: string; source?: string }) => x.src ?? x.source ?? '';
+        const show = (ray: object, lib: string) => {
+          const e = { id: 'face_b050_a000', orientation: 'face-on', b_kpc: 50, azimuth_deg: 0, generated: true, ...ray };
+          new Function('CAT', 'S', '$', 'esc', 'nShow', 'kindOf', 'srcOf', 'SRC', 'barLabel', `${body}; status();`)(
+            new Map([[e.id, e]]), { id: e.id }, () => line, esc, nShow, kindOf, srcOf, { source: lib }, () => {});
+          const el = (tag: string) => document.createElement(tag);
+          const els = { list: el('ul'), count: el('p'), search: el('input'), filter: Object.assign(el('input'), { value: 'all' }), showcase: el('input') };
+          createGallery(els, { entries: () => [e], current: () => e.id, onPick: () => {}, libSource: () => lib }).render();
+          return [line.textContent ?? '', els.list.querySelector<HTMLElement>('.tag')?.dataset.tip ?? ''];
+        };
+        for (const lib of ['sbi', 'trident']) {
+          for (const model of [OLD_RAY, NEW_RAY]) {
+            const [status, tip] = show({ ion_model: model }, lib);
+            assert.ok(status.includes(`${model}, ±R200c`), `${scale} ${lib}: ${status}`);
+            assert.ok(tip.startsWith(`A ray you cast with ${model}; `), `${scale} ${lib}: ${tip}`);
+          }
+        }
+        const [status, tip] = show({ spectra: 'trident' }, 'sbi');
+        assert.ok(status.includes('Trident HM2012, ±R200c'), `${scale}: ${status}`);
+        assert.equal(tip, 'A ray you cast with Trident HM2012; library rays use THOR', scale);
+        assert.doesNotMatch(show({ generated: undefined }, 'sbi').join(), /Trident|CLOUDY/, `${scale}: a library ray`);
+      }
+    });
+  });
+
+  it('the chat, the CSV and the saved figure name it as well', () => {
+    for (const scale of ['cgm', 'icm', 'shared']) {
+      const src = readFileSync(resolve(process.cwd(), `../portals/${scale}/js/chat.js`), 'utf8');
+      const code = src.match(/const joinR = [^]*?\nexport function pageSnapshot[^]*?\n\}/)![0].replace(/^export /gm, '');
+      const { pagePrefix, pageSnapshot } = new Function('PAGE_MAX', `${src.match(/^(?:const|function) (?:pick|isObj)\b.*$/gm)!.join('\n')}\n${code}\nreturn { pagePrefix, pageSnapshot };`)(600);
+      assert.match(src, /async select_sightline[^]*?\.\.\.\(e\.ion_model && \{ion_model: e\.ion_model\}\)/, scale);
+      const app = (e: object) => ({ getState: () => ({ id: 'x' }), entry: () => ({ id: 'x', ...e }) });
+      assert.ok(pagePrefix(pageSnapshot(app({ ion_model: NEW_RAY }))).includes(`ion model=${NEW_RAY}`), scale);
+      assert.ok(!pagePrefix(pageSnapshot(app({}))).includes('ion model'), scale);
+    }
+    for (const scale of ['cgm', 'shared']) assert.match(readFileSync(resolve(process.cwd(), `../portals/${scale}/js/features.js`), 'utf8'), /geometry: geo, ion_model: e\.ion_model/, scale);
+    assert.match(readFileSync(resolve(process.cwd(), '../portals/shared/js/export3d.js'), 'utf8'), /Ion model: \$\{escLatex\(m\.ionModel\)\}/);
+  });
+
+  it('no page says that every hosted cube has one model', () => {
+    for (const f of ['cgm/index.html', 'icm/index.html', 'igm/index.html', 'cgm/js/app.js', 'icm/js/app.js', 'igm/js/app.js', 'ism/js/app.js', 'icm/data/galaxy.json', 'learn/how-a-spectrum-is-made/js/ui/menu.js']) {
+      const text = readFileSync(resolve(process.cwd(), '../portals', f), 'utf8');
+      const all = text.match(/same ion model|3D ion cubes across all|the 3D ion cubes use|(?<!Older )3D ion cubes: Trident|"cubes":"Trident|with Trident HM2012 ion fractions|they use Trident/);
+      assert.equal(all?.[0], undefined, f);
+      if (f.endsWith('index.html')) assert.match(text, /id="methods-cubes">.*Some hosted 3D ion cubes use an older ion model/, f);
+    }
+  });
 });

@@ -26,7 +26,7 @@ The catalog has 945 hosted objects in 37 datasets. They stream from Hugging Face
 
 - Ionization uses CLOUDY c23.01 (FG20 UVB, the default) or CLOUDY c17.03 (FG11 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
 - Dense star-forming gas is treated as cold gas where the simulation gives it a pressure instead of a real temperature. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
-- 3D ion views, and some precomputed sightlines, use older ion models without that correction. Use new sightlines and maps from gas cells for numbers. See [IONS_AND_LINES.md](IONS_AND_LINES.md).
+- Some 3D ion views and some precomputed sightlines use older ion models without that correction, and the app says so. Use new sightlines and maps from gas cells for numbers. See [IONS_AND_LINES.md](IONS_AND_LINES.md).
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied. Light from star-forming regions is not modeled.
 - Sightlines through particle codes (FIRE-2, SIMBA, STARFORGE, Gadget, SWIFT, EAGLE) integrate the smoothing kernel. In grid data (RAMSES, Enzo, FLASH, Athena++, TIGRESS, SILCC) they follow each cell's own box. In moving-mesh data, and in the five volumes from The Well, each step takes the nearest gas cell. See [SIGHTLINE_ESTIMATORS.md](SIGHTLINE_ESTIMATORS.md).
 - Line widths are thermal: 0 km/s of turbulent broadening is added by default, because a simulation does not predict motions below its own resolution. Set `b_turb_kms` to add some. See [LINE_WIDTHS.md](LINE_WIDTHS.md).

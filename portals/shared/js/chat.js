@@ -265,7 +265,7 @@ export function pagePrefix(p) {
   if (g) parts.push([`g=${g.id}`, g.sim === "FIRE-2" && "FIRE-2", g.logMstar != null && `logM*=${g.logMstar}`, g.logM200c != null && `logM200c=${g.logM200c}`,
     g.R200c_kpc != null && `R200c=${g.R200c_kpc}kpc`, g.SFR != null && `SFR=${g.SFR}`, g.central === true ? "central" : g.central === false ? "satellite" : "",
     g.gas_poor && "gas-poor", g.spectra, g.n_sightlines != null && `n=${g.n_sightlines}`].filter(Boolean).join(" "));
-  if (s) parts.push([`s=${s.id}`, s.orientation, s.b_kpc != null && `b=${s.b_kpc}kpc`, s.azimuth_deg != null && `az=${s.azimuth_deg}`].filter(Boolean).join(" "));
+  if (s) parts.push([`s=${s.id}`, s.orientation, s.b_kpc != null && `b=${s.b_kpc}kpc`, s.azimuth_deg != null && `az=${s.azimuth_deg}`, s.ion_model && `ion model=${s.ion_model}`].filter(Boolean).join(" "));
   else parts.push("s=none");
   if (p.tab) parts.push(`tab=${p.tab}`);
   if (v && v.species) parts.push(["3d=" + v.species, v.mode, v.mode === "volume" && v.tf].filter(Boolean).join(" "));
@@ -282,7 +282,7 @@ export function pageSnapshot(app) {
     if (app && typeof app.pageState === "function") return app.pageState();
     const st = app && app.getState ? app.getState() : null; if (!st) return null;
     const e = st.id && app.entry ? app.entry(st.id) : null;
-    return {galaxy: st.galaxy != null ? {id: st.galaxy} : null, sightline: e ? pick(e, ["id", "orientation", "b_kpc", "azimuth_deg"]) : null, tab: st.tab,
+    return {galaxy: st.galaxy != null ? {id: st.galaxy} : null, sightline: e ? pick(e, ["id", "orientation", "b_kpc", "azimuth_deg", "ion_model"]) : null, tab: st.tab,
       instrument: pick(st, ["R", "sn", "layout", "ions", "vc", "vhw", "fit"])};
   } catch { return null; }
 }
@@ -404,7 +404,7 @@ export function createToolExecutor(app, opts = {}) {
         if (c && typeof c === "object") comps = Object.fromEntries(ION_KEYS.map(k => [k, (Array.isArray(c[k]) ? c[k] : []).slice(0, 8).map(x => isLowerLimit(x)
           ? {v: x.v, logN_lower: Number.isFinite(limitLogN(x)) ? +fmt(limitLogN(x), 2) : null, b: x.b, flag: x.flag} : pick(x, ["v", "logN", "b", "flag"]))]));
       } catch { comps = null; }
-      return {ok: true, id: e.id, orientation: e.orientation, b_kpc: e.b_kpc, azimuth_deg: e.azimuth_deg,
+      return {ok: true, id: e.id, orientation: e.orientation, b_kpc: e.b_kpc, azimuth_deg: e.azimuth_deg, ...(e.ion_model && {ion_model: e.ion_model}),
         v_sys: e.v_sys != null && Number.isFinite(+e.v_sys) ? +fmt(+e.v_sys, 2) : null,
         logN: Object.fromEntries(ION_KEYS.filter(k => e.logN && Number.isFinite(+e.logN[k])).map(k => [k, +fmt(+e.logN[k], 2)])),
         components: comps};
@@ -470,7 +470,7 @@ export function createToolExecutor(app, opts = {}) {
       const s = (app.getState ? app.getState() : null) || {}, cur = s.id && app.entry ? app.entry(s.id) : null;
       const entries = app.entries ? app.entries() : [];
       return {ok: true, ...(was === targetId ? {note: "already open"} : {}), galaxy: {...galaxySummary(e), n_sightlines: Array.isArray(entries) ? entries.length : 0},
-        sightline: cur ? pick(cur, ["id", "orientation", "b_kpc", "azimuth_deg"]) : null};
+        sightline: cur ? pick(cur, ["id", "orientation", "b_kpc", "azimuth_deg", "ion_model"]) : null};
     },
     async set_view(a) {
       if (a.tab === "3d" && app.show3d) {
