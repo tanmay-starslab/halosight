@@ -467,17 +467,19 @@ describe('rays cast through the 3D cubes keep the column density of the cubes', 
     assert.deepEqual([need(99), need(101)], [true, false]);
   });
 
-  it('temperature and velocity are means over the same pieces, weighted with the gas density', async () => {
+  it('temperature, metallicity and velocity are means over the same pieces, weighted with the gas density', async () => {
     const along = (...q: number[]): Uint8Array => Uint8Array.from({ length: 8 }, (_, i) => q[i % 2]);
     const cube = (data: Uint8Array, vmin: number, vmax: number): Cube => ({ data, n: 2, half: 10, vmin, vmax });
     const L0 = {
       nH: cube(along(255, 128), -3, -1), // 0.1 and 0.01 (q = 128 is the middle of the range)
       T: cube(along(1, 255), 4, 6),
+      Z: cube(along(1, 255), -2, 0),
       vx: cube(along(255, 1), -100, 100),
     };
     for (const r of await cast({ L0 }, [-10, 1, 1], [10, 1, 1], 1)) {
       near(r.temp[0], (0.1 * 1e4 + 0.01 * 1e6) / 0.11, 1e-4);
       near(r.vlos[0], (0.1 * 100 - 0.01 * 100) / 0.11, 1e-4);
+      near(10 ** r.samples[2], (0.1 * 0.01 + 0.01 * 1) / 0.11, 1e-4);
     }
     // No value at the fine level: the coarse temperature is used
     for (const r of await cast({ L0, L1: { T: { ...L0.T, data: along(0, 0), half: 5 } } }, [-4, 1, 1], [-1, 1, 1], 1)) {
