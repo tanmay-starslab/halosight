@@ -179,8 +179,9 @@ describe('ion model of the hosted cubes, from their own records', () => {
     const half = structuredClone(of('cgm-tng50-1'));
     half.gas.fields.OVI.ionization_model = 'c23-fg20';
     assert.equal(name(half), 'Trident HM2012, CLOUDY c23.01 FG20, H I from the simulation');
-    assert.equal(name(of('ism-silcc')), 'ion model not recorded');
-    assert.equal(name(null), 'ion model not recorded');
+    assert.equal(name({ ...of('cgm-tng50-1'), generator: { gas: 'someone-else/1' } }, ['OVI']), 'ion model not recorded');
+    assert.equal(name(of('ism-silcc')), 'no ion cubes');
+    assert.equal(name(null), 'no ion cubes');
   });
 
   it('every portal shows that name for a new ray, and Trident for a ray saved before', async () => {

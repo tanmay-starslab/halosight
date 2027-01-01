@@ -29,7 +29,7 @@ export function rayIonModel(manifest, ions) {
   const models = new Set(ions.filter(k => !simHI(manifest, k)).map(k => ionCubeModel(manifest, k)).filter(Boolean));
   const words = [...models].map(m => (Object.hasOwn(NAMES, m) ? NAMES[m] : m));
   if (ions.some(k => simHI(manifest, k))) words.push("H I from the simulation");
-  return words.join(", ") || NAMES["not recorded"];
+  return words.join(", ") || "no ion cubes";
 }
 
 /** The line shown beside an ion view, "" when its model is one spectra use. */

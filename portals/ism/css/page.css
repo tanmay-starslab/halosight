@@ -162,7 +162,7 @@ input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:2
 #gal-search,#filter,.pop input[type=number],.pop input[type=url]{height:32px;border:1px solid var(--gline);border-radius:9px;background:rgba(127,127,160,.08);padding:0 10px;font:12px var(--mono);min-width:0}
 #gal-search{flex:1}
 #gal-list{list-style:none;margin:0;padding:0;max-height:320px;overflow:auto;position:relative}
-#gal-list li{display:grid;grid-template-columns:auto minmax(0,1fr) 26px;gap:10px;align-items:center;padding:6px 9px;border-radius:8px;cursor:pointer;font:500 12px var(--sans)}
+#gal-list li{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(26px,auto);gap:10px;align-items:center;padding:6px 9px;border-radius:8px;cursor:pointer;font:500 12px var(--sans)}
 #gal-list li:hover{background:rgba(127,127,160,.09)}
 #gal-list li.hl{background:var(--hl);box-shadow:inset 0 0 0 1px var(--accent)}   /* B_fix F11: the keyboard highlight differs from the mouse hover */
 #gal-list .gp{display:grid;grid-template-columns:16px 54px 72px 64px;gap:8px;align-items:center;white-space:nowrap}
