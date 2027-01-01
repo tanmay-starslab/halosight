@@ -1,7 +1,7 @@
 // Zero-dependency WebAssembly (fast_viz.wasm, compiled from rust_wasm_kernel with +simd128 -C opt-level=3)
-// accelerator for 3D multi-level (L0..L4) ray-marching across all 18 fields (nH, T, Z, 12 ions, vx, vy, vz),
-// real-time 12-ion Faddeeva/Humlicek Voigt optical-depth tau(v) and flux exp(-tau) synthesis,
+// accelerator for real-time 12-ion Faddeeva/Humlicek Voigt optical-depth tau(v) and flux exp(-tau) synthesis,
 // and SIMD128 LUT dequantization for 3D volume slices.
+// Rays through the cubes (createStreamingRaySampler) are always cast in JS, see there.
 // Includes full pure-JS fallback so every Node and browser test runs cleanly even if WASM is not yet loaded.
 
 export const WASM_LEVEL_KEYS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);
@@ -100,11 +100,9 @@ let wasmExports = null;
 let wasmInitPromise = null;
 let wasmInitUrl = null;
 
-// Persistent arena state: CUBE_CACHE maps a JS Uint8Array cube to its pointer in WASM linear memory
-// so repeated ray-marches across small/medium cached 3D cube sets perform zero memory copies.
-// Device-aware budget prevents duplicating huge (e.g. 1.4 GiB 5-level x 18-field 256^3) cube sets in WASM.
+// shortcut: nothing reads staged cubes since rays are cast in JS; the staging functions stay so that an older app.js
+// from the browser cache still runs. Delete them in the release after this one.
 let cubeCache = new WeakMap();
-let cubeSetCache = new WeakMap();
 let cubeCacheBytes = 0;
 
 export function getMaxCubeCacheBytes() {
@@ -213,7 +211,6 @@ if (typeof process !== "undefined" && process.versions && process.versions.node)
 // Reset cached cubes in WASM linear memory (e.g. on galaxy switch)
 export function resetWasmCubeCache() {
   cubeCache = new WeakMap();
-  cubeSetCache = new WeakMap();
   cubeCacheBytes = 0;
   if (wasmExports && typeof wasmExports.wasm_reset_arena === "function") {
     try {
@@ -251,18 +248,22 @@ export function stageCubeInWasm(u8, opts = {}) {
 }
 
 // -----------------------------------------------------------------------------
-// Zero-duplication streaming 3D multi-level ray sampler:
-// Precomputes the 8-corner trilinear indices & weights once per (step, level)
-// and samples each (level, field) Uint8Array cube in-place as it arrives, so
-// callers never need to retain all 90 (1.41 GiB) cubes in JS or duplicate them in WASM.
+// Streaming ray sampler that keeps the cubes' column density.
+// The ray is cut at every voxel face. In each piece a field is read from the finest loaded level that holds the piece,
+// and the pieces are added up in nSteps equal steps, so the sum of 10^sample * dlCm is the exact integral of the cubes.
+// Densities (nH and the ions) are averaged as linear values over path length. An empty voxel (q = 0) adds nothing: it
+// says "none of this ion here", so a coarser level must not fill it. T, Z and the velocities are means weighted with
+// nH over the same pieces; where a voxel has no value for them, the next coarser level gives it.
+// Each cube is read once as it arrives, so callers never need to keep all 90 (1.41 GiB) cubes.
 // -----------------------------------------------------------------------------
+const isDensity = f => f === 0 || (f >= 3 && f < 15); // WASM_FIELD_KEYS: nH and the 12 ions
+
 export function createStreamingRaySampler(opts = {}) {
   const o = isObj(opts) ? opts : {};
   const manifest = isObj(o.manifest) ? o.manifest : null;
   const p0d = safeVec3(o.p0d, [0, 0, -200]);
   const p1d = safeVec3(o.p1d, [0, 0, 200]);
   const nSteps = clampSteps(o.nSteps, 512);
-  const trilinear = o.trilinear !== false;
   const t0 = nowMs();
   const numLevels = WASM_LEVEL_KEYS.length;
   const numFields = WASM_FIELD_KEYS.length;
@@ -271,110 +272,67 @@ export function createStreamingRaySampler(opts = {}) {
   const rayLenKpc = Number.isFinite(rawLen) ? rawLen : 0;
   const dlKpc = rayLenKpc / nSteps;
   const dlCm = dlKpc * CM_PER_KPC;
+  const d = [dx, dy, dz];
   const nd = rayLenKpc > 1e-12 ? [dx / rayLenKpc, dy / rayLenKpc, dz / rayLenKpc] : [0, 0, 1];
+  const levelN = l => {
+    const n = manifest?.levels?.[WASM_LEVEL_KEYS[l]]?.n;
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  };
+  const levelHalf = l => {
+    const h = manifest?.levels?.[WASM_LEVEL_KEYS[l]]?.half_kpc;
+    return Number.isFinite(h) && h > 0 ? h : WASM_LEVEL_HALF_DEFAULT[l];
+  };
 
-  const levelN = new Uint32Array(numLevels);
-  const levelHalf = new Float32Array(numLevels);
-  for (let l = 0; l < numLevels; l++) {
-    const L = WASM_LEVEL_KEYS[l];
-    const mLvl = manifest?.levels?.[L];
-    levelN[l] = Number.isInteger(mLvl?.n) && mLvl.n > 0 ? mLvl.n : 0;
-    levelHalf[l] = Number.isFinite(mLvl?.half_kpc) && mLvl.half_kpc > 0 ? mLvl.half_kpc : WASM_LEVEL_HALF_DEFAULT[l];
-  }
-
-  const vminArr = new Float32Array(numFields);
-  const vmaxArr = new Float32Array(numFields);
-  for (let f = 0; f < numFields; f++) {
-    const fKey = WASM_FIELD_KEYS[f];
-    const mf = manifest?.gas?.fields?.[fKey];
-    vminArr[f] = Number.isFinite(mf?.vmin) ? mf.vmin : -10.0;
-    vmaxArr[f] = Number.isFinite(mf?.vmax) ? mf.vmax : 10.0;
-  }
-
-  const stepX = new Float32Array(nSteps);
-  const stepY = new Float32Array(nSteps);
-  const stepZ = new Float32Array(nSteps);
-  const stepMaxAbs = new Float32Array(nSteps);
-  for (let s = 0; s < nSteps; s++) {
-    const t = (s + 0.5) / nSteps;
-    const x = p0d[0] + t * dx, y = p0d[1] + t * dy, z = p0d[2] + t * dz;
-    stepX[s] = x; stepY[s] = y; stepZ[s] = z;
-    stepMaxAbs[s] = Math.max(Math.abs(x), Math.abs(y), Math.abs(z));
-  }
-
-  const samples = new Float32Array(nSteps * numFields);
-  samples.fill(NaN);
-  // Tracks the finest level index l (0..4) that produced a valid non-zero sample for (step s, field f)
-  const sampleLevel = new Int8Array(nSteps * numFields);
-  sampleLevel.fill(-1);
-
-  // Cache precomputed per-level step tables Keyed by `${l}:${n}:${h}`
-  const levelStepTables = new Map();
-  function getLevelStepTable(l, n, h) {
-    const key = `${l}:${n}:${h}`;
-    let tab = levelStepTables.get(key);
-    if (tab) return tab;
-    const bound = l === 0 ? h : h * 0.96;
-    const activeSteps = [];
-    for (let s = 0; s < nSteps; s++) {
-      if (stepMaxAbs[s] < bound) activeSteps.push(s);
-    }
-    const count = activeSteps.length;
-    const steps = new Uint16Array(activeSteps);
-    if (!trilinear) {
-      const idx = new Uint32Array(count);
-      for (let i = 0; i < count; i++) {
-        const s = steps[i];
-        const ix = Math.min(n - 1, Math.max(0, Math.floor((stepX[s] / h * 0.5 + 0.5) * n)));
-        const iy = Math.min(n - 1, Math.max(0, Math.floor((stepY[s] / h * 0.5 + 0.5) * n)));
-        const iz = Math.min(n - 1, Math.max(0, Math.floor((stepZ[s] / h * 0.5 + 0.5) * n)));
-        idx[i] = ix + n * (iy + n * iz);
+  // The part [a, b] of the ray (0 = p0d, 1 = p1d) inside the box of half width h, or null
+  function clipToBox(h) {
+    let a = 0, b = 1;
+    for (let k = 0; k < 3; k++) {
+      if (d[k] === 0) {
+        if (Math.abs(p0d[k]) >= h) return null;
+      } else {
+        const ta = (-h - p0d[k]) / d[k], tb = (h - p0d[k]) / d[k];
+        a = Math.max(a, Math.min(ta, tb));
+        b = Math.min(b, Math.max(ta, tb));
       }
-      tab = {count, steps, idx, w: null};
-    } else {
-      const idx = new Uint32Array(count * 8);
-      const w = new Float32Array(count * 8);
-      const n2 = n * n;
-      for (let i = 0; i < count; i++) {
-        const s = steps[i];
-        const gx = (stepX[s] / h * 0.5 + 0.5) * n - 0.5;
-        const gy = (stepY[s] / h * 0.5 + 0.5) * n - 0.5;
-        const gz = (stepZ[s] / h * 0.5 + 0.5) * n - 0.5;
-        const ix0 = Math.floor(gx), iy0 = Math.floor(gy), iz0 = Math.floor(gz);
-        const fx = Math.min(1, Math.max(0, gx - ix0));
-        const fy = Math.min(1, Math.max(0, gy - iy0));
-        const fz = Math.min(1, Math.max(0, gz - iz0));
-        const x0 = Math.min(n - 1, Math.max(0, ix0)), x1 = Math.min(n - 1, Math.max(0, ix0 + 1));
-        const y0 = Math.min(n - 1, Math.max(0, iy0)) * n, y1 = Math.min(n - 1, Math.max(0, iy0 + 1)) * n;
-        const z0 = Math.min(n - 1, Math.max(0, iz0)) * n2, z1 = Math.min(n - 1, Math.max(0, iz0 + 1)) * n2;
-        const wx0 = 1 - fx, wy0 = 1 - fy, wz0 = 1 - fz;
-        const w00 = wx0 * wy0, w10 = fx * wy0, w01 = wx0 * fy, w11 = fx * fy;
-        const o = i * 8;
-        idx[o]     = x0 + y0 + z0; w[o]     = w00 * wz0;
-        idx[o + 1] = x1 + y0 + z0; w[o + 1] = w10 * wz0;
-        idx[o + 2] = x0 + y1 + z0; w[o + 2] = w01 * wz0;
-        idx[o + 3] = x1 + y1 + z0; w[o + 3] = w11 * wz0;
-        idx[o + 4] = x0 + y0 + z1; w[o + 4] = w00 * fz;
-        idx[o + 5] = x1 + y0 + z1; w[o + 5] = w10 * fz;
-        idx[o + 6] = x0 + y1 + z1; w[o + 6] = w01 * fz;
-        idx[o + 7] = x1 + y1 + z1; w[o + 7] = w11 * fz;
-      }
-      tab = {count, steps, idx, w};
     }
-    levelStepTables.set(key, tab);
-    return tab;
+    return b > a ? [a, b] : null;
   }
+
+  // The voxels of an n^3 cube that the ray crosses: edges[i] to edges[i + 1] lies in voxel idx[i]
+  const paths = new Map();
+  function getPath(n, h) {
+    const key = `${n}:${h}`;
+    if (paths.has(key)) return paths.get(key);
+    const clip = clipToBox(h);
+    let path = null;
+    if (clip) {
+      const ts = [...clip];
+      for (let k = 0; k < 3; k++) {
+        if (d[k] === 0) continue;
+        for (let i = 1; i < n; i++) {
+          const t = ((2 * i / n - 1) * h - p0d[k]) / d[k];
+          if (t > clip[0] && t < clip[1]) ts.push(t);
+        }
+      }
+      const edges = Float64Array.from(ts).sort();
+      const idx = new Uint32Array(edges.length - 1);
+      const voxel = (k, t) => Math.min(n - 1, Math.max(0, Math.floor(((p0d[k] + t * d[k]) / h * 0.5 + 0.5) * n)));
+      for (let i = 0; i < idx.length; i++) {
+        const t = 0.5 * (edges[i] + edges[i + 1]);
+        idx[i] = voxel(0, t) + n * (voxel(1, t) + n * voxel(2, t));
+      }
+      path = {edges, idx};
+    }
+    paths.set(key, path);
+    return path;
+  }
+
+  // reads[l][f] = {edges, values}: linear values of field f of level l along the ray (NaN = no value)
+  const reads = WASM_LEVEL_KEYS.map(() => new Array(numFields).fill(null));
 
   function levelNeedsLoading(levelKey) {
-    if (typeof levelKey !== "string") return false;
     const l = WASM_LEVEL_KEYS.indexOf(levelKey);
-    if (l < 0) return false;
-    const h = Number.isFinite(levelHalf[l]) && levelHalf[l] > 0 ? levelHalf[l] : WASM_LEVEL_HALF_DEFAULT[l];
-    const bound = l === 0 ? h : h * 0.96;
-    for (let s = 0; s < nSteps; s++) {
-      if (stepMaxAbs[s] < bound) return true;
-    }
-    return l === 0;
+    return l === 0 || (l > 0 && clipToBox(levelHalf(l)) !== null);
   }
 
   function ingestCube(levelKey, fieldKey, u8, meta = {}) {
@@ -383,55 +341,60 @@ export function createStreamingRaySampler(opts = {}) {
     if (!Number.isInteger(l) || l < 0 || l >= numLevels || !Number.isInteger(f) || f < 0 || f >= numFields) return;
     if (!(u8 instanceof Uint8Array) || u8.length === 0) return;
     const m = isObj(meta) ? meta : {};
-    const nRaw = m.n !== undefined && m.n !== null && m.n !== 0
-      ? m.n
-      : (levelN[l] || Math.round(Math.cbrt(u8.length)));
+    const nRaw = m.n !== undefined && m.n !== null && m.n !== 0 ? m.n : (levelN(l) || Math.round(Math.cbrt(u8.length)));
     const n = Number.isInteger(nRaw) && nRaw > 0 ? nRaw : 0;
-    const hRaw = m.half !== undefined ? m.half : (levelHalf[l] || WASM_LEVEL_HALF_DEFAULT[l]);
+    const hRaw = m.half !== undefined ? m.half : levelHalf(l);
     const h = Number.isFinite(hRaw) && hRaw > 0 ? hRaw : 0;
     if (!n || !h || n * n * n > u8.length) return;
-    const lo = Number.isFinite(m.vmin) ? m.vmin : vminArr[f];
-    const hi = Number.isFinite(m.vmax) ? m.vmax : vmaxArr[f];
-    const span = hi - lo;
-    const scale = Number.isFinite(span) ? span / 254.0 : 0;
-    const tab = getLevelStepTable(l, n, h);
-    const {count, steps, idx, w} = tab;
-
-    if (!trilinear) {
-      for (let i = 0; i < count; i++) {
-        const s = steps[i];
-        const slot = s * numFields + f;
-        if (l <= sampleLevel[slot]) continue;
-        const q = u8[idx[i]];
-        if (q !== 0) {
-          samples[slot] = lo + (q - 1) * scale;
-          sampleLevel[slot] = l;
-        }
-      }
-    } else {
-      for (let i = 0; i < count; i++) {
-        const s = steps[i];
-        const slot = s * numFields + f;
-        if (l <= sampleLevel[slot]) continue;
-        const o = i * 8;
-        let wSum = 0.0, qSum = 0.0;
-        for (let k = 0; k < 8; k++) {
-          const q = u8[idx[o + k]];
-          if (q !== 0) {
-            const wk = w[o + k];
-            wSum += wk;
-            qSum += wk * (q - 1);
-          }
-        }
-        if (wSum > 1e-6) {
-          samples[slot] = lo + (qSum / wSum) * scale;
-          sampleLevel[slot] = l;
-        }
-      }
-    }
+    const path = getPath(n, h);
+    if (!path) return;
+    const mf = manifest?.gas?.fields?.[WASM_FIELD_KEYS[f]];
+    const lo = [m.vmin, mf?.vmin].find(Number.isFinite) ?? -10.0;
+    const hi = [m.vmax, mf?.vmax].find(Number.isFinite) ?? 10.0;
+    const scale = Number.isFinite(hi - lo) ? (hi - lo) / 254.0 : 0;
+    const decoded = new Float64Array(256);
+    for (let q = 1; q < 256; q++) decoded[q] = f < 15 ? 10 ** (lo + (q - 1) * scale) : lo + (q - 1) * scale;
+    decoded[0] = isDensity(f) ? 0 : NaN;
+    reads[l][f] = {edges: path.edges, values: Float64Array.from(path.idx, i => decoded[u8[i]])};
   }
 
   function finish() {
+    const used = [...new Set(reads.flat().filter(Boolean).map(r => r.edges))];
+    const cuts = Float64Array.from([...Array(nSteps + 1).keys()].map(s => s / nSteps).concat(...used.map(e => [...e]))).sort();
+    const at = new Map(used.map(e => [e, 0]));
+    const sums = new Float64Array(nSteps * numFields).fill(NaN);
+    const weights = new Float64Array(nSteps * numFields);
+    for (let c = 0; c + 1 < cuts.length; c++) {
+      const dt = cuts[c + 1] - cuts[c];
+      if (!(dt > 0)) continue;
+      const t = 0.5 * (cuts[c] + cuts[c + 1]);
+      const base = Math.min(nSteps - 1, Math.floor(t * nSteps)) * numFields;
+      for (const e of used) {
+        let i = at.get(e);
+        while (i < e.length - 1 && e[i + 1] <= t) i++;
+        at.set(e, i);
+      }
+      let w = dt;
+      for (let f = 0; f < numFields; f++) { // nH comes first: it gives the weight of T, Z and the velocities
+        let v = NaN;
+        for (let l = numLevels - 1; l >= 0 && Number.isNaN(v); l--) {
+          const r = reads[l][f];
+          if (r && t > r.edges[0] && t < r.edges[r.edges.length - 1]) v = r.values[at.get(r.edges)];
+        }
+        // gas below every cube's range still counts a little, so a step without nH keeps its T and velocity
+        if (f === 0) w = dt * (v || 1e-30);
+        if (Number.isNaN(v)) continue;
+        const slot = base + f, wf = isDensity(f) ? dt * nSteps : w;
+        sums[slot] = (Number.isNaN(sums[slot]) ? 0 : sums[slot]) + wf * v;
+        weights[slot] += wf;
+      }
+    }
+
+    const samples = new Float32Array(nSteps * numFields);
+    for (let i = 0; i < samples.length; i++) {
+      const f = i % numFields, v = isDensity(f) ? sums[i] : sums[i] / weights[i];
+      samples[i] = f >= 15 ? v : v > 0 ? Math.log10(v) : NaN;
+    }
     const vlos = new Float32Array(nSteps);
     const temp = new Float32Array(nSteps);
     for (let s = 0; s < nSteps; s++) {
@@ -514,207 +477,20 @@ export function voigtHumlicekJs(x, a) {
 
 // -----------------------------------------------------------------------------
 // 1. wasm_cast_cube_ray
-// Can be called with low-level numeric WASM pointers OR a high-level JS config:
-//   wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps = 512, trilinear = true})
+//   wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps = 512})
 // where `cubes` is `{L0: {nH: {data, n, half, vmin, vmax}, ...}, L1: {...}, ...}`
+// The kernel of the same name in fast_viz.wasm averages log values and is not used: it does not keep the column.
 // -----------------------------------------------------------------------------
-export function wasm_cast_cube_ray(...args) {
-  if (typeof args[0] === "number") {
-    return isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function"
-      ? wasmExports.wasm_cast_cube_ray(...args)
-      : 0;
-  }
-  const opts = isObj(args[0]) ? args[0] : {};
-  const t0 = nowMs();
-  const cubes = isObj(opts.cubes) ? opts.cubes : {};
-  const manifest = isObj(opts.manifest) ? opts.manifest : null;
-  const p0d = safeVec3(opts.p0d, [0, 0, -200]);
-  const p1d = safeVec3(opts.p1d, [0, 0, 200]);
-  const nSteps = clampSteps(opts.nSteps, 512);
-  const trilinear = opts.trilinear !== false;
-
-  const dx = p1d[0] - p0d[0], dy = p1d[1] - p0d[1], dz = p1d[2] - p0d[2];
-  const rawLen = Math.hypot(dx, dy, dz);
-  const rayLenKpc = Number.isFinite(rawLen) ? rawLen : 0;
-  const dlKpc = rayLenKpc / nSteps;
-  const dlCm = dlKpc * CM_PER_KPC;
-
-  const numLevels = WASM_LEVEL_KEYS.length;
-  const numFields = WASM_FIELD_KEYS.length;
-
-  let meta = cubeSetCache.get(cubes);
-  if (!meta) {
-    const levelN = new Uint32Array(numLevels);
-    const levelHalf = new Float32Array(numLevels);
-    const vminArr = new Float32Array(numFields);
-    const vmaxArr = new Float32Array(numFields);
-
-    for (let l = 0; l < numLevels; l++) {
-      const L = WASM_LEVEL_KEYS[l];
-      const mLvl = manifest?.levels?.[L];
-      let n = Number.isInteger(mLvl?.n) && mLvl.n > 0 ? mLvl.n : 0;
-      let half = Number.isFinite(mLvl?.half_kpc) && mLvl.half_kpc > 0 ? mLvl.half_kpc : WASM_LEVEL_HALF_DEFAULT[l];
-      const cLvl = cubes[L];
-      if (isObj(cLvl)) {
-        for (const fKey of WASM_FIELD_KEYS) {
-          const c = cLvl[fKey];
-          if (c && c.data) {
-            if (!n && Number.isInteger(c.n) && c.n > 0) n = c.n;
-            if (Number.isFinite(c.half) && c.half > 0) half = c.half;
-            break;
-          }
-        }
-      }
-      levelN[l] = n;
-      levelHalf[l] = half;
-    }
-
-    for (let f = 0; f < numFields; f++) {
-      const fKey = WASM_FIELD_KEYS[f];
-      const mf = manifest?.gas?.fields?.[fKey];
-      let lo = mf?.vmin, hi = mf?.vmax;
-      if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-        for (const L of WASM_LEVEL_KEYS) {
-          const c = cubes[L]?.[fKey];
-          if (c && Number.isFinite(c.vmin) && Number.isFinite(c.vmax)) {
-            lo = c.vmin; hi = c.vmax; break;
-          }
-        }
-      }
-      vminArr[f] = Number.isFinite(lo) ? lo : -10.0;
-      vmaxArr[f] = Number.isFinite(hi) ? hi : 10.0;
-    }
-
-    let ptrTable = null;
-    if (isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function") {
-      // Preflight total bytes required for this cube set before staging so we never reset the arena mid-set
-      let totalSetBytes = 0;
-      let uncachedSetBytes = 0;
-      const toStage = [];
-      for (let l = 0; l < numLevels; l++) {
-        const L = WASM_LEVEL_KEYS[l];
-        const cLvl = cubes[L];
-        if (!isObj(cLvl)) continue;
-        for (let f = 0; f < numFields; f++) {
-          const fKey = WASM_FIELD_KEYS[f];
-          const c = cLvl[fKey];
-          const u8 = c?.data instanceof Uint8Array ? c.data : (c instanceof Uint8Array ? c : null);
-          if (u8 && u8.length > 0) {
-            totalSetBytes += u8.length;
-            if (!cubeCache.has(u8)) uncachedSetBytes += u8.length;
-            toStage.push({slot: l * numFields + f, u8});
-          }
-        }
-      }
-      const maxBytes = getMaxCubeCacheBytes();
-      if (totalSetBytes > 0 && totalSetBytes <= maxBytes) {
-        if (cubeCacheBytes + uncachedSetBytes > maxBytes) {
-          resetWasmCubeCache();
-        }
-        ptrTable = new Uint32Array(numLevels * numFields);
-        for (const item of toStage) {
-          const ptr = stageCubeInWasm(item.u8, {allowReset: false});
-          if (!ptr) { ptrTable = null; break; }
-          ptrTable[item.slot] = ptr;
-        }
-      }
-    }
-    meta = {levelN, levelHalf, vminArr, vmaxArr, ptrTable};
-    if (ptrTable) cubeSetCache.set(cubes, meta);
-  }
-
-  const {levelN, levelHalf, vminArr, vmaxArr, ptrTable} = meta;
-
-  if (isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function" && ptrTable) {
-    // Allocate small scratch buffers for parameters and outputs
-    const scratchBytes =
-      ptrTable.byteLength +
-      levelN.byteLength +
-      levelHalf.byteLength +
-      vminArr.byteLength +
-      vmaxArr.byteLength +
-      24 + // p0 + p1
-      nSteps * numFields * 4 + // out_samples
-      nSteps * 4 + // out_vlos
-      nSteps * 4 + 256; // out_temp + alignment padding
-
-    const base = wasmExports.wasm_alloc(scratchBytes);
-    if (Number.isInteger(base) && base > 0) {
-      try {
-        let off = align4(base);
-
-        const ptrsP = off; off = align4(off + ptrTable.byteLength);
-        const lvlNP = off; off = align4(off + levelN.byteLength);
-        const lvlHP = off; off = align4(off + levelHalf.byteLength);
-        const vminP = off; off = align4(off + vminArr.byteLength);
-        const vmaxP = off; off = align4(off + vmaxArr.byteLength);
-        const p0P = off;   off = align4(off + 12);
-        const p1P = off;   off = align4(off + 12);
-        const outSampP = off; off = align4(off + nSteps * numFields * 4);
-        const outVlosP = off; off = align4(off + nSteps * 4);
-        const outTempP = off; off = align4(off + nSteps * 4);
-
-        const mem = wasmExports.memory.buffer;
-        if (isValidWasmRange(mem, base, off - base)) {
-          new Uint32Array(mem, ptrsP, ptrTable.length).set(ptrTable);
-          new Uint32Array(mem, lvlNP, levelN.length).set(levelN);
-          new Float32Array(mem, lvlHP, levelHalf.length).set(levelHalf);
-          new Float32Array(mem, vminP, vminArr.length).set(vminArr);
-          new Float32Array(mem, vmaxP, vmaxArr.length).set(vmaxArr);
-          new Float32Array(mem, p0P, 3).set(p0d);
-          new Float32Array(mem, p1P, 3).set(p1d);
-
-          wasmExports.wasm_cast_cube_ray(
-            ptrsP, lvlNP, lvlHP, vminP, vmaxP, p0P, p1P,
-            nSteps, trilinear ? 1 : 0,
-            outSampP, outVlosP, outTempP
-          );
-
-          const memAfter = wasmExports.memory.buffer;
-          if (
-            isValidWasmRange(memAfter, outSampP, nSteps * numFields * 4) &&
-            isValidWasmRange(memAfter, outVlosP, nSteps * 4) &&
-            isValidWasmRange(memAfter, outTempP, nSteps * 4)
-          ) {
-            const samples = new Float32Array(memAfter, outSampP, nSteps * numFields).slice();
-            const vlos = new Float32Array(memAfter, outVlosP, nSteps).slice();
-            const temp = new Float32Array(memAfter, outTempP, nSteps).slice();
-            return {
-              samples, vlos, temp, nSteps, rayLenKpc, dlKpc, dlCm,
-              usedWasm: true, ms: nowMs() - t0
-            };
-          }
-        }
-      } finally {
-        safeFree(base, scratchBytes);
-      }
+export function wasm_cast_cube_ray(opts = {}) {
+  const o = isObj(opts) ? opts : {};
+  const sampler = createStreamingRaySampler(o);
+  for (const L of WASM_LEVEL_KEYS) {
+    for (const fKey of WASM_FIELD_KEYS) {
+      const c = o.cubes?.[L]?.[fKey];
+      if (c) sampler.ingestCube(L, fKey, c instanceof Uint8Array ? c : c.data, c);
     }
   }
-
-  // Zero-duplication streaming fallback (used when WASM is unavailable OR when the cube set exceeds the device-aware WASM cache cap)
-  const sampler = createStreamingRaySampler({manifest, p0d, p1d, nSteps, trilinear});
-  for (let l = numLevels - 1; l >= 0; l--) {
-    const L = WASM_LEVEL_KEYS[l];
-    const cLvl = cubes[L];
-    if (!isObj(cLvl)) continue;
-    for (let f = 0; f < numFields; f++) {
-      const fKey = WASM_FIELD_KEYS[f];
-      const c = cLvl[fKey];
-      const u8 = c?.data instanceof Uint8Array ? c.data : (c instanceof Uint8Array ? c : null);
-      if (u8 && u8.length > 0) {
-        const cubeN = Number.isInteger(c?.n) && c.n > 0 ? c.n : (levelN[l] > 0 ? levelN[l] : undefined);
-        sampler.ingestCube(l, f, u8, {
-          n: cubeN,
-          half: Number.isFinite(c?.half) && c.half > 0 ? c.half : levelHalf[l],
-          vmin: Number.isFinite(c?.vmin) ? c.vmin : vminArr[f],
-          vmax: Number.isFinite(c?.vmax) ? c.vmax : vmaxArr[f]
-        });
-      }
-    }
-  }
-  const res = sampler.finish();
-  res.ms = nowMs() - t0;
-  return res;
+  return sampler.finish();
 }
 
 // -----------------------------------------------------------------------------

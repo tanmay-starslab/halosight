@@ -726,7 +726,7 @@ async function castCubeRay(kind, body, fromBridge) {
   const p0d = toDisk(p0), p1d = toDisk(p1), nd = unit3([p1d[0] - p0d[0], p1d[1] - p0d[1], p1d[2] - p0d[2]]);
   const nSteps = 512;
   const sampler = FW && typeof FW.createStreamingRaySampler === "function"
-    ? FW.createStreamingRaySampler({manifest, p0d, p1d, nSteps, trilinear: true})
+    ? FW.createStreamingRaySampler({manifest, p0d, p1d, nSteps})
     : null;
   const lvls = ["L0", "L1", "L2", "L3", "L4"].filter(L => {
     const ml = manifest.levels?.[L];
@@ -759,7 +759,7 @@ async function castCubeRay(kind, body, fromBridge) {
   }
   let lines, logNMap, compRows, aodMap;
   if (FW) {
-    const rayRes = sampler ? sampler.finish() : FW.wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps, trilinear: true});
+    const rayRes = sampler ? sampler.finish() : FW.wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps});
     const voigtRes = FW.wasm_synthesize_voigt_12ions({
       samples: rayRes.samples, vlos: rayRes.vlos, temp: rayRes.temp,
       nSteps, dlCm: rayRes.dlCm, ions: ION, regKeys: reg.KEYS,
