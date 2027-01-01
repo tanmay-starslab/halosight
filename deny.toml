@@ -15,8 +15,6 @@ ignore = [
     { id = "RUSTSEC-2026-0429", reason = "zip::ZipArchive::extract is never called" },
     { id = "RUSTSEC-2026-0545", reason = "aes-crypto feature is disabled on zip in Cargo.toml" },
     { id = "RUSTSEC-2026-0548", reason = "zip::ZipStreamReader is never called" },
-    # zbus 5 comes in only through tauri-plugin-opener 2.7 (Linux desktop), which has no release on the fixed zbus 6.
-    { id = "RUSTSEC-2026-0724", reason = "only reveal_item_in_dir uses zbus; the app calls and permits open_url only" },
 ]
 
 [licenses]
