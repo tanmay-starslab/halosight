@@ -499,8 +499,8 @@ export function wasm_synthesize_voigt_12ions(...args) {
       else groups.set(key, {vN: vs * dN, b2N: b2 * dN, N: dN});
     }
     const vComps = [];
-    for (const c of groups.values()) {
-      if (c.N > 1e8) vComps.push([c.vN / c.N, Math.log10(c.N), Math.sqrt(c.b2N / c.N)]);
+    for (const c of groups.values()) { // 512 groups below 1e6 together change the flux by less than 2e-4
+      if (c.N > 1e6) vComps.push([c.vN / c.N, Math.log10(c.N), Math.sqrt(c.b2N / c.N)]);
     }
     const tau = tauVoigt({lam0_A, f, gamma_s}, vComps, vGrid, new Float32Array(nGrid));
     const flux = new Float64Array(nGrid);

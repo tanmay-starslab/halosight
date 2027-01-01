@@ -525,6 +525,17 @@ describe('spectra of rays cast through the 3D cubes', () => {
     check(await spectra('MgII', [[17, 0, 1e4]]), 'MgII', { 25: 0.00198, 30: 0.30713, 40: 0.56509, 100: 0.91773, 1000: 0.99915 }, 108.174);
   });
 
+  it('a faint ion spread over many steps keeps its line', async () => {
+    const cells = Array.from({ length: 101 }, (_, i) => [7.9, 10 * i - 500, 1e4]);
+    const width = (await spectra('MgII', cells)).lines.MgII.flux.reduce((sum, f) => sum + 1 - f, 0);
+    assert.ok(Math.abs(width / 0.0366467 - 1) < 2e-3, `equivalent width ${width} km/s`); // same reference as check()
+  });
+
+  it('a component keeps its width and column when many faint steps make it up', async () => {
+    const r = await spectra('HI', [[11, 0, 1e8], [11, 400, 1e8]]);
+    assert.deepEqual(r.compRows.HI.map((c) => [c[0], c[2], c[4]]), [[200, 11.3, 1284.4]]);
+  });
+
   it('a line of very hot gas is as wide as its temperature says', async () => {
     const r = await spectra('HI', [[14.5, 0, 1e8]]);
     check(r, 'HI', { 0: 0.82977, 100: 0.8307, 500: 0.85183, 1000: 0.90322 }, 356.823);
