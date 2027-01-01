@@ -187,7 +187,7 @@ export function initFeatures(ctx) {
   function meta(extra) { const S = ctx.S, e = ctx.entry(S.id) || {};
     const geo = e.orientation === "custom" || e.kind === "endpoints" ? `custom ray, L ${Math.round(+e.length_kpc || 0)} kpc, b ${e.b_kpc} kpc`
       : `${e.orientation || ""}, b ${e.b_kpc} kpc, azimuth ${e.azimuth_deg} deg${e.seed != null ? `, seed ${e.seed}` : ""}`;
-    return Object.assign({source: "TNG50 sightlines explorer", sightline: S.id, geometry: geo, view: publicViewUrl()}, extra); }
+    return Object.assign({source: "TNG50 sightlines explorer", sightline: S.id, geometry: geo, ion_model: e.ion_model, view: publicViewUrl()}, extra); }
   const fname = (S, what) => `tng50_${S.id}_${S.ions.join("-")}_${what}.csv`;
   function exportSpectra() { const S = ctx.S; ctx.closePops(); if (!S.id || !ctx.loaded(S.id)) { ctx.note("the sightline is still loading", "bad"); return null; }
     const panels = ctx.panels().map(p => { const d = ctx.data(p.ion, p.ci); if (!d) return null; const [R, sn] = ctx.caseRS(p.ion, p.ci);

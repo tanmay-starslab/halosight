@@ -2236,7 +2236,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded for 194 of 197 mwm31 galaxies in the sample check; scripts/make_star_gz.py writes them, upload in flight",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "no: partial, deposited dust at S3 for 182 of 198 objects (parallel audit coverage.csv, 2026-12-15); the rest were built without it",
     "cell_bundles": "yes",
     "bricked": "n/a: objects fit one gas.cgs1 bundle",
@@ -2249,7 +2249,6 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "star gzip upload: workflow wf_e7948785-d12 (scripts/make_star_gz.py)",
     "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ],
    "exclude_objects": {
@@ -3022,7 +3021,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
     "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
     "bricked": "yes",
@@ -4119,7 +4118,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
     "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
     "bricked": "yes",
@@ -4197,7 +4196,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "yes",
     "bricked": "n/a: objects fit one gas.cgs1 bundle",
@@ -4296,7 +4295,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
@@ -4328,7 +4327,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
@@ -4360,7 +4359,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
@@ -4392,7 +4391,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
@@ -4424,7 +4423,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
@@ -4456,7 +4455,7 @@
    "capabilities": {
     "viz_cubes_gas": "yes",
     "viz_cubes_stars": "yes",
-    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
     "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
