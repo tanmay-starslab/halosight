@@ -15,6 +15,14 @@ const REPO_ROOT = resolve(process.cwd(), '..');
 const FAST_VIZ_URL = pathToFileURL(resolve(REPO_ROOT, 'portals/shared/js/fast_viz_wasm.js')).href;
 const REAL_WASM_URL = pathToFileURL(resolve(REPO_ROOT, 'portals/cgm/js/fast_viz.wasm')).href;
 
+type Spectra = {
+  usedWasm: boolean;
+  logNMap: Record<string, number>;
+  lines: Record<string, { flux: Float64Array }>;
+  compRows: Record<string, number[][]>;
+  aodMap: Record<string, [number | null, number[][]]>;
+};
+
 type FastVizModule = {
   WASM_LEVEL_KEYS: readonly string[];
   WASM_LEVEL_HALF_DEFAULT: readonly number[];
@@ -44,9 +52,9 @@ type FastVizModule = {
       ms: number;
     };
   };
-  voigtHumlicekJs: (x: number, a: number) => number;
   wasm_cast_cube_ray: (...args: unknown[]) => unknown;
   wasm_synthesize_voigt_12ions: (...args: unknown[]) => unknown;
+  castRayThroughCubes: (args: Record<string, unknown>) => Promise<Spectra>;
   wasm_decode_lut_volume: (...args: unknown[]) => unknown;
   wasm_pack_velocity: (qx: unknown, qy: unknown, qz: unknown) => Uint8Array;
 };
@@ -488,6 +496,101 @@ describe('rays cast through the 3D cubes keep the column density of the cubes', 
   });
 });
 
+describe('spectra of rays cast through the 3D cubes', () => {
+  /** One step per cell [log N, velocity, T], with the compiled module loaded as in the pages. */
+  async function spectra(ion: string, cells: number[][]): Promise<Spectra> {
+    const fw = await loadFastVizFresh();
+    assert.ok(await fw.initFastVizWasm(REAL_WASM_URL));
+    const samples = new Float32Array(18 * cells.length).fill(Number.NaN);
+    cells.forEach(([logN], s) => { samples[s * 18 + fw.WASM_FIELD_KEYS.indexOf(ion)] = logN - 21; });
+    return fw.wasm_synthesize_voigt_12ions({
+      samples, vlos: cells.map((c) => c[1]), temp: cells.map((c) => c[2]), dlCm: 1e21, regKeys: [ion],
+    }) as Spectra;
+  }
+  // Expected values: direct sum of tau = k N H(a, x) / b with the Faddeeva function of scipy 1.14, 0.05 km/s sampling
+  const check = (r: Spectra, ion: string, want: Record<number, number>, width: number): void => {
+    const flux = r.lines[ion].flux;
+    for (const [v, f] of Object.entries(want)) {
+      assert.ok(Math.abs(flux[1500 + Number(v)] - f) < 2e-4, `${ion} at ${v} km/s: ${flux[1500 + Number(v)]}, expected ${f}`);
+    }
+    const got = flux.reduce((sum, f) => sum + 1 - f, 0);
+    assert.ok(Math.abs(got / width - 1) < 2e-3, `${ion} equivalent width ${got} km/s, expected ${width}`);
+  };
+
+  it('hot and cold gas at one velocity keep their own widths', async () => {
+    check(await spectra('CIII', [[16, 0, 1e4], [14.5, 0, 3e6]]), 'CIII', { 25: 0.00532, 40: 0.02358, 60: 0.09816, 100: 0.59896, 500: 0.99965 }, 189.579);
+  });
+
+  it('a strong narrow line has the right damping wings', async () => {
+    check(await spectra('MgII', [[17, 0, 1e4]]), 'MgII', { 25: 0.00198, 30: 0.30713, 40: 0.56509, 100: 0.91773, 1000: 0.99915 }, 108.174);
+  });
+
+  it('a faint ion spread over many steps keeps its line', async () => {
+    const cells = Array.from({ length: 101 }, (_, i) => [7.9, 10 * i - 500, 1e4]);
+    const width = (await spectra('MgII', cells)).lines.MgII.flux.reduce((sum, f) => sum + 1 - f, 0);
+    assert.ok(Math.abs(width / 0.0366467 - 1) < 2e-3, `equivalent width ${width} km/s`); // same reference as check()
+  });
+
+  it('a component keeps its width and column when many faint steps make it up', async () => {
+    const r = await spectra('HI', [[11, 0, 1e8], [11, 400, 1e8]]);
+    assert.deepEqual(r.compRows.HI.map((c) => [c[0], c[2], c[4]]), [[200, 11.3, 1284.4]]);
+  });
+
+  it('a line of very hot gas is as wide as its temperature says', async () => {
+    const r = await spectra('HI', [[14.5, 0, 1e8]]);
+    check(r, 'HI', { 0: 0.82977, 100: 0.8307, 500: 0.85183, 1000: 0.90322 }, 356.823);
+    assert.ok(Math.abs(r.compRows.HI[0][4] - 1284.4) < 0.5, `b = ${r.compRows.HI[0][4]}`);
+  });
+
+  it('log N is the sum over the steps, also for a faint ion', async () => {
+    assert.equal((await spectra('OVII', [[10.3, 0, 1e6], [10.3, 40, 1e6]])).logNMap.OVII, 10.6);
+    assert.equal((await spectra('OVI', [[-9, 0, 1e6]])).logNMap.OVI, 0); // the pages show < 10
+    assert.equal((await spectra('MgII', [[12.07, 0, 1e4], [12.07, 90, 1e4], [12.07, 300, 1e4]])).logNMap.MgII, 12.55);
+  });
+
+  it('gas faster than the velocity range counts in log N and draws no line at the edge', async () => {
+    const r = await spectra('MgII', [[14, 2000, 1e4]]);
+    assert.equal(r.logNMap.MgII, 14);
+    assert.ok(r.lines.MgII.flux.every((f) => f > 0.999));
+    assert.deepEqual([r.compRows.MgII, r.aodMap.MgII], [[], [null, []]]);
+  });
+
+  it('a ray reads a fine cube that it crosses away from its closest point to the centre', async () => {
+    const fw = await loadFastVizFresh();
+    const levels = { L0: { n: 2, half_kpc: 40 }, L1: { n: 2, half_kpc: 10 }, L2: { n: 2, half_kpc: 2 } };
+    const field = { vmin: -30, vmax: 0, cubes: { L0: {}, L1: {}, L2: {} } };
+    const manifest = { levels, gas: { fields: { nH: field, MgII: field } } };
+    const q: Record<string, number> = { L0: 100, L1: 150, L2: 200 };
+    const loaded: string[] = [];
+    const progress: number[] = [];
+    const loader = {
+      load: async (_group: string, field: string, L: string) => {
+        loaded.push(`${field}.${L}`);
+        return { n: 2, data: new Uint8Array(8).fill(q[L]) };
+      },
+    };
+    // Through the corner of the L1 box: closest point (8, 8, 1), 11.4 kpc from the centre, more than the half width of 10
+    const r = await fw.castRayThroughCubes({
+      manifest, loader, p0d: [28, -12, 1], p1d: [-12, 28, 1], regKeys: ['MgII'], onProgress: (f: number) => progress.push(f),
+    });
+    assert.deepEqual(loaded, ['nH.L1', 'MgII.L1', 'nH.L0', 'MgII.L0']);
+    assert.deepEqual(progress, [0.25, 0.5, 0.75, 1]);
+    const n = (L: string): number => 10 ** (-30 + ((q[L] - 1) * 30) / 254);
+    const column = Math.SQRT2 * 3.0856775814913673e21 * (4 * n('L1') + 36 * n('L0'));
+    assert.equal(r.logNMap.MgII, Math.round(Math.log10(column) * 100) / 100);
+  });
+
+  it('the four pages cast rays only through the shared function', () => {
+    for (const p of ['cgm', 'icm', 'igm', 'ism']) {
+      const src = readFileSync(resolve(REPO_ROOT, `portals/${p}/js/app.js`), 'utf8');
+      const cast = src.slice(src.indexOf('async function castCubeRay'), src.indexOf('async function submitJob'));
+      assert.match(cast, /await FW\.castRayThroughCubes\(/, p);
+      assert.match(cast, /if \(!FW\?\.castRayThroughCubes\) throw new Error\(/, p);
+      assert.doesNotMatch(cast, /manifest\.levels|loader\.load|10 \*\*/, `${p} has its own level rule or sampler`);
+    }
+  });
+});
+
 describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', () => {
   it('runs pure-JS fallback cleanly when WASM is absent and guards raw pointers/exports', async () => {
     const fw = await loadFastVizFresh();
@@ -499,7 +602,6 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     assert.equal(fw.getWasmExports(), null);
 
     // Raw pointer invocations must return 0 safely instead of throwing when WASM is absent
-    assert.equal(fw.wasm_synthesize_voigt_12ions(123), 0);
     assert.equal(fw.wasm_decode_lut_volume(123), 0);
     assert.equal(fw.stageCubeInWasm(new Uint8Array(8), null), 0);
     assert.equal(fw.stageCubeInWasm(new Uint8Array(0)), 0);
@@ -538,7 +640,6 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
         const fw = await loadFastVizFresh();
         assert.ok(await fw.initFastVizWasm(pathToFileURL(p).href));
         assert.equal(fw.stageCubeInWasm(new Uint8Array(16)), 0);
-        assert.equal(fw.wasm_synthesize_voigt_12ions(64), 0); // missing export
         assert.equal(fw.wasm_decode_lut_volume(64), 0); // missing export
         const q = new Uint8Array([0, 1, 128, 255]);
         const dec = fw.wasm_decode_lut_volume(q, -5, 5, { mode: 0 }) as Float32Array;
@@ -551,19 +652,8 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     }
   });
 
-  it('hardens voigtHumlicekJs, createStreamingRaySampler, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume, and wasm_pack_velocity', async () => {
+  it('hardens createStreamingRaySampler, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume, and wasm_pack_velocity', async () => {
     const fw = await loadFastVizFresh();
-
-    // Voigt profile regimes + non-finite/negative guards
-    assert.ok(Math.abs(fw.voigtHumlicekJs(0, 0) - 1.0) < 1e-3);
-    const vMid = fw.voigtHumlicekJs(6.0, 0.1);
-    const vWing = fw.voigtHumlicekJs(16.0, 0.5);
-    assert.ok(Number.isFinite(vMid) && vMid > 0);
-    assert.ok(Number.isFinite(vWing) && vWing > 0);
-    assert.equal(fw.voigtHumlicekJs(Number.NaN, 0.1), 0);
-    assert.equal(fw.voigtHumlicekJs(0, Number.POSITIVE_INFINITY), 0);
-    assert.equal(fw.voigtHumlicekJs(0, -0.5), 0);
-    assert.equal(fw.voigtHumlicekJs(1e200, 1), 0);
 
     // Streaming ray sampler bounds, invalid keys, truncated cube guard, and overflow guard
     const sampler = fw.createStreamingRaySampler({
@@ -584,7 +674,7 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     const fin = small.finish();
     assert.equal(fin.nSteps, 8);
     assert.ok(fin.temp.every((t) => Number.isFinite(t) && t === 2e4));
-    assert.ok(fin.vlos.every((v) => Number.isFinite(v) && v >= -1480 && v <= 1480));
+    assert.ok(fin.vlos.every((v) => v === 2000));
     assert.equal(sampler.finish().nSteps, 65535);
 
     // wasm_cast_cube_ray null/non-object handling
@@ -719,7 +809,7 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     const wmMissingLut = fwWasm.wasm_decode_lut_volume(q, -1, 1, { mode: 2, lutRgba: null });
     assert.ok(wmMissingLut instanceof Float32Array && wmMissingLut.length === q.length);
 
-    // 3. Ray cast (single uniform cube): always the JS sampler, the kernel in fast_viz.wasm averages log values
+    // 3. Ray cast (single uniform cube): always the JS sampler
     const cubes = {
       L0: {
         nH: { data: new Uint8Array(8).fill(128), n: 2, half: 200, vmin: -6, vmax: 2 },
@@ -728,30 +818,12 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
       },
     };
     const rayArgs = { cubes, p0d: [0, 0, -100], p1d: [0, 0, 100], nSteps: 16 };
-    const rJs = fwJs.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array; dlCm: number; vlos: Float32Array };
-    const rWm = fwWasm.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array; dlCm: number; vlos: Float32Array };
+    const rJs = fwJs.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array };
+    const rWm = fwWasm.wasm_cast_cube_ray(rayArgs) as { usedWasm: boolean; samples: Float32Array; temp: Float32Array };
     assert.equal(rJs.usedWasm, false);
     assert.equal(rWm.usedWasm, false);
     assert.deepEqual(rWm.samples, rJs.samples);
     assert.deepEqual(rWm.temp, rJs.temp);
-
-    // 4. Voigt 12-ion synthesis parity
-    const vJs = fwJs.wasm_synthesize_voigt_12ions({ samples: rJs.samples, vlos: rJs.vlos, temp: rJs.temp, nSteps: 16, dlCm: rJs.dlCm, u0: -200, du: 4, nGrid: 101, regKeys: ['HI'] }) as {
-      usedWasm: boolean;
-      logNMap: Record<string, number>;
-      lines: Record<string, { flux: Float64Array }>;
-    };
-    const vWm = fwWasm.wasm_synthesize_voigt_12ions({ samples: Array.from(rWm.samples), vlos: Array.from(rWm.vlos), temp: Array.from(rWm.temp), nSteps: 16, dlCm: rWm.dlCm, u0: -200, du: 4, nGrid: 101, regKeys: ['HI'] }) as {
-      usedWasm: boolean;
-      logNMap: Record<string, number>;
-      lines: Record<string, { flux: Float32Array }>;
-    };
-    assert.equal(vJs.usedWasm, false);
-    assert.equal(vWm.usedWasm, true);
-    assert.ok(Math.abs(vWm.logNMap.HI - vJs.logNMap.HI) <= 0.02);
-    for (let i = 0; i < 101; i++) {
-      assert.ok(Math.abs(vWm.lines.HI.flux[i] - vJs.lines.HI.flux[i]) < 0.06);
-    }
 
     fwWasm.resetWasmCubeCache();
   });

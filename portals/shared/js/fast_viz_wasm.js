@@ -1,8 +1,9 @@
-// Zero-dependency WebAssembly (fast_viz.wasm, compiled from rust_wasm_kernel with +simd128 -C opt-level=3)
-// accelerator for real-time 12-ion Faddeeva/Humlicek Voigt optical-depth tau(v) and flux exp(-tau) synthesis,
-// and SIMD128 LUT dequantization for 3D volume slices.
-// Rays through the cubes (createStreamingRaySampler) are always cast in JS, see there.
-// Includes full pure-JS fallback so every Node and browser test runs cleanly even if WASM is not yet loaded.
+// WebAssembly accelerator (fast_viz.wasm, no build step for it in this repository) for SIMD128 LUT dequantization of 3D
+// volume slices, with a JS version of each function for when it is not loaded.
+// Rays through the cubes and their spectra (castRayThroughCubes) are always computed in JS: the kernels of the same
+// names in fast_viz.wasm do not keep the column density and are not called.
+
+import {tauVoigt} from "./fit.js?v=20261124c";
 
 export const WASM_LEVEL_KEYS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);
 export const WASM_LEVEL_HALF_DEFAULT = Object.freeze([400.0, 100.0, 25.0, 6.25, 1.5]);
@@ -82,18 +83,6 @@ function safeVec3(v, fallback) {
     return [v[0], v[1], v[2]];
   }
   return [fallback[0], fallback[1], fallback[2]];
-}
-
-function toFloat32View(arr, expectedLen) {
-  if (arr instanceof Float32Array) {
-    return arr.length === expectedLen ? arr : arr.subarray(0, expectedLen);
-  }
-  const out = new Float32Array(expectedLen);
-  for (let i = 0; i < expectedLen; i++) {
-    const v = arr[i];
-    out[i] = typeof v === "number" ? v : Number.NaN;
-  }
-  return out;
 }
 
 let wasmExports = null;
@@ -408,7 +397,7 @@ export function createStreamingRaySampler(opts = {}) {
       const vl = (Number.isFinite(vx) ? vx : 0) * nd[0] +
                  (Number.isFinite(vy) ? vy : 0) * nd[1] +
                  (Number.isFinite(vz) ? vz : 0) * nd[2];
-      vlos[s] = Number.isFinite(vl) ? Math.min(1480, Math.max(-1480, vl)) : 0;
+      vlos[s] = Number.isFinite(vl) ? vl : 0;
     }
     return {
       samples, vlos, temp, nSteps, rayLenKpc, dlKpc, dlCm,
@@ -420,66 +409,11 @@ export function createStreamingRaySampler(opts = {}) {
 }
 
 // -----------------------------------------------------------------------------
-// Pure-JS Humlicek Voigt profile fallback matching the Rust implementation
-// -----------------------------------------------------------------------------
-const SIGMA0 = 0.02654008;
-const SQPI = Math.sqrt(Math.PI);
-const ISQPI = 1 / SQPI;
-
-export function voigtHumlicekJs(x, a) {
-  if (!Number.isFinite(x) || !Number.isFinite(a) || a < 0) return 0.0;
-  const ax = Math.abs(x);
-  const s = ax + a;
-  if (s >= 15.0) {
-    const d = x * x + a * a;
-    if (!(d > 0) || !Number.isFinite(d)) return 0.0;
-    const invD = 1.0 / d;
-    const zr = x * invD, zi = -a * invD;
-    const q2r = zr * zr - zi * zi, q2i = 2.0 * zr * zi;
-    const q4r = q2r * q2r - q2i * q2i, q4i = 2.0 * q2r * q2i;
-    const sr = 1.0 + 0.5 * q2r + 0.75 * q4r, si = 0.5 * q2i + 0.75 * q4i;
-    const pi = zr * si + zi * sr;
-    const out = -pi * ISQPI;
-    return Number.isFinite(out) && out > 0.0 ? out : 0.0;
-  }
-  if (s >= 5.5) {
-    const u = x * x;
-    const tr = a, ti = -ax;
-    const t2r = a * a - u, t2i = -2.0 * a * ax;
-    const n1r = t2r * 0.5641896 + 1.410474, n1i = t2i * 0.5641896;
-    const numr = tr * n1r - ti * n1i, numi = tr * n1i + ti * n1r;
-    const t4r = t2r * t2r - t2i * t2i, t4i = 2.0 * t2r * t2i;
-    const denr = t4r + 3.0 * t2r + 0.75, deni = t4i + 3.0 * t2i;
-    const denSq = denr * denr + deni * deni;
-    if (!(denSq > 0) || !Number.isFinite(denSq)) return 0.0;
-    const norm = 1.0 / denSq;
-    const res = (numr * denr + numi * deni) * norm;
-    const out = ax < 5.8 ? res + Math.exp(-u) : res;
-    return Number.isFinite(out) && out > 0.0 ? out : 0.0;
-  }
-  const tr = a, ti = -ax;
-  let pr = 0.5642236, pi = 0.0;
-  for (const c of [3.778987, 11.96482, 20.20933, 16.4955]) {
-    const nr = pr * tr - pi * ti + c, ni = pr * ti + pi * tr;
-    pr = nr; pi = ni;
-  }
-  let qr = 1.0, qi = 0.0;
-  for (const c of [6.699398, 21.69274, 39.27121, 38.82363, 16.4955]) {
-    const nr = qr * tr - qi * ti + c, ni = qr * ti + qi * tr;
-    qr = nr; qi = ni;
-  }
-  const qSq = qr * qr + qi * qi;
-  if (!(qSq > 0) || !Number.isFinite(qSq)) return 0.0;
-  const qNorm = 1.0 / qSq;
-  const out = (pr * qr + pi * qi) * qNorm;
-  return Number.isFinite(out) && out > 0.0 ? out : 0.0;
-}
-
-// -----------------------------------------------------------------------------
 // 1. wasm_cast_cube_ray
 //   wasm_cast_cube_ray({cubes, manifest, p0d, p1d, nSteps = 512})
 // where `cubes` is `{L0: {nH: {data, n, half, vmin, vmax}, ...}, L1: {...}, ...}`
 // The kernel of the same name in fast_viz.wasm averages log values and is not used: it does not keep the column.
+// The pages use castRayThroughCubes; this form, with all cubes in memory, stays for older pages in the browser cache.
 // -----------------------------------------------------------------------------
 export function wasm_cast_cube_ray(opts = {}) {
   const o = isObj(opts) ? opts : {};
@@ -495,15 +429,10 @@ export function wasm_cast_cube_ray(opts = {}) {
 
 // -----------------------------------------------------------------------------
 // 2. wasm_synthesize_voigt_12ions
-// Real-time 12-ion Faddeeva/Humlicek Voigt optical-depth tau(v) and flux exp(-tau)
-// synthesis directly from the ray-marched sightline cells in < 1.0 ms.
+// Optical depth tau(v), flux exp(-tau) and log N of up to 12 ions from the steps of a ray. log N is the sum over the
+// steps. The name is from the time when fast_viz.wasm did this; vizdata.js and older pages still use it.
 // -----------------------------------------------------------------------------
 export function wasm_synthesize_voigt_12ions(...args) {
-  if (typeof args[0] === "number") {
-    return isValidWasmExports(wasmExports) && typeof wasmExports.wasm_synthesize_voigt_12ions === "function"
-      ? wasmExports.wasm_synthesize_voigt_12ions(...args)
-      : 0;
-  }
   const opts = isObj(args[0]) ? args[0] : {};
   const t0 = nowMs();
   const samples = isArrayLike(opts.samples) ? opts.samples : null;
@@ -542,121 +471,13 @@ export function wasm_synthesize_voigt_12ions(...args) {
     atomArr[i * 5 + 4] = Number.isFinite(bMin) && bMin > 0 ? bMin : d.b_min;
   }
 
-  if (nSteps > 0 && isValidWasmExports(wasmExports) && typeof wasmExports.wasm_synthesize_voigt_12ions === "function") {
-    const sampF32 = toFloat32View(samples, nSteps * numFields);
-    const vlosF32 = toFloat32View(vlos, nSteps);
-    const tempF32 = toFloat32View(temp, nSteps);
-    const totalFloats =
-      sampF32.length +
-      vlosF32.length +
-      tempF32.length +
-      atomArr.length +
-      (wantTau ? numIons * nGrid : 0) +
-      numIons * nGrid + // flux
-      numIons + // logN
-      numIons * 15 + // comps
-      numIons; // ncomps
-    const totalBytes = totalFloats * 4 + 256;
-    const base = wasmExports.wasm_alloc(totalBytes);
-    if (Number.isInteger(base) && base > 0) {
-      try {
-        let off = align4(base);
-        const sampP = off; off = align4(off + sampF32.byteLength);
-        const vlosP = off; off = align4(off + vlosF32.byteLength);
-        const tempP = off; off = align4(off + tempF32.byteLength);
-        const atomP = off; off = align4(off + atomArr.byteLength);
-        const tauP  = wantTau ? off : 0;
-        if (wantTau) off = align4(off + numIons * nGrid * 4);
-        const fluxP = off; off = align4(off + numIons * nGrid * 4);
-        const lognP = off; off = align4(off + numIons * 4);
-        const compP = off; off = align4(off + numIons * 15 * 4);
-        const ncmpP = off; off = align4(off + numIons * 4);
-
-        const mem = wasmExports.memory.buffer;
-        if (isValidWasmRange(mem, base, off - base)) {
-          new Float32Array(mem, sampP, sampF32.length).set(sampF32);
-          new Float32Array(mem, vlosP, vlosF32.length).set(vlosF32);
-          new Float32Array(mem, tempP, tempF32.length).set(tempF32);
-          new Float32Array(mem, atomP, atomArr.length).set(atomArr);
-
-          wasmExports.wasm_synthesize_voigt_12ions(
-            sampP, vlosP, tempP, nSteps, dlCm, atomP,
-            u0, du, nGrid,
-            tauP, fluxP, lognP, compP, ncmpP
-          );
-
-          const memAfter = wasmExports.memory.buffer;
-          if (
-            (!wantTau || isValidWasmRange(memAfter, tauP, numIons * nGrid * 4)) &&
-            isValidWasmRange(memAfter, fluxP, numIons * nGrid * 4) &&
-            isValidWasmRange(memAfter, lognP, numIons * 4) &&
-            isValidWasmRange(memAfter, compP, numIons * 15 * 4) &&
-            isValidWasmRange(memAfter, ncmpP, numIons * 4)
-          ) {
-            const fluxAll = new Float32Array(memAfter, fluxP, numIons * nGrid);
-            const tauAll = wantTau ? new Float32Array(memAfter, tauP, numIons * nGrid) : null;
-            const lognAll = new Float32Array(memAfter, lognP, numIons);
-            const compAll = new Float32Array(memAfter, compP, numIons * 15);
-            const ncmpAll = new Uint32Array(memAfter, ncmpP, numIons);
-
-            const lines = {}, logNMap = {}, compRows = {}, aodMap = {}, tauByIon = {};
-            for (let i = 0; i < numIons; i++) {
-              const k = WASM_ION_KEYS[i];
-              if (!regKeys.includes(k)) continue;
-              const rest = atomArr[i * 5];
-              const flux32 = new Float32Array(fluxAll.subarray(i * nGrid, (i + 1) * nGrid));
-              lines[k] = {n: nGrid, u0, du, rest, flux: flux32};
-              if (tauAll) {
-                tauByIon[k] = new Float32Array(tauAll.subarray(i * nGrid, (i + 1) * nGrid));
-              }
-              const logN = Number.isFinite(lognAll[i]) ? Math.round(lognAll[i] * 100) / 100 : 10.0;
-              logNMap[k] = logN;
-              const nc = Math.min(5, ncmpAll[i]);
-              const seeds = [];
-              for (let s = 0; s < nc; s++) {
-                const sv = compAll[i * 15 + s * 3];
-                const sl = compAll[i * 15 + s * 3 + 1];
-                const sb = compAll[i * 15 + s * 3 + 2];
-                if (Number.isFinite(sv) && Number.isFinite(sl) && Number.isFinite(sb) && sb > 0) {
-                  seeds.push([sv, sl, sb]);
-                }
-              }
-              compRows[k] = seeds.map(s => [
-                Math.round(s[0] * 10) / 10, 1.0,
-                Math.round(s[1] * 100) / 100, 0.08,
-                Math.round(s[2] * 10) / 10, 1.5,
-                0, 0, null
-              ]);
-              if (seeds.length) {
-                let minV = Infinity, maxV = -Infinity;
-                for (const s of seeds) {
-                  minV = Math.min(minV, s[0] - 2.5 * s[2]);
-                  maxV = Math.max(maxV, s[0] + 2.5 * s[2]);
-                }
-                const vlo = Math.max(-1480, Math.floor(minV) - 15);
-                const vhi = Math.min(1480, Math.ceil(maxV) + 15);
-                aodMap[k] = [logN, [[0, vlo, vhi, logN, 0]]];
-              } else {
-                aodMap[k] = [null, []];
-              }
-            }
-            return {lines, logNMap, compRows, aodMap, tauByIon, usedWasm: true, ms: nowMs() - t0};
-          }
-        }
-      } finally {
-        safeFree(base, totalBytes);
-      }
-    }
-  }
-
-  // Pure-JS fallback using voigtHumlicekJs
+  const vGrid = Float64Array.from({length: nGrid}, (_, j) => u0 + j * du);
   const lines = {}, logNMap = {}, compRows = {}, aodMap = {}, tauByIon = {};
   for (let i = 0; i < numIons; i++) {
     const k = WASM_ION_KEYS[i];
     if (!regKeys.includes(k)) continue;
-    const lam0 = atomArr[i * 5], fOsc = atomArr[i * 5 + 1], gamma = atomArr[i * 5 + 2];
-    const mass = atomArr[i * 5 + 3], bMin = atomArr[i * 5 + 4];
-    const byV = new Map();
+    const [lam0_A, f, gamma_s, mass, bMin] = atomArr.subarray(i * 5, i * 5 + 5);
+    const groups = new Map();
     let totN = 0;
     const fieldIdx = 3 + i;
     for (let s = 0; s < nSteps; s++) {
@@ -664,66 +485,45 @@ export function wasm_synthesize_voigt_12ions(...args) {
       if (!Number.isFinite(lgN)) continue;
       const dN = (10 ** lgN) * dlCm;
       if (!Number.isFinite(dN) || !(dN > 0)) continue;
+      totN += dN;
       const vs = vlos[s];
       if (!Number.isFinite(vs)) continue;
       const ts = temp[s];
       const thermal = Number.isFinite(ts) && ts > 0 ? 0.016629 * ts / mass : 0;
       const b2 = Math.max(bMin * bMin, thermal + 64);
       if (!Number.isFinite(b2) || !(b2 > 0)) continue;
-      totN += dN;
-      const vb = Math.round(vs / 2) * 2;
-      const cur = byV.get(vb);
+      // Steps share one profile only if their widths differ by less than 4% and their velocities by less than b / 8
+      const ib = Math.round(10 * Math.log2(b2)), key = `${ib}:${Math.round(vs * 8 / 2 ** (ib / 20))}`;
+      const cur = groups.get(key);
       if (cur) { cur.vN += vs * dN; cur.b2N += b2 * dN; cur.N += dN; }
-      else byV.set(vb, {vN: vs * dN, b2N: b2 * dN, N: dN});
+      else groups.set(key, {vN: vs * dN, b2N: b2 * dN, N: dN});
     }
     const vComps = [];
-    for (const c of byV.values()) {
-      if (c.N > 1e8 && Number.isFinite(c.N)) {
-        const vc = c.vN / c.N;
-        const bc = Math.min(180, Math.sqrt(Math.max(0, c.b2N / c.N)));
-        if (Number.isFinite(vc) && Number.isFinite(bc) && bc > 0) {
-          vComps.push([vc, Math.log10(c.N), bc, c.N]);
-        }
-      }
+    for (const c of groups.values()) { // 512 groups below 1e6 together change the flux by less than 2e-4
+      if (c.N > 1e6) vComps.push([c.vN / c.N, Math.log10(c.N), Math.sqrt(c.b2N / c.N)]);
     }
-    const lamCm = lam0 * 1e-8;
-    const kTau = SIGMA0 * fOsc * lamCm / (SQPI * 1e5);
-    const a0 = gamma * lamCm / (4 * Math.PI * 1e5);
-    const tau = new Float32Array(nGrid);
-    for (const c of vComps) {
-      const vc = c[0], b = c[2], Nc = c[3];
-      const ib = 1 / b, ampIb = kTau * Nc * ib, a = a0 * ib;
-      if (!Number.isFinite(ampIb) || !Number.isFinite(a) || a < 0) continue;
-      const wingC = ampIb * a * ISQPI;
-      const xWing = wingC > 1e-8 * 225 ? Math.min(10000, Math.sqrt(wingC * 1e8)) : 15;
-      const i0 = Math.max(0, Math.floor((vc - xWing * b - u0) / du));
-      const i1 = Math.min(nGrid - 1, Math.ceil((vc + xWing * b - u0) / du));
-      for (let j = i0; j <= i1; j++) {
-        const v = u0 + j * du;
-        tau[j] += ampIb * voigtHumlicekJs((v - vc) * ib, a);
-      }
-    }
+    const tau = tauVoigt({lam0_A, f, gamma_s}, vComps, vGrid, new Float32Array(nGrid));
     const flux = new Float64Array(nGrid);
     for (let j = 0; j < nGrid; j++) flux[j] = Number.isFinite(tau[j]) ? Math.exp(-tau[j]) : 0;
     if (wantTau) tauByIon[k] = tau;
-    lines[k] = {n: nGrid, u0, du, rest: lam0, flux};
-    const logN = Number.isFinite(totN) && totN > 0 ? Math.round(Math.log10(totN) * 100) / 100 : 10.0;
+    lines[k] = {n: nGrid, u0, du, rest: lam0_A, flux};
+    const logN = Math.round(Math.log10(Math.max(totN, 1)) * 100) / 100; // none at all: 0, which the pages show as < 10
     logNMap[k] = logN;
     const sortedC = vComps.slice().sort((a, b) => b[1] - a[1]);
-    const seeds = [];
+    let seeds = [];
     for (const c of sortedC) {
-      if (c[1] < 11.2) continue;
+      if (Math.abs(c[0]) > 1480) continue; // outside the spectrum
       const hit = seeds.find(s => Math.abs(s[0] - c[0]) < Math.max(18, 1.2 * s[2]));
       if (hit) {
         const n1 = 10 ** hit[1], n2 = 10 ** c[1], ns = n1 + n2;
         if (Number.isFinite(ns) && ns > 0) {
           hit[0] = (hit[0] * n1 + c[0] * n2) / ns;
           hit[1] = Math.log10(ns);
-          hit[2] = Math.min(180, Math.sqrt((hit[2] * hit[2] * n1 + c[2] * c[2] * n2) / ns));
+          hit[2] = Math.sqrt((hit[2] * hit[2] * n1 + c[2] * c[2] * n2) / ns);
         }
       } else if (seeds.length < 5) seeds.push([c[0], c[1], c[2]]);
     }
-    seeds.sort((a, b) => a[0] - b[0]);
+    seeds = seeds.filter(s => s[1] >= 11.2).sort((a, b) => a[0] - b[0]);
     compRows[k] = seeds.map(s => [
       Math.round(s[0] * 10) / 10, 1.0,
       Math.round(s[1] * 100) / 100, 0.08,
@@ -742,6 +542,27 @@ export function wasm_synthesize_voigt_12ions(...args) {
     } else aodMap[k] = [null, []];
   }
   return {lines, logNMap, compRows, aodMap, tauByIon, usedWasm: false, ms: nowMs() - t0};
+}
+
+// -----------------------------------------------------------------------------
+// A ray through the hosted cubes, for all four portal pages. It reads every level whose box the ray crosses, also away
+// from its closest point to the centre: finest level first, four cubes at a time, and keeps none of them.
+// -----------------------------------------------------------------------------
+export async function castRayThroughCubes({manifest, loader, p0d, p1d, ions, regKeys, onProgress = () => {}}) {
+  const sampler = createStreamingRaySampler({manifest, p0d, p1d});
+  const levels = WASM_LEVEL_KEYS.filter(L => manifest.levels?.[L] && sampler.levelNeedsLoading(L)).reverse();
+  const cubes = levels.flatMap(L => WASM_FIELD_KEYS.filter(k => manifest.gas?.fields?.[k]?.cubes?.[L]).map(k => [L, k]));
+  let done = 0;
+  for (let i = 0; i < cubes.length; i += 4) {
+    await Promise.all(cubes.slice(i, i + 4).map(async ([L, k]) => {
+      const c = await loader.load("gas", k, L, {prio: 0});
+      const {vmin, vmax} = manifest.gas.fields[k];
+      sampler.ingestCube(L, k, c.data, {n: c.n, half: manifest.levels[L].half_kpc, vmin, vmax});
+      onProgress(++done / cubes.length);
+    }));
+  }
+  const ray = sampler.finish();
+  return wasm_synthesize_voigt_12ions({...ray, ions, regKeys, u0: -1500, du: 1, nGrid: 3001});
 }
 
 // -----------------------------------------------------------------------------
