@@ -2174,7 +2174,7 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
   const vLo = Number.isFinite(+m.vLo) ? +m.vLo : -400;
   const vHi = Number.isFinite(+m.vHi) ? +m.vHi : 400;
   const hdrTitle = `${simTex}    ${nounTex} ${galTex}    Sightline ${escLatex(m.sightlineId || "")}`;
-  const capText = m.caption || `Figure: ${simTex} ${escLatex(m.noun || "subhalo")} ${galTex} (${rayTex}). Absorption spectra across [${vLo}, ${vHi}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.`;
+  const capText = m.caption || `Figure: ${simTex} ${escLatex(m.noun || "subhalo")} ${galTex} (${rayTex}). Absorption spectra across [${vLo}, ${vHi}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.${m.ionModel ? ` Ion model: ${escLatex(m.ionModel)}.` : ""}`;
   const capLines = wrapCMText(capText, 9.8, 464);
   const capSpace = capLines.length * 14.0 + 14;
   const PH = +(topPad + fh + botPad + capSpace).toFixed(1);

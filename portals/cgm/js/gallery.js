@@ -90,9 +90,11 @@ export function createGallery(els, opts) {
   const shown = () => view.slice(0, MAX_ROWS);
   function row(e, i, cur) {
     const k = kindOf(e), L = sightLabel(e), n = nShow(e);
-    /* a cast ray is Trident HM2012 over ±R200c; SBI_CGM galaxies' library rays are CLOUDY FG11 over ±2 R200c (review2 F2) */
-    const yt = e.spectra === "trident" && opts.libSource?.() === "sbi" ? "A ray you cast with Trident HM2012; library rays use THOR" : "A ray you cast; not in the library";
-    const badge = k !== "library" ? `<span class="tag" data-tip="${yt}">yours</span>`
+    /* a cast ray names the ion model of the cubes it crossed; rays saved before that was stored were all Trident HM2012.
+       SBI_CGM galaxies' library rays are CLOUDY FG11 over ±2 R200c (review2 F2) */
+    const sbi = opts.libSource?.() === "sbi", mdl = e.ion_model || (e.spectra === "trident" && sbi ? "Trident HM2012" : "");
+    const yt = mdl ? `A ray you cast with ${esc(mdl)}; ${sbi ? "library rays use THOR" : "not in the library"}` : "A ray you cast; not in the library";
+    const badge = k !== "library" || mdl ? `<span class="tag" data-tip="${yt}">yours</span>`
       : n ? `<span class="gn" data-tip="${n} ${n === 1 ? "line has" : "lines have"} multi-component, unsaturated absorbers">${n}</span>` : "<span></span>";
     return `<li role="option" id="gal-opt-${i}" data-id="${esc(e.id)}" data-kind="${k}" aria-selected="${e.id === cur}" aria-label="${esc(L.text)}"${i === hl ? ' class="hl"' : ""}>` +
       `<span class="gp">${L.html}</span><span class="gid">${esc(e.id)}</span>${badge}</li>`;

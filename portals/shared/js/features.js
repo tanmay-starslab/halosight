@@ -267,7 +267,7 @@ export function initFeatures(ctx) {
   function meta(extra) { const S = ctx.S || {}, e = (typeof ctx.entry === "function" && ctx.entry(S.id)) || {};
     const geo = e.orientation === "custom" || e.kind === "endpoints" ? `custom ray, L ${Math.round(+e.length_kpc || 0)} kpc, b ${e.b_kpc} kpc`
       : `${e.orientation || ""}, b ${e.b_kpc} kpc, azimuth ${e.azimuth_deg} deg${e.seed != null ? `, seed ${e.seed}` : ""}`;
-    return Object.assign({source: "TNG50 sightlines explorer", sightline: S.id, geometry: geo, view: publicViewUrl()}, extra); }
+    return Object.assign({source: "TNG50 sightlines explorer", sightline: S.id, geometry: geo, ion_model: e.ion_model, view: publicViewUrl()}, extra); }
   const fname = (S, what) => `tng50_${S?.id || "sightline"}_${(Array.isArray(S?.ions) ? S.ions : []).join("-")}_${what}.csv`;
   function exportSpectra() {
     const S = ctx.S; closePops();

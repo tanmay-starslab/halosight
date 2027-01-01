@@ -60,7 +60,8 @@ the 16 engine ions with log N above 11 differ from `c17-fg11` by a median of 0.0
 request #3282 and not pinned by a test, lost 0.9 dex of C III. Pre-computed library spectra made
 with c17.03 / FG11 keep that label until they are regenerated.
 
-**Hosted 3D ion cubes are older.** They come from neither table. Their metals use Trident's
+**Some hosted 3D ion cubes are older.** Where the object's manifest names no newer model, they come from
+neither table. Their metals use Trident's
 `hm2012_ss_hr` table and a solar metal pattern scaled by the metallicity; their H I is the
 simulation's own neutral fraction, and in the DREAMS cubes the HM2012 one; none follows the rule for
 star-forming gas (section 3). Up to 0.9.4 the app and the server called them `c17-fg11`. For the same
@@ -69,7 +70,8 @@ abundances N V differs by about 2 in TNG50 and by about 1.2 in Auriga. The 3D Vi
 touches, and so do exported figures of the 3D View. The model does not touch gas density,
 temperature, metallicity and velocity, nor real-cell maps, sightlines and opened files. The rule reads the object's `viz/manifest_v2.json`
 (`ui/src/lib/ionCubeModel.ts`, `portals/shared/js/ion_cube_model.js`): a rebuilt pack names its model
-in `ionization_model`, for the pack or for one field, and the line goes away. `ion_cubes` in
+in `ionization_model`, for the pack or for one field, and the line goes away. A sightline cast through the cubes in the
+browser is labelled with the models of that object's cubes. `ion_cubes` in
 `data/dataset_registry.json` lists what each dataset holds. In FIRE-2, AGORA and CROCODILE no rule
 for star-forming gas applies, so their H I cubes carry no line.
 
@@ -141,7 +143,7 @@ from the recorded fraction (computed by the run at the effective temperature).
   light of real star-forming regions is not modelled.
 - **Pressure and H2.** They are computed from the same cooled temperature, on every route, so they are lower in these cells than
   the pressure the simulation followed. The hosted H2 map of 488530 held 1.296 times what it holds now.
-- **Not covered.** The pre-computed 3D ion cubes and the library spectra of the Trident objects were made without the rule.
+- **Not covered.** The older 3D ion cubes (section 2) and the library spectra of the Trident objects were made without the rule.
   A hosted bundle opened as a plain local file carries no suite record, so AGORA, CROCODILE, GZ28 and Illustris files and
   the 22 Auriga objects above follow the TNG rule there.
 

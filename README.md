@@ -52,7 +52,7 @@ Switch between gas, temperature, metallicity, velocity, 12 ions and 12 emission 
   <img src="docs/readme/cluster-still-light.jpg" alt="Animation: the 3D view of a TNG-Cluster cluster changes from hydrogen to temperature, metallicity and O VII, then the cluster turns" width="100%">
 </picture>
 
-<p align="center"><sub>Hydrogen, temperature, metallicity and O VII in TNG-Cluster halo 14258311. The 3D ion views use an older ion model. Do not take columns from them.</sub></p>
+<p align="center"><sub>Hydrogen, temperature, metallicity and O VII in TNG-Cluster halo 14258311. The O VII here comes from an older ion model. Do not take columns from it.</sub></p>
 
 ### Pick a line and fit it
 
@@ -125,7 +125,7 @@ Sightlines through gas cells need the desktop app or the server. [Data and limit
 
 ## Before you trust a number
 
-- **Take numbers from new sightlines and from maps of the gas cells.** The 3D ion views and some precomputed sightlines use older ion models.
+- **Take numbers from new sightlines and from maps of the gas cells.** Some 3D ion views and some precomputed sightlines use older ion models; the app says so.
 - Ions are in equilibrium under a uniform background (CLOUDY c23.01, FG20) with self-shielding. Nearby stars and AGN are not modeled.
 - Dense star-forming gas is treated as cold gas. 22 Auriga runs and the CAMELS-GZ28 objects are not corrected, and the app says so.
 - Lines have thermal widths: 0 km/s of turbulent broadening is added by default.
