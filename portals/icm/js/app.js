@@ -946,7 +946,8 @@ function track(j, kind = "geometry", fromBridge = false) {
     if (jg !== GAL) { geomsg(`Generated ${id} for subhalo ${jg}; switch back to it to see the ray.`, "", "job_done"); setTimeout(() => progress(null), 1500); return; }
     upsert(d.entry || {id}, false); if (d.components) { const raw = normComps(d.components, d.comp_keys || DEF_KEYS, d.components.aod || d.aod); if (raw) COMPRAW.set(id, raw); }
     catalogChanged();
-    try { const buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)); IDB.put(idbKey(id), {entry: strip(CAT.get(id)), bin: buf, galaxy: GAL}); putSight(id, decodeTNGS(buf, reg.KEYS)); } catch { /* loaded on select */ }
+    /* the server's spectrum replaces a ray this browser cast under the same id, so that ray's ion model goes too */
+    try { const buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)); delete CAT.get(id).ion_model; IDB.put(idbKey(id), {entry: strip(CAT.get(id)), bin: buf, galaxy: GAL}); putSight(id, decodeTNGS(buf, reg.KEYS)); } catch { /* loaded on select */ }
     geomsg(`Generated ${id}.`, "good", "job_done"); note(`generated ${id}`, "good"); setTimeout(() => progress(null), 1500);
     emit("tng:done", {job_id: job.job_id, id, entry: strip(CAT.get(id) || {id})});
     await select(id, false, "job"); if (kind === "custom" || fromBridge) showTab("spectra"); };

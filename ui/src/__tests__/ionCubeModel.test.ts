@@ -191,6 +191,9 @@ describe('ion model of the hosted cubes, from their own records', () => {
         const entry = src.match(/const entry = \{[^]*?\n {2}\};/)![0];
         assert.match(entry, /ion_model: ICM\.rayIonModel\(manifest, reg\.KEYS\)/, scale);
         assert.doesNotMatch(entry, /trident/i, scale);
+        for (const wired of ['sightlineId: S.id, ionModel: e?.ion_model', 'if (e?.ion_model) { await clientFallback(', 'azimuth_deg ?? null, ...(e.ion_model && {ion_model: e.ion_model})}', '.bin`)); delete CAT.get(id).ion_model; IDB.put(']) {
+          assert.ok(src.includes(wired), `${scale}: ${wired}`);
+        }
 
         const { createGallery, kindOf, nShow } = await import(`../../../portals/${scale}/js/gallery.js`);
         const line = document.createElement('p'), body = src.match(/const rowSource = [^]*?\nfunction status\(\) \{[^]*?\n\}/)![0];
@@ -237,7 +240,7 @@ describe('ion model of the hosted cubes, from their own records', () => {
   it('no page says that every hosted cube has one model', () => {
     for (const f of ['cgm/index.html', 'icm/index.html', 'igm/index.html', 'cgm/js/app.js', 'icm/js/app.js', 'igm/js/app.js', 'ism/js/app.js', 'icm/data/galaxy.json', 'learn/how-a-spectrum-is-made/js/ui/menu.js']) {
       const text = readFileSync(resolve(process.cwd(), '../portals', f), 'utf8');
-      const all = text.match(/same ion model|3D ion cubes across all|the 3D ion cubes use|(?<!Older )3D ion cubes: Trident|"cubes":"Trident|with Trident HM2012 ion fractions|they use Trident/);
+      const all = text.match(/same ion model|3D ion cubes across all|the 3D ion cubes use|(?<!Older )3D ion cubes: Trident|"cubes":"Trident|with Trident HM2012 ion fractions|they use Trident|rays you cast: Trident/);
       assert.equal(all?.[0], undefined, f);
       if (f.endsWith('index.html')) assert.match(text, /id="methods-cubes">.*Some hosted 3D ion cubes use an older ion model/, f);
     }
