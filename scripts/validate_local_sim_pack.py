@@ -862,7 +862,7 @@ def validate_catalog_data(
                                     )
                                 )
 
-            # W_kms (equivalent width in km/s, non-negative)
+            # W_kms (half of the stored velocity range in km/s, non-negative)
             if "W_kms" in entry and entry["W_kms"] is not None:
                 w_map = entry["W_kms"]
                 if not isinstance(w_map, dict):

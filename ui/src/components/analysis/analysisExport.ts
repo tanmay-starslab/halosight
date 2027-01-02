@@ -154,12 +154,8 @@ export function buildCatalogExportRows(
       }
     }
     const ionKeys = Array.from(ionSet);
-    const hasWkms = new Set<string>();
     const hasNcomp = new Set<string>();
     for (const ion of ionKeys) {
-      if (catalog.entries.some((e) => typeof e.W_kms?.[ion] === 'number' && Number.isFinite(e.W_kms[ion]))) {
-        hasWkms.add(ion);
-      }
       if (
         catalog.entries.some(
           (e) =>
@@ -204,11 +200,6 @@ export function buildCatalogExportRows(
           typeof direct === 'number' && Number.isFinite(direct) && direct > 0
             ? Number(direct.toFixed(4))
             : '';
-        if (hasWkms.has(ion)) {
-          const wVal = entry.W_kms?.[ion];
-          row[`W_kms_${ion}`] =
-            typeof wVal === 'number' && Number.isFinite(wVal) ? Number(wVal.toFixed(2)) : '';
-        }
         if (hasNcomp.has(ion)) {
           const nc = entry.ions?.[ion]?.n_comp ?? entry.n_fit?.[ion];
           row[`n_comp_${ion}`] = typeof nc === 'number' && Number.isFinite(nc) ? nc : '';
