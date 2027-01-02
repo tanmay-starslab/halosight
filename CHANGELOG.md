@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Highlights
 
 - Ion columns and spectra of rays cast in the browser through 3D cubes were wrong in 0.9.5 and earlier. They now match the cubes.
-- Rays from 3D cubes that older versions saved in your browser are removed once, because their numbers are wrong. Cast them again. Rays computed from gas cells did not have this fault.
+- Old rays from 3D cubes, saved in your browser with wrong numbers, are removed. Rays computed from gas cells are right and stay.
 - The H I width column of the catalogue CSV is gone. It was not a line width, so do not use its old values.
 - The page and the CSV name the line shape that each spectrum used. After a ray set by two points the name could be wrong.
 - Region statistics work on maps of every size, up to 4096 pixels.
