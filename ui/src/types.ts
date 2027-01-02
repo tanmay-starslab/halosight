@@ -258,6 +258,8 @@ export interface IonSpectrum {
   coldPhase?: string;
   /** Set on a line generated on the fly (`POST` ray routes with `lines`). */
   line?: import('./lib/lineCatalog').LineProvenance;
+  /** Instrument the flux was made with: R of a Gaussian (0: none), and the tabulated COS LSF when that was used instead. */
+  lsf?: { r: number; cos?: NonNullable<SpectraControls['uvLsf']> };
   /** Turbulent broadening the spectrum was made with [km/s], as its source records it. */
   bTurbKms?: number;
 }

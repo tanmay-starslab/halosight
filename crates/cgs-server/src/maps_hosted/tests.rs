@@ -2465,3 +2465,31 @@ async fn a_rate_limited_map_download_says_how_long_the_host_stays_closed() {
         assert_eq!(mock.gets.load(SeqCst), 0, "the size check was refused, so no download starts");
     }
 }
+
+#[tokio::test]
+async fn fits_export_writes_the_cells_of_a_hosted_object() {
+    let mock = Mock::start().await;
+    mock.put("910077", bundle_bytes(6000, 910077));
+    let app = crate::build_router(mock.state("maps-hosted-fits-export"));
+    let post = |uri: &'static str, id: &str| {
+        let body = json!({ "object_id": id, "scale": "cgm", "suite": "TNG50-1", "field": "nH", "nx": 16, "ny": 16, "grid_n": 16 });
+        let req = axum::http::Request::post(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            (resp.status(), resp.into_body().collect().await.unwrap().to_bytes())
+        }
+    };
+    for uri in ["/api/export/fits-2d", "/api/export/fits-cube"] {
+        let (status, bytes) = post(uri, "cgm-910077").await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&bytes));
+        let head = String::from_utf8_lossy(&bytes[..2880 * 2]);
+        assert!(head.starts_with("SIMPLE"), "{uri}");
+        assert!(head.contains("hosted_cells") && head.contains("cgm-910077"), "{uri} names its source: {head}");
+        let (status, _) = post(uri, "cgm-910078").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: an object without published cells");
+    }
+}

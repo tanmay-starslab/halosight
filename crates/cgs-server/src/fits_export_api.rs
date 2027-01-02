@@ -10,7 +10,10 @@
 //!   on the active `GasSnapshot`, serializes a standards-compliant 3D FITS 4.0 (`NAXIS = 3`) cube
 //!   with physical kpc WCS headers, and streams `application/fits`.
 
-use crate::{api_helpers::demo_prefix, binary_payload::MapBody, routes_spectra::resolve_snapshot_for_request, AppState};
+use crate::{
+    api_helpers::demo_prefix, binary_payload::MapBody, hosted_raycast, maps_hosted,
+    routes_spectra::resolve_snapshot_for_request, AppState, LoadedSnapshot,
+};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -356,6 +359,28 @@ pub async fn fits_2d_concurrency_guard_middleware(
     let response = next.run(request).await;
     drop(permit);
     response
+}
+
+/// The gas to write and its source: the open file or a demo, else the published gas cells of a hosted object,
+/// whose id comes back too (the bundle itself is only called `gas.cgs1`).
+async fn resolve_gas(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String, Option<String>), Box<Response>> {
+    let hosted = object_id.as_deref().map(str::trim).and_then(|id| {
+        let raw_id = hosted_raycast::normalize_hosted_object_id(id).ok()?;
+        Some(maps_hosted::Selection { object_id: id.to_string(), raw_id, requested: "hosted_cells" })
+    });
+    match (resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await, hosted) {
+        (Err(resp), Some(sel)) if resp.status() == StatusCode::NOT_FOUND => {
+            let bundle = maps_hosted::get_bundle(state, &sel, None, None).await.map_err(|e| e.into_response())?;
+            Ok((bundle.loaded, sel.requested.to_string(), Some(sel.object_id)))
+        }
+        (res, _) => res.map(|(loaded, source)| (loaded, source, None)),
+    }
 }
 
 /// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
@@ -843,7 +868,7 @@ pub async fn export_fits_2d_handler(
     let nx = req.nx.unwrap_or(default_n);
     let ny = req.ny.unwrap_or(default_n);
 
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source, hosted_id) = match resolve_gas(
         &state,
         req.object_id,
         req.scale,
@@ -897,7 +922,7 @@ pub async fn export_fits_2d_handler(
             FitsProjectionAxis::X => [center[1], center[2]],
         };
         let mut meta = FitsWcsMetadata::physical_kpc_2d(
-            snap.meta.name.clone(),
+            hosted_id.unwrap_or_else(|| snap.meta.name.clone()),
             layer_name,
             field.bunit(),
             fits_simcode_label(snap.meta.format),
@@ -1042,7 +1067,7 @@ pub async fn export_fits_cube_handler(
     }
 
     let grid_n = req.grid_n.unwrap_or(48);
-    let (loaded, source) = match resolve_snapshot_for_request(
+    let (loaded, source, hosted_id) = match resolve_gas(
         &state,
         req.object_id,
         req.scale,
@@ -1087,7 +1112,7 @@ pub async fn export_fits_cube_handler(
         let cube = voxelize_cube(snap, &loaded.index, &vreq);
 
         let mut meta = FitsWcsMetadata::physical_kpc_3d(
-            snap.meta.name.clone(),
+            hosted_id.unwrap_or_else(|| snap.meta.name.clone()),
             layer_name,
             cube.units.clone(),
             fits_simcode_label(snap.meta.format),

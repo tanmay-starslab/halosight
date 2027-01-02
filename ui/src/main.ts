@@ -4109,7 +4109,7 @@ function bootstrap(): () => void {
         snr: state.spectraControls.snr,
         b_turb_kms: state.spectraControls.bTurbKms ?? DEFAULT_B_TURB_KMS,
         redshift: obj.redshift,
-        ...(state.spectraControls.uvLsf ? { lsf: state.spectraControls.uvLsf } : {}),
+        ...(spectra.castUvLsf(state) ? { lsf: spectra.castUvLsf(state) } : {}),
         estimator: state.spectraControls.estimator ?? 'auto',
       });
     }

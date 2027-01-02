@@ -40,6 +40,8 @@ export interface AskStudioContext {
   rUV?: number;
   rEUV?: number;
   rXray?: number;
+  /** Tabulated LSF the drawn UV lines were made with instead of `rUV`. */
+  uvLsf?: string;
   snr?: number;
   velWindow?: number;
 }
@@ -1397,6 +1399,7 @@ function buildContextSnapshotPrefix(ctx: AskStudioContext): string {
   ) {
     parts.push(`R=${Math.round(ctx.rUV)}/${Math.round(ctx.rEUV)}/${Math.round(ctx.rXray)}`);
   }
+  if (ctx.uvLsf) parts.push(`lsf=${clipText(ctx.uvLsf, 40)}`);
   if (typeof ctx.snr === 'number' && Number.isFinite(ctx.snr)) {
     parts.push(`snr=${Math.round(ctx.snr)}`);
   }

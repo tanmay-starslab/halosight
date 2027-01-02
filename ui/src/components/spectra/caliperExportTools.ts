@@ -9,6 +9,7 @@ import {
   getIonAtomicLine,
   type LatexKinematicsRow,
 } from '../../lib/kinematics';
+import { drawnLsfText } from '../../lib/mapSpectraRules';
 import type { IonSpectrum, StudioState } from '../../types';
 import { UI_MONO } from '../../utils/typography';
 import type {
@@ -286,14 +287,14 @@ function impactKpc(st: StudioState, source: SpectraFileSource): number {
 }
 
 /** `#` lines that say what the file is, as the fits CSV has. */
-export function spectraFileHeader(st: StudioState, source: SpectraFileSource): string[] {
+export function spectraFileHeader(st: StudioState, source: SpectraFileSource, visible: readonly IonSpectrum[]): string[] {
   const c = st.spectraControls;
   const at = (p: readonly number[]): string => `(${p.map((x) => x.toFixed(2)).join(' ')})`;
   return [
     `object: ${st.activeObject.name} (${st.activeObject.suite}; id ${st.activeObject.id}; z = ${st.activeObject.redshift})`,
     `sightline: ${source.sightline ?? 'new ray'}; b = ${impactKpc(st, source).toFixed(2)} kpc; azimuth ${st.ray.azimuthDeg.toFixed(1)} deg; inclination ${st.ray.inclinationDeg.toFixed(1)} deg`,
     ...(source.ends ? [`end points [kpc]: ${at(source.ends.p0)} to ${at(source.ends.p1)}`] : []),
-    `R: UV ${c.rUV}; EUV ${c.rEUV}; X-ray ${c.rXray}. S/N per resolution element: ${c.snr}. Observed z: ${source.zObs}`,
+    `R: ${drawnLsfText(visible)}. S/N per resolution element: ${c.snr}. Observed z: ${source.zObs}`,
     `source: ${source.provenance}; ion model: ${source.ionModel}`,
     'logN_total: column of the simulated gas along the ray, not a fit',
   ].map((l) => `# ${l.replace(/[\r\n]+/g, ' ')}`);
@@ -307,7 +308,7 @@ export function exportSpectraCsvDownload(
 ): void {
   if (visible.length === 0) return;
   const rows: string[] = [
-    ...spectraFileHeader(st, source),
+    ...spectraFileHeader(st, source, visible),
     'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_err,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms,b_turb_kms,estimator,generated_line_source',
   ];
   for (const s of visible) {

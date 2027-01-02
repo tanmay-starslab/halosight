@@ -273,7 +273,7 @@ function ensureAnalysisStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       gap: 4px 6px;
       min-width: 0;
     }
@@ -284,7 +284,7 @@ function ensureAnalysisStyles(): void {
     .analysis-root .analysis-toolbar-group {
       display: inline-flex;
       align-items: center;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       gap: 5px;
       min-width: 0;
     }

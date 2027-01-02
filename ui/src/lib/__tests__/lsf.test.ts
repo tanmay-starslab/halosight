@@ -45,6 +45,7 @@ describe('client-side re-convolution', () => {
         c.snr,
         BigInt(fixture.noise_seed),
       );
+      assert.deepEqual(out.lsf, { r: c.resolving_power }, 'files name the new R');
       assert.equal(out.voigtFit.length, c.flux_lsf.length);
       for (let i = 0; i < c.flux_lsf.length; i++) {
         assert.ok(Math.abs(out.voigtFit[i] - c.flux_lsf[i]) < 1e-6, `flux_lsf[${i}]`);

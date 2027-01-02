@@ -1370,6 +1370,7 @@ pub async fn execute_samp_broadcast(
                             b_turb_kms: sp.b_turb_kms,
                             estimator: ray_res.estimator.id.clone(),
                             cold_phase: loaded.snapshot.cold_phase(),
+                            lsf: String::new(),
                         };
                         write_spectrum_fits_1d(
                             &sp.velocity_kms,

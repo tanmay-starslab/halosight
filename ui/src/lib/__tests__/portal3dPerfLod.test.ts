@@ -284,6 +284,9 @@ test('3D portal source invariants: no idle telemetry rAF, no hot-loop allocation
     const app = readFileSync(resolve(repoRoot, `portals/${portal}/js/app.js`), 'utf8');
     assert.match(app, /function\s+buildFitWorkerPayload\s*\(/, `${portal}/app.js must build Transferable payload for fit worker`);
     assert.match(app, /FIT\.worker\.postMessage\(\{type:\s*"fit",[^}]+\},\s*transfer\)/, `${portal}/app.js must pass Transferables to FIT.worker.postMessage`);
+    const src = app.match(/function buildFitWorkerPayload\(req\) \{[\s\S]*?\n\}/)![0];
+    const { wireReq } = new Function(`${src}; return buildFitWorkerPayload;`)()({ data: { v: new Float64Array(2), flux: new Float64Array(2), sigma: 0.05 } });
+    assert.equal(wireReq.data.sigma, 0.05, `${portal}: sigma is one number; copied as an array it is empty and every fit fails`);
   }
 
   // 6. shared/js/vizload.js uses pooled decode workers
