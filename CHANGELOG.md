@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **H I widths in the catalogue CSV**: the column `W_kms_HI` is gone. It was not the width of the line but half of the velocity range over which the spectrum is stored, 1.4 to 3.7 times the real width in TNG50-1 488530. All releases since 0.7.0 have it in the catalogue CSV, in `tables/data.csv` of the Paper Package and in the VO table. Do not use it as a width ([#PRNUM](https://github.com/tanmay-starslab/halosight/pull/PRNUM)).
 - **Line shape named with a spectrum**: each spectrum now carries the line shape it was made with, and the page, the CSV, Ion Zoom, saved figures, scripts, the Paper Package, FITS and ASCII files and the chat read it from there. Before, a ray set by two points on a hosted galaxy was labelled "R 18k" in the page and the CSV, although lines such as Si III used the HST/COS G130M table. The CSV now says which lines used the table and which a Gaussian. The fluxes do not change ([#3344](https://github.com/tanmay-starslab/halosight/pull/3344)).
 - **FITS files of hosted galaxies**: "Download 2D FITS" and "Download 3D FITS Cube" work for galaxies with hosted gas cells, such as the default one. They gave error 404 ([#3344](https://github.com/tanmay-starslab/halosight/pull/3344)).
 - **Paper Package without a figure**: the server and the page no longer add an empty drawing as `figure1.svg`. The package holds the figure that the page made, or says that none was sent ([#3344](https://github.com/tanmay-starslab/halosight/pull/3344)).
