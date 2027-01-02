@@ -158,7 +158,7 @@ Exact crate versions, registries, and checksums are recorded in the workspace lo
 
 ## 7. Python SDK, Managed `uv` Lockfiles & Container Runtime Packages
 
-- **Python Client SDK ([`python/cgs_client/pyproject.toml`](python/cgs_client/pyproject.toml)):** `cgs-client` `0.9.5`, licensed under `MIT`, with zero mandatory runtime dependencies (`dependencies = []`; optional `numpy>=1.22` extra and `dev` extras `pytest>=7.0`, `numpy>=1.22`, `h5py>=3.8`).
+- **Python Client SDK ([`python/cgs_client/pyproject.toml`](python/cgs_client/pyproject.toml)):** `cgs-client` `0.9.6`, licensed under `MIT`, with zero mandatory runtime dependencies (`dependencies = []`; optional `numpy>=1.22` extra and `dev` extras `pytest>=7.0`, `numpy>=1.22`, `h5py>=3.8`).
 - **Managed `uv` Toolkit Lockfiles (optional, not bundled in source/installers; resolved on demand by `uv` from PyPI/git):**
   - [`toolkits/envs/cgm/pyproject.toml`](toolkits/envs/cgm/pyproject.toml) / [`toolkits/envs/cgm/uv.lock`](toolkits/envs/cgm/uv.lock) (144 locked packages)
   - [`toolkits/envs/cigale/pyproject.toml`](toolkits/envs/cigale/pyproject.toml) / [`toolkits/envs/cigale/uv.lock`](toolkits/envs/cigale/uv.lock) (24 locked packages)

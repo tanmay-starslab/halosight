@@ -7,14 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.6] - 2027-01-01
+
+### Highlights
+
+- Ion columns and spectra of rays cast in the browser through 3D cubes were wrong in 0.9.5 and earlier. They now match the cubes.
+- Rays computed from gas cells, as in the main app window, the command line and Python, did not have this fault.
+- Region statistics work on maps of every size, up to 4096 pixels.
+- The color bar in 3D says when the ion on screen comes from the older ion model.
+- A click on a line in the Spectra grid selects that line, and the sightline in 3D no longer jumps after a slider moves.
+- When Hugging Face limits requests, the app says how many seconds are left before a first download can go on.
+
 ### Changed
 
-- **README**: it is half as long, has clips of a cluster and an ISM patch and clips made for phones, and gives a BibTeX entry for the release. The lists of data and limits are now in `docs/DATA_AND_LIMITS.md` ([#3333](https://github.com/tanmay-starslab/halosight/pull/3333)).
+- **README**: it is half as long, has clips of a cluster and an ISM patch and clips made for phones, and gives a BibTeX entry for the release. The lists of data and limits are now in `docs/DATA_AND_LIMITS.md` ([#3327](https://github.com/tanmay-starslab/halosight/pull/3327), [#3333](https://github.com/tanmay-starslab/halosight/pull/3333)).
 
 ### Fixed
 
-- **Columns of rays cast through the 3D cubes**: the log N of such a ray is now the sum over the cube voxels it crosses, rounded to 0.01 dex. Before, it could be far too high or too low: the page averaged logarithms, took 512 points, and filled voxels without the ion from a coarser cube. With today's public cubes, over 240 rays in each of four galaxies, log N changes by 0.07 dex in the median and 0.59 dex at the 95th percentile. The largest change is a drop of 7.2 dex, in Si III. Rays cast and stored in the browser before this release keep their old numbers ([#3340](https://github.com/tanmay-starslab/halosight/pull/3340)).
-- **Spectra of rays cast through the 3D cubes**: they now agree with a direct Voigt sum over the 512 steps of the ray to 0.1 percent in equivalent width, for lines above 1 mÅ. Each step still has one velocity and one temperature, so a line can differ by several percent from a sum over every voxel. Before, in two TNG50-1 galaxies, log N was up to 0.05 dex off above log N 11, more for fainter ions, and equivalent widths were 0.5 to 1 percent off in the median and far more for some weak lines. In a TNG-Cluster object H I lines were about 40 percent too strong, because line widths stopped at b = 180 km/s and gas faster than 1480 km/s was drawn at the edge of the spectrum. The ICM, IGM and ISM pages now read every cube level that the ray crosses, as the CGM page did. In the cluster this changes 14 of 120 test rays, a few of them by several dex for low ions. If the code that casts rays does not load, the page says so and no longer uses a coarser method. The spectrum takes about 0.2 s instead of 0.005 s. Rays stored in the browser keep their old numbers ([#3341](https://github.com/tanmay-starslab/halosight/pull/3341)).
+- **Columns of rays cast through the 3D cubes**: these log N were wrong in 0.9.5 and earlier, and are now the sum over the cube voxels that the ray crosses, rounded to 0.01 dex. They could be far too high or too low: the page averaged logarithms, took 512 points, and filled voxels without the ion from a coarser cube. With today's public cubes, over 240 rays in each of four objects, log N changes by 0.07 dex in the median and 0.59 dex at the 95th percentile. The largest change is a drop of 7.2 dex, in Si III. Rays cast and stored in the browser before this release keep their old numbers, and the same ray asked for again is the stored one. To cast it anew, clear the site data of the page first. This release repairs the pages that come with it; the web atlas is updated separately ([#3340](https://github.com/tanmay-starslab/halosight/pull/3340)).
+- **Spectra of rays cast through the 3D cubes**: these were wrong too, most of all in clusters, and are now right for the gas on the ray. They agree with a direct Voigt sum over the 512 steps of the ray to 0.1 percent in equivalent width, for lines above 1 mÅ. Each step still has one velocity and one temperature, so a line can differ by several percent from a sum over every voxel. Before, in two TNG50-1 galaxies, log N was up to 0.05 dex off above log N 11, more for fainter ions, and equivalent widths were 0.5 to 1 percent off in the median and far more for some weak lines. In a TNG-Cluster object H I lines were about 40 percent too strong, because line widths stopped at b = 180 km/s and gas faster than 1480 km/s was drawn at the edge of the spectrum. The ICM, IGM and ISM pages now read every cube level that the ray crosses, as the CGM page did. In the cluster this changes 14 of 120 test rays, a few of them by several dex for low ions. If the code that casts rays does not load, the page says so and no longer uses a coarser method. The spectrum takes about 0.2 s instead of 0.005 s. Rays stored in the browser keep their old numbers ([#3341](https://github.com/tanmay-starslab/halosight/pull/3341)).
 - **Older ion model in 3D**: the colour bar legend says "Older ion model" whenever the ion on screen has cubes from the older table, not only while 3D Controls is open. Figures saved without a caption say it too ([#3337](https://github.com/tanmay-starslab/halosight/pull/3337)).
 - **Ion model of rays cast through the 3D cubes**: a new ray names the ion model that the cubes of its object really have, in the spectra, the gallery, the chat, the CSV and the saved figure. Before, every such ray was called Trident HM2012. The pages and docs no longer give all hosted cubes one model ([#3339](https://github.com/tanmay-starslab/halosight/pull/3339)).
 - **Star source in spectra**: Ion Zoom and the Spectra tab say "Provenance" where "Gas-Proxy" or "PartType4" stood. Those named the source of the stars, but the spectrum is computed from gas ([#3337](https://github.com/tanmay-starslab/halosight/pull/3337)).
@@ -30,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Command line help**: `cgs-server --help` and `--version` print the help and the version, and an unknown option is an error. Before, each of them started a server. `halosight-mcp` had the same fault and waited for input ([#3328](https://github.com/tanmay-starslab/halosight/pull/3328)).
 - **Real-data check of TNG50 against FIRE-2 and SIMBA**: the test failed because its stored map differences were from before Compare stopped scoring pixels without gas. They are now 0.738 and 0.635 dex, not 1.319 and 1.292. Results of the app do not change ([#3332](https://github.com/tanmay-starslab/halosight/pull/3332)).
 - **Desktop app on Linux**: `zbus` is now 5.19.3 and `zvariant` 5.15.3, which close three published security advisories (RUSTSEC-2026-0724, 0740 and 0741). The exception for the first one is gone. `ws`, used only by the page tests, is now 8.23.4 for the same reason ([#3338](https://github.com/tanmay-starslab/halosight/pull/3338)).
+- **Release builds**: the last job collects the installers in a folder of its own. For 0.9.5 it stopped on a folder with the same name, and the release was finished by hand ([#3326](https://github.com/tanmay-starslab/halosight/pull/3326)).
 
 ## [0.9.5] - 2026-12-27
 
@@ -531,7 +543,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/tanmay-starslab/halosight/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/tanmay-starslab/halosight/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/tanmay-starslab/halosight/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/tanmay-starslab/halosight/compare/v0.9.2...v0.9.3
