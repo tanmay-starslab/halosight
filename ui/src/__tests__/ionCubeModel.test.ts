@@ -191,7 +191,7 @@ describe('ion model of the hosted cubes, from their own records', () => {
         const entry = src.match(/const entry = \{[^]*?\n {2}\};/)![0];
         assert.match(entry, /ion_model: ICM\.rayIonModel\(manifest, reg\.KEYS\)/, scale);
         assert.doesNotMatch(entry, /trident/i, scale);
-        for (const wired of ['sightlineId: S.id, ionModel: e?.ion_model', 'if (e?.ion_model) { await clientFallback(', 'azimuth_deg ?? null, ...(e.ion_model && {ion_model: e.ion_model})}', '.bin`)); delete CAT.get(id).ion_model; IDB.put(']) {
+        for (const wired of ['sightlineId: S.id, ionModel: e?.ion_model', 'if (e?.ion_model) { await clientFallback(', 'azimuth_deg ?? null, ...(e.ion_model && {ion_model: e.ion_model})}', 'delete e.ion_model; delete e.generated; delete e.cast_version; delete e._old;\n  IDB.put(']) {
           assert.ok(src.includes(wired), `${scale}: ${wired}`);
         }
 

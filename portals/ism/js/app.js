@@ -16,6 +16,7 @@ import {initFeatures} from "./features.js?v=20261124c";   /* ux4 features: share
 import {initLiquidTabs, initLiquidSeg, initLiquidButtons} from "./liquidtabs.js?v=20261124c";   /* CSS-only liquid drop (tabs, segmented rows) and glossy top-bar buttons */
 import {initLiquidBg} from "./liquidbg.js?v=20261124c";   /* liquid metal shader background (3D tab; Spectra only with SPECTRA_BG) */
 import {uiSound, sfx} from "./uisound.js?v=20261124c";   /* optional UI sound effects (off by default; top-bar switch #sfx) */
+import {CUBE_RAY_VERSION, OLD_RAY_NOTE, storedRays, removedNote} from "../../shared/js/old_cube_rays.js";
 import {galaxyIndex, resolveGalaxy, parseGalaxy, galaxyHashPart, packFor, createGalaxyPicker, galaxyTip, unlistedGalaxy,
   nearestSightline, defaultSightline, srcOf, galaxySummary, normId, galaxyFacts, inferSim, inferSimKey, SIM_META, SIM_ORDER, galNoun, galShortLabel} from "./galaxies.js?v=20261124c";
 import {tier, tierReady} from "./tier.js?v=20261124c";   /* perf R5: device tier (html[data-tier]) and its one-off WebGL probe */
@@ -115,6 +116,8 @@ let noteT = 0;
 function note(t, cls = "") { const n = $("#note"); n.textContent = t || ""; n.className = cls; clearTimeout(noteT); if (t) noteT = setTimeout(() => { n.textContent = ""; }, 8000); }
 function geomsg(t, cls = "", code = "info") { const m = $("#geomsg"); m.className = "msg " + cls; m.textContent = t; m.dataset.code = code;
   if (cls === "good") sfx("success"); else if (cls === "bad") sfx("error"); }   /* request outcomes echo the visible message */
+/* #note goes after 8 s and is not on the 3D tab: there it is shown when Spectra opens */
+function sayRemoved(n) { if (!n) return; const say = () => note(removedNote(n), "keep"); geomsg(removedNote(n)); say(); if (S.tab === "3d") addEventListener("tng:tab", say, {once: true}); }
 
 /* ---------------- catalogue ---------------- */
 const normOrient = o => (o === "face" ? "face-on" : o === "edge" ? "edge-on" : o === "rand" ? "random" : o);
@@ -149,7 +152,7 @@ const IDB = (() => { let db = null, req = null, failed = false;
       req.addEventListener("success", () => { clearTimeout(t); res(db); }); req.addEventListener("error", () => { clearTimeout(t); res(null); }); }); }
   async function tx(mode, fn, ms = 3000) { const d = await open(ms); if (!d) return null; return new Promise(res => { try { const t = d.transaction("bins", mode), st = t.objectStore("bins");
     const r = fn(st); t.oncomplete = () => res(r && "result" in r ? r.result : true); t.onerror = t.onabort = () => res(null); } catch { res(null); } }); }
-  return {get: id => tx("readonly", s => s.get(id)), put: (id, v) => tx("readwrite", s => s.put(v, id), 60000), all: () => tx("readonly", s => s.getAll())};
+  return {get: id => tx("readonly", s => s.get(id)), put: (id, v) => tx("readwrite", s => s.put(v, id), 60000), all: () => tx("readonly", s => s.getAll()), rw: fn => tx("readwrite", fn, 60000)};
 })();
 
 /* ---------------- sightline data ---------------- */
@@ -532,7 +535,7 @@ function status() {
   if (!e) { st.textContent = S.id ? S.id : "no sightline selected"; return; }
   /* fix F1: the bar already shows orientation, b and Φ; the line adds only what it lacks (seed, rich-line count, your ray)
      and ends with the id, muted */
-  const n = nShow(e), rs = rowSource(e), extra = [e.orientation === "random" && e.seed != null ? `seed ${esc(e.seed)}` : "",
+  const n = nShow(e), rs = rowSource(e), extra = [e._old ? OLD_RAY_NOTE : "", e.orientation === "random" && e.seed != null ? `seed ${esc(e.seed)}` : "",
     n ? `${n} rich ${n === 1 ? "line" : "lines"}` : "", kindOf(e) !== "library" ? "your ray" : "",
     e.ion_model ? esc(e.ion_model) + (kindOf(e) === "custom" ? "" : ", ±R200c") : rs !== srcOf(SRC) ? (rs === "trident" ? "Trident HM2012, ±R200c" : "THOR spectra") : "",
     e.window_truncated ? "gas beyond ±1500 km/s" : ""].filter(Boolean);
@@ -720,7 +723,7 @@ async function castCubeRay(kind, body, fromBridge) {
     p0 = [rho[0] - halfKpc * nLos[0], rho[1] - halfKpc * nLos[1], rho[2] - halfKpc * nLos[2]];
     p1 = [rho[0] + halfKpc * nLos[0], rho[1] + halfKpc * nLos[1], rho[2] + halfKpc * nLos[2]];
   }
-  if (CAT.has(id) && SIGHT.has(id)) {
+  if (CAT.has(id) && SIGHT.has(id) && !CAT.get(id)._old) {
     geomsg(`Loaded ${id} (already computed).`, "good", "ready");
     await select(id, false, "job"); if (fromBridge) showTab("spectra");
     return {status: "ready", id};
@@ -737,7 +740,7 @@ async function castCubeRay(kind, body, fromBridge) {
     id, orientation: orientName, b_kpc: bKpc, azimuth_deg: azDeg, ...(seed != null ? {seed} : {}),
     v_sys: 0, p0: p0.map(x => Math.round(x * 10) / 10), p1: p1.map(x => Math.round(x * 10) / 10),
     half_kpc: halfKpc, logN: logNMap, showcase_ions: reg.KEYS.filter(k => logNMap[k] >= 13.5 && logNMap[k] <= 16.5),
-    generated: true, ion_model: ICM.rayIonModel(manifest, reg.KEYS)
+    generated: true, ion_model: ICM.rayIonModel(manifest, reg.KEYS), cast_version: CUBE_RAY_VERSION, _old: false
   };
   progress("save", 1);
   if (jg === GAL) {
@@ -761,7 +764,7 @@ async function submitJob(kind, body, fromBridge) {
   if (JOB || busy) { geomsg("Another sightline is being generated.", "bad", "busy"); return {status: "error", message: "another sightline is being generated"}; }
   if (kind === "geometry") {
     const loc = findLocal(body);
-    if (loc) {
+    if (loc && !loc._old) {
       geomsg(`Loaded ${loc.id} from the library.`, "good", "ready");
       await select(loc.id, false, "job"); if (fromBridge) showTab("spectra");
       return {status: "ready", id: loc.id};
@@ -783,7 +786,7 @@ async function submitJob(kind, body, fromBridge) {
             const m = `Rate limit reached${ra ? `; try again in ${ra < 120 ? ra + " s" : Math.ceil(ra / 60) + " min"}` : ""}.`;
             geomsg(m, "bad", "rate_limit"); return {status: "error", message: m}; }
           if (r.ok) {
-            if (j.status === "ready") { upsert(j.entry || {id: j.id}, false); catalogChanged(); geomsg(`Loaded ${j.id} (already computed).`, "good", "ready");
+            if (j.status === "ready") { upsert(j.entry || {id: j.id}, false); if (CAT.get(j.id)?._old) await keepServerRay(j.id, API).catch(() => {}); catalogChanged(); geomsg(`Loaded ${j.id} (already computed).`, "good", "ready");
               await select(j.id, false, "job"); if (fromBridge) showTab("spectra"); return {status: "ready", id: j.id}; }
             busy = false; track(j, kind, fromBridge);
             return {status: "queued", id: j.id, job_id: j.job_id, position: j.position ?? null};
@@ -812,6 +815,12 @@ $("#geo").addEventListener("submit", async ev => {
   else geomsg(PUBLIC || overrides().length ? "No sightline server is online, and this geometry is not in the library. Pick a library sightline, or try again later."
     : "This build has no public sightline server, and this geometry is not in the library. Pick a library sightline, or run the server locally (deploy/laptop).", "bad", "offline_not_in_library");
 });
+/* the server's spectrum replaces a ray this browser cast under the same id, so all that was stored about that cast goes too */
+async function keepServerRay(id, api) {
+  const buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)), e = CAT.get(id);
+  delete e.ion_model; delete e.generated; delete e.cast_version; delete e._old;
+  IDB.put(idbKey(id), {entry: strip(e), bin: buf, galaxy: GAL}); putSight(id, decodeTNGS(buf, reg.KEYS));
+}
 function track(j, kind = "geometry", fromBridge = false) {
   JOB = {job_id: j.job_id, id: j.id, kind, done: false}; setGeoEnabled(); progress("queued", 0, j.position); geomsg(`Queued ${j.id}${j.position ? " at position " + j.position : ""}.`, "", "queued");
   emit("tng:submitted", {job_id: j.job_id, id: j.id, kind}); emit("tng:job", {job_id: j.job_id, id: j.id, status: "queued", stage: "queued", frac: 0});
@@ -824,8 +833,7 @@ function track(j, kind = "geometry", fromBridge = false) {
     if (jg !== GAL) { geomsg(`Generated ${id} for subhalo ${jg}; switch back to it to see the ray.`, "", "job_done"); setTimeout(() => progress(null), 1500); return; }
     upsert(d.entry || {id}, false); if (d.components) { const raw = normComps(d.components, d.comp_keys || DEF_KEYS, d.components.aod || d.aod); if (raw) COMPRAW.set(id, raw); }
     catalogChanged();
-    /* the server's spectrum replaces a ray this browser cast under the same id, so that ray's ion model goes too */
-    try { const buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)); delete CAT.get(id).ion_model; IDB.put(idbKey(id), {entry: strip(CAT.get(id)), bin: buf, galaxy: GAL}); putSight(id, decodeTNGS(buf, reg.KEYS)); } catch { /* loaded on select */ }
+    try { await keepServerRay(id, api); } catch { /* loaded on select */ }
     geomsg(`Generated ${id}.`, "good", "job_done"); note(`generated ${id}`, "good"); setTimeout(() => progress(null), 1500);
     emit("tng:done", {job_id: job.job_id, id, entry: strip(CAT.get(id) || {id})});
     await select(id, false, "job"); if (kind === "custom" || fromBridge) showTab("spectra"); };
@@ -1143,7 +1151,7 @@ async function switchGalaxy(id, {want = null, source = "picker"} = {}) {
   GAL = id; applyPack(pack, gj); GAL_READY = Promise.resolve(); setSource(cat);
   CAT.clear(); SIGHT.clear(); SIGHT_LOAD.clear(); SIGHT_FAIL.clear(); DG.clear(); dgBytes = 0; COMPRAW.clear(); CIX = null; NOCOMP.clear(); FIT.res.clear();
   for (const e of cat.entries || []) upsert(e, true);
-  const cached = await IDB.all(); if (Array.isArray(cached)) for (const c of cached) if (c && c.entry && (c.galaxy ?? GIX.default) === GAL && !CAT.has(c.entry.id)) upsert(c.entry, false);
+  const {rays: cached, removed} = await storedRays(IDB); for (const c of cached) if (c && c.entry && (c.galaxy ?? GIX.default) === GAL && !CAT.has(c.entry.id)) upsert(c.entry, false);
   if (tok !== GTOK) return false;
   delete b.dataset.state; galaxyUI(); aboutText(); catalogChanged(); GPICK.render();
   S.id = null; pendingId = null;
@@ -1154,7 +1162,7 @@ async function switchGalaxy(id, {want = null, source = "picker"} = {}) {
   reset3d();
   if (first) await select(first, true, "galaxy"); else { status(); draw(); }
   writeHash(); emit("tng:galaxy", {id, source, n: CAT.size});
-  note(`${activeNoun()} ${id}: ${CAT.size} sightlines`); bcatFor = null;
+  note(`${activeNoun()} ${id}: ${CAT.size} sightlines`); sayRemoved(removed); bcatFor = null;
   if (source === "picker" && document.activeElement === document.body) $("#gxy-open")?.focus({preventScroll: true});   /* S4: keep keyboard focus */
   return true;
 }
@@ -1476,13 +1484,14 @@ installUnifiedTooltip();
       note(`subhalo ${g} could not be loaded (${x.message}); showing subhalo ${GAL}`, "bad");
       try { await loadCat(); staticOk = true; } catch (y) { $("#galcount").textContent = `catalogue unavailable (${y.message})`; } }
     else $("#galcount").textContent = `catalogue unavailable (${x.message})`; }
-  const cached = await IDB.all(); if (Array.isArray(cached)) for (const c of cached) if (c && c.entry && (!GIX || (c.galaxy ?? GIX.default) === GAL) && !CAT.has(c.entry.id)) upsert(c.entry, false);
+  const {rays: cached, removed} = await storedRays(IDB); for (const c of cached) if (c && c.entry && (!GIX || (c.galaxy ?? GIX.default) === GAL) && !CAT.has(c.entry.id)) upsert(c.entry, false);
   catalogChanged();
   if (hashId && !CAT.has(hashId)) pendingId = hashId;
   const R0 = +CFG.galaxy?.R200c_kpc || +(GIX?.byId.get(GAL)?.R200c) || 0;
   const first = (hashId && CAT.has(hashId)) ? hashId : isDefGal() && CAT.has(CFG.defaults.id) ? CFG.defaults.id
     : defaultSightline([...CAT.values()], R0)?.id || (CAT.has(CFG.defaults.id) ? CFG.defaults.id : sorted()[0]?.id);
   if (first) select(first, true, hashId === first ? "hash" : "init"); else draw();
+  sayRemoved(removed);
   emit("tng:ready", {version: 3});
   await disc;
   if (pendingId || !staticOk) await backendCatalog();

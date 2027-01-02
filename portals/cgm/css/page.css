@@ -329,6 +329,7 @@ body[data-tab="3d"] #shell{grid-template-columns:minmax(0,1fr)}
   #top #gxy-open .glab{font-size:11.5px;max-width:92px}
   #bar{padding-left:20px}
   #note{display:none}
+  #bar:has(#note.keep:not(:empty))>:not(#note){display:none} #note.keep{display:block;max-width:none}   /* rays were deleted: that line must be seen on a phone too */
   /* ux/3d-layout: the stage takes the width (no size containment here: the sheet below is position:fixed), and the 3D
      settings are a bottom sheet like #side, opened by #controls-open; the Ask button steps aside while it is open */
   #panel-3d{container-type:normal;height:100%;grid-template-columns:min(100%,calc(100dvh - 98px));grid-template-rows:auto 16px}
