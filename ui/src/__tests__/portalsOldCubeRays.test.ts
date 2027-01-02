@@ -35,6 +35,7 @@ describe('rays cast through the 3D cubes before 0.9.6', () => {
   it('removes only what the old cube code alone can have written', () => {
     assert.equal(old.oldCubeRay(rec(cast095)), 'remove');
     assert.equal(old.oldCubeRay(rec({ ...cast095, cast_version: old.CUBE_RAY_VERSION, ion_model: 'x' })), '', 'repaired code');
+    assert.equal(old.oldCubeRay(rec({ ...cast095, cast_version: old.CUBE_RAY_VERSION })), '', 'repaired code, cubes that name no ion model');
     assert.equal(old.oldCubeRay(rec({ generated: true, ion_model: 'Trident HM2012' })), '', '0.9.6 without the mark');
     assert.equal(old.oldCubeRay(rec(server, -72.6)), '', 'server ray');
     assert.equal(old.oldCubeRay(rec(server)), '', 'server ray, no systemic velocity');
@@ -88,6 +89,8 @@ describe('rays cast through the 3D cubes before 0.9.6', () => {
       assert.match(src, /generated: true, ion_model: [^\n]+ cast_version: CUBE_RAY_VERSION/, p);
       assert.equal(src.match(/await storedRays\(IDB\)/g)?.length, 2, p);
       assert.doesNotMatch(src, /IDB\.all\(/, p);
+      assert.equal(src.match(/ sayRemoved\(removed\);/g)?.length, 2, `${p} says what was removed`);
+      for (const wired of ['extra = [e._old ? OLD_RAY_NOTE : "",', 'if (loc && !loc._old) {', 'SIGHT.has(id) && !CAT.get(id)._old) {']) assert.ok(src.includes(wired), `${p}: ${wired}`);
     }
   });
 });
