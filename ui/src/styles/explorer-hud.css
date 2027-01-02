@@ -1040,6 +1040,9 @@
     flex-wrap: wrap;
     justify-content: center;
   }
+  .exp-dock-sep {
+    display: none;
+  }
   .exp-camera-dock {
     max-width: 100%;
     align-items: center;
@@ -1061,6 +1064,10 @@
   /* The camera and action rows take two lines each here. */
   .exp-beam-card {
     bottom: 296px;
+  }
+  /* No room for both cards: the story comes back when the beam card closes. */
+  .exp-story-card:has(~ .exp-beam-card:not([hidden])) {
+    display: none;
   }
 }
 

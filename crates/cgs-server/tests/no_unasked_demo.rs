@@ -107,11 +107,10 @@ fn requests_without_data() -> Vec<(&'static str, Value, StatusCode, &'static str
         ("POST /api/sps/mock-image", json!({ "preset": "active_snapshot" }), none, "no_snapshot"),
         ("POST /api/igm/lya-p1d", json!({ "source": "active" }), none, "no_snapshot"),
     ];
-    // an id is not a request for the demo
+    // an id is not a request for the demo (the FITS exports get the published cells of an id: see maps_hosted/tests.rs)
     for uri in [
         "POST /api/raycast",
         "POST /api/spectrum",
-        "POST /api/export/fits-2d",
         "POST /api/volume/svo-manifest",
         "POST /api/vo/votable",
         "POST /api/lya-mcrt/run-snapshot",
