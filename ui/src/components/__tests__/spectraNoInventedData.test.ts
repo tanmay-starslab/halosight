@@ -13,6 +13,10 @@ import { StatusBar } from '../StatusBar';
 import { Viewport3D } from '../Viewport3D';
 import { rayFromStudioAngles } from '../../api/coreClient';
 import { CAST_LINE_EVENT } from '../../lib/customRays';
+import { getObservatoryState, setObservatoryPreset } from '../../lib/observatories';
+import { buildExportContext } from '../../lib/sessionBundleDispatcher';
+import { instrumentText } from '../ExportModal';
+import { spectraFileHeader } from '../spectra/caliperExportTools';
 
 const CGM = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
 const realFetch = globalThis.fetch;
@@ -234,6 +238,57 @@ describe('ray sliders on a survey ray of a local file', () => {
       assert.deepEqual(origins.at(-1), [-100, 24, 19]);
       assert.equal(inner.spectra.length, 1);
       store.selectObject(CGM);
+    });
+  });
+});
+
+describe('a two-point ray on a hosted galaxy', () => {
+  it('is named with the COS table it was made with, in the page, the CSV and the figure caption', async () => {
+    await withPane(async (pane, inner) => {
+      const { presetId } = getObservatoryState();
+      const row = (name: string) => ({
+        name, velocity_kms: [-100, 0, 100], flux_true: [1, 0.4, 1], flux_lsf: [1, 0.5, 1], flux_observed: [1, 0.5, 1], log10_n_cm2: 14,
+      });
+      const sent: any[] = [];
+      globalThis.fetch = (async (u: unknown, init?: RequestInit) => {
+        if (!String(u).endsWith('/api/hosted/raycast')) return new Response('', { status: 404 });
+        sent.push(JSON.parse(String(init?.body)).synthesis);
+        return Response.json({
+          source: 'hosted_option_b', synthetic: false, provenance: { snapshot_format: 'ArepoTng' }, spectra: [row('HI'), row('CIV')],
+        });
+      }) as typeof fetch;
+      setObservatoryPreset('hst-cos');
+      store.updateSpectraControls({ uvLsf: 'cos_g130m_lp4', rUV: 18000, bandFilter: 'ALL', selectedLineIds: undefined });
+      const p = pane as unknown as { localSurveyObjectId: string; localSurveyEntries: unknown[]; exportSource(): never };
+      p.localSurveyObjectId = CGM.id;
+      p.localSurveyEntries = [{ id: 'custom-1', source: 'custom-two-point', b_kpc: 30, azimuth_deg: 40, inclination_deg: 90, p0: [-100, 23, 19], p1: [100, 23, 19] }];
+      const caption = () =>
+        instrumentText(buildExportContext({ spectra: pane, viewport: {}, split: {}, getActiveRightTab: () => 'spectra', readAnalysisSessionState: () => ({}) } as never));
+      try {
+        store.selectSightline('custom-1', { impactB: 0.1, azimuthDeg: 40, inclinationDeg: 90 });
+        await pane.castRay();
+        assert.equal(sent.at(-1).lsf, 'cos_g130m_lp4');
+        assert.notEqual(inner.activeHosted, null, 'the ray sits in the sightline list');
+        assert.equal(pane.getControlStatus()!.lsfLabel, 'COS G130M');
+        const select = [...pane.el.querySelectorAll('select')].find((s) => s.querySelector('option[value="cos_g130m_lp4"]'))!;
+        assert.equal(select.value, 'cos_g130m_lp4');
+        assert.match(caption(), /COS LSF/);
+        const head = () => spectraFileHeader(store.get(), p.exportSource(), pane.getActiveSpectra()).join('\n');
+        // At z = 0 the G130M table holds H I 1216 but not C IV 1548.
+        assert.match(head(), /R: UV HST\/COS G130M LP4 table \(HI 1216\), 18000 \(CIV 1548\)\. S\/N/);
+
+        // Spectra on screen keep their own instrument when a control moves on.
+        setObservatoryPreset('keck-hires');
+        assert.equal(pane.getControlStatus()!.lsfLabel, 'COS G130M');
+        assert.match(head(), /COS G130M/);
+        await pane.castRay();
+        assert.equal(pane.getControlStatus()!.lsfLabel.startsWith('R '), true);
+        assert.doesNotMatch(head(), /COS/);
+      } finally {
+        store.updateSpectraControls({ uvLsf: undefined });
+        setObservatoryPreset(presetId);
+        store.selectObject(CGM);
+      }
     });
   });
 });

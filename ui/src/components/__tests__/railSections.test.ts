@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import { Window } from 'happy-dom';
 import { CATALOG_OBJECTS } from '../../data/catalog';
 import { pushRecent, RAIL_RECENT_KEY, RAIL_SECTIONS_KEY, RECENT_MAX } from '../../state/railSections';
+import { dispatchSpectraCast } from '../explorerHudModel';
 import { store } from '../../state/store';
 import { RailSections } from '../RailSections';
 
@@ -14,7 +15,7 @@ let routes: Record<string, unknown>;
 
 beforeEach(() => {
   win = new Window();
-  Object.assign(globalThis, { document: win.document, localStorage: win.localStorage });
+  Object.assign(globalThis, { window: win, document: win.document, localStorage: win.localStorage, CustomEvent: win.CustomEvent });
   calls = [];
   routes = {};
   globalThis.fetch = (async (u: string, init?: RequestInit) => {
@@ -54,6 +55,20 @@ describe('RailSections', () => {
     const session = body(host, 'session').textContent ?? '';
     for (const k of ['Object', 'Source', '3D tier', 'Server']) assert.ok(session.includes(k), k);
     assert.ok(!new RegExp(`[|${String.fromCharCode(0xb7, 0x2022)}]`).test(host.textContent ?? ''), 'no dot or pipe separators');
+  });
+
+  test('a ray cast on a hosted object is not called a catalog spectrum', async () => {
+    store.selectObject(objA);
+    store.patch({ engineMode: 'hf-cloud' });
+    const { rs, host } = mount();
+    const source = () => body(host, 'session').textContent ?? '';
+    assert.match(source(), /Hosted catalog spectra/);
+    const cast = { source: 'rust-local' as const, spectra: [], losProfile: null, hostedImpactKpc: null, error: null };
+    dispatchSpectraCast({ ...cast, objectId: objB.id });
+    assert.match(source(), /Hosted catalog spectra/, 'another object');
+    dispatchSpectraCast({ ...cast, objectId: objA.id });
+    assert.match(source(), /Local server spectra/);
+    rs.destroy();
   });
 
   test('recent lists opened objects and a click reopens one', async () => {

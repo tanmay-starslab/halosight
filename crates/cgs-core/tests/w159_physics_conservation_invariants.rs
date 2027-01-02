@@ -481,6 +481,7 @@ fn invariant_02_redshift_wavelength_scaling_and_optical_depth_invariance() {
                 b_turb_kms: None,
                 estimator: String::new(),
                 cold_phase: String::new(),
+                lsf: String::new(),
             };
             let ascii = format_spectrum_ascii(
                 &spec_z.velocity_kms,

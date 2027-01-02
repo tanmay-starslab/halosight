@@ -2464,7 +2464,7 @@ export class VoigtLabModal {
     ctx.fillRect(0, 0, w, h);
 
     if (!this.spectrum) {
-      drawMathText(ctx, 'Loading spectrum…', w * 0.5, h * 0.5, {
+      drawMathText(ctx, this.spectrumAbortCtrl ? 'Loading spectrum…' : 'No spectrum', w * 0.5, h * 0.5, {
         align: 'center',
         baseline: 'middle',
         color: pal.muted,

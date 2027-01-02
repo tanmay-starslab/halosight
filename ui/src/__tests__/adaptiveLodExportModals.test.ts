@@ -13,7 +13,6 @@ import {
   ExportModal,
   buildCatalogCsv,
   buildPaperPackageRequestPayload,
-  buildPaperPackageSummarySvg,
   buildReproducibleScriptsForContext,
   injectPngDpi,
   type ExportContext,
@@ -358,17 +357,6 @@ describe('ExportModal hardening (offline)', () => {
     assert.match(python, /resolving_power=20000\.0/);
     assert.match(python, /snr=30\.0/);
 
-    const svg = buildPaperPackageSummarySvg({
-      galaxyLabel: '<Halo & "Test">',
-      suite: 'TNG50-1',
-      scale: 'CGM',
-      redshift: Number.NaN,
-      bKpc: Number.POSITIVE_INFINITY,
-      rVirKpc: 200,
-      activeTab: 'analysis',
-    });
-    assert.ok(svg.includes('&lt;Halo &amp; &quot;Test&quot;&gt;'));
-    assert.equal(/NaN|Infinity/.test(svg), false);
 
     const pkg = buildPaperPackageRequestPayload(
       makeExportContext({

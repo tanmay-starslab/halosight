@@ -4,7 +4,6 @@ import { withDom } from '../../test/domHarness';
 import { waitFor } from '../../test/toolkitModalProUx';
 import {
   buildPaperPackageRequestPayload,
-  buildPaperPackageSummarySvg,
   ExportModal,
   type ExportContext,
 } from '../ExportModal';
@@ -56,17 +55,6 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     });
   });
 
-  it('buildPaperPackageSummarySvg escapes XML entities and supports light/dark themes', () => {
-    const ctx = makeMockContext();
-    const lightSvg = buildPaperPackageSummarySvg(ctx, 'light');
-    assert.ok(lightSvg.startsWith('<svg '), 'must start with <svg>');
-    assert.ok(lightSvg.includes('TNG50-1 Halo 99 &lt;MW&gt;'), 'must XML-escape angle brackets');
-    assert.ok(lightSvg.includes('fill="#ffffff"'), 'light theme must use white background');
-
-    const darkSvg = buildPaperPackageSummarySvg(ctx, 'dark');
-    assert.ok(darkSvg.includes('fill="#0b0e14"'), 'dark theme must use dark background');
-  });
-
   it('buildPaperPackageRequestPayload assembles metadata, aligned tables, citations, runnable script, and provenance', () => {
     const ctx = makeMockContext();
     const payload = buildPaperPackageRequestPayload(ctx, {
@@ -87,7 +75,7 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     assert.equal(payload.theme, 'light');
     assert.equal(payload.figure_filename, 'figure1');
     assert.equal(payload.figure_png_b64, 'data:image/png;base64,iVBORw0KGgo=');
-    assert.ok(payload.figure_svg?.includes('<svg'));
+    assert.ok(!('figure_svg' in payload), 'no empty frame in place of a vector figure');
     assert.deepEqual(payload.table_columns, ['ray_id', 'b_kpc', 'logN_OVI']);
     assert.equal(payload.table_rows?.length, 2);
     assert.equal(

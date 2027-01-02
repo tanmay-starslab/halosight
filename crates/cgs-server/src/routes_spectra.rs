@@ -1471,6 +1471,9 @@ pub(crate) struct SpectrumExportRequest {
     /// Star-forming gas rule of the reply the spectrum comes from, written to the file header.
     #[serde(default)]
     cold_phase: String,
+    /// LSF used instead of a Gaussian of `resolving_power`: a tabulated LSF id, or `none`.
+    #[serde(default)]
+    lsf: String,
     vel_kms: Vec<f64>,
     flux: Vec<f64>,
     #[serde(default)]
@@ -1592,6 +1595,7 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         b_turb_kms: req.b_turb_kms,
         estimator: req.estimator,
         cold_phase: req.cold_phase,
+        lsf: req.lsf,
     };
     let obj_tok = sanitize_filename_token(&meta.object, "sightline");
     let ion_tok = sanitize_filename_token(&meta.ion, "ion");

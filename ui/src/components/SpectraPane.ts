@@ -257,7 +257,7 @@ import {
 import { moveRay, type RayAngles, type Vec3 } from '../lib/movedRay';
 import { gateControl } from '../lib/controlGate';
 import {
-  cosTableCovers,
+  drawnCosLsf,
   effectiveUvLsf,
   coldPhaseWarning,
   estimatorLabel,
@@ -1895,7 +1895,15 @@ export class SpectraPane {
       this.syncEmissionSbStrip(store.get());
       this.draw();
       // The redshift decides where a tabulated COS LSF applies. A new object is cast anyway.
-      if (this.lastCastParams?.object.id === store.get().activeObject.id) this.syncGeneratedLines();
+      const st = store.get();
+      if (this.lastCastParams?.object.id !== st.activeObject.id) return;
+      const lsfKey = this.buildLsfKey(st);
+      if (lsfKey !== this.lastLsfKey && this.lastSource === 'rust-local' && this.externalSalsaMode === null) {
+        this.lastLsfKey = lsfKey;
+        this.scheduleCast(200);
+      } else {
+        this.syncGeneratedLines();
+      }
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
       if (this.destroyed) return;
@@ -1916,6 +1924,7 @@ export class SpectraPane {
         const hasTabulatedUvLsf = Boolean(this.castUvLsf(st));
         if (this.lastSource === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(st);
+          this.syncControls(st);
           this.syncInspector();
           this.draw();
         } else {
@@ -2081,6 +2090,7 @@ export class SpectraPane {
 
       if (reconvolve && !needsCast) {
         this.reconvolveSpectra(state);
+        this.syncControls(state); // the label names what the spectra are made with now
         this.refreshZoomModal(state);
       }
 
@@ -2768,6 +2778,7 @@ export class SpectraPane {
       this.resizeRafId = null;
       if (this.destroyed) return;
       this.resize();
+      if (this.controlsOpen) this.fitControlsPopover();
     });
   }
 
@@ -3916,7 +3927,9 @@ export class SpectraPane {
   /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true (when Gaussian). */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr, this.castUvLsf(st) ?? '', settingsStore.get().lsfMode].join('|');
+    const cos = this.castUvLsf(st);
+    // The observed redshift decides which lines a tabulated LSF reaches.
+    return [c.rUV, c.rEUV, c.rXray, c.snr, cos ? `${cos}@${getObservatoryState().zObs}` : '', settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
@@ -5273,7 +5286,7 @@ export class SpectraPane {
   }
 
   /** The tabulated UV LSF a live cast applies (hosted spectra never read it). */
-  private castUvLsf(st: StudioState): UvLsfId | undefined {
+  castUvLsf(st: StudioState): UvLsfId | undefined {
     return effectiveUvLsf(st.spectraControls.uvLsf, getObservatoryState().presetId, this.spectraFacts(st, false));
   }
 
@@ -5396,10 +5409,19 @@ export class SpectraPane {
     if (open) this.linePicker?.close();
     this.controlsOpen = open;
     this.controlsPopover.classList.toggle('open', open);
+    if (open) this.fitControlsPopover(); // a closed panel has no layout to measure
     this.controlsPopover.setAttribute('aria-hidden', String(!open));
     this.controlsBtn.classList.toggle('active', open);
     this.controlsBtn.setAttribute('aria-expanded', String(open));
     uisfx.play(open ? 'popover-open' : 'popover-close');
+  }
+
+  /** The toolbar above the panel wraps to more rows on a narrow screen: the panel ends with the page and scrolls inside. */
+  private fitControlsPopover(): void {
+    const box = this.controlsPopover.offsetParent?.getBoundingClientRect();
+    if (!box) return;
+    const room = this.el.getBoundingClientRect().bottom - box.top - this.controlsPopover.offsetTop - 8;
+    this.controlsPopover.style.setProperty('--popover-room', `${Math.max(160, Math.round(room))}px`);
   }
 
   private ensureControlsPopoverCss(): void {
@@ -5408,7 +5430,7 @@ export class SpectraPane {
     void Promise.all([
       import('../styles/spectra-controls-popover.css'),
       import('../styles/spectra-dock-popover-controls.css'),
-    ]).catch(() => {
+    ]).then(() => this.fitControlsPopover()).catch(() => {
       this.controlsPopoverCssLoaded = false;
     });
   }
@@ -8209,12 +8231,12 @@ export class SpectraPane {
     const physB = Math.max(0, Math.min(bounds.maxImpact, r.impactB * bounds.halfBox));
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
-    const facts = this.spectraFacts(state, this.activeHosted !== null);
+    // A two-point or survey ray is kept in `activeHosted` too, but the server cast it.
+    const library = this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const facts = this.spectraFacts(state, library);
     const rules = spectraControlRules(facts);
-    const shownUvLsf = this.activeHosted
-      ? undefined
-      : effectiveUvLsf(c.uvLsf, getObservatoryState().presetId, facts);
-    this.uvLsfSelect.value = shownUvLsf ?? '';
+    const setUvLsf = effectiveUvLsf(c.uvLsf, getObservatoryState().presetId, facts);
+    this.uvLsfSelect.value = setUvLsf ?? '';
     const optionReasons: string[] = [];
     this.uvLsfSelect.querySelectorAll<HTMLOptionElement>('option[value]').forEach((opt) => {
       if (!opt.value) return;
@@ -8234,7 +8256,7 @@ export class SpectraPane {
     gateControl(this.rXrayInput, rules.rXray);
     gateControl(this.snrInput, rules.snr);
     gateControl(this.bTurbInput, rules.bTurb);
-    gateControl(this.castNowBtn, this.lastSource === 'hf-cloud' && this.activeHosted ? 'Stored ray. Move a ray slider to cast a new one' : null);
+    gateControl(this.castNowBtn, library ? 'Stored ray. Move a ray slider to cast a new one' : null);
     gateControl(this.obsPresetSelect, rules.preset);
     gateControl(this.spectraObsPresetSelect, rules.preset);
     const labels = rayLabels(state.activeObject.scale);
@@ -8300,8 +8322,7 @@ export class SpectraPane {
       : null;
     const lsfLabel = spectraLsfLabel({
       lsfMode: facts.lsfMode,
-      uvLsf: shownUvLsf,
-      bandFilter: c.bandFilter,
+      uvLsf: this.spectra.length > 0 ? drawnCosLsf(this.getVisibleSpectra()) : setUvLsf,
       rActive: c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV,
       salsa,
     });
@@ -8351,25 +8372,13 @@ export class SpectraPane {
 
   private fitInputFor(spec: IonSpectrum, st: StudioState): FitInput {
     const c = st.spectraControls;
-    const bypass = settingsStore.get().lsfMode === 'none';
-    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R),
-    // and only when the line's observed wavelength falls inside the chosen grating's table.
-    const zObs = getObservatoryState().zObs || st.activeObject.redshift || 0;
-    const activeUvLsf = this.castUvLsf(st);
-    const cos =
-      !bypass &&
-      this.lastSource === 'rust-local' &&
-      activeUvLsf &&
-      cosTableCovers(activeUvLsf, spec.wavelengthA * (1 + zObs)) &&
-      (c.bandFilter === 'ALL' || c.bandFilter === 'UV')
-        ? activeUvLsf
-        : null;
+    const lsf = spec.lsf ?? { r: settingsStore.get().lsfMode === 'none' ? 0 : bandResolvingPower(spec.band, c) };
     return {
       spec,
-      resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c),
-      lsf: cos,
+      resolvingPower: lsf.r,
+      lsf: lsf.cos ?? null,
       snr: c.snr,
-      redshift: zObs,
+      redshift: getObservatoryState().zObs || st.activeObject.redshift || 0,
       weaker: weakerLinesOf(spec, this.spectra, this.lastSource === 'hf-cloud'),
     };
   }

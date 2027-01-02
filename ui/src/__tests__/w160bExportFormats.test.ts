@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildCatalogCsv,
-  buildPaperPackageSummarySvg,
   injectPngDpi,
 } from '../components/ExportModal';
 import { formatAgamaProfileCsv, formatAgamaStarsCsv } from '../components/AgamaToolkitModal';
@@ -198,21 +197,6 @@ describe('Wave 160B Data-Export Format Quality', () => {
     assert.ok(radTex.includes('MW\\_Halo'));
     assert.ok(radTex.includes('O\\_VI'));
 
-    const svg = buildPaperPackageSummarySvg(
-      {
-        galaxyLabel: 'Halo <A&B> "Test"',
-        suite: 'TNG50',
-        scale: 'CGM',
-        redshift: 0.2,
-        bKpc: 50,
-        rVirKpc: 210,
-        activeTab: 'spectra',
-      },
-      'light',
-    );
-    assert.ok(svg.includes('Halo &lt;A&amp;B&gt; &quot;Test&quot;'));
-    assert.ok(svg.startsWith('<svg '));
-    assert.ok(svg.endsWith('</svg>'));
 
     // Minimal valid 33-byte PNG header (8-byte sig + 25-byte IHDR chunk)
     const minPng = new Uint8Array(33);

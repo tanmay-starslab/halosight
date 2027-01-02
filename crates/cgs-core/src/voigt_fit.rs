@@ -5390,6 +5390,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
         let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
         let parsed_fits =

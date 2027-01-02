@@ -325,7 +325,7 @@ function buildFitWorkerPayload(req) {
   const wireReq = {
     ...req,
     line: req.line ? { ...req.line, flux: cloneTyped(req.line.flux) } : req.line,
-    data: req.data ? { v: cloneTyped(req.data.v), flux: cloneTyped(req.data.flux), sigma: cloneTyped(req.data.sigma) } : req.data,
+    data: req.data ? { v: cloneTyped(req.data.v), flux: cloneTyped(req.data.flux), sigma: req.data.sigma } : req.data,
   };
   return { wireReq, transfer };
 }

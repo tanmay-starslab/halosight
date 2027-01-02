@@ -4,6 +4,7 @@ import { objectR200cKpc } from '../lib/objectFilter';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
+import { drawnCosLsf, UV_LSF_NAMES } from '../lib/mapSpectraRules';
 import type { IonSpectrum } from '../types';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -1868,6 +1869,7 @@ export class VoInteropModal {
     const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
     const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
     const rUv = Math.max(0, finiteOr(st.spectraControls?.rUV, 0));
+    const cos = drawnCosLsf(this.opts.getContext().getActiveSpectra());
     const snr = Math.max(0, finiteOr(st.spectraControls?.snr, 0));
     const z = finiteOr(obj?.redshift, 0);
 
@@ -1877,7 +1879,7 @@ export class VoInteropModal {
         ['Suite / Scale', `${obj.suite} (${st.activeScale})`],
         ['3D Field', `${st.activeField} (${st.renderMode})`],
         ['Sightline', `b = ${bKpc.toFixed(1)} kpc`],
-        ['Spectrograph', `R = ${rUv.toLocaleString()} / SNR ${snr}`],
+        ['Spectrograph', `${cos ? UV_LSF_NAMES[cos] : `R = ${rUv.toLocaleString()}`} / SNR ${snr}`],
         ['Transfer', `${st.transfer.preset} / ${st.transfer.colormap}`],
         ['Redshift', `z = ${z.toFixed(3)}`],
         ['Theme / Layout', `${st.theme} / ${st.layoutMode}`],
