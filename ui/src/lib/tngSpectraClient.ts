@@ -1762,14 +1762,10 @@ export function salsaSightlinesToHostedEntries(
     const entry = sightlines[idx];
     if (!entry || typeof entry !== 'object' || !entry.cutout_geometry) continue;
     const logNMap: Record<string, number> = {};
-    const wKmsMap: Record<string, number> = {};
     for (const [lineName, metrics] of Object.entries(entry.lines ?? {})) {
       if (!metrics || typeof metrics !== 'object') continue;
       if (typeof metrics.log10_n_cm2 === 'number' && Number.isFinite(metrics.log10_n_cm2)) {
         logNMap[lineName] = metrics.log10_n_cm2;
-      }
-      if (typeof metrics.v90_kms === 'number' && Number.isFinite(metrics.v90_kms)) {
-        wKmsMap[lineName] = metrics.v90_kms;
       }
     }
     out.push({
@@ -1782,7 +1778,6 @@ export function salsaSightlinesToHostedEntries(
       p0: entry.cutout_geometry.p0_kpc,
       p1: entry.cutout_geometry.p1_kpc,
       logN: Object.keys(logNMap).length > 0 ? logNMap : undefined,
-      W_kms: Object.keys(wKmsMap).length > 0 ? wKmsMap : undefined,
       rank: out.length + 1,
     });
   }

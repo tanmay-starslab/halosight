@@ -425,7 +425,7 @@ describe('analysisExport', () => {
     assert.equal(rows[0].inclination_deg, 86);
     assert.equal(rows[0].is_active, 1);
     assert.equal(rows[0].logN_OVI, 14.3);
-    assert.equal(rows[0].W_kms_OVI, 85.2);
+    assert.equal('W_kms_OVI' in rows[0], false, 'W_kms is a stored velocity range, not a line width');
     assert.equal(rows[0].n_comp_OVI, 2);
 
     const csv = formatCatalogRowsAsCsv([

@@ -2235,6 +2235,7 @@ export interface HostedSightlineEntry {
   source?: string;
   data_version?: number;
   lines?: string[];
+  /** Half of the velocity range over which a line is stored [km/s]; not a width of the line. */
   W_kms?: Record<string, number>;
   logN?: Record<string, number>;
   logN_aod?: Record<string, number>;
