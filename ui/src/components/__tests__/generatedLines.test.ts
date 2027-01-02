@@ -410,6 +410,7 @@ describe('SpectraPane lines on the fly', () => {
         await tick();
         const first = mock.casts.at(-1)!.body.synthesis;
         assert.equal(first.lsf, 'cos_g130m_lp4');
+        assert.equal(pane.getActiveSpectra().find((s) => s.ionId === 'SII_1259')?.lsf?.cos, 'cos_g130m_lp4');
         const n = mock.casts.length;
         recasts = 0;
         setObservedRedshift(0.05);
