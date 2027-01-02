@@ -154,6 +154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     page.locator('[data-action="toggle-controls"]').first.click()
                     page.wait_for_timeout(1000)
                     reach[f"Ray sliders {w}x{h}"] = page.evaluate(REACH_JS, RAY_SLIDERS)
+                    # A phone turned or a window made smaller while the panel is closed.
+                    page.locator('[data-action="toggle-controls"]').first.click()
+                    page.set_viewport_size({"width": w, "height": 640})
+                    page.locator('[data-action="toggle-controls"]').first.click()
+                    page.wait_for_timeout(1000)
+                    reach[f"Ray sliders {w}x640 after a resize"] = page.evaluate(REACH_JS, RAY_SLIDERS)
+                    page.set_viewport_size({"width": w, "height": h})
                     page.keyboard.press("Escape")
                     page.locator("[data-open-export]").first.click()
                     page.wait_for_timeout(1000)

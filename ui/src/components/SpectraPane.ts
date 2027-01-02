@@ -5408,8 +5408,8 @@ export class SpectraPane {
     }
     if (open) this.linePicker?.close();
     this.controlsOpen = open;
-    if (open) this.fitControlsPopover();
     this.controlsPopover.classList.toggle('open', open);
+    if (open) this.fitControlsPopover(); // a closed panel has no layout to measure
     this.controlsPopover.setAttribute('aria-hidden', String(!open));
     this.controlsBtn.classList.toggle('active', open);
     this.controlsBtn.setAttribute('aria-expanded', String(open));
