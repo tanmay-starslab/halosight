@@ -55,7 +55,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-DEFAULT_WORKSPACE_VERSION = "0.9.5"
+DEFAULT_WORKSPACE_VERSION = "0.9.6"
 
 
 def _read_workspace_version(root: Path) -> Optional[str]:

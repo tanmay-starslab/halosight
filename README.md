@@ -34,7 +34,7 @@
 <p align="center"><sub>Click two points, and the spectra between them are computed from the simulation's gas cells. TNG50 subhalo 488530.</sub></p>
 
 > [!NOTE]
-> The clips show the source just after [v0.9.5](#install). In v0.9.5 the hint above **Generate this ray**, the names of data sources and the fade between 3D fields differ, region statistics fail on maps larger than 256 px, and saving a 4096 px map as FITS can fail. Clips run at real speed with the data already downloaded. A first sightline takes longer.
+> The clips were recorded shortly before [v0.9.6](#install). In v0.9.6 the 3D color bar also says **Older ion model** for ions such as the O VII below. Clips run at real speed with the data already downloaded. A first sightline takes longer.
 
 ## What you can do
 
@@ -186,9 +186,9 @@ The paper is Singh et al. (in prep.). Until it is out, cite the release:
 @software{halosight,
   author  = {Singh, Tanmay},
   title   = {{HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations}},
-  year    = {2026},
-  version = {0.9.5},
-  url     = {https://github.com/tanmay-starslab/halosight/releases/tag/v0.9.5}
+  year    = {2027},
+  version = {0.9.6},
+  url     = {https://github.com/tanmay-starslab/halosight/releases/tag/v0.9.6}
 }
 ```
 

@@ -87,4 +87,4 @@ __all__ = [
     "virial_radius_kpc",
     "wilson_interval",
 ]
-__version__ = "0.9.5"
+__version__ = "0.9.6"
