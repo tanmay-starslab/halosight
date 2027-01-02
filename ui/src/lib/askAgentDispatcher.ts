@@ -8,6 +8,7 @@ import type {
   SpectraViewMode,
   TransferPresetId,
 } from '../types';
+import { drawnCosLsf } from './mapSpectraRules';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { AskNavigateAction, AskStudioContext, AskUndoSnapshot } from '../components/AskChatDrawer';
 import type { VoInteropTabId } from '../components/VoInteropModal';
@@ -194,6 +195,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       rUV: st.spectraControls.rUV,
       rEUV: st.spectraControls.rEUV,
       rXray: st.spectraControls.rXray,
+      uvLsf: drawnCosLsf(host.spectra.getActiveSpectra()),
       snr: st.spectraControls.snr,
       velWindow: st.spectraControls.velWindow,
     };

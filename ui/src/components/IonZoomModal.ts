@@ -66,6 +66,7 @@ import {
   type LineListAnchorMode,
   type LineListPresetId,
 } from '../lib/lineListOverlay';
+import { UV_LSF_NAMES } from '../lib/mapSpectraRules';
 import { store } from '../state/store';
 import {
   createCachedThemePalette,
@@ -4361,6 +4362,13 @@ export class IonZoomModal {
     return [-w, w];
   }
 
+  /** What the spectrum was made with. */
+  private lsfLabel(): string {
+    const lsf = this.context?.spec.lsf;
+    if (lsf?.cos) return UV_LSF_NAMES[lsf.cos];
+    return lsf?.r === 0 ? 'No LSF' : `R=${this.activeR.toLocaleString()}`;
+  }
+
   private rebuildDecompositionFromContext(): void {
     if (!this.context) return;
     const { spec, state } = this.context;
@@ -5034,7 +5042,7 @@ export class IonZoomModal {
         ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" data-tooltip="${escapeHtml(matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n'))}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
         : '';
     this.metricsEl.innerHTML = `
-      <span>${formatMathHtml('R')} <strong>${finiteOr(this.activeR, 0).toLocaleString()}</strong></span>
+      <span>${spec.lsf?.cos || spec.lsf?.r === 0 ? `<strong>${this.lsfLabel()}</strong>` : `${formatMathHtml('R')} <strong>${finiteOr(this.activeR, 0).toLocaleString()}</strong>`}</span>
       <span>S/N <strong>${escapeHtml(String(finiteOr(state.spectraControls.snr, 0)))}</strong></span>
       ${spec.gasLogN ? `<span data-slot="gas-logn">True gas ${formatMathHtml('log10 N')} <strong>${escapeHtml(columnValue(spec, 2))}</strong></span>` : ''}
       ${this.refit || !spec.gasLogN ? `<span data-slot="fit-logn">${this.refit ? 'Fit ' : ''}${formatMathHtml('log10 N')} <strong>${escapeHtml(this.formatActiveLogN())}</strong></span>` : ''}
@@ -6685,7 +6693,7 @@ export class IonZoomModal {
       ctx.fillStyle = pal.textSecondary;
       ctx.textAlign = 'right';
       ctx.fillText(
-        `${state.activeObject.name}   ${this.formatImpactForContext()}   R=${this.activeR.toLocaleString()}   S/N=${state.spectraControls.snr}`,
+        `${state.activeObject.name}   ${this.formatImpactForContext()}   ${this.lsfLabel()}   S/N=${state.spectraControls.snr}`,
         plotX + plotW,
         22,
       );
@@ -7501,7 +7509,7 @@ export class IonZoomModal {
       ctx.fillStyle = pal.textSecondary;
       ctx.textAlign = 'right';
       ctx.fillText(
-        `${state.activeObject.name}   ${this.formatImpactForContext()}   R=${this.activeR.toLocaleString()}   S/N=${state.spectraControls.snr}`,
+        `${state.activeObject.name}   ${this.formatImpactForContext()}   ${this.lsfLabel()}   S/N=${state.spectraControls.snr}`,
         plotX + plotW,
         22,
       );
@@ -8516,6 +8524,7 @@ export class IonZoomModal {
       'tau_model',
       'b_turb_kms',
       'estimator',
+      'lsf',
       ...compHeaders,
     ].join(',');
 
@@ -8542,6 +8551,7 @@ export class IonZoomModal {
           tau.toFixed(5),
           spec.bTurbKms ?? '',
           spec.estimator ?? '',
+          this.lsfLabel().replace(/,/g, ''),
           ...compVals,
         ].join(','),
       );
@@ -8611,6 +8621,7 @@ export class IonZoomModal {
         snr: finiteOr(state.spectraControls.snr, 25),
         b_turb_kms: spec.bTurbKms,
         estimator: spec.estimator,
+        lsf: spec.lsf?.cos ?? (spec.lsf?.r === 0 ? 'none' : undefined),
         cold_phase: spec.coldPhase,
         vel_kms: spec.velocity,
         flux: fluxArr,

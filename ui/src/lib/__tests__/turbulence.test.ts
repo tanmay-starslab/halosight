@@ -70,13 +70,14 @@ describe('turbulent broadening', () => {
     }) as typeof fetch;
     try {
       const params = { format: 'fits' as const, object: 'o', ion: 'HI', lambda_rest_a: 1215.67, redshift: 0, resolving_power: 2e4, snr: 20, vel_kms: [0], flux: [1] };
-      await exportSpectrumFile({ ...params, b_turb_kms: 5 });
+      await exportSpectrumFile({ ...params, b_turb_kms: 5, lsf: 'cos_g130m_lp4' });
       await exportSpectrumFile(params);
     } finally {
       globalThis.fetch = realFetch;
     }
     assert.equal(bodies[0].b_turb_kms, 5);
-    assert.ok(!('b_turb_kms' in bodies[1]));
+    assert.equal(bodies[0].lsf, 'cos_g130m_lp4', 'else the file says R for a spectrum made with the COS table');
+    assert.ok(!('b_turb_kms' in bodies[1]) && !('lsf' in bodies[1]));
   });
 
   it('the optical depth of a window is asked for again when the turbulence changes', async () => {
@@ -114,6 +115,7 @@ describe('turbulent broadening', () => {
       const spec = {
         ...mapRustSpectraPayload([{ name: 'OVI', velocity_kms: [0], flux_true: [1], flux_observed: [1], b_turb_kms: 5 }])[0],
         estimator: 'kernel_integral',
+        lsf: { r: 18000 },
       };
       const source = {
         sightline: 'rand_b050_a084_s17452',
@@ -129,7 +131,7 @@ describe('turbulent broadening', () => {
     }
     const lines = (await csv!.text()).split('\n');
     const about = lines.filter((l) => l.startsWith('#')).join('\n');
-    for (const said of ['rand_b050_a084_s17452', 'b = 49.52 kpc', '(1.00 2.00 3.00) to (4.00 5.00 6.00)', 'S/N', `UV ${store.get().spectraControls.rUV}`, 'CLOUDY FG11']) {
+    for (const said of ['rand_b050_a084_s17452', 'b = 49.52 kpc', '(1.00 2.00 3.00) to (4.00 5.00 6.00)', 'S/N', 'R: UV 18000.', 'CLOUDY FG11']) {
       assert.ok(about.includes(said), `${said} missing in ${about}`);
     }
     const [head, first] = lines.filter((l) => !l.startsWith('#')).map((l) => l.split(','));

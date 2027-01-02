@@ -436,7 +436,6 @@ export interface PaperPackagePayload {
   active_tab: string;
   theme: ExportTheme;
   figure_png_b64?: string;
-  figure_svg?: string;
   figure_filename: string;
   table_title: string;
   table_columns?: string[];
@@ -446,45 +445,6 @@ export interface PaperPackagePayload {
   active_toolkits: string[];
   reproduce_script: string;
   session_metadata: Record<string, unknown>;
-}
-
-function escapeSvgText(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-export function buildPaperPackageSummarySvg(
-  ctx: Pick<ExportContext, 'galaxyLabel' | 'suite' | 'scale' | 'redshift' | 'bKpc' | 'rVirKpc' | 'activeTab'>,
-  theme: ExportTheme = 'light',
-): string {
-  const isLight = theme === 'light';
-  const bg = isLight ? '#ffffff' : '#0b0e14';
-  const panel = isLight ? '#f8fafc' : '#131823';
-  const border = isLight ? '#cbd5e1' : '#2b3447';
-  const ink = isLight ? '#0f172a' : '#f1f5f9';
-  const muted = isLight ? '#475569' : '#94a3b8';
-  const title = escapeSvgText(typeof ctx.galaxyLabel === 'string' ? ctx.galaxyLabel : 'halo');
-  const suiteStr = typeof ctx.suite === 'string' ? ctx.suite : '';
-  const scaleStr = typeof ctx.scale === 'string' ? ctx.scale : '';
-  const sub = escapeSvgText(
-    `${suiteStr}\u2003${scaleStr}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc${r200cText(ctx)}`,
-  );
-  const view = escapeSvgText(formatActiveTabTitle(ctx.activeTab));
-  return [
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">',
-    `  <rect width="960" height="540" fill="${bg}"/>`,
-    `  <rect x="24" y="24" width="912" height="492" rx="10" fill="${panel}" stroke="${border}" stroke-width="1.5"/>`,
-    `  <text x="48" y="76" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="${ink}">${title}</text>`,
-    `  <text x="48" y="106" font-family="monospace" font-size="13.5" fill="${muted}">${sub}</text>`,
-    `  <line x1="48" y1="126" x2="912" y2="126" stroke="${border}" stroke-width="1"/>`,
-    `  <text x="480" y="276" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="${muted}">${view}</text>`,
-    `  <text x="48" y="492" font-family="monospace" font-size="12" fill="${muted}">HaloSight Reproducible Paper Package Vector Figure</text>`,
-    '</svg>',
-  ].join('\n');
 }
 
 function safeSerializeSession(ctx: ExportContext): Record<string, unknown> {
@@ -500,7 +460,6 @@ export function buildPaperPackageRequestPayload(
   ctx: ExportContext,
   opts: {
     figurePngB64?: string | null;
-    figureSvg?: string | null;
     figureTheme?: ExportTheme;
     activeToolkits?: string[];
     baseUrlOverride?: string;
@@ -543,10 +502,6 @@ export function buildPaperPackageRequestPayload(
     active_tab: ctx.activeTab,
     theme,
     figure_filename: 'figure1',
-    figure_svg:
-      opts.figureSvg && opts.figureSvg.includes('<svg')
-        ? opts.figureSvg
-        : buildPaperPackageSummarySvg(ctx, theme),
     table_title: `HaloSight Measurements for ${ctx.galaxyLabel}`,
     citations_bibtex: citationsBibtex,
     active_toolkits: Array.from(toolkitSet).sort(),
@@ -850,6 +805,14 @@ function ensureExportModalStyles(): void {
       .export-session-grid {
         grid-template-columns: 1fr;
       }
+    }
+    /* No room for the tabs beside the title: they take their own row, Close stays in the corner. */
+    @media (max-width: 720px) {
+      .export-header { flex-wrap: wrap; }
+      .export-header-left { flex: 1 1 0; }
+      .export-header-right { display: contents; }
+      .export-mode-seg { order: 1; flex: 1 1 100%; flex-wrap: wrap; }
+      .export-mode-btn { flex: 1 1 auto; }
     }
     .export-summary-row {
       display: flex;

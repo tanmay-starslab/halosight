@@ -159,7 +159,7 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   it('finding 10: a SALSA spectrum fixes instrument, R, S/N and the preset, and wins over other reasons', () => {
     const r = spectraControlRules(spectra({ salsaFixed: true, lsfMode: 'none', showNoise: false, hosted: true }));
     for (const k of ['preset', 'uvLsf', 'estimator', 'rUV', 'rEUV', 'rXray', 'snr']) assert.equal(r[k], SALSA_FIXED_REASON, k);
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000, salsa: { instrument: 'COS-G130M' } }), 'COS-G130M');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: 18000, salsa: { instrument: 'COS-G130M' } }), 'COS-G130M');
   });
 
   it('finding 5: LSF None disables the spectrograph and R sliders; Gaussian disables only the COS kernels', () => {
@@ -170,21 +170,20 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
     assert.equal(gauss.uvLsf, null);
     assert.equal(gauss.rUV, null);
     assert.equal(gauss['uvLsf:cos_g130m_lp4'], LSF_GAUSSIAN_REASON);
-    assert.equal(spectraLsfLabel({ lsfMode: 'none', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000 }), 'No LSF');
+    assert.equal(spectraLsfLabel({ lsfMode: 'none', uvLsf: undefined, rActive: 18000 }), 'No LSF');
   });
 
   it('finding 3: hosted spectra never claim the COS LSF', () => {
     const f = spectra({ hosted: true });
     assert.equal(spectraControlRules(f).uvLsf, HOSTED_COS_REASON);
     assert.equal(effectiveUvLsf('cos_g130m_lp4', 'hst-cos', f), undefined);
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000 }), 'R 18k');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: 18000 }), 'R 18k');
   });
 
   it('finding 4: a COS kernel only applies with the HST/COS observatory', () => {
     assert.equal(effectiveUvLsf('cos_g130m_lp4', 'keck-hires', spectra()), undefined);
     assert.equal(effectiveUvLsf('cos_g130m_lp4', 'hst-cos', spectra()), 'cos_g130m_lp4');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: 'cos_g160m_lp4', bandFilter: 'UV', rActive: 18000 }), 'COS G160M');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: 'cos_g160m_lp4', bandFilter: 'X-ray', rActive: 2500 }), 'R 2.5k');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: 'cos_g160m_lp4', rActive: 18000 }), 'COS G160M');
   });
 
   it('finding 11: a grating with no line in its range at z_obs is refused', () => {
@@ -250,11 +249,11 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
     // Invalid stored LSF id never slips through effectiveUvLsf or spectraLsfLabel.
     assert.equal(effectiveUvLsf(badLsf, 'hst-cos', spectra()), undefined);
     assert.equal(effectiveUvLsf('unknown' as unknown as 'cos_g130m_lp4', 'hst-cos', spectra()), undefined);
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: badLsf, bandFilter: 'UV', rActive: 18000 }), 'R 18k');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: Number.NaN }), 'R —');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: Number.POSITIVE_INFINITY }), 'R —');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: -100 }), 'R —');
-    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000, salsa: { instrument: '   ', resolutionR: Number.POSITIVE_INFINITY } }), 'SALSA');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: badLsf, rActive: 18000 }), 'R 18k');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: Number.NaN }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: Number.POSITIVE_INFINITY }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: -100 }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, rActive: 18000, salsa: { instrument: '   ', resolutionR: Number.POSITIVE_INFINITY } }), 'SALSA');
   });
 });
 

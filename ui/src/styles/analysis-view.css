@@ -374,7 +374,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px 6px;
   min-width: 0;
 }
@@ -577,13 +577,13 @@
 
 /* ===== Wave 17: CLOUDY f_ion 3-Way Phase Color Switcher & Single-Line Row 2 Layout ===== */
 .analysis-root .analysis-toolbar-row.is-secondary {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px 6px;
   overflow: hidden;
 }
 
 .analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   gap: 5px;
 }

@@ -247,5 +247,5 @@ export function reconvolveServerSpectrum(
   const snrPix = snr > 0 ? snrPerPixel(Math.min(Math.max(snr, 1), 1e4), dv, r) : 0;
   const noisy = snrPix > 0 ? applyPhotonNoise(lsf, snrPix, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
   const fluxErr = snrPix > 0 ? Float32Array.from(lsf, (f) => photonSigma(f, snrPix)) : undefined;
-  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy), fluxErr };
+  return { ...sp, lsf: { r }, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy), fluxErr };
 }

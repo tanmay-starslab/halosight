@@ -6,7 +6,7 @@
  * value that is actually used, so a control left in a state that no longer applies never drives the result or the
  * labels. Surfaces apply the reasons through gateControl (lib/controlGate.ts).
  */
-import type { ScaleId } from '../types';
+import type { IonSpectrum, ScaleId } from '../types';
 
 export type ControlRules = Record<string, string | null>;
 
@@ -90,6 +90,24 @@ export const COS_SEGMENT_GAP_A: Readonly<Record<UvLsfId, readonly [number, numbe
   cos_g130m_lp4: [1274, 1310],
   cos_g160m_lp4: [1580, 1617],
 };
+
+/** The tabulated LSF one of these spectra was made with. */
+export function drawnCosLsf(spectra: readonly Pick<IonSpectrum, 'lsf'>[]): UvLsfId | undefined {
+  return spectra.find((s) => s.lsf?.cos)?.lsf?.cos;
+}
+
+/** `#` text for a file: per band, what its lines were made with; line names only where a band is mixed. */
+export function drawnLsfText(spectra: readonly Pick<IonSpectrum, 'lsf' | 'band' | 'label'>[]): string {
+  const bands = new Map<string, Map<string, string[]>>();
+  for (const s of spectra) {
+    const made = !s.lsf ? 'not recorded' : s.lsf.cos ? `HST/${UV_LSF_NAMES[s.lsf.cos]} LP4 table` : s.lsf.r > 0 ? String(s.lsf.r) : 'no LSF';
+    const band = bands.get(s.band) ?? new Map<string, string[]>();
+    bands.set(s.band, band.set(made, [...(band.get(made) ?? []), s.label]));
+  }
+  return [...bands]
+    .map(([name, made]) => `${name} ${[...made].map(([m, lines]) => (made.size > 1 ? `${m} (${lines.join(', ')})` : m)).join(', ')}`)
+    .join('; ');
+}
 
 const hasOwn = (obj: object, key: string): boolean =>
   typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key);
@@ -221,11 +239,10 @@ function compactR(r: number): string {
   return String(Math.round(r));
 }
 
-/** Pill and status-bar label for the LSF that is actually applied. */
+/** Pill and status-bar label for the LSF of the drawn spectra. `uvLsf`: the tabulated LSF one of them was made with. */
 export function spectraLsfLabel(opts: {
   lsfMode: SpectraLsfMode;
   uvLsf: UvLsfId | undefined;
-  bandFilter: 'ALL' | 'UV' | 'EUV' | 'X-ray';
   rActive: number;
   salsa?: { instrument?: string | null; resolutionR?: number | null } | null;
 }): string {
@@ -239,13 +256,7 @@ export function spectraLsfLabel(opts: {
     return [inst, rText].filter(Boolean).join(' ');
   }
   if (opts?.lsfMode === 'none') return 'No LSF';
-  if (
-    opts?.uvLsf &&
-    hasOwn(UV_LSF_NAMES, opts.uvLsf) &&
-    (opts.bandFilter === 'ALL' || opts.bandFilter === 'UV')
-  ) {
-    return UV_LSF_NAMES[opts.uvLsf];
-  }
+  if (opts?.uvLsf && hasOwn(UV_LSF_NAMES, opts.uvLsf)) return UV_LSF_NAMES[opts.uvLsf];
   return `R ${compactR(opts?.rActive)}`;
 }
 

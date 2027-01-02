@@ -39,6 +39,10 @@ pub struct SpectrumExportMeta {
     /// Star-forming gas rule of the cells (`SFGAS` cards); empty when the caller does not say.
     #[serde(default)]
     pub cold_phase: String,
+    /// LSF used instead of a Gaussian of `resolving_power` (`LSF` card in place of `RESOLV`): a tabulated LSF
+    /// id, or `none`. Empty for the Gaussian.
+    #[serde(default)]
+    pub lsf: String,
 }
 
 /// A text too long for one card as `KEY`, `KEY2`, `KEY3`, ... of at most 64 characters each.
@@ -125,6 +129,7 @@ impl Default for SpectrumExportMeta {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         }
     }
 }
@@ -444,6 +449,7 @@ pub fn write_spectrum_fits_1d(
         clean_ion.as_str()
     };
 
+    let lsf = sanitize_fits_ascii(&meta.lsf, 64);
     let mut cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
         card_logical("SIMPLE", true, "Conforms to FITS standard"),
         card_int("BITPIX", -32, "IEEE single-precision floating point"),
@@ -455,7 +461,11 @@ pub fn write_spectrum_fits_1d(
         card_string("ION", ion_str, "Ion transition identifier"),
         card_float("LAMREST", lam_rest_card, "[Angstrom] Rest-frame transition wavelength"),
         card_float("REDSHIFT", z_card, "Absorber systemic redshift"),
-        card_float("RESOLV", r_card, "Spectral resolving power R = lambda / dlambda"),
+        if lsf.is_empty() {
+            card_float("RESOLV", r_card, "Spectral resolving power R = lambda / dlambda")
+        } else {
+            card_string("LSF", &lsf, "Tabulated LSF the flux has, or none")
+        },
         card_float("SNR", snr_card, "Continuum S/N per resolution element"),
         card_string("CTYPE1", "VELO", "Velocity coordinate along dispersion axis"),
         card_string("CUNIT1", "km/s", "Velocity unit"),
@@ -789,7 +799,8 @@ pub fn format_spectrum_ascii(
     let _ = writeln!(out, "# ION: {ion_str}");
     let _ = writeln!(out, "# LAMREST_A: {:.6}", lam_rest_val);
     let _ = writeln!(out, "# REDSHIFT: {:.6}", z_val);
-    let _ = writeln!(out, "# RESOLV: {:.1}", r_val);
+    let lsf = sanitize_fits_ascii(&meta.lsf, 64);
+    let _ = if lsf.is_empty() { writeln!(out, "# RESOLV: {r_val:.1}") } else { writeln!(out, "# LSF: {lsf}") };
     let _ = writeln!(out, "# SNR: {:.2}", snr_val);
     if let Some(b) = meta.b_turb_kms.filter(|b| b.is_finite()) {
         let _ = writeln!(out, "# BTURB_KMS: {b:.3}");
@@ -823,6 +834,20 @@ pub fn format_spectrum_ascii(
 mod tests {
     use super::*;
     use crate::io::fits_loader::parse_fits_cube_from_bytes;
+
+    #[test]
+    fn exports_name_the_lsf_in_place_of_r_when_it_is_not_a_gaussian() {
+        let (v, f) = ([-10.0, 0.0, 10.0], [1.0, 0.5, 1.0]);
+        for (lsf, said, not_said) in [("", "RESOLV", "LSF"), ("cos_g130m_lp4", "LSF", "RESOLV"), ("none", "LSF", "RESOLV")] {
+            let meta = SpectrumExportMeta { lsf: lsf.into(), ..SpectrumExportMeta::default() };
+            let fits = write_spectrum_fits_1d(&v, &f, &[], &[], &meta).unwrap();
+            let head = String::from_utf8_lossy(&fits[..FITS_BLOCK_BYTES]).into_owned();
+            let ascii = format_spectrum_ascii(&v, &f, &[], &[], &meta);
+            assert!(head.contains(&format!("{said:<8}=")) && head.contains(lsf), "{head}");
+            assert!(!head.contains(&format!("{not_said:<8}=")), "{head}");
+            assert!(ascii.contains(&format!("# {said}: {lsf}")) && !ascii.contains(&format!("# {not_said}:")), "{ascii}");
+        }
+    }
 
     #[test]
     fn exports_record_the_turbulent_broadening_and_the_estimator_when_they_are_known() {
@@ -869,6 +894,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
 
         let bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
@@ -937,6 +963,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
 
         let text = format_spectrum_ascii(&vel, &flux, &err, &tau, &meta);
@@ -1077,6 +1104,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
         let text = format_spectrum_ascii(
             &[f64::NAN, f64::INFINITY],
@@ -1145,6 +1173,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-10.0, 0.0, 10.0],
@@ -1366,6 +1395,7 @@ mod tests {
             b_turb_kms: None,
             estimator: String::new(),
             cold_phase: String::new(),
+            lsf: String::new(),
         };
         let spec_bytes = write_spectrum_fits_1d(
             &[-1e308, 0.0, 1e308],

@@ -253,7 +253,7 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
       ['ProjectBundleModal', () => newProjectBundle() as never],
       ['RoiBundlePanel', () => new RoiBundlePanel() as never],
       ['Hdf5Modal', () => new Hdf5Modal() as never],
-      ['VoInteropModal', () => new VoInteropModal({ getContext: (() => ({ serializeSession: () => ({}) })) as never, onImportSession: () => {} }) as never],
+      ['VoInteropModal', () => new VoInteropModal({ getContext: (() => ({ serializeSession: () => ({}), getActiveSpectra: () => [] })) as never, onImportSession: () => {} }) as never],
     ];
     for (const [name, create] of cases) {
       await withDom(async ({ document, window }) => {

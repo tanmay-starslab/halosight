@@ -1040,6 +1040,10 @@
     flex-wrap: wrap;
     justify-content: center;
   }
+  .exp-camera-dock {
+    max-width: 100%;
+    align-items: center;
+  }
   .exp-bottom-bar {
     left: 10px;
     right: 10px;
@@ -1050,6 +1054,13 @@
     width: calc(100% - 20px);
     bottom: 196px;
     max-height: 36vh;
+  }
+}
+
+@media (max-width: 480px) {
+  /* The camera and action rows take two lines each here. */
+  .exp-beam-card {
+    bottom: 296px;
   }
 }
 

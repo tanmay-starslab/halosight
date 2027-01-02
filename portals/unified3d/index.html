@@ -7397,6 +7397,8 @@ function syncPickerInputs(r) {
   if (bEl) { bEl.value = String(r.impactB); document.getElementById("lp-b-o").textContent = r.impactB.toFixed(2); }
   if (azEl) { azEl.value = String(r.azimuthDeg); document.getElementById("lp-az-o").textContent = `${Math.round(r.azimuthDeg)}°`; }
   if (incEl) { incEl.value = String(r.inclinationDeg); document.getElementById("lp-inc-o").textContent = `${Math.round(r.inclinationDeg)}°`; }
+  // The filled part of the track follows the value, however it was set.
+  for (const el of [bEl, azEl, incEl]) el?.style.setProperty("--pc", `${(100 * (el.value - el.min)) / (el.max - el.min)}%`);
 }
 
 function attachRayPicker() {
@@ -7458,6 +7460,7 @@ function attachRayPicker() {
   for (const id of Object.keys(SLIDERS)) {
     document.getElementById(id)?.addEventListener("input", onInput);
   }
+  syncPickerInputs(app.customRay);
   attachTwoPointPicker(host);
 }
 

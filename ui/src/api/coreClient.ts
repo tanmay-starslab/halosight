@@ -12,6 +12,7 @@ import {
   LIBRARY_SIIV_LINE,
   SPECTRA_LINE_CATALOG,
 } from '../data/catalog';
+import { cosTableCovers } from '../lib/mapSpectraRules';
 import { parseLineCatalog, setLineCatalog, type CatalogLine, type LineCatalog } from '../lib/lineCatalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
@@ -3657,6 +3658,7 @@ export function buildHostedIonSpectra(
       fluxErr: new Float32Array(nPix).fill(sigmaNoise),
       ...(compsData.atomic[ionKey] ? { atom: compsData.atomic[ionKey] } : {}),
       bTurbKms: LIBRARY_B_TURB_KMS,
+      lsf: { r: R },
     });
   }
 
@@ -3789,6 +3791,12 @@ async function fetchRealHostedSightlineSpectrum(params: {
       componentsByIonId: built.componentsByIonId,
     },
   };
+}
+
+/** What the server convolves a line of this request with (`cos_lsf` in voigt.rs): the table where it covers the line, else the Gaussian. */
+function requestLsf(sp: IonSpectrum, s: ReturnType<typeof buildRayRequest>['synthesisPayload']): IonSpectrum['lsf'] {
+  const r = sp.band === 'X-ray' ? s.resolving_power_xray : sp.band === 'EUV' ? s.resolving_power_euv : s.resolving_power;
+  return { r: r ?? 0, ...(s.lsf && cosTableCovers(s.lsf, sp.wavelengthA * (1 + s.redshift)) ? { cos: s.lsf } : {}) };
 }
 
 export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonSpectrum[] {
@@ -4137,8 +4145,10 @@ export async function fetchLineSpectra(
   if (missing.length > 0) throw new Error(`The server did not return ${missing.map((l) => l.label).join(', ')}`);
   return lines.map((l) => {
     const r = rows.get(l.serverId)!;
+    const made = mapRustSpectraPayload([{ ...r, ion_id: l.id, label: l.label }])[0];
     const spec: IonSpectrum = {
-      ...mapRustSpectraPayload([{ ...r, ion_id: l.id, label: l.label }])[0],
+      ...made,
+      lsf: requestLsf(made, synthesisPayload),
       atom: { lam0_A: Number(r.lambda_a), f: Number(r.f_osc), gamma_s: Number(r.gamma_s) },
       ...(typeof json.estimator?.id === 'string' ? { estimator: json.estimator.id } : {}),
       ...(typeof json.cold_phase === 'string' ? { coldPhase: json.cold_phase } : {}),
@@ -4243,9 +4253,7 @@ function buildRayRequest(params: RayCastParams) {
     resolving_power: bypassLsf ? null : controls.rUV,
     resolving_power_euv: bypassLsf ? null : controls.rEUV,
     resolving_power_xray: bypassLsf ? null : controls.rXray,
-    ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
-      ? { lsf: controls.uvLsf }
-      : {}),
+    ...(!bypassLsf && controls.uvLsf ? { lsf: controls.uvLsf } : {}),
     redshift:
       typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
         ? zObs
@@ -4362,7 +4370,7 @@ async function castSightlineRayInternal(params: {
           json.source === 'hosted_option_b' &&
           (json.data_provenance ?? 'simulation_cells') === 'simulation_cells'
         ) {
-          return parseRustRayCastResponse(json, t0, undefined);
+          return parseRustRayCastResponse(json, t0, synthesisPayload);
         }
         lastError = 'The server has no gas cells for this object';
       } else {
@@ -4410,7 +4418,7 @@ async function castSightlineRayInternal(params: {
     if (res.ok) {
       const json = await readPayload<any>(res);
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
-        const cast = parseRustRayCastResponse(json, t0, hostedFallbackReason);
+        const cast = parseRustRayCastResponse(json, t0, synthesisPayload, hostedFallbackReason);
         if (!cast.serverSynthetic || demo) return cast;
         // A restarted server holds its demo gas, not the file this object came from.
         lastError = FILE_GONE;
@@ -4455,12 +4463,14 @@ export async function isServerReachable(): Promise<boolean> {
 function parseRustRayCastResponse(
   json: any,
   t0: number,
+  synthesis: ReturnType<typeof buildRayRequest>['synthesisPayload'],
   fallbackReason?: string,
 ): CastSightlineResult {
   const estimator = typeof json.estimator?.id === 'string' ? json.estimator.id : undefined;
   const coldPhase = typeof json.cold_phase === 'string' ? json.cold_phase : undefined;
   const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>).map((sp) => ({
     ...sp,
+    lsf: requestLsf(sp, synthesis),
     ...(estimator ? { estimator } : {}),
     ...(coldPhase ? { coldPhase } : {}),
   }));

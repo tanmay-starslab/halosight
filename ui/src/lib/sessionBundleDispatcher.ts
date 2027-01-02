@@ -16,7 +16,7 @@ import type { Viewport3D, ViewportCameraPoseInput, ViewportCameraState } from '.
 import type { CgsProjectBundle } from '../components/ProjectBundleModal';
 import type { SpectraPane } from '../components/SpectraPane';
 import type { SplitPane } from '../components/SplitPane';
-import type { CosmicObject, LayoutMode, ScaleId, SpectraControls, SpectraViewMode, ThemeMode, UiMode } from '../types';
+import type { CosmicObject, LayoutMode, ScaleId, SpectraControls, SpectralBand, SpectraViewMode, ThemeMode, UiMode } from '../types';
 import {
   sanitizeLayersImport,
   sanitizeProjectBundleRay,
@@ -29,7 +29,8 @@ import { isSupportedProjectSchemaVersion } from './projectBundle';
 import { getObservatoryState, setObservatoryPreset, setObservedRedshift } from './observatories';
 import { requestLayerResync } from './layerSync';
 import { effectiveBandFilter, filterBySelection } from './lineSelection';
-import { effectiveUvLsf } from './mapSpectraRules';
+import { bandResolvingPower } from './lsf';
+import { drawnCosLsf } from './mapSpectraRules';
 import { objectR200cKpc } from './objectFilter';
 import { SPECTRA_LINE_CATALOG } from '../data/catalog';
 import {
@@ -740,11 +741,9 @@ export interface ExportContextHost {
 function drawnResolution(
   host: ExportContextHost,
   activeTab: string,
-  isLocal: boolean,
 ): Pick<ExportContext, 'rUV' | 'rEUV' | 'rXray' | 'bands' | 'uvLsf'> {
   const c = store.get().spectraControls;
   const { lsfMode } = settingsStore.get();
-  const { presetId, zObs } = getObservatoryState();
   const active = host.spectra.getActiveSpectra?.() ?? [];
   // The stored ray stays set when a spectrum is loaded over it, but a loaded one records no turbulence.
   const cast =
@@ -754,23 +753,15 @@ function drawnResolution(
   const picked = activeTab === 'detectability' ? all : filterBySelection(all, c.selectedLineIds, SPECTRA_LINE_CATALOG);
   const band = activeTab === 'detectability' ? 'ALL' : effectiveBandFilter(c.bandFilter, picked, picked.length < all.length);
   const shown = band === 'ALL' ? picked : picked.filter((s) => s.band === band);
-  const r = (v: number): number | null => (lsfMode === 'none' ? null : v);
+  // A band without a drawn line keeps its control.
+  const r = (b: SpectralBand): number | null =>
+    shown.find((s) => s.band === b && s.lsf)?.lsf?.r ?? (lsfMode === 'none' ? null : bandResolvingPower(b, c));
   return {
-    rUV: r(c.rUV),
-    rEUV: r(c.rEUV),
-    rXray: r(c.rXray),
+    rUV: r('UV') || null,
+    rEUV: r('EUV') || null,
+    rXray: r('X-ray') || null,
     bands: [...new Set(shown.map((s) => s.band))],
-    uvLsf:
-      c.bandFilter === 'ALL' || c.bandFilter === 'UV'
-        ? effectiveUvLsf(c.uvLsf, presetId, {
-            lsfMode,
-            salsaFixed: false,
-            hosted: !isLocal,
-            zObs,
-            showNoise: c.showNoise,
-            uvLinesRestA: shown.filter((s) => s.band === 'UV').map((s) => s.wavelengthA),
-          })
-        : undefined,
+    uvLsf: drawnCosLsf(shown),
   };
 }
 
@@ -799,7 +790,7 @@ export function buildExportContext(host: ExportContextHost): ExportContext {
     activeField: st.activeField,
     activeTab,
     theme: st.theme,
-    ...drawnResolution(host, activeTab, isLocal),
+    ...drawnResolution(host, activeTab),
     snr: st.spectraControls.snr,
     bTurbKms: st.spectraControls.bTurbKms,
     velWindow: st.spectraControls.velWindow,

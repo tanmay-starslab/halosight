@@ -12,7 +12,7 @@ import {
   type SectionId,
 } from '../state/railSections';
 import { store } from '../state/store';
-import { SPECTRA_SOURCE_LABEL } from './explorerHudModel';
+import { SPECTRA_CAST_EVENT, SPECTRA_SOURCE_LABEL, type SpectraCastDetail } from './explorerHudModel';
 import { escapeHtml, formatCenterKpc } from '../utils/mathFormat';
 import '../styles/rail-sections.css';
 
@@ -27,12 +27,18 @@ export class RailSections {
   readonly el: HTMLElement;
   private open = readOpen();
   private recent = readRecent();
+  /** The last settled cast: a new ray on a hosted object comes from the server, not from the library. */
+  private lastCast: SpectraCastDetail | null = null;
   private offStore: (() => void) | null = null;
   private offActivity: (() => void) | null = null;
   private lastHtml: Partial<Record<SectionId, string>> = {};
   private destroyed = false;
   private reopenSeq = 0;
   private readonly onClickBound = (e: Event) => this.onClick(e);
+  private readonly onCastBound = (e: Event) => {
+    this.lastCast = (e as CustomEvent<SpectraCastDetail>).detail ?? null;
+    this.render('session');
+  };
   private readonly onKeyBound = (e: KeyboardEvent) => this.onKey(e);
 
   constructor(host: HTMLElement) {
@@ -49,6 +55,7 @@ export class RailSections {
     ).join('');
     this.el.addEventListener('click', this.onClickBound);
     this.el.addEventListener('keydown', this.onKeyBound);
+    window.addEventListener(SPECTRA_CAST_EVENT, this.onCastBound);
     this.noteObject();
     this.offStore = store.subscribe(() => {
       if (this.destroyed) return;
@@ -69,6 +76,7 @@ export class RailSections {
     if (this.destroyed) return;
     this.destroyed = true;
     this.reopenSeq += 1;
+    window.removeEventListener(SPECTRA_CAST_EVENT, this.onCastBound);
     this.el.removeEventListener('click', this.onClickBound);
     this.el.removeEventListener('keydown', this.onKeyBound);
     this.offStore?.();
@@ -192,7 +200,9 @@ export class RailSections {
     const st = store.get();
     const a = serverOnline();
     const objName = typeof st?.activeObject?.name === 'string' && st.activeObject.name ? st.activeObject.name : 'None';
-    const srcLabel = (st?.engineMode && SPECTRA_SOURCE_LABEL[st.engineMode]) || 'Unknown';
+    const cast = this.lastCast?.objectId === st?.activeObject?.id ? this.lastCast?.source : null;
+    const src = cast ?? st?.engineMode;
+    const srcLabel = (src && SPECTRA_SOURCE_LABEL[src]) || 'Unknown';
     const rows: Array<[string, string]> = [
       ['Object', objName],
       ['Source', srcLabel],

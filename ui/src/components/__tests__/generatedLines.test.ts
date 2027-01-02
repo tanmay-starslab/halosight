@@ -400,7 +400,8 @@ describe('SpectraPane lines on the fly', () => {
   it('generates a live-cast line again when the redshift moves it in the COS grating', async () => {
     await withLibraryPane(async (pane, inner, mock) => {
       const { presetId, zObs } = getObservatoryState();
-      inner.scheduleCast = () => {};
+      let recasts = 0;
+      inner.scheduleCast = () => { recasts++; };
       setObservatoryPreset('hst-cos');
       store.updateSpectraControls({ uvLsf: 'cos_g130m_lp4' });
       Object.assign(inner, { lastSource: 'rust-local', lastServerSource: 'hosted_option_b', activeHosted: null });
@@ -410,7 +411,10 @@ describe('SpectraPane lines on the fly', () => {
         const first = mock.casts.at(-1)!.body.synthesis;
         assert.equal(first.lsf, 'cos_g130m_lp4');
         const n = mock.casts.length;
+        recasts = 0;
         setObservedRedshift(0.05);
+        assert.equal(recasts, 1, 'the whole ray is cast again, not only the added line');
+        (inner as unknown as { syncGeneratedLines(): void }).syncGeneratedLines(); // the end of that cast
         await tick();
         assert.equal(mock.casts.length, n + 1);
         assert.equal(mock.casts.at(-1)!.body.synthesis.redshift, 0.05);

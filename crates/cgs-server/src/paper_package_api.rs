@@ -502,22 +502,6 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn escape_xml(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c < '\x20' && !matches!(c, '\t' | '\n' | '\r') => {}
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn escape_latex_into(out: &mut String, raw: &str, max_bytes: usize) -> Result<(), PackageError> {
     for ch in raw.chars() {
         let piece = match ch {
@@ -872,30 +856,6 @@ fn build_apj_deluxetable(
     Ok(tex)
 }
 
-fn build_fallback_svg(obj: &ProvenanceObject) -> String {
-    let title = escape_xml(&obj.galaxy_label);
-    let subtitle = escape_xml(&format!(
-        "{} | {} | z = {:.3}",
-        obj.suite, obj.scale, obj.redshift
-    ));
-    let meta = escape_xml(&format!(
-        "Object: {} | HaloSight v{}",
-        obj.object_id,
-        env!("CARGO_PKG_VERSION")
-    ));
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 540\" width=\"960\" height=\"540\">\n\
-  <rect width=\"960\" height=\"540\" fill=\"#ffffff\"/>\n\
-  <rect x=\"24\" y=\"24\" width=\"912\" height=\"492\" rx=\"8\" fill=\"#f8fafc\" stroke=\"#cbd5e1\" stroke-width=\"1.5\"/>\n\
-  <text x=\"48\" y=\"78\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"24\" font-weight=\"700\" fill=\"#0f172a\">{title}</text>\n\
-  <text x=\"48\" y=\"108\" font-family=\"monospace\" font-size=\"14\" fill=\"#334155\">{subtitle}</text>\n\
-  <line x1=\"48\" y1=\"128\" x2=\"912\" y2=\"128\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n\
-  <text x=\"480\" y=\"280\" text-anchor=\"middle\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"16\" fill=\"#475569\">HaloSight Reproducible Figure Vector Summary</text>\n\
-  <text x=\"48\" y=\"490\" font-family=\"monospace\" font-size=\"12\" fill=\"#64748b\">{meta}</text>\n\
-</svg>\n"
-    )
-}
-
 /// Python literal for an optional recorded number (`None` when the package did not record it).
 fn py_opt_f64(v: Option<f64>) -> String {
     v.filter(|x| x.is_finite())
@@ -1004,11 +964,15 @@ fn build_readme(
     table_row_count: usize,
     toolkits: &[String],
 ) -> String {
-    let fig_list = figure_files
-        .iter()
-        .map(|f| format!("- `{f}`"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let fig_list = if figure_files.is_empty() {
+        "- No figure was sent with this package".to_string()
+    } else {
+        figure_files
+            .iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let tk_section = if toolkits.is_empty() {
         "None recorded".to_string()
     } else {
@@ -1242,11 +1206,6 @@ fn build_paper_package_zip_inner(
             ));
         }
         figure_entries.push((format!("figures/{fig_base}.svg"), raw_svg.as_bytes().to_vec()));
-    }
-
-    if figure_entries.is_empty() {
-        let fallback_svg = build_fallback_svg(&obj);
-        figure_entries.push((format!("figures/{fig_base}.svg"), fallback_svg.into_bytes()));
     }
 
     let csv_text = match req.csv_data.filter(|s| !s.trim().is_empty()) {
@@ -1615,7 +1574,6 @@ mod tests {
             names,
             vec![
                 "README.md",
-                "figures/figure1.svg",
                 "tables/table1.tex",
                 "tables/data.csv",
                 "reproduce.py",
@@ -1663,7 +1621,7 @@ mod tests {
                 .uri("/api/export/paper-package")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"figure_filename":"../../etc/passwd","object_id":"../evil/id"}"#,
+                    r#"{"figure_filename":"../../etc/passwd","figure_svg":"<svg></svg>","object_id":"../evil/id"}"#,
                 ))
                 .unwrap(),
         )
@@ -2115,8 +2073,6 @@ assert consts['LABEL'] == sys.argv[2], consts\n";
         let (zip, _, _, _) = super::build_paper_package_zip(req).expect("package builds");
         let (_, entries) = read_zip_entries(&zip);
 
-        let svg = std::str::from_utf8(&entries["figures/figure1.svg"]).unwrap();
-        assert!(!svg.contains('\u{0001}') && !svg.contains('\u{0007}') && !svg.contains('\u{0008}'));
 
         let readme = std::str::from_utf8(&entries["README.md"]).unwrap();
         assert!(!readme.contains("\n# Injected"), "{readme}");
