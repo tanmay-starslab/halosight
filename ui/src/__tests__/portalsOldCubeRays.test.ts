@@ -64,6 +64,22 @@ describe('rays cast through the 3D cubes before 0.9.6', () => {
     const r = await old.storedRays(fakeStore(new Map([['a', rec(cast095)]]), false));
     assert.deepEqual(r, { rays: [], removed: 0 });
     assert.deepEqual(await old.storedRays({ all: async () => null }), { rays: [], removed: 0 });
+    const store = fakeStore(new Map([['a', rec(cast095)]]));
+    const broken = { ...store, rw: async (fn: (st: unknown) => void) => { await store.rw(fn); return null; } };
+    assert.equal((await old.storedRays(broken)).removed, 0, 'the browser undid the deletes');
+  });
+
+  it("a server's ray is stored only for the object it was asked for", async () => {
+    for (const p of ['cgm', 'icm', 'igm', 'ism']) {
+      const src = readFileSync(resolve(process.cwd(), `../portals/${p}/js/app.js`), 'utf8');
+      const run = new Function('switched', `let GAL = '1'; const put = [], CAT = new Map([['a', {id: 'a', generated: true}]]), reg = {}, IDB = {put: k => put.push(k)};
+        const gq = u => u, idbKey = id => GAL + ':' + id, strip = e => e, putSight = () => {}, decodeTNGS = () => {};
+        const fetchBin = async () => { if (switched) GAL = '2'; };
+        ${src.match(/async function keepServerRay[^]*?\n\}/)![0]}
+        return keepServerRay('a', '').then(() => put, () => put);`);
+      assert.deepEqual(await run(false), ['1:a'], p);
+      assert.deepEqual(await run(true), [], `${p}: switched to another object while the file was on its way`);
+    }
   });
 
   it('the four pages mark new cube rays and read the storage only through storedRays', () => {

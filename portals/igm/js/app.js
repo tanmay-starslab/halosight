@@ -814,7 +814,8 @@ $("#geo").addEventListener("submit", async ev => {
 });
 /* the server's spectrum replaces a ray this browser cast under the same id, so all that was stored about that cast goes too */
 async function keepServerRay(id, api) {
-  const buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)), e = CAT.get(id);
+  const g = GAL, buf = await fetchBin(gq(`${api}/api/sightline/${id}.bin`)), e = CAT.get(id);
+  if (g !== GAL) throw new Error("superseded by a galaxy switch");   /* the other object can have a stored ray with this id */
   delete e.ion_model; delete e.generated; delete e.cast_version; delete e._old;
   IDB.put(idbKey(id), {entry: strip(e), bin: buf, galaxy: GAL}); putSight(id, decodeTNGS(buf, reg.KEYS));
 }
